@@ -570,8 +570,31 @@ trap: advice only — exit 0 with findings, exit 2 only for usage/git failures; 
 ### Claude reset advisor (cc-pace advise)
 handler: orchestrator/bin/cc-pace.mjs (`adviseState` pure, `effectiveDeadline`, `dueNotifications`, `activeTickets`, `adviseTick`; CLI `advise [--json] [--notify]`, `reset-used full|fable|none`)
 decides: when to press the full / fable plan resets from `usage-limits.json` `cc.resets` (expiry warnings at 14 d / 72 h / 24 h / late against the effective deadline = the last weekly reset when the expiry falls < 24 h after it; `press-full` and `press-fable` on a fresh snapshot, fable only with a queued/working board ticket); a > 20-point weekly fall inside one window (`detectDrop`: the LAST fall, re-baselined after each) pauses `press-full` and asks until an ack clears it (`dropAcked`: any `reset-used` ack, including `none`, written at or after `drop.before_at`, the snapshot just before the fall, because the fall only shows in the snapshot after the press); notify memory (24 h per advice id via session-pressure `shouldNotify`) and the acks in `<orchDir()>/cc-advise-state.json`
-sibling traps: orchestrator/bin/desk-check.mjs (main runs one silent `adviseTick` right after the statusline import), orchestrator/bin/session-pressure.mjs (`shouldNotify` 4th param `intervalMs`, default 60 min)
+sibling traps: orchestrator/bin/desk-check.mjs (main runs `adviseTick`, `ledgerTick`, `goResetProbeTick` and `goUsageTick` in that order, each in its own try/catch), orchestrator/bin/session-pressure.mjs (`shouldNotify` 4th param `intervalMs`, default 60 min)
 trap: advise only, Frood never presses a reset; `reset-used full|fable` is the one writer of `usage-limits.json` (first entry of the kind with count > 0 decremented, rest of the file kept, exit 2 and untouched when none has count > 0); `reset-used none` only appends an ack (a false alarm, no count spent); the tick walks the board only when a reset is live, writes cc-advise-state.json only when it changed, and re-reads `acks` before writing so a concurrent `reset-used` ack survives; `status` / no-arg never runs the advisor, so the workers-view `pace:` line is unchanged; snapshot `resets_at` carries ms jitter, so weekly windows are compared after rounding to the minute
+
+### Go usage snapshots (go-usage)
+handler: orchestrator/bin/go-usage.mjs (readGoKey, parseUsage, snapshot, appendSnapshot, readLatest, readHistory; CLI `snapshot`/`latest`)
+decides: the key source order (`OPENCODE_GO_KEY`, then opencode's db `credential` row `integration_id='opencode-go'`, read in-process only), URL rule (https, or loopback http; a parameter, never env/argv), redirects refused, fixed reasons, `<orchDir()>/go-usage.jsonl` 8-week prune, percents are integers of the allowance per meter (`rolling` = fixed 5 h, `weekly` resets Monday 00:00 UTC, `monthly` = paid period)
+trap: the key never leaves the process (header only); tests must never read the real db or reach the network.
+
+### desk-check Go ticks
+handler: orchestrator/bin/desk-check.mjs main() → `goResetProbeTick`, `goUsageTick`
+decides: reset probe (one detached `router-health --probe` on the first tick after a Go weekly/period boundary; state `go-reset-probe.json`; first install never probes) and the usage tick (throttle `go.snapshot.min_interval_min`, default 15; state `go-usage-state.json` written before the call; one INFO line per reason per UTC day in `go-usage.log`; bounded 12 s in main)
+trap: any test that spawns desk-check as a CLI must set `OPENCODE_DB` to a missing path and drop `OPENCODE_GO_KEY`, or the tick reads the owner's real key and calls the live endpoint.
+
+### Go ledger v2 (usage.mjs go_v2)
+handler: orchestrator/bin/usage.mjs (GO_LEDGER_SQL, goLedger, goCost, GO_MODEL_LIMITS, goV2; collectUsage `go_v2`); router-health note
+decides: per-message rows from `session_message` (json_extract fields only), cost rules (unknown id ⇒ max rate + unrated, `-free` ⇒ 0, DeepSeek peak ×2, cache write at input rate), units = allowance-percent per model (`100·usd/limit`, plan column from `go.plan`, caps 5h 20 / wk 50 / mo 100), windows (fixed 5 h, Monday UTC week, period from `go.period_anchor`)
+trap: the old `pools.go` headroom floor and every old key are byte-identical and still drive routing until G6.
+
+### Go pace model (go-pace, pure)
+handler: orchestrator/bin/go-pace.mjs (goConfig, weekBounds, periodBounds, periodFromReset, fiveHourWindow, sumUsd, reserve, goPaceState, statusLine, goTail)
+decides: the pure state off/unknown/over/on/under; no I/O. It has no CLI and no routing caller yet (G4b/G5b).
+
+### No Claude through OpenCode Go
+handler: orchestrator/bin/pool-health.mjs isClaudeViaGo/modelAllowed/policyReason; `orchestrator/bin/check-routing.mjs` lint
+decides: `opencode-go/claude*` or `*anthropic*` is never allowed (`policy: claude via go`), checked before providers.json; the lint flags any such pin whether or not the model is live; `tests/fixtures/` paths are not scanned
 
 ### Live worker view (headless runs)
 handler: orchestrator/bin/workers-view.mjs (text/--json/--html [--watch]; joins `oc-worker active --json` to board tickets on `assignment.worker` pid/out_path, never the title); orchestrator/mods/workers-panel/hooks/register.tsx (the `/workers` pane, polls the CLI every 15 s only while open)
