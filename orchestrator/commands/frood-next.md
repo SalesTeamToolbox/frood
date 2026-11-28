@@ -101,7 +101,9 @@ The tab title is set by the `orchestrator-handoff.js` hook to `[<stream>] <repo>
    <!-- cc-only -->
    If `get_session self` shows `parentSessionId`, this session was started by a parent: at its module boundary it
    writes the handoff, reports in one line, and stops — it does not start the next module (the parent does, without
-   asking the owner, when `auto_next_module` is on). Its
+   asking the owner, when `auto_next_module` is on). If `followups.mjs list --plan <plan>` reports open items, add
+   `FOLLOW-UPS: <n> open in <plan>#handoff` to the report and do not write `--status done`; the parent tickets them.
+   Its
    final report names the merged commit sha(s) of its module, so the parent can check them before archiving. If the
    owner talks to this session directly and tells it to go on, it continues in place. A nested session never starts
    a fresh successor itself; if a top-level `/frood-next` session finishes a stream, the frood-orchestrator

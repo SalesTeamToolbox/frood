@@ -12,6 +12,7 @@ import { processStart } from "../bin/proc-tree.mjs";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, "..");
 const BIN = path.join(REPO, "bin", "handoff.mjs");
+const FUBIN = path.join(REPO, "bin", "followups.mjs");
 const HOOK = path.join(REPO, "hooks", "orchestrator-handoff.js");
 const HOUR = 3600_000;
 const DAY = 24 * HOUR;
@@ -32,8 +33,9 @@ function alive(pid) {
     return e.code === "EPERM";
   }
 }
-const run = (e, ...a) => spawnSync(process.execPath, [BIN, ...a], { env: e, encoding: "utf8" });
-const hook = (e, source) => spawnSync(process.execPath, [HOOK], { env: e, input: JSON.stringify({ session_id: "x", source }), encoding: "utf8" });
+const run = (e, ...a) => spawnSync(process.execPath, [BIN, ...a], { env: e, encoding: "utf8", timeout: 10000 });
+const runFu = (e, ...a) => spawnSync(process.execPath, [FUBIN, ...a], { env: e, encoding: "utf8", timeout: 10000 });
+const hook = (e, source) => spawnSync(process.execPath, [HOOK], { env: e, input: JSON.stringify({ session_id: "x", source }), encoding: "utf8", timeout: 10000 });
 const dirOf = (h) => path.join(h, ".config", "orchestrator", "streams");
 const jpath = (h, name) => path.join(dirOf(h), `${name}.json`);
 const stream = (h, name) => JSON.parse(fs.readFileSync(jpath(h, name), "utf8"));
@@ -640,7 +642,7 @@ test("claim on a free stream sets the holder; claim again by the same session re
   assert.equal(after.held_at, before.held_at);
   assert.equal(after.held_session, "sess-1");
   assert.ok(after.claim.at > before.claim.at, "claim.at should move on refresh");
-  for (const k of ["written_at", "consumed_at", "next", "done", "waiting", "status", "done_at"]) assert.equal(after[k], before[k], k);
+  for (const k of ["written_at", "consumed_at", "next", "done", "waiting", "status", "done_at", "followups_deferred"]) assert.equal(after[k], before[k], k);
 });
 
 test("claim by the other harness without --takeover: exit 3, exact stderr, file untouched", () => {
@@ -1308,4 +1310,110 @@ test("takeover stores --parent; release and done null held_parent", () => {
   run(e, "claim", "--stream", "s1", "--by", "cc", "--session", "a1", "--parent", "local_x");
   run(e, "done", "--stream", "s1");
   assert.equal(stream(h, "s1").held_parent, null);
+});
+
+// ------------------------------------------------------------------ follow-ups gate
+
+const FU_PLAN = `# plan
+
+## Handoff
+
+- Done: M1 shipped
+- Next: M2
+- **Follow-ups:**
+  - fix the widget
+  - update the docs → ticket gw-t5
+`;
+
+function fuEnv(planText) {
+  const { h, e } = env();
+  const plan = path.join(h, "fu.md");
+  fs.writeFileSync(plan, planText, "utf8");
+  return { h, plan, e };
+}
+
+test("write --status done refuses open follow-ups: exit 5, exact stderr, nothing written", () => {
+  const { h, plan, e } = fuEnv(FU_PLAN);
+  const r = run(e, "write", "--stream", "fu", "--plan", plan, "--next", "M2", "--status", "done");
+  assert.equal(r.status, 5);
+  assert.equal(r.stderr.trim(), `handoff: 1 open follow-ups in ${plan} — ticket or defer them (followups.mjs mark), or pass --followups-deferred "<reason>"`);
+  assert.equal(fs.existsSync(jpath(h, "fu")), false, "nothing written when the gate refuses");
+});
+
+test("write --status done passes when all follow-ups are ticketed or deferred", () => {
+  const { h, plan, e } = fuEnv(FU_PLAN);
+  run(e, "write", "--stream", "fu", "--plan", plan, "--next", "M2");
+  assert.equal(runFu(e, "mark", "--plan", plan, "--item", "1", "--ticket", "fix-1").status, 0);
+  const r = run(e, "write", "--stream", "fu", "--plan", plan, "--next", "M2", "--status", "done");
+  assert.equal(r.status, 0, r.stderr);
+});
+
+test("write --status done --followups-deferred stores followups_deferred on the stream", () => {
+  const { h, plan, e } = fuEnv(FU_PLAN);
+  const r = run(e, "write", "--stream", "fu", "--plan", plan, "--next", "M2", "--status", "done", "--followups-deferred", "owner: not now");
+  assert.equal(r.status, 0, r.stderr);
+  const s = stream(h, "fu");
+  assert.equal(s.status, "done");
+  assert.equal(s.followups_deferred.reason, "owner: not now");
+  assert.equal(s.followups_deferred.open, 1);
+  assert.ok(typeof s.followups_deferred.at === "string" && s.followups_deferred.at);
+});
+
+test("write --status done on a plan without a follow-ups list: unchanged, exit 0", () => {
+  const { h, plan, e } = fuEnv("# plan\n## Handoff\n- Done: nothing\n- Next: start\n");
+  assert.equal(run(e, "write", "--stream", "fu", "--plan", plan, "--next", "M2", "--status", "done").status, 0);
+});
+
+test("write --status done on a plan with no Handoff section: unchanged, exit 0", () => {
+  const { h, plan, e } = fuEnv("# plan\n- Done: nothing\n");
+  assert.equal(run(e, "write", "--stream", "fu", "--plan", plan, "--next", "M2", "--status", "done").status, 0);
+});
+
+test("done refuses open follow-ups: exit 5", () => {
+  const { h, plan, e } = fuEnv(FU_PLAN);
+  run(e, "write", "--stream", "fu", "--plan", plan, "--next", "M2");
+  const r = run(e, "done", "--stream", "fu");
+  assert.equal(r.status, 5);
+  assert.match(r.stderr, /1 open follow-ups/);
+});
+
+test("done passes when all follow-ups are marked", () => {
+  const { h, plan, e } = fuEnv(FU_PLAN);
+  run(e, "write", "--stream", "fu", "--plan", plan, "--next", "M2");
+  assert.equal(runFu(e, "mark", "--plan", plan, "--item", "1", "--ticket", "fix-1").status, 0);
+  assert.equal(run(e, "done", "--stream", "fu").status, 0);
+  assert.equal(stream(h, "fu").status, "done");
+});
+
+test("done --followups-deferred passes and stores followups_deferred", () => {
+  const { h, plan, e } = fuEnv(FU_PLAN);
+  run(e, "write", "--stream", "fu", "--plan", plan, "--next", "M2");
+  const r = run(e, "done", "--stream", "fu", "--followups-deferred", "owner: later");
+  assert.equal(r.status, 0, r.stderr);
+  const s = stream(h, "fu");
+  assert.equal(s.status, "done");
+  assert.equal(s.followups_deferred.reason, "owner: later");
+  assert.equal(s.followups_deferred.open, 1);
+});
+
+test("--followups-deferred bare flag or empty value: exit 2", () => {
+  const { h, plan, e } = fuEnv(FU_PLAN);
+  run(e, "write", "--stream", "fu", "--plan", plan, "--next", "M2");
+  assert.equal(run(e, "write", "--stream", "fu", "--plan", plan, "--next", "M2", "--status", "done", "--followups-deferred").status, 2);
+  assert.equal(run(e, "write", "--stream", "fu", "--plan", plan, "--next", "M2", "--status", "done", "--followups-deferred", "").status, 2);
+  assert.equal(run(e, "done", "--stream", "fu", "--followups-deferred").status, 2);
+});
+
+// Regression: a real plan whose Handoff lists 11 follow-ups, all ticketed, open: 0 —
+// the stream pointing at it must still be closable (write --status done passes).
+test("gate regression: 11 ticketed follow-ups, open: 0, write --status done passes", () => {
+  const items = [];
+  for (let i = 1; i <= 11; i++) items.push(`  - follow-up ${i} → ticket t-${i}`);
+  const planText = `# plan\n\n## Handoff\n\n- Done: M1 shipped\n- Next: M2\n- **Follow-ups:**\n${items.join("\n")}\n- Next: M3\n`;
+  const { h, plan, e } = fuEnv(planText);
+  const o = JSON.parse(runFu(e, "list", "--plan", plan, "--json").stdout);
+  assert.equal(o.items.length, 11);
+  assert.equal(o.open, 0);
+  for (const it of o.items) assert.equal(it.state, "ticketed");
+  assert.equal(run(e, "write", "--stream", "fu", "--plan", plan, "--next", "M2", "--status", "done").status, 0);
 });

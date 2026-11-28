@@ -520,7 +520,12 @@ trap: a `user` line holding only tool_results is not a prompt
 
 ### orchestrator handoff write
 handler: orchestrator/bin/handoff.mjs writeStream
-decides: a write by the claim holder keeps the claim (refreshing claim.at, keeping consumed_at) unless `--release`; every other write clears claim and consumed_at; lease keys (held_by, …) always untouched
+decides: a write by the claim holder keeps the claim (refreshing claim.at, keeping consumed_at) unless `--release`; every other write clears claim and consumed_at; lease keys (held_by, …) always untouched; with `--status done` the follow-ups gate runs on the plan's Handoff section and refuses with exit 5 (`handoff: <n> open follow-ups in <plan> — ticket or defer them ...`) while open follow-ups remain, unless `--followups-deferred "<reason>"` is passed, which stores `followups_deferred: {reason, open, at}` on the stream (writeStream/noteStream/markDone preserve an existing `followups_deferred` key).
+
+### follow-ups to board
+handler: orchestrator/bin/followups.mjs parseFollowups / markFollowups; orchestrator/bin/handoff.mjs done gate
+decides: which Handoff lines are follow-up items (a `## Handoff` section's `### … follow-ups …` heading or a line whose `follow-ups`/`followups` word starts the line after an optional bullet and up to three qualifier words; inline mentions such as `Next: … Follow-ups: …` are only warnings, never items), each item's state from its last marker (`→ ticket <id>` / `→ tickets <id>, <id>` ⇒ ticketed, `→ deferred: <reason>` ⇒ deferred, nothing ⇒ open), per-item `missing` for ticket ids not on this repo's board (information only, never gates), and that open items refuse `--status done`/`done` with exit 5 unless `--followups-deferred` is given.
+trap: the `follow-ups` label must start the line; `Next: … Follow-ups: …` (label not at line start) is not a header and is reported as a warning only; several lists per section are all collected; `mark` appends ` → ticket <id>` / ` → deferred: <reason>` to the end of an item's last physical line, is idempotent for an identical marker, refuses a different marker (exit 4), and preserves every other byte (LF/CRLF and final newline).
 
 ### session-pressure notice
 handler: orchestrator/bin/desk-check.mjs main() → orchestrator/bin/session-pressure.mjs measure()/level()/shouldNotify()

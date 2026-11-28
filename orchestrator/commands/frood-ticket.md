@@ -100,3 +100,7 @@ needed from the owner: the Mandate, the board ticket, the plan and the stream ar
 End with: `Run /frood-next <name> in a fresh session in <repo>.` Nothing else is needed from the owner: the
 Mandate, the board ticket, the plan and the stream are all on disk. Do not start the work in this session.
 <!-- /oc-only -->
+
+**Batch use from the module-boundary `Ticket and close` step:** `/frood-ticket` steps 1–5 are run once per ticket
+(Mandate, `board create`, plan file, stream) and its step 6 offer is skipped — the handoff card, not this command,
+hands the new streams over.

@@ -20,10 +20,12 @@
 //   write and note also take --by <cc|oc>: refused when the OTHER harness holds the lease.
 //
 // Exit codes: 0 ok, 1 no stream / parked / done, 2 usage or lock timeout, 3 held by the other harness,
-//             4 claimed by a live session (only with --session; --takeover overrides).
+//             4 claimed by a live session (only with --session; --takeover overrides),
+//             5 refused: open follow-ups in the plan's Handoff section (ticket or defer them, or pass
+//             --follow-ups-deferred "<reason>"; stored on the stream as followups_deferred).
 //
 // State lives in <ORCH_HOME || ~>/.config/orchestrator/streams/:
-//   <name>.json         the pointer (plan, next, done, waiting, status, timestamps) — verbs here only
+//   <name>.json         the pointer (plan, next, done, waiting, status, followups_deferred, timestamps) — verbs here only
 //   <name>.events.jsonl append-only events from oc-worker (queued/done) and the desk (dead, verdict)
 //   <name>.acks.jsonl   append-only acks from the desk (one line per handled event key)
 //   <name>.lease.jsonl  append-only takeover/handback audit lines (never in events: the desk would wake on them)
@@ -45,6 +47,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { processStart, sameStart } from "./proc-tree.mjs";
+import { parseFollowups } from "./followups.mjs";
 
 const STALE_MS = 72 * 3600_000;
 const DONE_KEEP_MS = 14 * 24 * 3600_000;
@@ -516,6 +519,39 @@ function saveStream(name, obj) {
 // --session, a different session, or no current claim. A --release flag lets the holder hand off explicitly even
 // with a matching --session. The lease keys (held_by, …) are untouched in every case.
 // A write also resets status to "active" unless explicitly provided, because a new handoff means the stream is being worked on again.
+// ---------------------------------------------------------------- follow-ups gate (handoff.mjs done gate)
+
+// Read a plan file's text; null when it cannot be read (missing / unreadable -> unchanged behaviour).
+function readPlanText(plan) {
+  try { return fs.readFileSync(plan, "utf8"); } catch { return null; }
+}
+
+// Parse --followups-deferred: bare flag or empty value -> usage error (exit 2), thrown by the caller.
+function deferredReasonOf(a) {
+  if (!a.has("followups-deferred")) return undefined;
+  const v = a.get("followups-deferred");
+  if (v === undefined || v === "") throw new Error("--followups-deferred requires a non-empty reason");
+  return v;
+}
+
+// The follow-ups gate for --status done and `done`. Returns { open, deferredInfo }.
+// Throws (exit 5) when there are open follow-ups and no --followups-deferred.
+// Plan empty / file missing / no Handoff / no header ⇒ open: 0, unchanged behaviour.
+function followupsGate(plan, deferredReason) {
+  if (!plan) return { open: 0, deferredInfo: undefined };
+  const text = readPlanText(plan);
+  if (text === null) return { open: 0, deferredInfo: undefined };
+  const { items } = parseFollowups(text);
+  const open = items.filter((it) => it.state === "open").length;
+  if (open === 0) return { open: 0, deferredInfo: undefined };
+  if (!deferredReason) {
+    const e = new Error(`${open} open follow-ups in ${plan} — ticket or defer them (followups.mjs mark), or pass --followups-deferred "<reason>"`);
+    e.exitCode = 5;
+    throw e;
+  }
+  return { open, deferredInfo: { reason: deferredReason, open, at: new Date().toISOString() } };
+}
+
 export function writeStream(name, fields = {}) {
   checkName(name);
   const now = new Date().toISOString();
@@ -542,6 +578,7 @@ export function writeStream(name, fields = {}) {
     };
     if (cur?.noted_at) obj.noted_at = cur.noted_at;
     for (const k of LEASE_KEYS) obj[k] = cur?.[k] ?? null;
+    obj.followups_deferred = fields.followupsDeferred !== undefined ? fields.followupsDeferred : (cur?.followups_deferred ?? null);
     saveStream(name, obj);
     return obj;
   });
@@ -727,14 +764,16 @@ function usage() {
   console.error(
     "usage: handoff.mjs write --stream <n> --plan <p> --next <text> [--done <text>] [--waiting <text>] [--repo <dir>]\n" +
       "                  [--status active|parked|done] [--written-by <id>] [--session <id>] [--release]\n" +
+    "                  [--followups-deferred <reason>]   (only meaningful with --status done; see the follow-ups gate)\n" +
       "       handoff.mjs note --stream <n> [--next <text>] [--done <text>] [--waiting <text>]\n" +
       "       handoff.mjs show [--stream <n>] | consume [--stream <n>] | list [--json]\n" +
       "       handoff.mjs ack --stream <n> --key <k> [--action <line>] [--ticket <slug>] [--resolved]\n" +
-      "       handoff.mjs done --stream <n>\n" +
+      "       handoff.mjs done --stream <n> [--followups-deferred <reason>]\n" +
       "       handoff.mjs claim --stream <n> --by <cc|oc> [--session <id>] [--parent <id>] [--takeover]\n" +
       "       handoff.mjs release --stream <n> --by <cc|oc> [--to <cc|oc>]\n" +
       "       handoff.mjs child --stream <n> --session <id> --harness <opencode|claude-code> --role <worker|critic|scout|senior|nested|orchestrator>\n" +
-      "       (write and note also take --by <cc|oc>; exit 3 = held by the other harness; exit 4 = claimed by a live session with --session)",
+      "       (write and note also take --by <cc|oc>; exit 3 = held by the other harness; exit 4 = claimed by a live session with --session;\n" +
+    "        exit 5 = refused: open follow-ups in the plan's Handoff, ticket or defer them, or pass --followups-deferred)",
   );
 }
 
@@ -804,6 +843,14 @@ function cmdWrite(a, name) {
   if (!fs.existsSync(plan)) throw new Error(`plan file not found: ${plan}`);
   const next = a.get("next");
   if (!next) throw new Error("--next is required");
+  const status = a.get("status");
+  const deferred = deferredReasonOf(a);
+  let deferredInfo;
+  if (status === "done") {
+    // The follow-ups gate: refuse --status done while open follow-ups remain, unless deferred.
+    const g = followupsGate(plan, deferred); // throws (exit 5) before anything is written
+    deferredInfo = g.deferredInfo;
+  }
   const obj = writeStream(name, {
     plan,
     next,
@@ -812,9 +859,10 @@ function cmdWrite(a, name) {
     done: a.has("done") ? a.get("done") ?? "" : undefined,
     waiting: a.has("waiting") ? a.get("waiting") ?? "" : undefined,
     repo: a.get("repo"),
-    status: a.get("status"),
+    status,
     writtenBy: a.get("written-by"),
     by,
+    followupsDeferred: deferredInfo,
   });
   console.log(JSON.stringify(obj));
   return 0;
@@ -957,10 +1005,17 @@ function cmdAck(a, name) {
 }
 
 function cmdDone(a, name) {
-  const obj = markDone(name);
-  if (!obj) {
+  const cur = readStream(name);
+  if (!cur) {
     console.error(`handoff: no stream ${name}`);
     return 1;
+  }
+  const deferred = deferredReasonOf(a);
+  const g = followupsGate(cur.plan, deferred); // throws (exit 5) before anything is written
+  const obj = markDone(name); // gate-free; preserves an existing followups_deferred via the spread
+  if (g.deferredInfo) {
+    obj.followups_deferred = g.deferredInfo;
+    saveStream(name, obj);
   }
   console.log(JSON.stringify(obj));
   return 0;
