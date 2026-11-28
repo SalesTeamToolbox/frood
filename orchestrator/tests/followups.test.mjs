@@ -41,7 +41,7 @@ const FIXTURE_STAR = `# plan
 - Next: M3
 `;
 
-test("parseFollowups: **Follow-ups:** list with wrapped bullets, ticketed and deferred markers", () => {
+test("parseFollowups: **Follow-ups:** list with single-line bullets, ticketed and deferred markers", () => {
   const { items, warnings } = parseFollowups(FIXTURE_STAR);
   assert.equal(items.length, 3);
   assert.equal(items[0].n, 1);
@@ -57,6 +57,55 @@ test("parseFollowups: **Follow-ups:** list with wrapped bullets, ticketed and de
   assert.equal(items[2].reason, "needs owner");
   assert.deepEqual(warnings, []);
 });
+
+const FIXTURE_WRAPPED = `# plan
+
+## Handoff
+
+- Done: M1 shipped
+- Next: M2
+- **Follow-ups:**
+  - Scanner: pass --repo from the visibility check to the writes; clamp SECURITY_SCAN_INTERVAL; isolate
+    test_frood_wires_settings, which loads the real .env. → ticket scanner-followups
+  - fix the widget
+- Next: M3
+`;
+
+test("parseFollowups: wrapped bullet continuation lines join into the item text", () => {
+  const { items, warnings } = parseFollowups(FIXTURE_WRAPPED);
+  assert.equal(items.length, 2);
+  assert.equal(items[0].n, 1);
+  assert.equal(items[0].state, "ticketed");
+  assert.deepEqual(items[0].ids, ["scanner-followups"]);
+  assert.match(items[0].text, /Scanner: pass --repo.*isolate test_frood_wires_settings, which loads the real \.env\./);
+  assert.equal(items[0].text, "Scanner: pass --repo from the visibility check to the writes; clamp SECURITY_SCAN_INTERVAL; isolate test_frood_wires_settings, which loads the real .env. → ticket scanner-followups");
+  assert.equal(items[1].n, 2);
+  assert.equal(items[1].state, "open");
+  assert.equal(items[1].text, "fix the widget");
+  assert.deepEqual(warnings, []);
+});
+
+const FIXTURE_INLINE = `# plan
+
+## Handoff
+
+- Done: nothing
+Follow-ups (plan M5): (1) check the rogue route → ticket gw-t6
+
+## Other
+- Next: start
+`;
+
+test("parseFollowups: inline Follow-ups (…): item with trailing marker", () => {
+  const { items, warnings } = parseFollowups(FIXTURE_INLINE);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].n, 1);
+  assert.equal(items[0].state, "ticketed");
+  assert.deepEqual(items[0].ids, ["gw-t6"]);
+  assert.equal(items[0].text, "(1) check the rogue route → ticket gw-t6");
+  assert.deepEqual(warnings, []);
+});
+
 
 const FIXTURE_HEADING = `# plan
 
@@ -139,6 +188,54 @@ test("parseFollowups: Next: … Follow-ups: … is a warning only, never an item
   assert.equal(warnings[0].text, "Next: … Follow-ups: see report");
   assert.ok(typeof warnings[0].line === "number");
 });
+
+const FIXTURE_3P_GATEWAY = `# Plan — desktop-3p-gateway → terminal Claude Code on Go / Nvidia through a Frood gateway
+
+## Handoff (current — 2026-11-28 06:15, session 1558a505) — STREAM DONE
+
+- Done: T5 shipped (all four items), main pushed at 98ac55c9
+- Next: T1 gateway core
+
+**New follow-ups from T5** (all on the board 2026-11-28; process for this: ticket followups-to-board):
+- /llm/chat/completions, /llm/v1/chat/completions and the embeddings routes still spend provider keys without auth; /llm/config advertises auth_type: none and /api/cli-setup/wire may wire clients to them — needs its own caller check. → ticket gw-t6-proxy-auth (shipped 37970db8)
+- frood.py:452-458 catches only KeyboardInterrupt/Exception: SIGTERM stop exits 1 with a traceback (unit shows failed after a stop). → ticket gw-t5-followups
+- Pitfall areas Desktop, Desktop 3P, Ops, Tests/CLI are not in .claude/hooks/context-loader.py PITFALL_AREAS, so those rows are never injected; CLAUDE.md still says pitfalls "1-124". → ticket gw-t5-followups
+- Docs docs/docs/usage.md, docs/docs/api-reference.md, ROADMAP.md still describe the legacy routes as open. → ticket gw-t5-followups
+
+**Follow-ups:**
+- core/agent_manager.py:54 and providers/nvidia_api.py:32 still default to the retired (410) qwen3-coder. → ticket gw-stale-defaults
+- The desk reads APPROVED as CHANGES_REQUESTED when the critic re-lists fixed [major] items (gw-t4 looped 7 rounds). → ticket desk-verdict-relist
+- The board stores only the first line of a wrapped blast-radius bullet (write bullets on one line). → ticket desk-verdict-relist
+- Scanner: pass --repo from the visibility check to the writes; clamp SECURITY_SCAN_INTERVAL; isolate
+  test_frood_wires_settings, which loads the real .env. → ticket scanner-followups
+- README/CLAUDE.md provider-switching text, frood-cc-launcher.ps1, *.bat and bin/frood.js usage are stale. → ticket gw-stale-defaults
+- The global peer-mail-wake.js Stop hook keeps headless claude -p alive; set PEER_WAKE_MAX_MIN=0 for scripted runs. → ticket desk-verdict-relist
+- kimi-k3[1m]: Claude Code still assumes a 1M window for some ids; check CLAUDE_CODE_MAX_CONTEXT_TOKENS takes effect. → ticket gw-stale-defaults
+
+- Waiting: nothing
+`;
+
+test("parseFollowups: real 3p-gateway Handoff copy (11 items, all ticketed, open: 0)", () => {
+  const { items, warnings } = parseFollowups(FIXTURE_3P_GATEWAY);
+  assert.equal(items.length, 11, "expected 11 follow-up items");
+  assert.equal(items.filter((it) => it.state === "open").length, 0, "open: 0");
+  for (const it of items) assert.equal(it.state, "ticketed", `item ${it.n} should be ticketed`);
+  assert.deepEqual(items[0].ids, ["gw-t6-proxy-auth"]);
+  assert.deepEqual(items[1].ids, ["gw-t5-followups"]);
+  assert.deepEqual(items[2].ids, ["gw-t5-followups"]);
+  assert.deepEqual(items[3].ids, ["gw-t5-followups"]);
+  assert.deepEqual(items[4].ids, ["gw-stale-defaults"]);
+  assert.deepEqual(items[5].ids, ["desk-verdict-relist"]);
+  assert.deepEqual(items[6].ids, ["desk-verdict-relist"]);
+  assert.deepEqual(items[7].ids, ["scanner-followups"]);
+  assert.deepEqual(items[8].ids, ["gw-stale-defaults"]);
+  assert.deepEqual(items[9].ids, ["desk-verdict-relist"]);
+  assert.deepEqual(items[10].ids, ["gw-stale-defaults"]);
+  assert.deepEqual(warnings, []);
+  // wrapped continuation: item 8 (n=8) joins two physical lines
+  assert.match(items[7].text, /Scanner: pass --repo.*isolate test_frood_wires_settings, which loads the real \.env\./);
+});
+
 
 // ------------------------------------------------------------------ markFollowups (pure)
 
@@ -359,4 +456,38 @@ test("CLI mark: --defer stores reason and marks deferred", () => {
   assert.equal(o.items[0].state, "deferred");
   assert.equal(o.items[0].reason, "owner: later");
   assert.equal(o.open, 0);
+});
+
+test("CLI mark: duplicate --item numbers mark once, not twice", () => {
+  const h = tmpDir();
+  const plan = writeFresh(h);
+  const r = run("mark", "--plan", plan, "--item", "1,1", "--ticket", "fix-1");
+  assert.equal(r.status, 0, r.stderr);
+  const after = fs.readFileSync(plan, "utf8");
+  assert.equal((after.match(/ → ticket fix-1/g) || []).length, 1, "exactly one marker");
+  const o = jsonList(plan);
+  assert.equal(o.items[0].state, "ticketed");
+  assert.equal(o.open, 0);
+});
+
+test("CLI: unknown flag ⇒ exit 2", () => {
+  const h = tmpDir();
+  const plan = writeFresh(h);
+  assert.equal(run("list", "--plan", plan, "--bogus").status, 2);
+  assert.equal(run("mark", "--plan", plan, "--nonsense", "x", "--item", "1", "--ticket", "t-1").status, 2);
+});
+
+test("CLI: non-integer --item token ⇒ exit 2", () => {
+  const h = tmpDir();
+  const plan = writeFresh(h);
+  assert.equal(run("mark", "--plan", plan, "--item", "1,abc", "--ticket", "t-1").status, 2);
+  assert.equal(fs.readFileSync(plan, "utf8"), FIXTURE_STAR, "file unchanged on usage error");
+});
+
+test("CLI: unknown command ⇒ exit 2", () => {
+  const h = tmpDir();
+  const plan = writeFresh(h);
+  const r = run("frobnicate", "--plan", plan);
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /unknown command/);
 });

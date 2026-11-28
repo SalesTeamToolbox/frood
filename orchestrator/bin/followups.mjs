@@ -202,10 +202,17 @@ function trailingWs(content) {
  * { n, action: "marked" | "unchanged" }. Throws on usage/range/conflict errors (nothing written).
  */
 export function markFollowups(text, itemNumbers, marker) {
+  // Dedupe item numbers (preserving first-seen order) so `--item 1,1` marks once, not twice.
+  const seen = new Set();
+  const numbers = itemNumbers.filter((n) => {
+    if (seen.has(n)) return false;
+    seen.add(n);
+    return true;
+  });
   const parsed = parseFollowups(text);
   const byN = new Map(parsed.items.map((it) => [it.n, it]));
   // Validate every item before writing anything (all-or-nothing).
-  for (const n of itemNumbers) {
+  for (const n of numbers) {
     const it = byN.get(n);
     if (!it) throw new Error(`item ${n} out of range`);
     const existing = it.state;
@@ -219,7 +226,7 @@ export function markFollowups(text, itemNumbers, marker) {
 
   const cells = splitLinesKeep(text);
   const results = [];
-  for (const n of itemNumbers) {
+  for (const n of numbers) {
     const it = byN.get(n);
     const already =
       (it.state === "ticketed" && marker.startsWith(MARKER_TICKET_PREFIX) && it.ids.length === 1 && it.ids[0] === marker.slice(MARKER_TICKET_PREFIX.length)) ||
@@ -264,13 +271,15 @@ function attachMissing(items, root) {
 
 // ---------------------------------------------------------------- CLI
 
-function parseArgs(argv) {
+function parseArgs(argv, accepted) {
   const values = new Map();
   const flags = new Set();
+  const allowed = new Set(accepted || []);
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (!arg.startsWith("--")) throw new Error(`unexpected argument ${JSON.stringify(arg)}`);
     const key = arg.slice(2);
+    if (!allowed.has(key)) throw new Error(`unknown flag --${key}`);
     const next = argv[i + 1];
     if (next === undefined || next.startsWith("--")) flags.add(key);
     else { values.set(key, next); i++; }
@@ -313,7 +322,14 @@ function cmdList(a) {
 }
 
 function parseItemList(s) {
-  return String(s).split(",").map((t) => Number(t.trim())).filter((n) => Number.isFinite(n));
+  const out = [];
+  for (const t of String(s).split(",")) {
+    const tok = t.trim();
+    if (!tok) continue;
+    if (!/^\d+$/.test(tok)) throw new Error(`--item value must be integers, got ${JSON.stringify(tok)}`);
+    out.push(Number(tok));
+  }
+  return out;
 }
 
 function cmdMark(a) {
@@ -354,7 +370,13 @@ function cmdMark(a) {
 function main(argv) {
   const [cmd, ...rest] = argv;
   let a;
-  try { a = parseArgs(rest); } catch (e) { console.error(`followups: ${e.message}`); usage(); return 2; }
+  try {
+    switch (cmd) {
+      case "list": a = parseArgs(rest, ["plan", "repo", "json"]); break;
+      case "mark": a = parseArgs(rest, ["plan", "item", "ticket", "defer"]); break;
+      default: throw new Error(`unknown command ${JSON.stringify(cmd)}`);
+    }
+  } catch (e) { console.error(`followups: ${e.message}`); usage(); return 2; }
   try {
     switch (cmd) {
       case "list": return cmdList(a);
