@@ -112,17 +112,9 @@ function handleSignal(exitCode) {
     exiting = true;
     if (currentChild) {
       try { process.kill(-currentChild.pid, "SIGTERM"); } catch {}
-      // wait up to KILL_GRACE_MS for the gate child to exit, then SIGKILL the group
-      await new Promise((resolve) => {
-        const onExit = () => resolve(true);
-        const onTimeout = () => resolve(false);
-        currentChild.once("exit", onExit);
-        setTimeout(() => {
-          currentChild.removeListener("exit", onExit);
-          try { process.kill(-currentChild.pid, "SIGKILL"); } catch {}
-          onTimeout();
-        }, KILL_GRACE_MS);
-      });
+      // wait up to KILL_GRACE_MS for the whole group to drain, then SIGKILL
+      const empty = await waitForGroupEmpty(currentChild.pid, KILL_GRACE_MS);
+      if (!empty) killGroup(currentChild.pid, "SIGKILL");
     }
     cleanup();
     process.exit(exitCode);
@@ -136,6 +128,18 @@ function killGroup(pid, signal) {
   try { process.kill(-pid, signal); } catch {}
 }
 
+// Wait up to graceMs for child.pid's whole process group to drain (ESRCH = empty).
+// Polls every 100 ms so a grandchild's TERM trap (e.g. suite_lock_release) can finish
+// before we escalate to SIGKILL. Returns true when the group is empty.
+async function waitForGroupEmpty(pid, graceMs) {
+  const deadline = Date.now() + graceMs;
+  for (;;) {
+    try { process.kill(-pid, 0); } catch (e) { if (e.code === "ESRCH") return true; }
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
 // Run one gate step asynchronously in its own process group so a timeout can kill the
 // whole group (spawnSync only signals the direct child, which does not forward TERM).
 // Returns { label, exit, seconds, timed_out, output, failed, reason }.
@@ -144,7 +148,7 @@ async function runStep(label, argv, cwd, timeoutS) {
   const started = Date.now();
   let stdout = "", stderr = "";
   let timedOut = false;
-  let killScheduled = null;
+  let termTime = 0;
   const child = spawn(argv[0], argv.slice(1), {
     cwd, detached: true,
     stdio: ["ignore", "pipe", "pipe"],
@@ -160,14 +164,11 @@ async function runStep(label, argv, cwd, timeoutS) {
   });
   const timer = setTimeout(() => {
     timedOut = true;
+    termTime = Date.now();
     killGroup(child.pid, "SIGTERM");
-    killScheduled = setTimeout(() => { killGroup(child.pid, "SIGKILL"); }, KILL_GRACE_MS);
   }, timeoutS * 1000);
   const result = await done;
   clearTimeout(timer);
-  if (killScheduled) clearTimeout(killScheduled);
-  // reap any straggler left in the process group (direct child gone, member alive)
-  killGroup(child.pid, "SIGKILL");
   currentChild = null;
   const seconds = Math.round((Date.now() - started) / 1000);
   const record = { label, exit: null, seconds, timed_out: false, output: output(), failed: false, reason: "" };
@@ -177,11 +178,18 @@ async function runStep(label, argv, cwd, timeoutS) {
     return record;
   }
   if (timedOut) {
+    // let the whole group drain (grandchild TERM traps, e.g. suite_lock_release) before
+    // escalating; only SIGKILL if it is still alive after KILL_GRACE_MS since the TERM
+    const remaining = KILL_GRACE_MS - (Date.now() - termTime);
+    const empty = await waitForGroupEmpty(child.pid, remaining > 0 ? remaining : 0);
+    if (!empty) killGroup(child.pid, "SIGKILL");
     record.failed = true;
     record.timed_out = true;
     record.reason = `timed out after ${timeoutS}s`;
     return record;
   }
+  // no-timeout path: reap any straggler left in the process group
+  killGroup(child.pid, "SIGKILL");
   record.exit = result.code === null ? null : result.code;
   if (result.code === null) record.reason = `killed by SIG${result.signal}`;
   record.failed = record.exit !== 0;

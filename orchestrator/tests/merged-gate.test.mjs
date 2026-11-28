@@ -317,6 +317,56 @@ test("signal: SIGTERM merged-gate while a TERM-ignoring gate runs -> exit 143, w
 });
 
 // ---------------------------------------------------------------------------
+// timeout: TERM cleanup allowed to finish before SIGKILL (EGM r1)
+// ---------------------------------------------------------------------------
+
+test("timeout: TERM cleanup allowed to finish before SIGKILL -> marker exists", async (t) => {
+  const repo = makeRepo();
+  const home = makeHome();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mg-timeout-cleanup-"));
+  const marker = path.join(os.tmpdir(), `mg-timeout-cleanup-marker-${process.pid}-${t.id}`);
+  const child = path.join(tmp, "child.mjs");
+  const parent = path.join(tmp, "parent.mjs");
+  try {
+    fs.writeFileSync(child, `
+import fs from "node:fs";
+process.on("SIGTERM", () => {
+  setTimeout(() => { try { fs.writeFileSync("${marker}", "done"); process.exit(0); } catch {} }, 1000);
+});
+setTimeout(() => process.exit(0), 30000);
+`);
+    fs.writeFileSync(parent, `
+process.on("SIGTERM", () => { process.exit(0); });
+import { spawn } from "node:child_process";
+spawn(process.execPath, ["${child}"], { stdio: ["ignore","pipe","pipe"] });
+setTimeout(() => process.exit(0), 30000);
+`);
+    fs.chmodSync(parent, 0o755);
+    fs.chmodSync(child, 0o755);
+  } catch (e) {
+    cleanupDirs(tmp);
+    throw e;
+  }
+  try {
+    fs.mkdirSync(path.join(repo.root, ".opencode", "board"), { recursive: true });
+    fs.writeFileSync(path.join(repo.root, ".opencode", "board", "adapter.json"),
+      JSON.stringify({ base: "origin/main", gates: [["node", parent]] }));
+    repo.git(["add", ".opencode/board/adapter.json"]);
+    repo.git(["commit", "-q", "-m", "adapter"]);
+
+    const sha = headSha(repo.root, repo.git);
+    const r = spawnGate(home, ["--repo", repo.root], { MERGED_GATE_TIMEOUT_S: "1" });
+    assert.equal(r.status, 1, `expected exit 1: ${r.stderr}`);
+    assert.ok(r.stdout.includes(`FAIL ${sha} node ${parent}: timed out after 1s`));
+    assert.equal(fs.existsSync(marker), true, "marker should exist (grandchild TERM cleanup finished)");
+    assertNoScratchWorktrees(home);
+  } finally {
+    try { fs.rmSync(marker, { force: true }); } catch {}
+    cleanupDirs(tmp, repo.root, home);
+  }
+});
+
+// ---------------------------------------------------------------------------
 // spawn error
 // ---------------------------------------------------------------------------
 
