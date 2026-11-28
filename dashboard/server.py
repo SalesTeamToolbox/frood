@@ -1427,6 +1427,9 @@ def create_app(
             -H "X-Model: minimax-m2.5-free" \
             -d '{"messages": [{"role": "user", "content": "hi"}]}'
         """
+        denied = check_gateway_auth(request, _legacy_gateway_token)
+        if denied is not None:
+            return denied
         try:
             body = await request.json()
         except Exception:
@@ -2019,6 +2022,9 @@ def create_app(
         Request body: {"model": "<id>", "input": "<text>" | ["text1", "text2"]}
         Response: OpenAI-compatible embeddings response with `data[].embedding`.
         """
+        denied = check_gateway_auth(request, _legacy_gateway_token)
+        if denied is not None:
+            return denied
 
         import httpx as _httpx
 
@@ -2120,17 +2126,21 @@ def create_app(
             )
 
     @app.get("/llm/config")
-    async def llm_config():
+    async def llm_config(request: Request):
         """Return LLM proxy configuration for Claude Code.
 
         Claude Code can use this to discover the endpoint and available models.
         """
+        denied = check_gateway_auth(request, _legacy_gateway_token)
+        if denied is not None:
+            return denied
         zen_models = await _fetch_zen_models()
         base_url = os.environ.get("LLM_PROXY_BASE_URL", "http://localhost:8000")
 
         return {
             "endpoint": f"{base_url}/llm/v1/chat/completions",
-            "auth_type": "none",
+            "auth_type": "bearer",
+            "auth_header": "Authorization: Bearer <FROOD_GATEWAY_TOKEN> (or x-api-key)",
             "model_header": "X-Model",
             "default_model": os.environ.get("LLM_PROXY_MODEL", "qwen3.6-plus-free"),
             "available_models": zen_models,

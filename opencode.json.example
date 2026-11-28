@@ -28,7 +28,7 @@
       "package": "@opencode/ai/providers/openai-compatible",
       "settings": {
         "baseURL": "http://127.0.0.1:8002/llm/v1",
-        "apiKey": "frood-local"
+        "apiKey": "{env:FROOD_GATEWAY_TOKEN}"
       }
     }
   },

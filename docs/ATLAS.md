@@ -128,13 +128,13 @@ topic: docs/atlas/routes.md
 
 ### /llm/chat/completions
 handler: dashboard.server.create_app.llm_chat_completions
-decides: chat completion text (capability-ranked provider routing / passthrough)
+decides: chat completion text (capability-ranked provider routing / passthrough) (gateway token required: 401 without a valid bearer or x-api-key, 503 when FROOD_GATEWAY_TOKEN is empty)
 sibling traps: /llm/v1/messages, /v1/messages, /llm/models, /llm/config
 topic: docs/atlas/routes.md
 
 ### /llm/v1/chat/completions
 handler: dashboard.server.create_app.llm_chat_completions
-decides: chat completion text (same handler as /llm/chat/completions)
+decides: chat completion text (same handler as /llm/chat/completions) (gateway token required: 401 without a valid bearer or x-api-key, 503 when FROOD_GATEWAY_TOKEN is empty)
 sibling traps: /llm/chat/completions, /llm/v1/messages, /llm/models
 topic: docs/atlas/routes.md
 
@@ -164,19 +164,19 @@ topic: docs/atlas/routes.md
 
 ### /llm/embeddings
 handler: dashboard.server.create_app.llm_embeddings
-decides: OpenAI-compatible embeddings vector (NVIDIA or OpenAI passthrough)
+decides: OpenAI-compatible embeddings vector (NVIDIA or OpenAI passthrough) (gateway token required: 401 without a valid bearer or x-api-key, 503 when FROOD_GATEWAY_TOKEN is empty)
 sibling traps: /llm/models, /llm/chat/completions
 topic: docs/atlas/routes.md
 
 ### /llm/v1/embeddings
 handler: dashboard.server.create_app.llm_embeddings
-decides: embeddings vector (same handler as /llm/embeddings)
+decides: embeddings vector (same handler as /llm/embeddings) (gateway token required: 401 without a valid bearer or x-api-key, 503 when FROOD_GATEWAY_TOKEN is empty)
 sibling traps: /llm/embeddings, /llm/models
 topic: docs/atlas/routes.md
 
 ### /llm/config
 handler: dashboard.server.create_app.llm_config
-decides: LLM proxy configuration (endpoint, default model, available models)
+decides: LLM proxy configuration (endpoint, default model, available models) (gateway token required: 401 without a valid bearer or x-api-key, 503 when FROOD_GATEWAY_TOKEN is empty)
 sibling traps: /llm/models, /llm/chat/completions
 topic: docs/atlas/routes.md
 
