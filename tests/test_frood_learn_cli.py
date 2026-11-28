@@ -585,6 +585,26 @@ def test_wrapper_works_through_symlink(tmp_path):
 # ------------------------------------------------------------------ children fixtures
 
 FIXTURES = REPO / "tests" / "fixtures" / "frood_learn"
+GOLDEN = FIXTURES.parent / "learn" / "golden-children.json"
+
+# Volatile report fields -> stable tokens, so the golden is regression-stable.
+ISO_TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?")
+DURATION_RE = re.compile(r"\d+(?:m|s|ms)\b")
+
+
+def _normalise(node, home_str):
+    """Map volatile report fields to stable tokens so the golden compares equal
+    across runs (absolute tmp paths, ISO timestamps, durations/elapsed)."""
+    if isinstance(node, dict):
+        return {k: _normalise(v, home_str) for k, v in node.items()}
+    if isinstance(node, list):
+        return [_normalise(v, home_str) for v in node]
+    if isinstance(node, str):
+        s = node.replace(home_str, "<HOME>")
+        s = ISO_TS_RE.sub("<TS>", s)
+        s = DURATION_RE.sub("<N>", s)
+        return s
+    return node
 
 
 @pytest.fixture
@@ -1696,9 +1716,49 @@ def test_local_and_transcript_id_for_one_session_review_it_once(tmp_path):
     assert mine[0]["status"] == "analyzed", mine[0]
 
 
-# ------------------------------------------------------------------ Claude Code child fixtures
+def test_golden_children_review(tmp_path, fixture_children_home):
+    """Golden regression of today's frood-learn child review: pins the `children`
+    array plus the stream-level finding list (lens, severity, area, title/detail) of
+    a default phase-1 run to tests/fixtures/learn/golden-children.json.
 
-FIXTURES = REPO / "tests" / "fixtures" / "frood_learn"
+    Covers the mixed synthetic HOME (fixture_children_home: OpenCode worker, two
+    Claude Code subagents sharing a sessionId, a nested Claude Code child, and the
+    orchestrator claimant) and Claude Code nested children from cc-clean.jsonl and
+    cc-denied-board.jsonl. Volatile fields are normalised (_normalise) before
+    comparison. Set LEARN_GOLDEN_UPDATE=1 to rewrite the golden from the current
+    code (see tests/fixtures/learn/README.md).
+    """
+    scenarios = [
+        ("fixture_children_home", None, None, None),
+        ("cc-clean.jsonl", "cc-clean.jsonl", "sess_cc_clean", "cc-clean"),
+        ("cc-denied-board.jsonl", "cc-denied-board.jsonl", "sess_cc_board", "cc-denied-board"),
+    ]
+    actual = {}
+    for key, fx_name, session_id, subdir in scenarios:
+        if fx_name is None:
+            home, proj = fixture_children_home
+        else:
+            # _cc_child_home hardcodes tmp_path / "home", so give each scenario its
+            # own subdirectory root to avoid clobbering the shared fixture home.
+            home, proj = _cc_child_home(tmp_path / subdir, fx_name, session_id)
+        out = home / "r.json"
+        r = run(["fx", "--phase", "1", "--no-mcp", "--report", str(out)], home, cwd=proj)
+        assert r.returncode == 0, r.stderr
+        rep = json.loads(out.read_text())
+        actual[key] = {
+            "children": _normalise(rep.get("children") or [], str(home)),
+            "stream_findings": _normalise(rep.get("findings") or [], str(home)),
+        }
+
+    if os.environ.get("LEARN_GOLDEN_UPDATE") == "1":
+        GOLDEN.write_text(json.dumps(actual, indent=2) + "\n")
+        pytest.skip("golden rewritten; re-run without LEARN_GOLDEN_UPDATE=1")
+
+    golden = json.loads(GOLDEN.read_text())
+    assert actual == golden, f"{GOLDEN} is out of date (run with LEARN_GOLDEN_UPDATE=1)"
+
+
+# ------------------------------------------------------------------ Claude Code child fixtures
 
 
 def _cc_child_home(tmp_path, fixture_name, session_id):

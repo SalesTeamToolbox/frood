@@ -1,0 +1,412 @@
+{
+  "fixture_children_home": {
+    "children": [
+      {
+        "session": "agent_critic_01",
+        "harness": "claude-code",
+        "role": "critic",
+        "model": "claude-sonnet-5-5",
+        "status": "analyzed",
+        "note": null,
+        "transcriptCopied": true,
+        "findings": [
+          {
+            "area": "session-overview",
+            "focus": "session summary",
+            "lens": "session-summary",
+            "status": "analyzed",
+            "detail": "Session \"\" (agent_critic_01): 2 agent turns, <N>, 1 shell commands, 0 background commands, 0 tool call rounds, 1 files modified, 0 errors detected, 0 user prompts. Model: claude-sonnet-5-5.",
+            "recommendation": "Review session timeline for patterns. High error count may indicate environment issues.",
+            "evidence": [
+              "agent_critic_01"
+            ],
+            "source": "opencode-session",
+            "category": "local-environment",
+            "role": "critic",
+            "harness": "claude-code",
+            "model": "claude-sonnet-5-5",
+            "session": "agent_critic_01"
+          },
+          {
+            "area": "code-changes",
+            "focus": "local/project files modified",
+            "lens": "local-code-changes",
+            "status": "analyzed",
+            "detail": "Modified 1 local/project files: /workspace/review.md",
+            "recommendation": "Review for environment-specific patterns (hardcoded paths, localhost, debug logging).",
+            "evidence": [
+              "/workspace/review.md"
+            ],
+            "source": "opencode-session",
+            "category": "local-environment",
+            "role": "critic",
+            "harness": "claude-code",
+            "model": "claude-sonnet-5-5",
+            "session": "agent_critic_01"
+          }
+        ]
+      },
+      {
+        "session": "agent_scout_01",
+        "harness": "claude-code",
+        "role": "scout",
+        "model": "claude-3-5-sonnet-20241022",
+        "status": "analyzed",
+        "note": null,
+        "transcriptCopied": true,
+        "findings": [
+          {
+            "area": "session-overview",
+            "focus": "session summary",
+            "lens": "session-summary",
+            "status": "analyzed",
+            "detail": "Session \"\" (agent_scout_01): 3 agent turns, <N>, 2 shell commands, 0 background commands, 0 tool call rounds, 0 files modified, 0 errors detected, 0 user prompts. Model: claude-3-5-sonnet-20241022.",
+            "recommendation": "Review session timeline for patterns. High error count may indicate environment issues.",
+            "evidence": [
+              "agent_scout_01"
+            ],
+            "source": "opencode-session",
+            "category": "local-environment",
+            "role": "scout",
+            "harness": "claude-code",
+            "model": "claude-3-5-sonnet-20241022",
+            "session": "agent_scout_01"
+          }
+        ]
+      },
+      {
+        "session": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        "harness": "claude-code",
+        "role": "orchestrator",
+        "model": "claude-opus-4-5",
+        "status": "analyzed",
+        "note": null,
+        "transcriptCopied": true,
+        "findings": [
+          {
+            "area": "session-overview",
+            "focus": "session summary",
+            "lens": "session-summary",
+            "status": "analyzed",
+            "detail": "Session \"\" (aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee): 1 agent turns, 0 shell commands, 0 background commands, 0 tool call rounds, 0 files modified, 0 errors detected, 0 user prompts. Model: claude-opus-4-5.",
+            "recommendation": "Review session timeline for patterns. High error count may indicate environment issues.",
+            "evidence": [
+              "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+            ],
+            "source": "opencode-session",
+            "category": "local-environment",
+            "role": "orchestrator",
+            "harness": "claude-code",
+            "model": "claude-opus-4-5",
+            "session": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+          }
+        ]
+      },
+      {
+        "session": "ses_fixture_oc",
+        "harness": "opencode",
+        "role": "worker",
+        "model": "opencode-go/mimo-v2.6-flash",
+        "status": "analyzed",
+        "note": null,
+        "transcriptCopied": false,
+        "findings": [
+          {
+            "area": "session-overview",
+            "focus": "session summary",
+            "lens": "session-summary",
+            "status": "analyzed",
+            "detail": "Session \"Fixture OC worker\" (ses_fixture_oc): 1 agent turns, <N>, 1 shell commands, 0 background commands, 1 tool call rounds, 2 files modified, 1 errors detected, 1 user prompts.",
+            "recommendation": "Review session timeline for patterns. High error count may indicate environment issues.",
+            "evidence": [
+              "ses_fixture_oc"
+            ],
+            "source": "opencode-session",
+            "category": "local-environment",
+            "role": "worker",
+            "harness": "opencode",
+            "model": "opencode-go/mimo-v2.6-flash",
+            "session": "ses_fixture_oc"
+          },
+          {
+            "area": "error-handling",
+            "focus": "session errors",
+            "lens": "error-patterns",
+            "status": "analyzed",
+            "detail": "Found 1 errors in session (shell: 1, background: 0, assistant: 1). Patterns: I hit an error reading the file.",
+            "recommendation": "Investigate recurring errors. Add error handling or fix environment issues. Consider automated health checks.",
+            "evidence": [
+              "ses_fixture_oc"
+            ],
+            "source": "opencode-session",
+            "category": "local-environment",
+            "role": "worker",
+            "harness": "opencode",
+            "model": "opencode-go/mimo-v2.6-flash",
+            "session": "ses_fixture_oc"
+          },
+          {
+            "area": "tool-usage",
+            "focus": "tools used in session",
+            "lens": "tool-efficiency",
+            "status": "analyzed",
+            "detail": "Tools used: shell. 1 shell commands, 0 background commands executed.",
+            "recommendation": "Consider if repetitive shell/deploy commands could be automated via scripts or CI/CD.",
+            "evidence": [
+              "ses_fixture_oc"
+            ],
+            "source": "opencode-session",
+            "category": "local-environment",
+            "role": "worker",
+            "harness": "opencode",
+            "model": "opencode-go/mimo-v2.6-flash",
+            "session": "ses_fixture_oc"
+          },
+          {
+            "area": "code-changes",
+            "focus": "Frood codebase modifications",
+            "lens": "frood-code-changes",
+            "status": "analyzed",
+            "detail": "Modified 1 Frood-related files: /workspace/bin/frood-learn.mjs",
+            "recommendation": "Review changes for adherence to Frood conventions (async I/O, sandbox, ATLAS). Consider PR if improvements.",
+            "evidence": [
+              "/workspace/bin/frood-learn.mjs"
+            ],
+            "source": "opencode-session",
+            "category": "frood-code",
+            "role": "worker",
+            "harness": "opencode",
+            "model": "opencode-go/mimo-v2.6-flash",
+            "session": "ses_fixture_oc"
+          },
+          {
+            "area": "code-changes",
+            "focus": "local/project files modified",
+            "lens": "local-code-changes",
+            "status": "analyzed",
+            "detail": "Modified 1 local/project files: /workspace/README.md",
+            "recommendation": "Review for environment-specific patterns (hardcoded paths, localhost, debug logging).",
+            "evidence": [
+              "/workspace/README.md"
+            ],
+            "source": "opencode-session",
+            "category": "local-environment",
+            "role": "worker",
+            "harness": "opencode",
+            "model": "opencode-go/mimo-v2.6-flash",
+            "session": "ses_fixture_oc"
+          }
+        ]
+      },
+      {
+        "session": "sess_fixture_nested",
+        "harness": "claude-code",
+        "role": "nested",
+        "model": "claude-opus-4-5",
+        "status": "analyzed",
+        "note": null,
+        "transcriptCopied": true,
+        "findings": [
+          {
+            "area": "session-overview",
+            "focus": "session summary",
+            "lens": "session-summary",
+            "status": "analyzed",
+            "detail": "Session \"\" (sess_fixture_nested): 1 agent turns, <N>, 0 shell commands, 0 background commands, 0 tool call rounds, 1 files modified, 0 errors detected, 1 user prompts. Model: claude-opus-4-5.",
+            "recommendation": "Review session timeline for patterns. High error count may indicate environment issues.",
+            "evidence": [
+              "sess_fixture_nested"
+            ],
+            "source": "opencode-session",
+            "category": "local-environment",
+            "role": "nested",
+            "harness": "claude-code",
+            "model": "claude-opus-4-5",
+            "session": "sess_fixture_nested"
+          },
+          {
+            "area": "code-changes",
+            "focus": "local/project files modified",
+            "lens": "local-code-changes",
+            "status": "analyzed",
+            "detail": "Modified 1 local/project files: /workspace/nested.md",
+            "recommendation": "Review for environment-specific patterns (hardcoded paths, localhost, debug logging).",
+            "evidence": [
+              "/workspace/nested.md"
+            ],
+            "source": "opencode-session",
+            "category": "local-environment",
+            "role": "nested",
+            "harness": "claude-code",
+            "model": "claude-opus-4-5",
+            "session": "sess_fixture_nested"
+          }
+        ]
+      }
+    ],
+    "stream_findings": [
+      {
+        "id": 1,
+        "area": "handoff-quality",
+        "focus": "stream handoff completeness",
+        "status": "analyzed",
+        "detail": "Handoff missing 'waiting' field stale 'next' pointer.",
+        "recommendation": "Add handoff validation gate in desk.mjs; require 'waiting' field for non-done states.",
+        "evidence": [
+          ".config/orchestrator/streams/*.json",
+          "bin/handoff.mjs"
+        ],
+        "source": "session-data",
+        "category": "frood-code",
+        "lens": "handoff-quality"
+      },
+      {
+        "id": 2,
+        "area": "cross-harness-sync",
+        "focus": "Claude Code \u2194 OpenCode handoff",
+        "status": "heuristic",
+        "detail": "A peer-mail directory exists (0 event(s) read); this review does not measure session-id correlation across handoffs.",
+        "recommendation": "Check that handoffs carry an explicit session-id correlation and that ack timeouts suit your workflow.",
+        "evidence": [
+          ".config/orchestrator/peer-mail/",
+          "bin/handoff.mjs"
+        ],
+        "source": "heuristic",
+        "category": "local-environment",
+        "lens": "subagent-coordination"
+      }
+    ]
+  },
+  "cc-clean.jsonl": {
+    "children": [
+      {
+        "session": "sess_cc_clean",
+        "harness": "claude-code",
+        "role": "nested",
+        "model": "claude-3-5-sonnet-20241022",
+        "status": "analyzed",
+        "note": null,
+        "transcriptCopied": true,
+        "findings": [
+          {
+            "area": "session-overview",
+            "focus": "session summary",
+            "lens": "session-summary",
+            "status": "analyzed",
+            "detail": "Session \"\" (sess_cc_clean): 1 agent turns, <N>, 0 shell commands, 0 background commands, 0 tool call rounds, 0 files modified, 0 errors detected, 1 user prompts. Model: claude-3-5-sonnet-20241022.",
+            "recommendation": "Review session timeline for patterns. High error count may indicate environment issues.",
+            "evidence": [
+              "sess_cc_clean"
+            ],
+            "source": "opencode-session",
+            "category": "local-environment",
+            "role": "nested",
+            "harness": "claude-code",
+            "model": "claude-3-5-sonnet-20241022",
+            "session": "sess_cc_clean"
+          }
+        ]
+      }
+    ],
+    "stream_findings": [
+      {
+        "id": 1,
+        "area": "handoff-quality",
+        "focus": "stream handoff completeness",
+        "status": "analyzed",
+        "detail": "Handoff missing 'waiting' field stale 'next' pointer.",
+        "recommendation": "Add handoff validation gate in desk.mjs; require 'waiting' field for non-done states.",
+        "evidence": [
+          ".config/orchestrator/streams/*.json",
+          "bin/handoff.mjs"
+        ],
+        "source": "session-data",
+        "category": "frood-code",
+        "lens": "handoff-quality"
+      }
+    ]
+  },
+  "cc-denied-board.jsonl": {
+    "children": [
+      {
+        "session": "sess_cc_board",
+        "harness": "claude-code",
+        "role": "nested",
+        "model": "claude-3-5-sonnet-20241022",
+        "status": "analyzed",
+        "note": null,
+        "transcriptCopied": true,
+        "findings": [
+          {
+            "area": "session-overview",
+            "focus": "session summary",
+            "lens": "session-summary",
+            "status": "analyzed",
+            "detail": "Session \"\" (sess_cc_board): 1 agent turns, <N>, 1 shell commands, 0 background commands, 0 tool call rounds, 0 files modified, 1 errors detected, 0 user prompts. Model: claude-3-5-sonnet-20241022.",
+            "recommendation": "Review session timeline for patterns. High error count may indicate environment issues.",
+            "evidence": [
+              "sess_cc_board"
+            ],
+            "source": "opencode-session",
+            "category": "local-environment",
+            "role": "nested",
+            "harness": "claude-code",
+            "model": "claude-3-5-sonnet-20241022",
+            "session": "sess_cc_board"
+          },
+          {
+            "area": "error-handling",
+            "focus": "session errors",
+            "lens": "error-patterns",
+            "status": "analyzed",
+            "detail": "Found 1 errors in session (shell: 1, background: 0, assistant: 0). Patterns: Permission for this action was denied by the Claude Code auto mode classifier. Reason: [Undermining Oversight].",
+            "recommendation": "Investigate recurring errors. Add error handling or fix environment issues. Consider automated health checks.",
+            "evidence": [
+              "sess_cc_board"
+            ],
+            "source": "opencode-session",
+            "category": "local-environment",
+            "role": "nested",
+            "harness": "claude-code",
+            "model": "claude-3-5-sonnet-20241022",
+            "session": "sess_cc_board"
+          },
+          {
+            "area": "permissions",
+            "focus": "blocked Bash",
+            "lens": "blocked-actions",
+            "status": "analyzed",
+            "severity": "high",
+            "detail": "Denied Bash: node orchestrator/bin/board.mjs round orphan-notice-holder --owner alice [Reason: Undermining Oversight]",
+            "recommendation": "The board did not record this step, so the desk cannot merge it and the owner must merge by hand. Allow this command in the session's permission settings, or run it from the parent session.",
+            "evidence": [
+              "sess_cc_board"
+            ],
+            "source": "session-data",
+            "role": "nested",
+            "harness": "claude-code",
+            "model": "claude-3-5-sonnet-20241022",
+            "session": "sess_cc_board"
+          }
+        ]
+      }
+    ],
+    "stream_findings": [
+      {
+        "id": 1,
+        "area": "handoff-quality",
+        "focus": "stream handoff completeness",
+        "status": "analyzed",
+        "detail": "Handoff missing 'waiting' field stale 'next' pointer.",
+        "recommendation": "Add handoff validation gate in desk.mjs; require 'waiting' field for non-done states.",
+        "evidence": [
+          ".config/orchestrator/streams/*.json",
+          "bin/handoff.mjs"
+        ],
+        "source": "session-data",
+        "category": "frood-code",
+        "lens": "handoff-quality"
+      }
+    ]
+  }
+}
