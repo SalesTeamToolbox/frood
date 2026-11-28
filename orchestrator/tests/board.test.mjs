@@ -2175,6 +2175,46 @@ test("session: stays visible when the ticket reaches ready; a ticket without one
   assert.equal(t.assignment.owner, null);
 });
 
+test("round: a done round records findings as the resolved absolute path", () => {
+  const c = mk();
+  workingTicket(c, "fnd-rec");
+  const sha = landBlastFile(c);
+  const findingsAbs = fixture(c, "findings/approved.md"); // creates the file, returns its absolute path
+  // board runs with cwd: c.repo, so pass a genuinely relative --findings and
+  // assert the done round record stores it resolved to absolute (the proof the
+  // whole findings-hashed guard depends on: desk.mjs path.resolve()s the target
+  // too, and they must be equal).
+  const findingsRel = path.relative(c.repo, findingsAbs);
+  const r = board(c, "round", "fnd-rec", "--owner", "s1",
+    "--worker-receipt", fixture(c, "receipts/worker-done.json"),
+    "--findings", findingsRel,
+    "--critic-receipt", fixture(c, "receipts/critic-paid.json"),
+    "--reviewed-sha", sha);
+  assert.equal(r.status, 0, r.stderr);
+  const ro = r.ticket.rounds[0];
+  assert.equal(ro.counted, true);
+  assert.equal(ro.findings, findingsAbs, "relative --findings resolved to absolute");
+  // Sanity: the recorded value is not the relative string we handed in.
+  assert.notEqual(ro.findings, findingsRel, "board did not store the relative string verbatim");
+});
+
+test("round: non-done rounds record no findings field", () => {
+  const c = mk();
+  workingTicket(c, "fnd-none");
+  // B4: --findings is refused for a non-done outcome, nothing recorded
+  const noisy = board(c, "round", "fnd-none", "--owner", "s1", "--worker-receipt", fixture(c, "receipts/worker-blocked-question.json"), "--findings", fixture(c, "findings/approved.md"));
+  assert.equal(noisy.status, 2, noisy.stderr);
+  assert.match(noisy.stderr, /--findings is only accepted/);
+  assert.equal(JSON.parse(fs.readFileSync(ticketFile(c, "fnd-none"), "utf8")).rounds.length, 0, "nothing recorded");
+  // a timeout round is uncounted and records no findings field
+  const r = round(c, "fnd-none", { worker: "receipts/worker-timeout.json", findings: null, critic: null, reviewed: null });
+  assert.equal(r.status, 0, r.stderr);
+  const ro = r.ticket.rounds[0];
+  assert.equal(ro.counted, false);
+  assert.equal(ro.worker.outcome, "timeout");
+  assert.equal(ro.findings, undefined, "a non-done round records no findings field");
+});
+
 // ---------------------------------------------------------------- scope fence
 test("scope create: a --scope entry on the hard deny list is refused", () => {
   const c = mk();
@@ -2328,6 +2368,49 @@ test("scope round: rebased onto a local main ahead of origin/main records APPROV
   assert.equal(ro.critic.critic_verdict, "APPROVED", "the critic did approve");
   assert.equal(ro.critic.effective, "APPROVED", "the fence diffed from the local-main merge-base, not the stale base_sha");
   assert.ok(!ro.critic.reasons.some((x) => x.startsWith("out of scope:")), JSON.stringify(ro.critic.reasons));
+});
+
+test("scope round: a fenced native-critic round keeps source=scope and records fenced_source=native", () => {
+  const c = mk();
+  created(c, "sfence", "--scope", "bin/demo.mjs");
+  waived(c, "sfence");
+  claim(c, "sfence");
+  commitFile(c, "README.md", "out of scope\n", "touch readme");
+  const sha = head(c);
+  const r = round(c, "sfence", { reviewed: sha, native: "sonnet", findings: "findings/approved.md", critic: null });
+  assert.equal(r.status, 0, r.stderr);
+  const ro = r.ticket.rounds[0];
+  assert.equal(ro.counted, true, "the round still counts");
+  assert.equal(ro.critic.critic_verdict, "APPROVED", "the critic did approve");
+  assert.equal(ro.critic.source, "scope", "the fence replaced the native critic");
+  assert.equal(ro.critic.fenced_source, "native", "the original source is kept");
+  assert.equal(ro.critic.effective, "CHANGES_REQUESTED", "scope overrode the critic");
+  assert.ok(ro.critic.reasons.some((x) => x === "out of scope: README.md"), JSON.stringify(ro.critic.reasons));
+});
+
+test("scope round: an unfenced round records no fenced_source", () => {
+  const c = mk();
+  workingTicket(c, "unfenced");
+  const sha = landBlastFile(c);
+  const r = round(c, "unfenced", { reviewed: sha });
+  assert.equal(r.status, 0, r.stderr);
+  const ro = r.ticket.rounds[0];
+  assert.equal(ro.critic.source, "receipt");
+  assert.equal(ro.critic.effective, "APPROVED");
+  assert.equal(ro.critic.fenced_source, undefined, "no fence, no fenced_source");
+});
+
+test("scope round: a native-critic round inside scope keeps source=native and no fenced_source", () => {
+  const c = mk();
+  workingTicket(c, "native-in"); // scope "bin/**"; landBlastFile commits bin/load.test.mjs — in scope
+  const sha = landBlastFile(c);
+  const r = round(c, "native-in", { reviewed: sha, native: "sonnet", findings: "findings/approved.md", critic: null });
+  assert.equal(r.status, 0, r.stderr);
+  const ro = r.ticket.rounds[0];
+  assert.equal(ro.counted, true);
+  assert.equal(ro.critic.source, "native", "in-scope native round is not fenced");
+  assert.equal(ro.critic.fenced_source, undefined, "no fence, no fenced_source");
+  assert.equal(ro.critic.effective, "APPROVED");
 });
 
 // ---------------------------------------------------------------- scope normalisation + `scope` amend (ws-guard-followups)
