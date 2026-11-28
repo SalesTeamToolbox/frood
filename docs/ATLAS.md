@@ -446,7 +446,7 @@ topic: docs/atlas/routes.md
 
 ### orchestrator parallel dispatch
 handler: orchestrator/bin/dispatch.mjs (plan: independence check, cap: concurrency limit); orchestrator/bin/board.mjs session (assignment.session); orchestrator/bin/desk.mjs status (ticketSessions)
-decides: which board tickets may run in their own sessions at once (both edit a file, one edits a file the other's blast-radius caller names, or `depends:` means serial; two callers of the same file do not — dispatch.mjs overlapOf/fileSetsOf), which are held (in flight, or queue priority: an older queued EGM-cleared ticket within adapter `queue_priority_hours`, default 48), and whether the build cap leaves room — build cap may be `auto` (slots.mjs); exact shared files named in adapter `merge_friendly` (default `docs/ATLAS.md`) never serialise when both tickets name the exact file, and a blast-radius test outside the ticket's scope is run-only and does not count
+decides: which board tickets may run in their own sessions at once (both edit a file, one edits a file the other's blast-radius caller names, or `depends:` means serial; two callers of the same file do not — dispatch.mjs overlapOf/fileSetsOf), which are held (in flight, or queue priority: an older queued EGM-cleared ticket within adapter `queue_priority_hours`, default 48), and whether the build cap leaves room — build cap may be `auto` (slots.mjs); the train cap counts live train markers (`.opencode/board/trains/<ticket>.json`, held by `ops/train.sh` from before lint until every exit), not `ready` tickets, so several `ready` tickets depart one after another — exact shared files named in adapter `merge_friendly` (default `docs/ATLAS.md`) never serialise when both tickets name the exact file, and a blast-radius test outside the ticket's scope is run-only and does not count
 trap: merge-friendly skips only the edit-vs-edit check; a glob or directory scope over the file (e.g. `docs/**`, `docs`) and a caller naming it still conflict; a textual merge conflict stops the merge (keep both sections, re-run gates); gates run on the ticket branch, not the merged tree, so a semantic clash between two atlas edits shows on the next ticket's atlas test
 
 ### dispatch.mjs status + statusline segment
@@ -632,6 +632,7 @@ trap: the command doc is .claude/commands/frood-cc.md, installed by ops/install.
 ### ops/train.sh step 2 (pinned tests)
 handler: ops/train.sh
 decides: which tests the train runs for a ticket (python convention → board ticket blast_radius test → Mandate tests: line) or refuses it with exit 1; venv-first rule — pytest and ruff run from the checkout's .venv/bin/ when executable, else python3 / ruff on PATH; PATH is never changed; test gate under the box-wide suite lock; receipt suite_lock / suite_lock_wait_s
+trap: the train holds a marker `.opencode/board/trains/<ticket>.json` (pid + /proc starttime, written via temp + ln, a live same-ticket marker refuses with exit 4) from before lint until every exit (EXIT/TERM/INT/HUP remove only its own marker); a stale pid, a reused pid, or junk never counts — `dispatch.mjs cap --kind train` ignores (never deletes) it
 
 ## Workstation (Linux)
 

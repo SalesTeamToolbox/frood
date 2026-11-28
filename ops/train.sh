@@ -44,7 +44,22 @@
 # held|skipped (FROOD_SUITE_LOCK_HELD)|skipped (SUITE_LOCK=0)|unlocked (no
 # lib).
 #
-# Exit codes: 0 = pass, 1 = test failure, 2 = lint failure.
+# Train marker: right after argument parsing, train.sh holds a marker
+# $main_root/.opencode/board/trains/<ticket>.json =
+# {"ticket", "pid": $$, "starttime": <field 22 of /proc/$$/stat, or null
+# when /proc is absent>, "started": ISO-8601 UTC, "host"} (host is
+# informational) so `dispatch.mjs cap --kind train` counts trains actually
+# running instead of `ready` tickets. The marker is written atomically (temp
+# file + ln, never an overwriting mv) and removed on every exit: an EXIT
+# trap plus TERM/INT/HUP traps (the suite-lock release pattern below), with
+# release_marker removing the file only when its pid is still ours — never
+# another ticket's or another run's marker. A train waiting on the suite
+# lock counts as running (its marker is held from before lint). When a live
+# marker for the same ticket already exists the train prints
+# `train: <ticket> already running (pid N)` and refuses with exit 4; a stale
+# marker (dead pid, pid reused, or junk) is replaced.
+#
+# Exit codes: 0 = pass, 1 = test failure, 2 = lint failure, 4 = same ticket already running.
 set -uo pipefail
 
 ticket="${1:?usage: train.sh <ticket>}"
@@ -102,6 +117,142 @@ if [ -z "$main_root" ]; then
 fi
 ticket_json="$main_root/.opencode/board/tickets/$ticket.json"
 mandate_path="$main_root/.opencode/reports/$ticket/mandate.md"
+
+# ── train marker: one live marker per running train ─────────────
+# Held from here (before lint) until every exit, so the lint-failure,
+# no-tests and test-resolution exits below remove it too, and so a train
+# waiting on the suite lock still counts as running. Cleanup never depends
+# on the lock library.
+train_trains_dir="$main_root/.opencode/board/trains"
+train_marker="$train_trains_dir/$ticket.json"
+train_marker_tmp=""
+
+# proc_starttime <pid>: field 22 of /proc/<pid>/stat (the starttime), or
+# nothing when /proc is absent or unreadable. The comm field may hold
+# spaces or parens, so everything through the pid and comm is stripped with
+# sed first (the remainder starts at the state field; starttime is then
+# field 20 of it), and the state letter is validated before trusting the
+# field number.
+proc_starttime() {
+  local pid="$1" stat_text rest cur
+  [ -r "/proc/$pid/stat" ] || return 1
+  stat_text="$(cat "/proc/$pid/stat" 2>/dev/null)" || return 1
+  rest="$(printf '%s' "$stat_text" | sed 's/^[0-9][0-9]* (.*) //')"
+  case "$rest" in [A-Z]\ *) ;; *) return 1 ;; esac
+  cur="$(printf '%s' "$rest" | awk '{print $20}' 2>/dev/null)"
+  case "$cur" in ''|*[!0-9]*) return 1 ;; *) printf '%s' "$cur" ;; esac
+}
+
+# marker_pid_live <pid> <starttime>: 0 when that process is alive.
+# kill -0 succeeding means alive; EPERM ("Operation not permitted") also
+# means alive — the process exists, it is just not ours. Anything else
+# (ESRCH, a missing or non-numeric pid) means stale. When a starttime is
+# given and /proc/<pid>/stat reads, it must still match, so a recycled pid
+# never counts as the marker's owner.
+marker_pid_live() {
+  local pid="$1" want="$2" err cur
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  if err="$(kill -0 "$pid" 2>&1)"; then
+    :
+  else
+    case "$err" in
+      *"Operation not permitted"*) ;; # EPERM: exists, not ours -> alive
+      *) return 1 ;;                   # ESRCH and the rest -> stale
+    esac
+  fi
+  if [ -n "$want" ]; then
+    case "$want" in *[!0-9]*) return 1 ;; esac
+    cur="$(proc_starttime "$pid")" || cur=""
+    [ -z "$cur" ] || [ "$cur" = "$want" ] || return 1
+  fi
+  return 0
+}
+
+# read_marker_ids <file>: print the marker's pid and starttime, one per
+# line (each empty when the file is junk or unreadable).
+read_marker_ids() {
+  python3 - "$1" 2>/dev/null <<'PY' || { printf '\n\n'; return 0; }
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+    pid = d.get("pid")
+    st = d.get("starttime")
+    print(pid if isinstance(pid, int) else "")
+    print(st if isinstance(st, int) else "")
+except Exception:
+    print("")
+    print("")
+PY
+}
+
+json_escape() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+# Remove our marker, and only ours: the file must still carry our pid, so
+# we never delete another ticket's marker or another run's replacement. A
+# leftover acquire temp file is dropped too. Safe on every exit path.
+release_marker() {
+  [ -n "$train_marker_tmp" ] && rm -f "$train_marker_tmp"
+  train_marker_tmp=""
+  [ -n "$train_marker" ] || return 0
+  [ -f "$train_marker" ] || return 0
+  local cur_pid
+  cur_pid="$(read_marker_ids "$train_marker" | sed -n '1p')"
+  if [ "$cur_pid" = "$$" ]; then
+    rm -f "$train_marker"
+  fi
+}
+
+# Create our marker with ln (create-if-absent, never an overwriting mv).
+# A live same-ticket marker refuses with exit 4; a stale one is replaced.
+acquire_train_marker() {
+  local self_start started host tmp ids epid estart start_json n
+  self_start="$(proc_starttime "$$")" || self_start=""
+  started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  host="$(hostname 2>/dev/null || printf 'unknown')"
+  mkdir -p "$train_trains_dir"
+  if [ -n "$self_start" ]; then start_json="$self_start"; else start_json="null"; fi
+  for n in 1 2 3; do
+    tmp="$(mktemp "$train_trains_dir/.${ticket}.XXXXXX")" || {
+      echo "train: cannot create marker temp file in $train_trains_dir" >&2
+      exit 1
+    }
+    train_marker_tmp="$tmp"
+    printf '{"ticket":"%s","pid":%s,"starttime":%s,"started":"%s","host":"%s"}\n' \
+      "$(json_escape "$ticket")" "$$" "$start_json" "$started" "$(json_escape "$host")" >"$tmp"
+    if ln "$tmp" "$train_marker" 2>/dev/null; then
+      rm -f "$tmp"
+      train_marker_tmp=""
+      return 0
+    fi
+    rm -f "$tmp"
+    train_marker_tmp=""
+    ids="$(read_marker_ids "$train_marker")"
+    epid="$(printf '%s' "$ids" | sed -n '1p')"
+    estart="$(printf '%s' "$ids" | sed -n '2p')"
+    if [ -z "$epid" ]; then
+      rm -f "$train_marker" # junk or vanished marker: stale, replace it
+      continue
+    fi
+    if marker_pid_live "$epid" "$estart"; then
+      echo "train: $ticket already running (pid $epid)" >&2
+      exit 4
+    fi
+    rm -f "$train_marker" # stale marker: another run died holding it
+  done
+  echo "train: cannot acquire marker for $ticket (another train is racing it)" >&2
+  exit 4
+}
+
+# The marker is held from here (before lint): exactly one EXIT trap at a
+# time, plus early TERM/INT/HUP traps that exit with the usual codes — the
+# EXIT trap below removes the marker on each of them.
+trap 'release_marker' EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+trap 'exit 129' HUP
+acquire_train_marker
 
 # Resolution globals. tests_receipt_lines is written into the receipt after
 # local_head_sha: and before the detail; it is empty for a lint failure
@@ -284,7 +435,7 @@ on_hup()  { kill_child_release_exit 129; }
 trap 'on_term' TERM
 trap 'on_int' INT
 trap 'on_hup' HUP
-trap 'release_our_lock' EXIT
+trap 'release_our_lock; release_marker' EXIT
 
 # ── take the box-wide suite lock right before the test gate ─────────────
 # Lint (above) stays outside the lock: it is cheap and must not queue.

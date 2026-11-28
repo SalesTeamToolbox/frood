@@ -30,11 +30,14 @@
 //   grouped): a ticket whose `depends:` names an id that is not on the board, reported apart so a typo is seen.
 //   A `depends:` value of none / n/a / nothing / - means no dependency.
 //   Exit 0 ok, 1 a dependency cycle, 2 usage / missing ticket.
-// cap: counts board tickets by stage and refuses (exit 1) when the cap for the kind is reached.
+// cap: refuses (exit 1) when the cap for the kind is reached.
 //   build = tickets in `working`, plus `queued` tickets that already carry a session (dispatched, not yet claimed);
-//   train = tickets in `ready` (queued for or inside the train and verify), minus any `--exclude <id>`: the
-//   dispatcher passes the ticket it is about to depart, so "one ready ticket, departing it" passes while a
-//   second ticket in the train is refused. Caps come from .opencode/board/
+//   train: counts live train markers under .opencode/board/trains/ (held by ops/train.sh), not ready tickets —
+//   a marker is live when its pid answers `kill pid, 0` (or EPERM: exists but not ours) and, when both the
+//   marker's starttime and /proc/<pid>/stat read, the starttime still matches (a stale pid, a reused pid, or
+//   junk JSON is ignored, never deleted); minus any `--exclude <id>`: the dispatcher passes the ticket it is
+//   about to depart, so departing passes while a live train for another ticket refuses, and several ready
+//   tickets depart one after another. Caps come from .opencode/board/
 //   adapter.json `max_parallel` {build, train}; absent keys default to build "auto" (follows the machine worker slots, 2..10), train 1. The box-wide suite lock
 //   and the train stay serial regardless: parallelism is for building and review, never for heavy gates.
 //   Exit 0 room left, 1 refused (cap reached), 2 usage / bad adapter.
@@ -373,6 +376,66 @@ function readCaps(root) {
   }
   return caps;
 }
+// ---------- train markers (one per running train, held by ops/train.sh)
+// A marker is live when its pid is alive (`process.kill(pid, 0)` succeeds, or EPERM: exists but not ours)
+// and — when both the marker's starttime and /proc/<pid>/stat read — the starttime still matches, so a
+// recycled pid never counts. A stale pid, a non-numeric pid, or junk JSON is ignored. Dispatch never
+// deletes a marker; only ops/train.sh removes its own.
+function procStarttime(pid) {
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    const parts = stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/);
+    if (!/^[A-Za-z]$/.test(parts[0] ?? "")) return null; // not the state field: unparseable
+    const v = Number(parts[19]); // starttime is field 22; the state field above is rest[0]
+    return Number.isInteger(v) ? v : null;
+  } catch {
+    return null;
+  }
+}
+export function trainMarkerLive(m) {
+  if (!m || typeof m !== "object") return false;
+  const pid = m.pid;
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+  } catch (e) {
+    if (e?.code === "EPERM") {
+      // exists but not ours: still alive
+    } else {
+      return false; // ESRCH and anything else: stale
+    }
+  }
+  const want = m.starttime;
+  if (want !== null && want !== undefined) {
+    if (!Number.isInteger(want)) return false;
+    const cur = procStarttime(pid);
+    if (cur !== null && cur !== want) return false; // pid reused
+  }
+  return true;
+}
+function liveTrainMarkers(root, exclude) {
+  let names;
+  try {
+    names = fs.readdirSync(path.join(root, ".opencode", "board", "trains"));
+  } catch {
+    return 0;
+  }
+  let n = 0;
+  for (const name of names) {
+    if (!name.endsWith(".json")) continue;
+    let m = null;
+    try {
+      m = JSON.parse(fs.readFileSync(path.join(root, ".opencode", "board", "trains", name), "utf8"));
+    } catch {
+      continue; // junk JSON: ignored
+    }
+    const id = m && typeof m.ticket === "string" && m.ticket ? m.ticket : name.slice(0, -".json".length);
+    if (exclude.has(id)) continue;
+    if (trainMarkerLive(m)) n++;
+  }
+  return n;
+}
+
 export function capStatus(root, kind, exclude = []) {
   if (!Object.hasOwn(DEFAULT_CAPS, kind)) throw new Usage(`--kind must be build or train, not "${kind}"`);
   const caps = readCaps(root);
@@ -394,7 +457,7 @@ export function capStatus(root, kind, exclude = []) {
   const running =
     kind === "build"
       ? tickets.filter((t) => t.stage === "working" || (t.stage === "queued" && t.assignment?.session)).length
-      : tickets.filter((t) => t.stage === "ready" && !exclude.includes(t.id)).length;
+      : liveTrainMarkers(root, new Set(exclude));
   return { kind, running, max, ok: running < max, ...(auto ? { reason } : {}) };
 }
 

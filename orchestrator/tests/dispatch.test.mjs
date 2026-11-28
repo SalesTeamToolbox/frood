@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 // dispatch.mjs reads the board's ticket files and adapter.json, so every case builds a temp repo and spawns the CLI.
@@ -41,7 +41,7 @@ function ticket(repo, id, { scope = [], callers = [], tests = [], depends = [], 
     }),
   );
 }
-const run = (repo, ...args) => spawnSync(process.execPath, [BIN, ...args, "--repo", repo], { encoding: "utf8" });
+const run = (repo, ...args) => spawnSync(process.execPath, [BIN, ...args, "--repo", repo], { encoding: "utf8", timeout: 60000 });
 const plan = (repo, ...ids) => {
   const r = run(repo, "plan", ...ids, "--json");
   assert.equal(r.status, 0, r.stderr);
@@ -155,14 +155,15 @@ test("cap: refuses a third build when two are running (explicit build 2)", () =>
   assert.deepEqual(JSON.parse(run(r, "cap", "--json").stdout), { kind: "build", running: 2, max: 2, ok: false });
 });
 
-test("cap: train kind counts ready tickets, --exclude skips the departing one; adapter max_parallel overrides and is validated", () => {
+test("cap train: no markers, three ready tickets exits 0 (ready tickets are not trains)", () => {
   const r = mk();
   assert.equal(run(r, "cap", "--kind", "train").status, 0);
   ticket(r, "r-one", { stage: "ready" });
-  assert.equal(run(r, "cap", "--kind", "train").status, 1, "a ready ticket fills the one train slot");
-  assert.equal(run(r, "cap", "--kind", "train", "--exclude", "r-one").status, 0, "one ready ticket, departing it");
   ticket(r, "r-two", { stage: "ready" });
-  assert.equal(run(r, "cap", "--kind", "train", "--exclude", "r-one").status, 1, "a second train in flight is refused");
+  ticket(r, "r-three", { stage: "ready" });
+  assert.equal(run(r, "cap", "--kind", "train").status, 0, "three ready tickets and no train running");
+  assert.equal(run(r, "cap", "--kind", "train", "--exclude", "r-one").status, 0);
+  assert.deepEqual(JSON.parse(run(r, "cap", "--kind", "train", "--json").stdout), { kind: "train", running: 0, max: 1, ok: true });
   const adapter = path.join(r, ".opencode", "board", "adapter.json");
   fs.writeFileSync(adapter, JSON.stringify({ base: "main", gates: [["true"]], max_parallel: { build: 3, train: 3 } }));
   assert.equal(run(r, "cap", "--kind", "train").status, 0);
@@ -172,6 +173,90 @@ test("cap: train kind counts ready tickets, --exclude skips the departing one; a
   fs.writeFileSync(adapter, JSON.stringify({ base: "main", gates: [["true"]], max_parallel: { build: 0 } }));
   assert.equal(run(r, "cap").status, 2);
   assert.equal(run(r, "cap", "--kind", "huh").status, 2);
+});
+
+// Live pids come from a child this test spawns (`sleep 30`) and kills in `finally`.
+function procStarttime(pid) {
+  const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+  return Number(stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/)[19]);
+}
+function writeMarker(repo, id, pid, starttime) {
+  const dir = path.join(repo, ".opencode", "board", "trains");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, `${id}.json`), JSON.stringify({
+    ticket: id, pid, starttime, started: new Date().toISOString(), host: "test",
+  }));
+}
+function killKid(kid) {
+  try { kid.kill("SIGKILL"); } catch {}
+}
+
+test("cap train: live marker counts, --exclude self passes", () => {
+  const r = mk();
+  ticket(r, "a-one", { stage: "ready" });
+  ticket(r, "b-one", { stage: "ready" });
+  const kid = spawn("sleep", ["30"]);
+  try {
+    writeMarker(r, "a-one", kid.pid, procStarttime(kid.pid));
+    const c = run(r, "cap", "--kind", "train", "--exclude", "b-one");
+    assert.equal(c.status, 1, c.stderr);
+    assert.match(c.stderr, /cap reached — train 1\/1/);
+    assert.deepEqual(
+      JSON.parse(run(r, "cap", "--kind", "train", "--exclude", "b-one", "--json").stdout),
+      { kind: "train", running: 1, max: 1, ok: false },
+    );
+    assert.equal(run(r, "cap", "--kind", "train", "--exclude", "a-one").status, 0, "excluding the running train leaves room");
+  } finally {
+    killKid(kid);
+  }
+});
+
+test("cap train: dead-pid and junk markers are ignored", () => {
+  const r = mk();
+  ticket(r, "a-one", { stage: "ready" });
+  ticket(r, "b-one", { stage: "ready" });
+  const done = spawnSync("true", { timeout: 30000 }); // reaped: its pid is dead
+  assert.throws(() => process.kill(done.pid, 0), "test setup: the true pid must be dead");
+  writeMarker(r, "a-one", done.pid, null);
+  fs.mkdirSync(path.join(r, ".opencode", "board", "trains"), { recursive: true });
+  fs.writeFileSync(path.join(r, ".opencode", "board", "trains", "b-one.json"), "{ not json");
+  const c = run(r, "cap", "--kind", "train", "--exclude", "b-one", "--json");
+  assert.equal(c.status, 0, c.stderr);
+  assert.deepEqual(JSON.parse(c.stdout), { kind: "train", running: 0, max: 1, ok: true });
+});
+
+test("cap train: starttime mismatch (pid reused) is ignored", () => {
+  const r = mk();
+  ticket(r, "a-one", { stage: "ready" });
+  const kid = spawn("sleep", ["30"]);
+  try {
+    writeMarker(r, "a-one", kid.pid, procStarttime(kid.pid) + 1000000); // somebody else's starttime
+    const c = run(r, "cap", "--kind", "train", "--json");
+    assert.equal(c.status, 0, c.stderr);
+    assert.deepEqual(JSON.parse(c.stdout), { kind: "train", running: 0, max: 1, ok: true });
+  } finally {
+    killKid(kid);
+  }
+});
+
+test("cap train: max_parallel.train 2 allows one live train, refuses two", () => {
+  const r = mk({ max_parallel: { train: 2 } });
+  ticket(r, "a-one", { stage: "ready" });
+  ticket(r, "b-one", { stage: "ready" });
+  const k1 = spawn("sleep", ["30"]);
+  const k2 = spawn("sleep", ["30"]);
+  try {
+    writeMarker(r, "a-one", k1.pid, procStarttime(k1.pid));
+    assert.equal(run(r, "cap", "--kind", "train", "--exclude", "b-one").status, 0, "one live train of two");
+    writeMarker(r, "b-one", k2.pid, procStarttime(k2.pid));
+    const c = run(r, "cap", "--kind", "train");
+    assert.equal(c.status, 1, c.stderr);
+    assert.match(c.stderr, /cap reached — train 2\/2/);
+    assert.equal(run(r, "cap", "--kind", "train", "--exclude", "b-one").status, 0, "excluding one of two leaves room");
+  } finally {
+    killKid(k1);
+    killKid(k2);
+  }
 });
 
 test("plan: path overlap survives a bare basename, absolute paths, .. segments and case", () => {
