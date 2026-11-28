@@ -322,7 +322,8 @@ test("escalation on a held stream with no reachable session leaves the desktop q
 test("escalation on an unheld stream pages the desktop", async () => {
   const { pages } = await pagedDesktop(home(), false);
   assert.match(pages, /orchestrator desk/);
-  assert.match(pages, /lacks worktree/);
+  // The notice cuts each reason at 110 chars (orphan-notice.mjs:37), so pin the escalation kind at the start of the reason, not a phrase whose position depends on the tmp path length.
+  assert.match(pages, /verdict-failed/);
   assert.match(pages, /Resolve in new session/);
 });
 
