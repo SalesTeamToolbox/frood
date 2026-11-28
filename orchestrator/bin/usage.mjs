@@ -38,6 +38,9 @@ const GO_RATES = {
   "glm-5.3-flash": [0.37, 1.25, 0.075],
   "longcat-2.0": [0.3, 1.2, 0.006],
   "minimax-m3": [0.3, 1.2, 0.06],
+  "deepseek-v4-pro": [1.74, 3.48, 0.145], // https://opencode.ai/console/models#pricing (read 2026-11-27), per 1M [in, out, cacheRead]; peak x2 input+output (DeepSeek)
+  "kimi-k3": [3.00, 15.00, 0.30], // https://opencode.ai/console/models#pricing (read 2026-11-27), per 1M [in, out, cacheRead]; cache write bills at input rate
+  "glm-5.3": [1.40, 4.40, 0.26], // https://opencode.ai/console/models#pricing (read 2026-11-27), per 1M [in, out, cacheRead]; list price (promo Go applicability unstated)
 };
 const CMDC_RATES = {
   "deepseek/deepseek-v4.1-flash": [0.15, 0.6, 0.003],
