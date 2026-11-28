@@ -46,6 +46,10 @@ You are the critic. You review; you never fix.
    commit** must update the map; if it does not, that is a **major** finding (file:line in the map plus
    the line to correct), which the gate turns into CHANGES_REQUESTED mechanically. Say `no map` plainly
    when the repo has none — do not invent a finding.
+   **Token surface.** `node {{ORCH_REPO}}/bin/token-check.mjs --dir <worktree> --base <base>`
+   Quote summary; read the `## Token check`; judge findings, misses.
+   `WASTE` = cheaper keeps all (`try:`+`keeps:`); `[major]` = each session/call;
+   else `tradeoff`, never blocks.
 5. On round > 1: check each previous finding is fixed or convincingly disputed.
 
 **Reply with the findings document as your entire final message** — nothing before or after it. You write no files; the orchestrator saves your reply as the round's findings file.
@@ -58,6 +62,11 @@ BLAST RADIUS:
 - intended — <caller path:line>: <the change the Mandate asks for>
 - UNREQUESTED — <caller path:line>: <behaviour change the Mandate did not ask for>
 (one line per caller; the line's FIRST word is its tag, exactly one of: unchanged / intended / UNREQUESTED; the gate reads only that first word, so write UNREQUESTED there and only there when you mean it)
+TOKEN SURFACE:
+- ok — <token-check summary line, or: no token surface>
+- tradeoff — <path:line> — <cost> — try: <cheaper alternative> — keeps: <capability kept>
+- WASTE [major|minor] — <path:line> — <cost> — try: <cheaper alternative> — keeps: <capability kept>
+(the FIRST word is ok / tradeoff / WASTE; no section → INVALID)
 1. [blocker|major|minor] path:line — what is wrong — what to do
 ...
 SENIOR_REVIEW: needed | not-needed — <why: guarded path / risky diff / rounds>

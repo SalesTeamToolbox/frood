@@ -2,8 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { gate } from "../bin/verdict-gate.mjs";
 
-const doc = (verdict, blast, findings = "1. [minor] a.py:1 — nit — none") =>
-  `VERDICT: ${verdict}\nTESTS: pytest -> 10 passed\nBLAST RADIUS:\n${blast}\n${findings}\nSENIOR_REVIEW: not-needed — small`;
+const doc = (verdict, blast, findings = "1. [minor] a.py:1 — nit — none", tokens = "- ok — no token surface") =>
+  `VERDICT: ${verdict}\nTESTS: pytest -> 10 passed\nBLAST RADIUS:\n${blast}\nTOKEN SURFACE:\n${tokens}\n${findings}\nSENIOR_REVIEW: not-needed — small`;
 
 test("clean approval stands; free approval is marked APPROVED_FREE", () => {
   const d = doc("APPROVED", "- a.py:3 — unchanged\n- b.py:9 — intended (Mandate rule 2)");
@@ -388,4 +388,94 @@ test("decorated unchanged/intended blast lines stay APPROVED", () => {
     assert.equal(r.overridden, false, blast);
     assert.equal(r.unrequested.length, 0, blast);
   }
+});
+
+// ---------------- TOKEN SURFACE (this ticket) ----------------
+
+test("missing TOKEN SURFACE section is INVALID", () => {
+  const d = `VERDICT: APPROVED\nTESTS: ok\nBLAST RADIUS:\n- a.py:1 — unchanged\n1. [minor] a.py:1 — nit\nSENIOR_REVIEW: not-needed — small`;
+  const r = gate(d);
+  assert.equal(r.effective, "INVALID");
+  assert.equal(r.reasons[0], "no TOKEN SURFACE entries (token surface check is mandatory)");
+  assert.deepEqual(r.waste, []);
+});
+
+test("TOKEN SURFACE heading with zero entries is INVALID", () => {
+  const d = `VERDICT: APPROVED\nTESTS: ok\nBLAST RADIUS:\n- a.py:1 — unchanged\nTOKEN SURFACE:\n1. [minor] a.py:1 — nit\nSENIOR_REVIEW: not-needed — small`;
+  const r = gate(d);
+  assert.equal(r.effective, "INVALID");
+  assert.equal(r.reasons[0], "no TOKEN SURFACE entries (token surface check is mandatory)");
+});
+
+test("prose line 'Token surface looks fine' before the real heading does not shadow it", () => {
+  const d = `VERDICT: APPROVED\nTESTS: ok\nBLAST RADIUS:\n- a.py:1 — unchanged\nToken surface looks fine\nTOKEN SURFACE:\n- ok — token-check: A +0 tok/session\n1. [minor] a.py:1 — nit\nSENIOR_REVIEW: not-needed — small`;
+  const r = gate(d);
+  assert.equal(r.effective, "APPROVED");
+  assert.deepEqual(r.waste, []);
+});
+
+test("a '## TOKEN SURFACE' markdown heading is not accepted (plain-text heading required)", () => {
+  const d = `VERDICT: APPROVED\nTESTS: ok\nBLAST RADIUS:\n- a.py:1 — unchanged\n## TOKEN SURFACE:\n- ok — token-check: A +0 tok/session\n1. [minor] a.py:1 — nit\nSENIOR_REVIEW: not-needed — small`;
+  const r = gate(d);
+  assert.equal(r.effective, "INVALID");
+  assert.equal(r.reasons[0], "no TOKEN SURFACE entries (token surface check is mandatory)");
+});
+
+test("- ok — entry leaves the critic's verdict standing", () => {
+  const d = doc("APPROVED", "- a.py:1 — unchanged", "1. [minor] a.py:1 — nit", "- ok — token-check: A +0 tok/session");
+  const r = gate(d);
+  assert.equal(r.effective, "APPROVED");
+  assert.deepEqual(r.waste, []);
+});
+
+test("- tradeoff — entry only, critic APPROVED stays APPROVED", () => {
+  const d = doc("APPROVED", "- a.py:1 — unchanged", "1. [minor] a.py:1 — nit", "- tradeoff — bin/dump.mjs:5 — 200 tok — try: print less — keeps: full dump behind flag");
+  const r = gate(d);
+  assert.equal(r.effective, "APPROVED");
+  assert.deepEqual(r.waste, []);
+});
+
+test("WASTE [major] with try:/keeps: overrides APPROVED → CHANGES_REQUESTED, waste.length === 1", () => {
+  const d = doc("APPROVED", "- a.py:1 — unchanged", "1. [minor] a.py:1 — nit", "- WASTE [major] — bin/dump.mjs:3 — 400 tok — try: add --json — keeps: full dump behind flag");
+  const r = gate(d);
+  assert.equal(r.effective, "CHANGES_REQUESTED");
+  assert.equal(r.overridden, true);
+  assert.equal(r.waste.length, 1);
+  assert.ok(r.reasons.some((x) => /major WASTE token/.test(x)));
+});
+
+test("WASTE [minor] does not block", () => {
+  const d = doc("APPROVED", "- a.py:1 — unchanged", "1. [minor] a.py:1 — nit", "- WASTE [minor] — bin/dump.mjs:3 — 40 tok — try: add --json — keeps: summary");
+  const r = gate(d);
+  assert.equal(r.effective, "APPROVED");
+  assert.deepEqual(r.waste, []);
+});
+
+test("decorated **WASTE** [major] with try:/keeps: blocks", () => {
+  const d = doc("APPROVED", "- a.py:1 — unchanged", "1. [minor] a.py:1 — nit", "- **WASTE** [major] — bin/dump.mjs:3 — 400 tok — try: add --json — keeps: full dump");
+  const r = gate(d);
+  assert.equal(r.effective, "CHANGES_REQUESTED");
+  assert.equal(r.waste.length, 1);
+});
+
+test("WASTE [major] without keeps: is INVALID (capability guard)", () => {
+  const d = doc("APPROVED", "- a.py:1 — unchanged", "1. [minor] a.py:1 — nit", "- WASTE [major] — bin/dump.mjs:3 — 400 tok — try: add --json");
+  const r = gate(d);
+  assert.equal(r.effective, "INVALID");
+  assert.equal(r.reasons[0], "WASTE [major] line without try:/keeps: (capability guard)");
+  assert.deepEqual(r.waste, []);
+});
+
+test("WASTE [major] with keeps: none is INVALID (capability guard)", () => {
+  const d = doc("APPROVED", "- a.py:1 — unchanged", "1. [minor] a.py:1 — nit", "- WASTE [major] — bin/dump.mjs:3 — 400 tok — try: add --json — keeps: none");
+  const r = gate(d);
+  assert.equal(r.effective, "INVALID");
+  assert.equal(r.reasons[0], "WASTE [major] line without try:/keeps: (capability guard)");
+});
+
+test("TOKEN SURFACE right after BLAST RADIUS entries, with and without a blank line", () => {
+  const withBlank = `VERDICT: APPROVED\nTESTS: ok\nBLAST RADIUS:\n- a.py:1 — unchanged\n\nTOKEN SURFACE:\n- ok — token-check: A +0 tok/session\n1. [minor] a.py:1 — nit\nSENIOR_REVIEW: not-needed — small`;
+  const noBlank = `VERDICT: APPROVED\nTESTS: ok\nBLAST RADIUS:\n- a.py:1 — unchanged\nTOKEN SURFACE:\n- ok — token-check: A +0 tok/session\n1. [minor] a.py:1 — nit\nSENIOR_REVIEW: not-needed — small`;
+  assert.equal(gate(withBlank).effective, "APPROVED");
+  assert.equal(gate(noBlank).effective, "APPROVED");
 });

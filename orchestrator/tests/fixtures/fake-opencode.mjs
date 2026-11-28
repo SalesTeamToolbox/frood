@@ -261,7 +261,7 @@ else if (mode === "fail") {
   ev("step_start", { type: "step-start" });
   if (mode !== "silent") {
     ev("text", { type: "text", text: `VERDICT: APPROVED\nagent=${agent}\n` });
-    if (process.env.FAKE_OC_BLAST) ev("text", { type: "text", text: "BLAST RADIUS:\n- a.js: no callers affected\n" });
+    if (process.env.FAKE_OC_BLAST) ev("text", { type: "text", text: "BLAST RADIUS:\n- a.js: no callers affected\nTOKEN SURFACE:\n- ok — no token surface\n" });
     ev("text", { type: "text", text: "1. [minor] a.js:1 — fine" });
   }
   ev("step_finish", { type: "step-finish", cost: 0.0012, tokens: { input: 100, output: 20, reasoning: 5, cache: { read: 1000, write: 0 } } });

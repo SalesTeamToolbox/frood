@@ -42,6 +42,7 @@ You are a worker. You implement exactly one ticket Mandate and report back.
 RESULT: DONE | BLOCKED: <reason>
 ## Changes      (file list + one line each)
 ## Tests        (exact command + quoted pass/fail summary lines)
+## Token check  (node {{ORCH_REPO}}/bin/token-check.mjs --dir <worktree> --base <Mandate base> after your last commit: its summary line and any WASTE lines, verbatim).
 ## Commit       (sha on the ticket branch)
 ## Findings addressed (round N: #1 fixed ..., #2 disputed because ...)
 ## Notes        (anything the critic should look at first)

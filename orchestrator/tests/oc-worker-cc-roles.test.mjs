@@ -432,7 +432,7 @@ test("desk-shaped: --role critic on an under pace → cc-critic with its contrac
   fs.writeFileSync(path.join(orchDir(home), "cc-usage.json"), JSON.stringify(snap) + "\n");
   fs.writeFileSync(path.join(orchDir(home), "cc-usage.jsonl"), JSON.stringify(snap) + "\n");
   const s = setup(home, "desk");
-  const reply = "VERDICT: APPROVED\nTESTS: npm test -> 10 pass\nBLAST RADIUS:\n- bin/x.mjs:1 - unchanged\nSENIOR_REVIEW: not-needed - small\n";
+  const reply = "VERDICT: APPROVED\nTESTS: npm test -> 10 pass\nBLAST RADIUS:\n- bin/x.mjs:1 - unchanged\nTOKEN SURFACE:\n- ok — no token surface\nSENIOR_REVIEW: not-needed - small\n";
   const r = spawnSync(process.execPath, [BIN, "--role", "critic", "--dir", s.dir, "--prompt", s.prompt, "--out", s.out], { env: env(home, { ORCH_NO_PACE: undefined, ORCH_PACE_BIN: undefined, FAKE_CC_TEXT: reply, FAKE_CC_ARGS_FILE: s.argsFile, FAKE_CC_ARGV_OUT: s.argvOut }), encoding: "utf8", timeout: 60000 });
   assert.equal(r.status, 0, r.stderr);
   const receipt = JSON.parse(r.stdout.trim().split("\n").filter((l) => l.startsWith("{")).pop());

@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import {
   DEFAULTS,
   RULES,
+  TokenCheckError,
   classify,
   isFrontmatterDescription,
   loadConfig,
@@ -336,6 +337,50 @@ test("CLI exit 2: repo with no origin, no --base (origin/main unresolvable)", ()
     assert.match(String(r.stderr), /token-check: --base ref does not resolve/);
   } finally {
     cleanup();
+  }
+});
+
+// ---------------- scan() failure contract (this ticket) ----------------
+
+test("scan(): fresh non-git dir throws TokenCheckError with exitCode 2 (import, no subprocess)", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tck-nogit-"));
+  try {
+    assert.throws(
+      () => scan({ dir, base: "98ac55c9" }),
+      (e) => e instanceof TokenCheckError && e.exitCode === 2,
+      "expected a TokenCheckError with exitCode 2",
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("scan(): CLI message for a non-git dir is unchanged (exit 2)", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tck-nocli-"));
+  try {
+    const r = spawnSync(process.execPath, [BIN, "--dir", dir], {
+      encoding: "utf8", timeout: 10000,
+    });
+    assert.equal(r.status, 2);
+    assert.match(String(r.stderr), /token-check: --dir is not a git work tree/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("CLI exit 2: git missing (ENOENT) via an empty real PATH dir", () => {
+  const emptyPath = fs.mkdtempSync(path.join(os.tmpdir(), "tck-emptypath-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tck-enotdir-"));
+  try {
+    const r = spawnSync(process.execPath, [BIN, "--dir", dir, "--base", "98ac55c9"], {
+      encoding: "utf8", timeout: 10000,
+      env: { ...process.env, PATH: emptyPath },
+    });
+    assert.equal(r.status, 2);
+    assert.match(String(r.stderr), /ENOENT/);
+  } finally {
+    fs.rmSync(emptyPath, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 

@@ -6,6 +6,7 @@
 // Rules (2026-11-12 bake-off: free critics FOUND a call-site regression but still APPROVED it):
 //   - no VERDICT line                       -> INVALID   (not a review)
 //   - no BLAST RADIUS section / no entries  -> INVALID   (caller trace is mandatory)
+//   - no TOKEN SURFACE section / no entries -> INVALID   (token surface check is mandatory)
 //   - any BLAST RADIUS line whose first word (after a leading skip run of checkboxes, non-letter
 //     characters, and single-letter list markers `a.`/`a)`; bullets `-`/`*`/`+` are always entries)
 //     is UNREQUESTED (any case) -> CHANGES_REQUESTED, whatever follows; unchanged/intended first word,
@@ -13,10 +14,13 @@
 //     -> does not count; any other line (old format) -> today's separator walk plus the no-dash-separator
 //     fail safe -> CHANGES_REQUESTED if UNREQUESTED is in tag position.
 //   - any [blocker] or [major] finding       -> CHANGES_REQUESTED, whatever the critic wrote
+//   - a [major]/[blocker] WASTE line without a non-empty `try:` AND a non-empty `keeps:`
+//     (or with `keeps: none`) -> INVALID (capability guard); a complete [major]/[blocker]
+//     WASTE line -> CHANGES_REQUESTED
 //   - otherwise the critic's verdict stands
 // --free marks the review as done on a free model: an APPROVED becomes APPROVED_FREE
 // (the ticket may reach READY but needs a paid critic / senior / human before boarding).
-// Prints JSON {effective, critic, overridden, reasons, unrequested, majors}; exit 0 APPROVED*,
+// Prints JSON {effective, critic, overridden, reasons, unrequested, majors, waste}; exit 0 APPROVED*,
 // 1 CHANGES_REQUESTED, 2 INVALID.
 import "./no-window.mjs"; // hide console windows of every child process (Windows)
 import fs from "node:fs";
@@ -28,7 +32,7 @@ export function gate(text, { free = false } = {}) {
   const v = t.match(/^\s*VERDICT:\s*(APPROVED|CHANGES_REQUESTED)\b/m);
   const critic = v ? v[1] : null;
   const reasons = [];
-  if (!critic) return { effective: "INVALID", critic, overridden: false, reasons: ["no VERDICT line"], unrequested: [], majors: [] };
+  if (!critic) return { effective: "INVALID", critic, overridden: false, reasons: ["no VERDICT line"], unrequested: [], majors: [], waste: [] };
 
   // BLAST RADIUS section: from its heading to the first numbered finding / SENIOR_REVIEW / blank-then-non-bullet.
   // A blast-line entry is a list item whose first content word is a tag (`UNREQUESTED`/`unchanged`/`intended`):
@@ -57,7 +61,47 @@ export function gate(text, { free = false } = {}) {
     }
   }
   if (start < 0 || !entries.length) {
-    return { effective: "INVALID", critic, overridden: true, reasons: ["no BLAST RADIUS entries (caller trace is mandatory)"], unrequested: [], majors: [] };
+    return { effective: "INVALID", critic, overridden: true, reasons: ["no BLAST RADIUS entries (caller trace is mandatory)"], unrequested: [], majors: [], waste: [] };
+  }
+
+  // TOKEN SURFACE section: heading line `TOKEN SURFACE:` alone on its line (a plain-text heading; a
+  // `## TOKEN SURFACE` markdown heading is intentionally not accepted). Entries are collected from the
+  // line after the heading: blank lines are skipped, each line matching
+  //   /^\s*[-*+]\s+[*_`\[(]*(ok|tradeoff|waste)(?![A-Za-z0-9])/i
+  // is an entry, and the loop stops at the first other non-blank line. No heading or zero entries -> INVALID.
+  // A WASTE entry (tag `waste`, any case) that also contains [major] or [blocker] (any case) is a blocking
+  // candidate: it must carry a non-empty `try:` field AND a non-empty `keeps:` field. A blocking candidate
+  // missing either -> INVALID (capability guard). Otherwise collect trimmed blocking lines in `waste`;
+  // when non-empty -> CHANGES_REQUESTED via the reason below. WASTE without [major]/[blocker], tradeoff
+  // and ok never change the verdict.
+  const TS_HEADING = /^\s*\**TOKEN SURFACE:?\**\s*$/i;
+  const TS_ENTRY = /^\s*[-*+]\s+[*_`\[(]*(ok|tradeoff|waste)(?![A-Za-z0-9])/i;
+  const HAS_TRY = /\btry:\s*\S/i;
+  const HAS_KEEPS = /\bkeeps:\s*\S/i;
+  const KEEPS_NONE = /\bkeeps:\s*(none|nothing|-)?\s*(—|$)/i;
+  const tsStart = lines.findIndex((l) => TS_HEADING.test(l));
+  const waste = [];
+  const tsEntries = [];
+  if (tsStart >= 0) {
+    for (let i = tsStart + 1; i < lines.length; i++) {
+      const l = lines[i];
+      if (/^\s*$/.test(l)) continue;
+      if (!TS_ENTRY.test(l)) break;
+      tsEntries.push(l.trim());
+      const tag = l.match(TS_ENTRY)[1].toLowerCase();
+      if (tag === "waste" && (/\[major\]/i.test(l) || /\[blocker\]/i.test(l))) {
+        const hasTry = HAS_TRY.test(l);
+        const hasKeeps = HAS_KEEPS.test(l);
+        const keepsNone = KEEPS_NONE.test(l);
+        if (!(hasTry && hasKeeps && !keepsNone)) {
+          return { effective: "INVALID", critic, overridden: true, reasons: ["WASTE [major] line without try:/keeps: (capability guard)"], unrequested: [], majors: [], waste: [] };
+        }
+        waste.push(l.trim());
+      }
+    }
+  }
+  if (tsStart < 0 || tsEntries.length === 0) {
+    return { effective: "INVALID", critic, overridden: true, reasons: ["no TOKEN SURFACE entries (token surface check is mandatory)"], unrequested: [], majors: [], waste: [] };
   }
   // New format: the blast line's FIRST word is its tag. Before reading it, strip a leading decoration
   // run (bullet, list numbering, checkbox, emoji/symbol, emphasis/bracket openers), repeated in any
@@ -68,8 +112,9 @@ export function gate(text, { free = false } = {}) {
   // or end of line -> the line does NOT count, whatever the rest says.
   // Transition (old format): any other line (first word not a tag, or unchanged/intended followed by
   // ordinary words) is judged by today's rule unchanged — the separator walk plus the no-dash
-  // fail safe. Reason: findings files written before the prompts reinstall, receipts already in
-  // flight, and board signoff re-gating an old senior file must give the same answer as today.
+  // fail safe. Files are gated when they are recorded (board round, board signoff, desk verdict,
+  // oc-worker receipt): a findings file written on the old contract (no VERDICT line, no BLAST RADIUS
+  // entries, or no TOKEN SURFACE entries) gates INVALID after this ships — intended, the critic is re-run.
   const MENTION = /(?<![A-Za-z0-9])UNREQUESTED(?![A-Za-z0-9])/;
   const SEP = / — | – | -- | - |: /g;
   const KNOWN = /^[*_`\[(]*(unchanged|intended|UNREQUESTED)(?![A-Za-z0-9])/;
@@ -114,10 +159,11 @@ export function gate(text, { free = false } = {}) {
   const majors = lines.filter((l) => /^\s*\d+\.\s*\[(blocker|major)\]/i.test(l)).map((l) => l.trim());
   if (unrequested.length) reasons.push(`${unrequested.length} UNREQUESTED caller change(s)`);
   if (majors.length) reasons.push(`${majors.length} blocker/major finding(s)`);
+  if (waste.length) reasons.push(`${waste.length} major WASTE token finding(s)`);
 
   let effective = reasons.length ? "CHANGES_REQUESTED" : critic;
   if (effective === "APPROVED" && free) effective = "APPROVED_FREE";
-  return { effective, critic, overridden: effective.replace("_FREE", "") !== critic, reasons, unrequested, majors };
+  return { effective, critic, overridden: effective.replace("_FREE", "") !== critic, reasons, unrequested, majors, waste };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

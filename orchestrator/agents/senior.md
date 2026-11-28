@@ -31,3 +31,4 @@ The findings document MUST include the `BLAST RADIUS:` section in the critic's e
 whose FIRST word is the tag `unchanged` / `intended` / `UNREQUESTED`): `bin/verdict-gate.mjs` and `board.mjs signoff --by senior` reject a
 senior file without it. Read the Mandate's guarded-path triggers first and spend your effort there; you are called
 rarely and on purpose, so look hard at money, auth, tenancy and schema effects the tests would not catch.
+Also include a `TOKEN SURFACE:` section, copied verbatim from the critic, or `- ok — <one line>` if none.
