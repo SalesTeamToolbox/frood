@@ -40,6 +40,7 @@ import { opencodeBin } from "./oc-worker.mjs";
 import { CHAINS } from "./chains.mjs";
 import { readPace, PACE_POLICY } from "./pace-read.mjs";
 import { statusLine as paceStatusLine } from "./cc-pace.mjs";
+import { collectSessions, buildReport, lineText, projectsDir as ccBurnProjectsDir } from "./cc-burn.mjs";
 
 // Probing these costs real money per call (a large system prompt on a strong model — Sonnet ~$0.07)
 // and they run rarely; --probe skips them unless --probe-all. Existence + real failures still mark them.
@@ -511,6 +512,23 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     if (pace.state === "over") {
       console.log("pace: OVER — conserve: no Fable senior unless guarded; scouts haiku");
       console.log("pace: OVER — critic and senior via oc-worker --role, not Agent(critic|senior) unless guarded");
+    }
+    // Burn meter (orch-token-diet-d1): when OVER or the 5-hour window is >= 60%, print one
+    // `burn:` line computed in-process from cc-burn (never a child process; a throw prints nothing).
+    if (pace.state === "over" || (Number.isFinite(pace.five_hour) && pace.five_hour >= 60)) {
+      try {
+        const now = Date.now();
+        // A missing/unreadable transcript tree yields an empty burn report, not a skipped line.
+        let collected;
+        try {
+          collected = await collectSessions(ccBurnProjectsDir(), now - 60 * 60 * 1000, now);
+        } catch {
+          collected = { sessions: new Map(), files: 0, lines: 0, skipped: 0, errors: 0 };
+        }
+        const report = buildReport(collected, 60, now);
+        const bl = lineText(report);
+        if (bl) console.log(`burn: ${bl}`);
+      } catch { /* a throw prints nothing */ }
     }
   }
   const mf = val("--models-file");

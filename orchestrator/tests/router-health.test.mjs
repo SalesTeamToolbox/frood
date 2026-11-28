@@ -696,3 +696,45 @@ test("go ledger v2 info line appears beside the usage note, with the old windows
     r.stdout,
   );
 });
+
+// ── cc-burn line (orch-token-diet-d1) ────────────────────────────────────────
+// Fake cc-pace.mjs status --json, written inline into the temp home (no committed fixture).
+function fakePaceSource(state, fiveHour) {
+  const now = new Date().toISOString();
+  const pace = JSON.stringify({
+    state, weekly: 40, projected: 45, reserve: 20, rate: 1, hours_to_reset: 100,
+    five_hour: fiveHour, fable: null, at: now, weekly_resets_at: now,
+  });
+  return `console.log(${JSON.stringify(pace)});\nprocess.exit(0);\n`;
+}
+function runPace(h, models, state, fiveHour, ...args) {
+  const mf = path.join(h, "models.txt");
+  fs.writeFileSync(mf, models.join("\n"));
+  const auth = args.includes("--auth-file") ? [] : ["--auth-file", (fs.writeFileSync(path.join(h, "empty-auth.txt"), ""), path.join(h, "empty-auth.txt"))];
+  const ocDb = path.join(h, "oc.db");
+  const pace = path.join(h, "fake-pace.mjs");
+  fs.writeFileSync(pace, fakePaceSource(state, fiveHour));
+  return spawnSync(process.execPath, [BIN, "--models-file", mf, ...auth, ...args], {
+    env: { ...process.env, ORCH_HOME: h, ORCH_PACE_BIN: pace, OPENCODE_DB: ocDb }, encoding: "utf8",
+  });
+}
+
+test("burn line present when pace is OVER", () => {
+  const h = home(ALL);
+  const r = runPace(h, Object.values(ALL), "over", 0);
+  assert.ok(r.stdout.includes("pace: OVER"), r.stdout);
+  assert.match(r.stdout, /burn 60m: 0\.0M \(opus 0\%\) top:/, r.stdout);
+});
+
+test("burn line present when pace five_hour >= 60 even if state is on", () => {
+  const h = home(ALL);
+  const r = runPace(h, Object.values(ALL), "on", 70);
+  assert.match(r.stdout, /burn 60m: 0\.0M \(opus 0\%\) top:/, r.stdout);
+});
+
+test("burn line absent when pace is ON", () => {
+  const h = home(ALL);
+  const r = runPace(h, Object.values(ALL), "on", 10);
+  assert.ok(!r.stdout.includes("burn 60m:"), r.stdout);
+  assert.ok(r.stdout.includes("pace: ON"), r.stdout);
+});
