@@ -285,7 +285,7 @@ test("events() emits every kind: prompt, tool_call, peer_*, tool_denied, title",
   fs.writeFileSync(
     file,
     [
-      JSON.stringify({ type: "custom-title", customTitle: "S", timestamp: "2026-01-01T00:00:00Z", sessionId: "sess-1", cwd: "/repo" }),
+      JSON.stringify({ type: "custom-title", customTitle: "S", sessionId: "sess-1", cwd: "/repo" }),
       ccLine("2026-01-01T00:01:00Z", "user", "sess-1", null, "/repo", { content: [{ type: "text", text: "do it" }] }),
       ccLine("2026-01-01T00:02:00Z", "assistant", "sess-1", null, "/repo", {
         content: [
@@ -398,6 +398,146 @@ test("events() missing projectsDir yields nothing and never throws", () => {
   // explicit missing dir
   const rows2 = Array.from(events({ projectsDir: "/no/such/dir" }));
   assert.deepEqual(rows2, []);
+  rmSync(home, { recursive: true, force: true });
+});
+
+test("events() custom-title resolves at from last-valid-earlier / first-valid-later / mtime", () => {
+  const home = makeTmpHome();
+  const projectsDir = path.join(home, ".claude", "projects");
+  const projDir = path.join(projectsDir, "repo");
+  fs.mkdirSync(projDir, { recursive: true });
+
+  // A: valid timestamp earlier, title after it (no timestamp) -> last valid earlier.
+  const aFile = path.join(projDir, "a.jsonl");
+  fs.writeFileSync(
+    aFile,
+    [
+      ccLine("2026-01-01T00:01:00Z", "user", "sess-a", null, "/r", { content: [{ type: "text", text: "p" }] }),
+      JSON.stringify({ type: "custom-title", customTitle: "Title A", sessionId: "sess-a" }),
+    ].join("\n") + "\n",
+    "utf8",
+  );
+
+  // B: title first (no timestamp), valid timestamp later -> first valid later.
+  const bFile = path.join(projDir, "b.jsonl");
+  fs.writeFileSync(
+    bFile,
+    [
+      JSON.stringify({ type: "custom-title", customTitle: "Title B", sessionId: "sess-b" }),
+      ccLine("2026-01-01T00:02:00Z", "user", "sess-b", null, "/r", { content: [{ type: "text", text: "p" }] }),
+    ].join("\n") + "\n",
+    "utf8",
+  );
+
+  // C: no valid timestamp anywhere -> title at is the file mtime.
+  const cFile = path.join(projDir, "c.jsonl");
+  fs.writeFileSync(cFile, JSON.stringify({ type: "custom-title", customTitle: "Title C", sessionId: "sess-c" }) + "\n", "utf8");
+  const mtime = new Date("2026-06-15T12:00:00Z");
+  fs.utimesSync(cFile, mtime, mtime);
+
+  const rows = Array.from(withEnv("HOME", home, () => events()));
+  const byTitle = {};
+  for (const r of rows) if (r.kind === "title") byTitle[r.data.title] = r;
+  assert.equal(byTitle["Title A"].at, "2026-01-01T00:01:00.000Z");
+  assert.equal(byTitle["Title B"].at, "2026-01-01T00:02:00.000Z");
+  assert.equal(byTitle["Title C"].at, mtime.toISOString());
+  // ref.line points at the title line (line 2 in each two-line file).
+  assert.equal(byTitle["Title A"].ref.line, 2);
+  assert.equal(byTitle["Title B"].ref.line, 1);
+  rmSync(home, { recursive: true, force: true });
+});
+
+test("events() prompt from a plain-string user content (mirrors contentItems)", () => {
+  const home = makeTmpHome();
+  const projectsDir = path.join(home, ".claude", "projects");
+  const projDir = path.join(projectsDir, "repo");
+  fs.mkdirSync(projDir, { recursive: true });
+  const file = path.join(projDir, "sess-1.jsonl");
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      type: "user",
+      timestamp: "2026-01-01T00:01:00Z",
+      sessionId: "sess-1",
+      cwd: "/r",
+      message: { content: "a plain string prompt" },
+    }) + "\n",
+    "utf8",
+  );
+  const rows = Array.from(withEnv("HOME", home, () => events()));
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].kind, "prompt");
+  assert.equal(rows[0].session, "sess-1");
+  assert.equal(rows[0].ref.line, 1);
+  rmSync(home, { recursive: true, force: true });
+});
+
+test("desktopMetaString invalid localId returns null", () => {
+  assert.equal(desktopMetaString("not-local", "title", () => true), null);
+  assert.equal(desktopMetaString("local_", "title", () => true), null);
+  assert.equal(desktopMetaString("", "title", () => true), null);
+});
+
+test("desktopMetaString walks past the first file that fails accept (title field)", () => {
+  const root = makeTmpHome();
+  makeDesktopDir(root, [
+    { account: "acct", org: "a", localId: "local_xyz", json: { title: "" } },
+    { account: "acct", org: "b", localId: "local_xyz", json: { title: "Real Title" } },
+  ]);
+  const t = withEnv("CLAUDE_DESKTOP_SESSIONS_DIR", root, () =>
+    desktopMetaString("local_xyz", "title", (v) => v.trim() !== "")
+  );
+  assert.equal(t, "Real Title");
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("events() tool_denied agrees with readClaudeCodeJSONL denials (denial rule kept in step)", () => {
+  const home = makeTmpHome();
+  const projectsDir = path.join(home, ".claude", "projects");
+  const projDir = path.join(projectsDir, "repo");
+  fs.mkdirSync(projDir, { recursive: true });
+  const file = path.join(projDir, "sess-1.jsonl");
+  fs.writeFileSync(
+    file,
+    [
+      JSON.stringify({
+        type: "assistant",
+        message: { content: [{ type: "tool_use", name: "Bash", input: { command: "rm -rf /" }, id: "tu_1" }] },
+        timestamp: "2026-01-01T00:01:00Z",
+        sessionId: "sess-1",
+        agentId: "agent-1",
+      }),
+      JSON.stringify({
+        type: "user",
+        message: { content: [{ type: "tool_result", tool_use_id: "tu_1", is_error: true, content: "Permission for this action was denied" }] },
+        timestamp: "2026-01-01T00:02:00Z",
+        sessionId: "sess-1",
+        agentId: "agent-1",
+      }),
+      JSON.stringify({
+        type: "assistant",
+        message: { content: [{ type: "tool_use", name: "Read", input: { file_path: "/x" }, id: "tu_2" }] },
+        timestamp: "2026-01-01T00:03:00Z",
+        sessionId: "sess-1",
+        agentId: "agent-1",
+      }),
+      JSON.stringify({
+        type: "user",
+        message: { content: [{ type: "tool_result", tool_use_id: "tu_2", is_error: false, content: "ok" }] },
+        timestamp: "2026-01-01T00:04:00Z",
+        sessionId: "sess-1",
+        agentId: "agent-1",
+      }),
+    ].join("\n") + "\n",
+    "utf8",
+  );
+  const parsed = readClaudeCodeJSONL(file);
+  assert.equal(parsed.denials.length, 1);
+  assert.equal(parsed.denials[0].tool, "Bash");
+  const rows = Array.from(withEnv("HOME", home, () => events()));
+  const denied = rows.filter((r) => r.kind === "tool_denied");
+  assert.equal(denied.length, 1);
+  assert.equal(denied[0].data.tool_use_id, "tu_1");
   rmSync(home, { recursive: true, force: true });
 });
 

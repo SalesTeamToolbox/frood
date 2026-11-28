@@ -396,9 +396,10 @@ export function findClaudeCodeTranscript(sessionId) {
   return null;
 }
 
-// Denial rule shared with readClaudeCodeJSONL: a tool_result whose text names a
-// permission refusal. Module-private (readClaudeCodeJSONL keeps its own inner copy
-// so its body is unchanged).
+// Denial rule is a COPY of readClaudeCodeJSONL's isDenial/toolResultText (that
+// body is byte-unchanged, so it cannot be imported here). ccIsDenial/ccToolResultText
+// above mirror it and are kept in step by a test feeding identical tool_result
+// fixtures to both paths and asserting they agree (finding 5). Module-private.
 function ccToolResultText(c) {
   if (typeof c.content === "string") return c.content;
   if (Array.isArray(c.content)) {
@@ -408,6 +409,17 @@ function ccToolResultText(c) {
       .join("\n");
   }
   return String(c.content || "");
+}
+
+// Coerce message content (string or list of items) into a list of items. A
+// plain-string content is the owner's text and becomes a single text item,
+// mirroring readClaudeCodeJSONL's contentItems so prompt detection is identical
+// across the two paths (finding 2).
+function contentItems(content) {
+  if (content == null) return [];
+  if (typeof content === "string") return [{ type: "text", text: content }];
+  if (Array.isArray(content)) return content;
+  return [];
 }
 
 function ccIsDenial(text, isError) {
@@ -470,21 +482,41 @@ export function* events({ projectsDir = claudeProjectsDir(), since = null, until
 
     let content;
     try { content = fs.readFileSync(file, "utf8"); } catch { continue; }
-    let lineNo = 0;
-    for (const rawLine of content.split(/\r?\n/)) {
-      lineNo += 1;
-      if (!rawLine.trim()) continue;
-      let v;
-      try { v = JSON.parse(rawLine); } catch { continue; } // skip bad JSON silently
+    const rawLines = content.split(/\r?\n/);
+    let fileMtimeMs = null;
+    try { fileMtimeMs = fs.statSync(file).mtimeMs; } catch {}
+    // Parse each line once and record its timestamp ms so a custom-title line
+    // without a timestamp can resolve `at` from a neighbor (finding 1). Real
+    // custom-title lines carry type/customTitle/sessionId but no timestamp.
+    const parsed = [];
+    for (let i = 0; i < rawLines.length; i += 1) {
+      const rawLine = rawLines[i];
+      let v = null;
+      let atMs = null;
+      if (rawLine.trim()) {
+        try { v = JSON.parse(rawLine); } catch {}
+        if (v && typeof v === "object") atMs = isoToMs(v.timestamp);
+      }
+      parsed.push({ lineNo: i + 1, v, atMs });
+    }
+    // lastValid[i]: last valid atMs at index <= i.
+    const lastValid = new Array(parsed.length);
+    let lv = null;
+    for (let i = 0; i < parsed.length; i += 1) {
+      if (parsed[i].atMs) lv = parsed[i].atMs;
+      lastValid[i] = lv;
+    }
+    // nextValid[i]: first valid atMs at index >= i.
+    const nextValid = new Array(parsed.length);
+    let nv = null;
+    for (let i = parsed.length - 1; i >= 0; i -= 1) {
+      if (parsed[i].atMs) nv = parsed[i].atMs;
+      nextValid[i] = nv;
+    }
+
+    for (let p = 0; p < parsed.length; p += 1) {
+      const { lineNo, v, atMs } = parsed[p];
       if (!v || typeof v !== "object") continue;
-
-      const atMs = isoToMs(v.timestamp);
-      if (!atMs) continue; // lines without a valid timestamp are skipped
-      const at = new Date(atMs).toISOString();
-
-      // Drop rows with `at` outside [since, until] when given.
-      if (since != null && atMs < since) continue;
-      if (until != null && atMs > until) continue;
 
       const type = v.type;
       const msg = v.message && typeof v.message === "object" ? v.message : null;
@@ -494,7 +526,23 @@ export function* events({ projectsDir = claudeProjectsDir(), since = null, until
 
       const session = subagent
         ? (agentId || base.replace(/\.jsonl$/, "").replace(/^agent-/, "") || null)
-        : sessionId;
+        : (sessionId || path.basename(base, ".jsonl"));
+
+      // Resolve `at`: custom-title lines carry no timestamp on real transcripts,
+      // so use the last valid timestamp earlier in the file, else the first valid
+      // later, else the file mtime. Every other line type is skipped when it has
+      // no valid timestamp (the since/until window filter then applies to the
+      // resolved `at`).
+      let rowAtMs = atMs;
+      if (type === "custom-title" && typeof v.customTitle === "string" && v.customTitle.trim() && !rowAtMs) {
+        rowAtMs = lastValid[p] || nextValid[p + 1] || fileMtimeMs;
+      }
+      if (!rowAtMs) continue; // lines without a valid timestamp are skipped
+      const at = new Date(rowAtMs).toISOString();
+
+      // Drop rows with `at` outside [since, until] when given.
+      if (since != null && rowAtMs < since) continue;
+      if (until != null && rowAtMs > until) continue;
 
       if (type === "custom-title" && typeof v.customTitle === "string" && v.customTitle.trim()) {
         yield {
@@ -537,7 +585,7 @@ export function* events({ projectsDir = claudeProjectsDir(), since = null, until
       }
 
       if (type === "user" && msg) {
-        const items = Array.isArray(msg.content) ? msg.content : [];
+        const items = contentItems(msg.content);
         // prompt: user line whose content is the owner's text (a text item),
         // not a tool_result-only line.
         let hadText = false;
