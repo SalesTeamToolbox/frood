@@ -243,11 +243,11 @@ test("goCost prices deepseek-v4-pro, kimi-k3, glm-5.3 from their rows (go-pacing
   const peak = Date.UTC(2026, 10, 16, 2, 30, 0); // Monday 02:30 UTC
   assert.equal(isPeak(peak), true);
   assert.equal(isPeak(off), false);
-  // deepseek-v4-pro: 1.74 + 3.48 = $5.22 off-peak; peak x2 on input+output → $10.44
+  // deepseek-v4-pro: 0.70 + 1.39 = $2.09 off-peak (0.4 x list); peak x2 on input+output → $4.18
   const dspOff = goCost("deepseek-v4-pro", { input: 1e6, output: 1e6 }, off);
-  assert.deepEqual(dspOff, { usd: 5.22, unrated: false });
+  assert.deepEqual(dspOff, { usd: 2.09, unrated: false });
   const dspPeak = goCost("deepseek-v4-pro", { input: 1e6, output: 1e6 }, peak);
-  assert.deepEqual(dspPeak, { usd: 10.44, unrated: false });
+  assert.deepEqual(dspPeak, { usd: 4.18, unrated: false });
   // kimi-k3 and glm-5.3 from their rows, never unrated.
   assert.deepEqual(goCost("kimi-k3", { input: 1e6, output: 1e6 }, off), { usd: 18.00, unrated: false });
   assert.deepEqual(goCost("glm-5.3", { input: 1e6, output: 1e6 }, off), { usd: 5.80, unrated: false });
