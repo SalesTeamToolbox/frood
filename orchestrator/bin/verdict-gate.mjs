@@ -14,8 +14,9 @@
 //     -> does not count; any other line (old format) -> today's separator walk plus the no-dash-separator
 //     fail safe -> CHANGES_REQUESTED if UNREQUESTED is in tag position.
 //   - any [blocker] or [major] finding       -> CHANGES_REQUESTED, whatever the critic wrote
-//   - a WASTE line tagged [major] or [blocker] that names neither a `try:` alternative nor a `keeps:`
-//     capability -> INVALID (capability guard); a complete [major]/[blocker] WASTE line -> CHANGES_REQUESTED
+//   - a [major]/[blocker] WASTE line without a non-empty `try:` AND a non-empty `keeps:`
+//     (or with `keeps: none`) -> INVALID (capability guard); a complete [major]/[blocker]
+//     WASTE line -> CHANGES_REQUESTED
 //   - otherwise the critic's verdict stands
 // --free marks the review as done on a free model: an APPROVED becomes APPROVED_FREE
 // (the ticket may reach READY but needs a paid critic / senior / human before boarding).

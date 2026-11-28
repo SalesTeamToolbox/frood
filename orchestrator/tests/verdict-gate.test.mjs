@@ -414,6 +414,13 @@ test("prose line 'Token surface looks fine' before the real heading does not sha
   assert.deepEqual(r.waste, []);
 });
 
+test("a '## TOKEN SURFACE' markdown heading is not accepted (plain-text heading required)", () => {
+  const d = `VERDICT: APPROVED\nTESTS: ok\nBLAST RADIUS:\n- a.py:1 — unchanged\n## TOKEN SURFACE:\n- ok — token-check: A +0 tok/session\n1. [minor] a.py:1 — nit\nSENIOR_REVIEW: not-needed — small`;
+  const r = gate(d);
+  assert.equal(r.effective, "INVALID");
+  assert.equal(r.reasons[0], "no TOKEN SURFACE entries (token surface check is mandatory)");
+});
+
 test("- ok — entry leaves the critic's verdict standing", () => {
   const d = doc("APPROVED", "- a.py:1 — unchanged", "1. [minor] a.py:1 — nit", "- ok — token-check: A +0 tok/session");
   const r = gate(d);

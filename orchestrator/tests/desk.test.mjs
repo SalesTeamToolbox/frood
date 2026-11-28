@@ -2568,13 +2568,15 @@ test("desk scope fence: out-of-scope worker sha writes synthetic CHANGES_REQUEST
 });
 
 test("desk: synthesized scope-fence findings gate CHANGES_REQUESTED (not INVALID) through gate()", () => {
-  // What the desk writes for an out-of-scope worker sha, with the TOKEN SURFACE ok line this ticket adds.
-  const withToken = `VERDICT: CHANGES_REQUESTED\n\nBLAST RADIUS:\n- bin/x.mjs:1 — unchanged\nTOKEN SURFACE:\n- ok — no token judgment: the scope fence sent the diff back\n\n1. out of scope: bin/x.mjs — revert this file to base`;
-  const r = gate(withToken);
+  // Built with the same lines the desk writes (desk.mjs scope-fence writer): `- out of scope: <path> —
+  // revert this file to <base>` bullets under BLAST RADIUS:, the TOKEN SURFACE block, then the numbered list.
+  const reason = "out of scope: README.md — revert this file to deadbee";
+  const lines = ["VERDICT: CHANGES_REQUESTED", "", "BLAST RADIUS:", `- ${reason}`, "", "TOKEN SURFACE:", "- ok — no token judgment: the scope fence sent the diff back", "", `1. ${reason}`];
+  const r = gate(lines.join("\n") + "\n");
   assert.equal(r.effective, "CHANGES_REQUESTED", JSON.stringify(r));
   // The same file without the TOKEN SURFACE block gates INVALID (board round re-gates it).
-  const withoutToken = `VERDICT: CHANGES_REQUESTED\n\nBLAST RADIUS:\n- bin/x.mjs:1 — unchanged\n\n1. out of scope: bin/x.mjs — revert this file to base`;
-  const r2 = gate(withoutToken);
+  const withoutToken = ["VERDICT: CHANGES_REQUESTED", "", "BLAST RADIUS:", `- ${reason}`, "", `1. ${reason}`];
+  const r2 = gate(withoutToken.join("\n") + "\n");
   assert.equal(r2.effective, "INVALID");
   assert.equal(r2.reasons[0], "no TOKEN SURFACE entries (token surface check is mandatory)");
 });
