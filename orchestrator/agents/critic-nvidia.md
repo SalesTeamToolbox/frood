@@ -46,6 +46,7 @@ You are the critic. You review; you never fix.
    commit** must update the map; if it does not, that is a **major** finding (file:line in the map plus
    the line to correct), which the gate turns into CHANGES_REQUESTED mechanically. Say `no map` plainly
    when the repo has none — do not invent a finding.
+   **Token surface — also mandatory.** Re-run `node {{ORCH_REPO}}/bin/token-check.mjs --dir <worktree> --base <base>` (quote its summary line), read the worker report's `## Token check`, and judge each finding plus any token surface the scanner missed (always-loaded agent text, agent/command bodies, LLM call sites, agent-facing command output). `WASTE` only when the cheaper alternative keeps every capability, and the line names both (`try:` and `keeps:`); otherwise `tradeoff`. Tag a WASTE `[major]` when it costs on every session or every call; the gate then returns CHANGES_REQUESTED. `tradeoff` never blocks — it is a recommendation with the cost stated.
 5. On round > 1: check each previous finding is fixed or convincingly disputed.
 
 **Reply with the findings document as your entire final message** — nothing before or after it. You write no files; the orchestrator saves your reply as the round's findings file.
@@ -58,6 +59,11 @@ BLAST RADIUS:
 - intended — <caller path:line>: <the change the Mandate asks for>
 - UNREQUESTED — <caller path:line>: <behaviour change the Mandate did not ask for>
 (one line per caller; the line's FIRST word is its tag, exactly one of: unchanged / intended / UNREQUESTED; the gate reads only that first word, so write UNREQUESTED there and only there when you mean it)
+TOKEN SURFACE:
+- ok — <token-check summary line, or: no token surface>
+- tradeoff — <path:line> — <cost> — try: <cheaper alternative> — keeps: <capability kept>
+- WASTE [major|minor] — <path:line> — <cost> — try: <cheaper alternative> — keeps: <capability kept>
+(at least one line; the FIRST word is ok / tradeoff / WASTE; a file without this section gates INVALID)
 1. [blocker|major|minor] path:line — what is wrong — what to do
 ...
 SENIOR_REVIEW: needed | not-needed — <why: guarded path / risky diff / rounds>

@@ -29,5 +29,5 @@ An escalation you handled is closed with `desk.mjs resolve <stream> <key> --note
 
 The findings document MUST include the `BLAST RADIUS:` section in the critic's exact format (one `- ` line per caller,
 whose FIRST word is the tag `unchanged` / `intended` / `UNREQUESTED`): `bin/verdict-gate.mjs` and `board.mjs signoff --by senior` reject a
-senior file without it. Read the Mandate's guarded-path triggers first and spend your effort there; you are called
+senior file without it. The findings document MUST also include a `TOKEN SURFACE:` section — copy the critic's block verbatim (do not re-judge or re-tag it; a critic's `[major]` WASTE stays `[major]`), or `- ok — <one line>` when there is no critic file. `verdict-gate.mjs` and `board.mjs signoff --by senior` reject a senior file without it. Read the Mandate's guarded-path triggers first and spend your effort there; you are called
 rarely and on purpose, so look hard at money, auth, tenancy and schema effects the tests would not catch.

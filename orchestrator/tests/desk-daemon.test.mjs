@@ -1007,7 +1007,7 @@ test("session-driven (driver=session): a CHANGES_REQUESTED verdict is neither re
   const out = path.join(runDir, "worker-r1.md");
   const findings = path.join(runDir, "findings-r1.md");
   fs.writeFileSync(out, "done\n");
-  fs.writeFileSync(findings, "VERDICT: CHANGES_REQUESTED\nBLAST RADIUS:\n- x\n");
+  fs.writeFileSync(findings, "VERDICT: CHANGES_REQUESTED\nBLAST RADIUS:\n- x\nTOKEN SURFACE:\n- ok — no token surface\n");
   inHome(h, () => {
     appendEvent("m6a", evQ("t1/worker-r1", out, path.join(runDir, "ticket.json")));
     appendEvent("m6a", evDone("t1/worker-r1", out, "worker", { session: "ses_W1" }));
@@ -1035,7 +1035,7 @@ test("session-driven (driver=session): an APPROVED verdict is session-driven, no
   const out = path.join(runDir, "worker-r1.md");
   const findings = path.join(runDir, "findings-r1.md");
   fs.writeFileSync(out, "done\n");
-  fs.writeFileSync(findings, "VERDICT: APPROVED\nBLAST RADIUS:\n- none\n");
+  fs.writeFileSync(findings, "VERDICT: APPROVED\nBLAST RADIUS:\n- none\nTOKEN SURFACE:\n- ok — no token surface\n");
   inHome(h, () => {
     appendEvent("m6a", evQ("t1/worker-r1", out, path.join(runDir, "ticket.json")));
     appendEvent("m6a", evDone("t1/worker-r1", out, "worker", { session: "ses_W1" }));
@@ -1069,7 +1069,7 @@ test("session-driven (native-critic round): no desk critic and no sweepVerdicts 
   const runDir = path.join(h, "reports", "t1");
   fs.mkdirSync(runDir, { recursive: true });
   const findings = path.join(runDir, "findings-r1.md");
-  const content = "VERDICT: APPROVED\nBLAST RADIUS:\n- none\n";
+  const content = "VERDICT: APPROVED\nBLAST RADIUS:\n- none\nTOKEN SURFACE:\n- ok — no token surface\n";
   fs.writeFileSync(findings, content);
   const sha = crypto.createHash("sha256").update(content).digest("hex");
   const repo = mkBoardTicket(h, "t1", {
@@ -1156,7 +1156,7 @@ test("doCritic refuses a findings path the board already hashed", async () => {
   const runDir = path.join(h, "reports", "t1");
   fs.mkdirSync(runDir, { recursive: true });
   const findings = path.join(runDir, "findings-r1.md");
-  const content = "VERDICT: APPROVED\nBLAST RADIUS:\n- none\n";
+  const content = "VERDICT: APPROVED\nBLAST RADIUS:\n- none\nTOKEN SURFACE:\n- ok — no token surface\n";
   fs.writeFileSync(findings, content);
   const sha = crypto.createHash("sha256").update(content).digest("hex");
   const repo = mkBoardTicket(h, "t1", {
@@ -1205,7 +1205,7 @@ test("critic -alt retry refuses a board-hashed -alt target", { skip: process.pla
   const findings = path.join(runDir, "findings-r1.md");
   fs.writeFileSync(findings, "critic crashed, no verdict\n");
   const alt = path.join(runDir, "findings-r1-alt.md");
-  const altContent = "VERDICT: APPROVED\nBLAST RADIUS:\n- none\n";
+  const altContent = "VERDICT: APPROVED\nBLAST RADIUS:\n- none\nTOKEN SURFACE:\n- ok — no token surface\n";
   fs.writeFileSync(alt, altContent);
   const sha = crypto.createHash("sha256").update(altContent).digest("hex");
   const repo = mkBoardTicket(h, "t1", {

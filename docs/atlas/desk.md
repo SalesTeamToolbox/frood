@@ -99,7 +99,7 @@ when in doubt about a decorated tag, it counts.
   (` — ` ` – ` ` -- ` ` - ` `:` `|`) or end of line -> does not count.
 - any other line -> the transition (old format) separator walk plus the no-dash-separator fail safe.
 
-The INVALID rule (no BLAST RADIUS entries) and the blocker/major parser are unchanged.
+The INVALID rule (no BLAST RADIUS entries, or no TOKEN SURFACE entries) and the blocker/major parser are unchanged.
 
 ## nested escalations — streams worked by nested sessions
 

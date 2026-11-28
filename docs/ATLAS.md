@@ -464,7 +464,7 @@ topic: docs/atlas/desk.md
 
 ### scope fence (a worker's diff vs its ticket scope)
 handler: orchestrator/bin/scope-check.mjs checkScope() (git diff --name-only <from>..<sha> against the ticket's --scope, where <from> is the newest merge-base of the branch with the adapter base ref or its local branch when that merge-base is a descendant of base_sha, else base_sha itself; plus the hard deny list .claude/plans/** and .opencode/**; matchAny() lives here and board.mjs imports it back); callers orchestrator/bin/board.mjs cmdCreate()/cmdScope()/cmdRound()/cmdReady() and orchestrator/bin/desk.mjs doCritic()
-decides: whether a worker's committed diff may land — a path outside --scope or on the deny list records the round as CHANGES_REQUESTED even when the critic approved, refuses ready at the signed-off sha, is refused at create, and is sent back to the worker by the desk without spawning a paid critic; board.mjs scope amends a queued/working ticket's scope with the create-time checks, a senior-reason union and EGM-trigger rules. A done round whose findings file gates INVALID (no VERDICT line, or no BLAST RADIUS entries) is refused before that fence and before the round cap — exit 1, nothing written, the round is neither counted nor blocked — and round is re-run once the critic's reply is saved verbatim.
+decides: whether a worker's committed diff may land — a path outside --scope or on the deny list records the round as CHANGES_REQUESTED even when the critic approved, refuses ready at the signed-off sha, is refused at create, and is sent back to the worker by the desk without spawning a paid critic; board.mjs scope amends a queued/working ticket's scope with the create-time checks, a senior-reason union and EGM-trigger rules. A done round whose findings file gates INVALID (no VERDICT line, no BLAST RADIUS entries, or no TOKEN SURFACE entries) is refused before that fence and before the round cap — exit 1, nothing written, the round is neither counted nor blocked — and round is re-run once the critic's reply is saved verbatim.
 topic: docs/atlas/desk.md
 
 ### board: sweep liveness and the ready senior rule
@@ -562,10 +562,15 @@ handler: orchestrator/bin/desk.mjs `cmdStatus` (readPace + cc-pace statusLine, r
 decides: text mode's first stdout line is `pace: <cc-pace status line>`, before the watch line, omitted when the state is `off`; `--json` adds a top-level `pace` key, absent on `off`; a failed read prints `pace: UNKNOWN (pace read failed: …)` and status still exits 0
 trap: reuses orchestrator/bin/pace-read.mjs's single child process (10 s timeout, never throws) — spawn nothing new; existing status tests in orchestrator/tests/desk.test.mjs pin `ORCH_NO_PACE=1` so the watch line stays first there; pace cases live in orchestrator/tests/desk-pace.test.mjs
 
+### Verdict gate (verdict-gate)
+handler: orchestrator/bin/verdict-gate.mjs gate() (CLI `<findings.md> [--free]`; imported by board.mjs, desk.mjs, oc-worker.mjs)
+decides: a findings file's effective verdict — INVALID with no VERDICT line, no BLAST RADIUS entries, no TOKEN SURFACE entries, or a [major]/[blocker] WASTE line without try:/keeps:; CHANGES_REQUESTED for an UNREQUESTED blast line, a numbered [blocker]/[major] finding, or a complete TOKEN SURFACE WASTE line tagged [major]/[blocker]; tradeoff and ok never block; --free turns APPROVED into APPROVED_FREE
+trap: the critic's own VERDICT is advice; every critic AND senior contract must write both sections, and the desk's synthesized scope-fence file writes a TOKEN SURFACE ok line, or board round refuses it as INVALID
+
 ### Token surface check (token-check)
 handler: orchestrator/bin/token-check.mjs (`classify`, `RULES`, `parseDiff`, `scanDiff`, `scan`, `loadConfig`; CLI `[--dir] [--base] [--json] [--all]`)
 decides: the token surface per added line (first match wins: C call site, A always-loaded/frontmatter description, B agent-doc body/mandate, D agent-facing bin output), net token delta per surface (bytes/4), and five rules — only C-no-cap is WASTE, the rest are tradeoff
-trap: advice only — exit 0 with findings, exit 2 only for usage/git failures; glob matching is scope-check.mjs matchAny, which does not cross dot-dirs, so every .claude/ surface is listed in both forms; heuristics are text-based (enclosing-call span, file-wide cap search), not parsed ASTs; C rules skip adapter `test_paths` (default tests/ and *test* files)
+trap: scan() throws TokenCheckError (exitCode 2); only the CLI exits — advice only otherwise, exit 0 with findings, exit 2 only for usage/git failures; glob matching is scope-check.mjs matchAny, which does not cross dot-dirs, so every .claude/ surface is listed in both forms; heuristics are text-based (enclosing-call span, file-wide cap search), not parsed ASTs; C rules skip adapter `test_paths` (default tests/ and *test* files)
 
 ### Claude reset advisor (cc-pace advise)
 handler: orchestrator/bin/cc-pace.mjs (`adviseState` pure, `effectiveDeadline`, `dueNotifications`, `activeTickets`, `adviseTick`; CLI `advise [--json] [--notify]`, `reset-used full|fable|none`)

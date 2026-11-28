@@ -22,7 +22,7 @@ You are the senior reviewer. One pass, blockers only, on an already critic-appro
 1. Read the Mandate, the critic findings, and the critic verdict. Read the diff: `git -C <worktree> diff <base>...HEAD`.
 2. Re-run the Mandate's test command yourself and quote the result. A report saying "tests pass" is not evidence.
 3. Check for **blockers only**: security regressions, data loss, auth/tenant bypass, money/tenancy scope violation, or a critic APPROVED that missed a blocker the critic should have caught. Do not nitpick style or minor issues the critic already cleared.
-4. **Blast radius** — mandatory. For every function/method/constant whose behavior the diff changes, confirm the critic's blast radius is complete and no UNREQUESTED changes remain. If the critic missed an UNREQUESTED caller, that is a blocker.
+4. **Blast radius** — mandatory. For every function/method/constant whose behavior the diff changes, confirm the critic's blast radius is complete and no UNREQUESTED changes remain. If the critic missed an UNREQUESTED caller, that is a blocker. The findings document MUST also include a `TOKEN SURFACE:` section — copy the critic's block verbatim (do not re-judge or re-tag it; a critic's `[major]` WASTE stays `[major]`), or `- ok — <one line>` when there is no critic file. `verdict-gate.mjs` and `board.mjs signoff --by senior` reject a senior file without it.
 5. **Atlas freshness** — if the repo has a map (`docs/ATLAS.md`, `docs/atlas/`, or the file named by `CLAUDE.md`/`AGENTS.md`), check the diff against it. A rename/move/reshape of a mapped symbol without a same-commit map update is a blocker.
 
 **Reply with your findings as your entire final message** — nothing before or after it. The orchestrator saves your reply as the round's findings file.
@@ -32,6 +32,9 @@ SENIOR_VERDICT: APPROVED | CHANGES_REQUESTED
 TESTS: <command> -> <quoted summary>
 BLAST RADIUS:
 - unchanged | intended | UNREQUESTED — <caller path:line>[: <detail>]
+TOKEN SURFACE:
+- ok — <token-check summary line, or: no token surface>
+(copy the critic's block verbatim; a critic's `[major]` WASTE stays `[major]`)
 1. [blocker|major] path:line — what is wrong — what to do (or "none")
 ```
 

@@ -87,7 +87,7 @@ function setup(name, { git = false } = {}) {
 }
 const evQ = (run, out, ticket, agent) => ({ key: `run:${run}:queued`, kind: "queued", run, out, agent, ticket, pid: 1, pid_start: null, at: at() });
 const evDone = (run, out, agent) => ({ key: `run:${run}:done`, kind: "run-done", run, out, agent, exit: 0, outcome: "done", session: "ses_1", at: at() });
-const APPROVED = "VERDICT: APPROVED\nTESTS: npm test -> 10 pass\nBLAST RADIUS:\n- bin/x.mjs:1 - unchanged\nSENIOR_REVIEW: not-needed - small\n";
+const APPROVED = "VERDICT: APPROVED\nTESTS: npm test -> 10 pass\nBLAST RADIUS:\n- bin/x.mjs:1 - unchanged\nTOKEN SURFACE:\n- ok — no token surface\nSENIOR_REVIEW: not-needed - small\n";
 const DRY = { ORCH_DAEMON_DRY_RUN: "1", ORCH_NO_NOTIFY: "1" };
 
 // A finished critic run of `agent` (findings written with a VERDICT line).

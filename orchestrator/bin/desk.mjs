@@ -2161,6 +2161,7 @@ async function doCritic(stream, key, events, ticketPath, out, findings, round) {
         const runDir = path.dirname(ticket.mandate);
         const findingsText = ["VERDICT: CHANGES_REQUESTED", "", "BLAST RADIUS:"];
         for (const r of reasons) findingsText.push(`- ${r}`);
+        findingsText.push("", "TOKEN SURFACE:", "- ok — no token judgment: the scope fence sent the diff back");
         findingsText.push("", ...reasons.map((r, i) => `${i + 1}. ${r}`));
         try {
           fs.mkdirSync(runDir, { recursive: true });

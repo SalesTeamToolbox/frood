@@ -114,6 +114,16 @@ const MAX_FINDING_LINES = 30;
 const GIT_TIMEOUT_MS = 10000;
 const GIT_MAX_BUFFER = 64 << 20;
 
+// Thrown by scan() (and its git helper) on usage/git failures so the CLI can
+// report a stable message and exit code; anything else propagates to the caller.
+export class TokenCheckError extends Error {
+  exitCode = 2;
+  constructor(message) {
+    super(message);
+    this.name = "TokenCheckError";
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Small helpers
 // ---------------------------------------------------------------------------
@@ -844,8 +854,7 @@ export function scan({ dir, base, all }) {
   const git = (args) => {
     const r = spawnSync("git", args, { cwd: dir, encoding: "utf8", timeout: GIT_TIMEOUT_MS, maxBuffer: GIT_MAX_BUFFER });
     if (r.error) {
-      console.error("token-check: git child timed out");
-      process.exit(2);
+      throw new TokenCheckError(`git child failed: ${r.error.code || r.error.message}`);
     }
     return r;
   };
@@ -853,29 +862,25 @@ export function scan({ dir, base, all }) {
   // --dir must be a git work tree
   const inside = git(["rev-parse", "--is-inside-work-tree"]);
   if (inside.status !== 0 || String(inside.stdout).trim() !== "true") {
-    console.error("token-check: --dir is not a git work tree");
-    process.exit(2);
+    throw new TokenCheckError("--dir is not a git work tree");
   }
 
   // --base must resolve
   const baseVerify = git(["rev-parse", "--verify", `${resolvedBase}^{commit}`]);
   if (baseVerify.status !== 0) {
-    console.error(`token-check: --base ref does not resolve: ${resolvedBase}`);
-    process.exit(2);
+    throw new TokenCheckError(`--base ref does not resolve: ${resolvedBase}`);
   }
   const baseSha = String(baseVerify.stdout).trim();
 
   const headRes = git(["rev-parse", "--verify", "HEAD^{commit}"]);
   if (headRes.status !== 0) {
-    console.error("token-check: HEAD does not resolve");
-    process.exit(2);
+    throw new TokenCheckError("HEAD does not resolve");
   }
   const headSha = String(headRes.stdout).trim();
 
   const mbRes = git(["merge-base", baseSha, headSha]);
   if (mbRes.status !== 0) {
-    console.error(`token-check: no merge-base between ${resolvedBase} and HEAD`);
-    process.exit(2);
+    throw new TokenCheckError(`no merge-base between ${resolvedBase} and HEAD`);
   }
   const mb = String(mbRes.stdout).trim();
 
@@ -885,8 +890,7 @@ export function scan({ dir, base, all }) {
   if (all) {
     const ls = git(["ls-files"]);
     if (ls.status !== 0) {
-      console.error("token-check: git ls-files failed");
-      process.exit(2);
+      throw new TokenCheckError("git ls-files failed");
     }
     const filePaths = String(ls.stdout).split("\n").filter(Boolean);
     entries = [];
@@ -914,8 +918,7 @@ export function scan({ dir, base, all }) {
   } else {
     const diff = git(["diff", "--no-ext-diff", "--no-color", "--no-renames", "--unified=0", mb, "--"]);
     if (diff.status !== 0) {
-      console.error(`token-check: git diff failed: ${String(diff.stderr).trim() || diff.status}`);
-      process.exit(2);
+      throw new TokenCheckError(`git diff failed: ${String(diff.stderr).trim() || diff.status}`);
     }
     entries = parseDiff(String(diff.stdout));
     for (const entry of entries) {
@@ -1000,7 +1003,16 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     }
   }
 
-  const result = scan({ dir, base, all });
+  let result;
+  try {
+    result = scan({ dir, base, all });
+  } catch (e) {
+    if (e instanceof TokenCheckError) {
+      console.error(`token-check: ${e.message}`);
+      process.exit(2);
+    }
+    throw e;
+  }
   if (json) printJson(result);
   else printText(result);
   process.exit(0);

@@ -19,6 +19,7 @@ import { workerOutcome } from "../bin/outcome.mjs";
 import { appendEvent, appendAck, orchRoot, readAckLines } from "../bin/handoff.mjs";
 import { plan } from "../bin/install.mjs";
 import { processStart } from "../bin/proc-tree.mjs";
+import { gate } from "../bin/verdict-gate.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BIN = path.join(HERE, "..", "bin", "desk.mjs");
@@ -877,7 +878,7 @@ test("verdict: gate() decides the four findings kinds, stores reviewed_sha, prin
   const { h, name, runDir } = t8Stream("verdicts");
   const repo = gitRepo();
   mkTicket(runDir, { worktree: repo.dir });
-  const blast = "BLAST RADIUS:\n- bin/x.mjs:1 - unchanged\n";
+  const blast = "BLAST RADIUS:\n- bin/x.mjs:1 - unchanged\nTOKEN SURFACE:\n- ok — no token surface\n";
   const cases = {
     approved: { text: `VERDICT: APPROVED\nTESTS: npm test -> 200 pass\n${blast}SENIOR_REVIEW: not-needed - small\n`, effective: "APPROVED", senior: false },
     overridden: { text: `VERDICT: APPROVED\n${blast}1. [blocker] bin/y.mjs:2 - broken\nSENIOR_REVIEW: not-needed\n`, effective: "CHANGES_REQUESTED", senior: false },
@@ -2361,7 +2362,7 @@ test("desk: superseding an INVALID verdict on the same sha writes verdict:<run>@
   const bad = path.join(runDir, "bad.md");
   const good = path.join(runDir, "good.md");
   fs.writeFileSync(bad, "TESTS: npm test -> 200 pass\nno verdict line\n");
-  fs.writeFileSync(good, `VERDICT: APPROVED\nTESTS: npm test -> 200 pass\nBLAST RADIUS:\n- bin/x.mjs:1 - unchanged\nSENIOR_REVIEW: not-needed - small\n`);
+  fs.writeFileSync(good, `VERDICT: APPROVED\nTESTS: npm test -> 200 pass\nBLAST RADIUS:\n- bin/x.mjs:1 - unchanged\nTOKEN SURFACE:\n- ok — no token surface\nSENIOR_REVIEW: not-needed - small\n`);
   inHome(h, undefined, () => {
     appendEvent(name, evQueued("worker-r1", runDir));
     appendEvent(name, evDone("worker-r1", runDir));
@@ -2407,7 +2408,7 @@ test("desk: superseding an INVALID verdict on a different sha exits 2 and writes
   const bad = path.join(runDir, "bad.md");
   const good = path.join(runDir, "good.md");
   fs.writeFileSync(bad, "TESTS: npm test -> 200 pass\nno verdict line\n");
-  fs.writeFileSync(good, `VERDICT: APPROVED\nTESTS: npm test -> 200 pass\nBLAST RADIUS:\n- bin/x.mjs:1 - unchanged\nSENIOR_REVIEW: not-needed - small\n`);
+  fs.writeFileSync(good, `VERDICT: APPROVED\nTESTS: npm test -> 200 pass\nBLAST RADIUS:\n- bin/x.mjs:1 - unchanged\nTOKEN SURFACE:\n- ok — no token surface\nSENIOR_REVIEW: not-needed - small\n`);
   inHome(h, undefined, () => {
     appendEvent(name, evQueued("worker-r1", runDir));
     appendEvent(name, evDone("worker-r1", runDir));
@@ -2435,7 +2436,7 @@ test("desk: an APPROVED first verdict is never superseded", () => {
   const repo = gitRepo();
   mkTicket(runDir, { worktree: repo.dir, base: "main" });
   const good = path.join(runDir, "good.md");
-  fs.writeFileSync(good, `VERDICT: APPROVED\nTESTS: npm test -> 200 pass\nBLAST RADIUS:\n- bin/x.mjs:1 - unchanged\nSENIOR_REVIEW: not-needed - small\n`);
+  fs.writeFileSync(good, `VERDICT: APPROVED\nTESTS: npm test -> 200 pass\nBLAST RADIUS:\n- bin/x.mjs:1 - unchanged\nTOKEN SURFACE:\n- ok — no token surface\nSENIOR_REVIEW: not-needed - small\n`);
   inHome(h, undefined, () => {
     appendEvent(name, evQueued("worker-r1", runDir));
     appendEvent(name, evDone("worker-r1", runDir));
@@ -2564,6 +2565,18 @@ test("desk scope fence: out-of-scope worker sha writes synthetic CHANGES_REQUEST
   // The synthetic verdict is the existing CHANGES_REQUESTED path: the next step resumes the worker.
   const next = await inHome(h, undefined, async () => cli(h, ["step", name, "verdict:worker-r1"]));
   assert.match(next.stdout, /ACTION resume-worker/);
+});
+
+test("desk: synthesized scope-fence findings gate CHANGES_REQUESTED (not INVALID) through gate()", () => {
+  // What the desk writes for an out-of-scope worker sha, with the TOKEN SURFACE ok line this ticket adds.
+  const withToken = `VERDICT: CHANGES_REQUESTED\n\nBLAST RADIUS:\n- bin/x.mjs:1 — unchanged\nTOKEN SURFACE:\n- ok — no token judgment: the scope fence sent the diff back\n\n1. out of scope: bin/x.mjs — revert this file to base`;
+  const r = gate(withToken);
+  assert.equal(r.effective, "CHANGES_REQUESTED", JSON.stringify(r));
+  // The same file without the TOKEN SURFACE block gates INVALID (board round re-gates it).
+  const withoutToken = `VERDICT: CHANGES_REQUESTED\n\nBLAST RADIUS:\n- bin/x.mjs:1 — unchanged\n\n1. out of scope: bin/x.mjs — revert this file to base`;
+  const r2 = gate(withoutToken);
+  assert.equal(r2.effective, "INVALID");
+  assert.equal(r2.reasons[0], "no TOKEN SURFACE entries (token surface check is mandatory)");
 });
 
 // The fallback: a desk ticket.json that itself carries `scope` and `base_sha` (no board repo) is fenced too.

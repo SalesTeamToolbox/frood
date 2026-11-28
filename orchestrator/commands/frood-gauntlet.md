@@ -77,7 +77,7 @@ any of them.
 
 - Stage files by name, commit. Never blanket-add (`add -A` / `.` / `commit -a`).
 - Re-run the repo's gates and quote the result.
-- Write the receipt `[Module] -> [Tests run] -> [Failures / fixes] -> [Metrics]` and the deploy truth (verified
+- Write the receipt `[Module] -> [Tests run] -> [Failures / fixes] -> [Metrics]` with `tokens: <A>/session, <B>/use (<surfaces>)` taken from `node {{ORCH_REPO}}/bin/token-check.mjs --dir <worktree> --base <base>`'s summary line, and the deploy truth (verified
   deployed sha, or the stated gap) to the plan file or report, not to chat.
 - Board the branch (`board ready` → train `board`), then start the departure
   DETACHED (`depart-bg` where the repo offers it — it survives session death
