@@ -35,7 +35,7 @@
 //   train = tickets in `ready` (queued for or inside the train and verify), minus any `--exclude <id>`: the
 //   dispatcher passes the ticket it is about to depart, so "one ready ticket, departing it" passes while a
 //   second ticket in the train is refused. Caps come from .opencode/board/
-//   adapter.json `max_parallel` {build, train}; absent keys default to build 2, train 1. The box-wide suite lock
+//   adapter.json `max_parallel` {build, train}; absent keys default to build "auto" (follows the machine worker slots, 2..10), train 1. The box-wide suite lock
 //   and the train stay serial regardless: parallelism is for building and review, never for heavy gates.
 //   Exit 0 room left, 1 refused (cap reached), 2 usage / bad adapter.
 // Repo root = parent of `git rev-parse --git-common-dir` from --repo/cwd, so it works from any worktree.
@@ -48,7 +48,9 @@ import { fileURLToPath } from "node:url";
 import { slotConfig, readSample, allowedSlots } from "./slots.mjs";
 import { activeRuns } from "./oc-worker.mjs";
 
-const DEFAULT_CAPS = { build: 2, train: 1 };
+// build defaults to "auto" (the live machine slots decision, WORKER_SLOTS_MIN..MAX) for every Frood repo;
+// an adapter integer pins it. train stays 1: trains and suites are serial.
+const DEFAULT_CAPS = { build: { mode: "auto" }, train: 1 };
 const ID_RE = /^[a-z0-9][a-z0-9-]{0,59}$/;
 class Usage extends Error {}
 

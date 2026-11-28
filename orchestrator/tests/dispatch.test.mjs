@@ -140,8 +140,8 @@ test("plan: a dependency cycle exits 1; an unknown id exits 2; a plan file contr
   assert.deepEqual(plan(r, file).groups, [["p-one"]]);
 });
 
-test("cap: refuses a third build when two are running; default 2 build / 1 train", () => {
-  const r = mk();
+test("cap: refuses a third build when two are running (explicit build 2)", () => {
+  const r = mk({ max_parallel: { build: 2 } });
   ticket(r, "b-one", { stage: "working" });
   let c = run(r, "cap");
   assert.equal(c.status, 0, c.stderr);
@@ -445,12 +445,16 @@ test("cap --kind build auto: busy sample -> max falls to slots min (2), reason s
   assert.match(s.reason, /\(advisory\)$/);
 });
 
-test("cap --kind build auto: absent max_parallel still defaults to build 2", () => {
+test("cap --kind build: absent max_parallel defaults to auto (clear 10, busy 2)", () => {
   const repo = mk(); // no max_parallel at all
-  const root = procRoot("some avg300=5\n", "0.53 0.83 1.00\n", "MemAvailable: 13500000 kB\n");
-  const c = runProc(repo, root, "cap", "--kind", "build", "--json");
+  let c = runProc(repo, procRoot("some avg300=5\n", "0.53 0.83 1.00\n", "MemAvailable: 13500000 kB\n"), "cap", "--kind", "build", "--json");
   assert.equal(c.status, 0, c.stderr);
-  assert.deepEqual(JSON.parse(c.stdout), { kind: "build", running: 0, max: 2, ok: true });
+  let s = JSON.parse(c.stdout);
+  assert.equal(s.max, 10);
+  assert.match(s.reason, /\(advisory\)$/);
+  c = runProc(repo, procRoot("some avg300=31\n", "0.53 0.83 1.00\n", "MemAvailable: 13500000 kB\n"), "cap", "--kind", "build", "--json");
+  assert.equal(c.status, 0, c.stderr);
+  assert.equal(JSON.parse(c.stdout).max, 2);
 });
 
 test("cap --kind build auto: integer cap unchanged", () => {

@@ -226,8 +226,8 @@ Start the session from THIS one with `start_session` (`initiation: "user_asked"`
 `title: "<Ticket>: <plain outcome>"` under 60 chars, `name` the stream or ticket slug (≤24 chars, [a-z0-9-]),
 `prompt` `/frood-next <stream>` plus a short brief, `background` ≥80 chars: goal/plan/what landed) — never by hand and never
 via a `claude://` link, so every ticket session nests under the dispatcher. For every session, in this order:
-1. `node {{ORCH_REPO}}/bin/dispatch.mjs cap` — exit 1 means the build cap is reached (default 2 building; set
-   `max_parallel` in `.opencode/board/adapter.json`): start no more until a ticket reaches `ready`.
+1. `node {{ORCH_REPO}}/bin/dispatch.mjs cap` — exit 1 means the build cap is reached (default `"auto"`: follows the machine worker slots, 2..10; an integer
+   `max_parallel.build` in `.opencode/board/adapter.json` pins it): start no more until a ticket reaches `ready`.
 2. Start the session, then record the returned `local_…` id: `node {{ORCH_REPO}}/bin/board.mjs session <ticket>
    --session <sid>` (stored in `assignment.session`; the session's own `claim` keeps it).
 3. **You write this sentence into every dispatched Mandate**, before the session starts: "Stop at `board ready`;
