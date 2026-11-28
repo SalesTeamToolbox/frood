@@ -58,34 +58,41 @@ def test_llm_models_v1_endpoint(monkeypatch):
     print("✓ LLM-02: /llm/v1/models works as alias")
 
 
-def test_llm_config_endpoint():
-    """LLM-03: GET /llm/config returns proxy configuration."""
-    client = _make_client()
-    resp = client.get("/llm/config")
+def test_llm_config_endpoint(monkeypatch):
+    """LLM-03: GET /llm/config returns proxy configuration (gateway token required)."""
+    client, token = _token_client(monkeypatch)
+    resp = client.get("/llm/config", headers={"Authorization": f"Bearer {token}"})
     assert resp.status_code == 200
     data = resp.json()
     assert "endpoint" in data
     assert "default_model" in data
     assert "available_models" in data
+    assert data["auth_type"] == "bearer"
+    assert token not in resp.text
     print("✓ LLM-03: /llm/config returns proxy config")
 
 
-def test_llm_chat_completions_requires_json():
-    """LLM-04: POST /llm/chat/completions validates JSON body."""
-    client = _make_client()
-    resp = client.post("/llm/chat/completions", data="not json")
+def test_llm_chat_completions_requires_json(monkeypatch):
+    """LLM-04: POST /llm/chat/completions validates JSON body (gateway token required)."""
+    client, token = _token_client(monkeypatch)
+    resp = client.post(
+        "/llm/chat/completions",
+        data="not json",
+        headers={"Authorization": f"Bearer {token}"},
+    )
     assert resp.status_code == 200
     data = resp.json()
     assert "error" in data
     print("✓ LLM-04: /llm/chat/completions validates JSON")
 
 
-def test_llm_chat_completions_no_model():
-    """LLM-05: POST /llm/chat/completions handles missing model gracefully."""
-    client = _make_client()
+def test_llm_chat_completions_no_model(monkeypatch):
+    """LLM-05: POST /llm/chat/completions handles missing model gracefully (token required)."""
+    client, token = _token_client(monkeypatch)
     resp = client.post(
         "/llm/chat/completions",
         json={"messages": [{"role": "user", "content": "hi"}]},
+        headers={"Authorization": f"Bearer {token}"},
     )
     assert resp.status_code == 200
     data = resp.json()
@@ -94,7 +101,4 @@ def test_llm_chat_completions_no_model():
 
 
 if __name__ == "__main__":
-    test_llm_config_endpoint()
-    test_llm_chat_completions_requires_json()
-    test_llm_chat_completions_no_model()
-    print("\n✓ LLM proxy tests passed (models tests need pytest for monkeypatch)!")
+    print("run under pytest: python -m pytest tests/test_llm_proxy.py -v")
