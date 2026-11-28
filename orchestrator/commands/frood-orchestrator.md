@@ -78,7 +78,18 @@ fails; never block on it.
    `node {{ORCH_REPO}}/bin/session-title.mjs --title "[<stream>] <repo>: <next module> — <first step>"`.
    Do not skip this: the 5-minute desk-check only converges drifted titles, it does not write the first one.
    <!-- /oc-only -->
-3. End the message with the **handoff card**, nothing after it. Above the card write at most 5 lines. Receipts,
+3. Follow-ups: run `node {{ORCH_REPO}}/bin/followups.mjs list --plan <plan>` and act on `open`.
+   - When items are open and this session is top-level (no `parentSessionId`), present the question:
+     <!-- cc-only -->
+     In the turn's `wrap_up`, ask one question: "Put the <n> open follow-ups on the board and close this session?", with buttons **Ticket and close** (first) and **Not now**.
+     <!-- /cc-only -->
+     <!-- oc-only -->
+     AskUserQuestion with a numbered list: "Put the <n> open follow-ups on the board and close this session?" — 1. **Ticket and close**, 2. **Not now**.
+     <!-- /oc-only -->
+     - **Ticket and close:** group related items (one ticket per area; at most 5 tickets; when there are more groups, fold the smallest into one `misc` ticket). Run `/frood-ticket` steps 1–5 for each (Mandate with blast radius, `board create`, plan file, stream; skip its step 6 offer), `mark` each item with its ticket id, write the handoff (`--status done` now passes), show the handoff card listing the new streams, then archive this session (`archive_session self`; the button click is the owner's yes). On partial failure, stop at the first failing `/frood-ticket`, do not write done and do not archive; report which items were marked and which were not.
+     - **Not now:** no `mark`, no done; run `handoff.mjs write --stream <n> --next "follow-ups open: <n>"` (status stays `active`), then the normal card below, so `/frood-next` still lists this stream.
+   - When items are open and this session is nested (`get_session self` shows `parentSessionId`): never ticket or archive itself. Write the handoff without `--status done`, and the report carries `FOLLOW-UPS: <n> open in <plan>#handoff`; the parent runs the question above.
+4. End the message with the **handoff card**, nothing after it. Above the card write at most 5 lines. Receipts,
    test output, findings and reasoning go in the plan file and the reports, and the card links them. They are
    never pasted into chat. Use the same card for every stop (module boundary, a question for the owner, a block)
    so the owner reads only the first line and `You:`. Every line is plain language first, machine refs in
@@ -110,8 +121,8 @@ fails; never block on it.
    without its leading `You: `; omit it when advise prints nothing. Cut both at 100 characters, don't wrap.
    They are information only: a pace or reset line does NOT by itself make the status NEEDS YOU or put an
    item under `You:`. Pressing a reset stays the owner's call; Frood never presses one.
-4. Then, unless Fresh successor or Auto-start applies (below), ask the owner with these options (AskUserQuestion):  # cc-only
-4. Then ask the owner with these options (a numbered list):  # oc-only
+5. Then, unless Fresh successor or Auto-start applies (below), ask the owner with these options (AskUserQuestion):  # cc-only
+5. Then ask the owner with these options (a numbered list):  # oc-only
    <!-- cc-only -->
    A nested session (`get_session self` shows `parentSessionId`) skips this question: it writes the handoff, reports
    in one line and stops, unless the owner told it to go on (one-level rule, Standing rules). `auto_next_module`
@@ -455,7 +466,7 @@ If vision was used, receipt includes: `vision: { images_detected: N, total_bytes
   `/frood-next <stream>`), calls `detach_session` on it at once so it is top-level, and tells the owner this session
   can be closed (archive only on the owner's yes). On an automated-event turn it proposes the successor as a card,
   then starts and detaches it on the owner's go; if detaching fails, this session stays open until the successor
-  finishes. Details: module boundary item 4, **Fresh successor**. A nested session never starts a successor
+  finishes. Details: module boundary item 5, **Fresh successor**. A nested session never starts a successor
   (one-level rule): it reports to its parent, and the parent decides.
 <!-- /cc-only -->
 <!-- oc-only -->
