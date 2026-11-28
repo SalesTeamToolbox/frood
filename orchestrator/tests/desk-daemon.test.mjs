@@ -1105,6 +1105,44 @@ test("session-driven (native-critic round): no desk critic and no sweepVerdicts 
   }
 });
 
+test("session-driven (fenced native round): source=scope with fenced_source=native is session-driven", async () => {
+  const h = home();
+  mkStream(h);
+  const runDir = path.join(h, "reports", "t1");
+  fs.mkdirSync(runDir, { recursive: true });
+  const findings = path.join(runDir, "findings-r1.md");
+  const content = "VERDICT: APPROVED\nBLAST RADIUS:\n- none\n";
+  fs.writeFileSync(findings, content);
+  const sha = crypto.createHash("sha256").update(content).digest("hex");
+  const repo = mkBoardTicket(h, "t1", {
+    rounds: [{
+      n: 1, at: at(), counted: true, worker: { outcome: "done" },
+      critic: { source: "scope", fenced_source: "native", alias: "sonnet", model: "sonnet", free: false, free_source: "scope-check", critic_verdict: "APPROVED", effective: "CHANGES_REQUESTED", reasons: [], findings_sha256: sha, receipt_sha256: null },
+      reviewed_sha: "abc", cost: 0, senior_needed: false,
+    }],
+  });
+  mkTicket(h, "t1", { repo }); // no driver field: the fenced native round alone drives the guard
+  const out = path.join(runDir, "worker-r1.md");
+  fs.writeFileSync(out, "done\n");
+  inHome(h, () => {
+    appendEvent("m6a", evQ("t1/worker-r1", out, path.join(runDir, "ticket.json"), "worker"));
+    appendEvent("m6a", evDone("t1/worker-r1", out, "worker"));
+  });
+  const saved = { ...process.env };
+  Object.assign(process.env, { ORCH_NO_NOTIFY: "1" }); // not dry: prove no spawn happens even live
+  try {
+    const handled = await inHome(h, () => driveOnce({ lastPoll: null, printed: new Set() }, {}));
+    const byKey = Object.fromEntries(handled.map((r) => [r.key, r.outcome]));
+    assert.equal(byKey["run:t1/worker-r1:done"], "session-driven", JSON.stringify(handled));
+    assert.ok(!fs.existsSync(path.join(runDir, "findings-r2.md")), "no desk critic findings");
+    assert.ok(!fs.existsSync(path.join(runDir, "critic-prompt-r2.md")), "no desk critic prompt");
+    const keys = inHome(h, () => readEvents("m6a").map((e) => e.key));
+    assert.ok(!keys.some((k) => k.startsWith("verdict:t1/findings-r1")), "no sweepVerdicts verdict");
+  } finally {
+    restoreEnv(saved, ["ORCH_NO_NOTIFY"]);
+  }
+});
+
 test("held --by cc with a live held_session is still desk-driven (no driver, no native round)", async () => {
   const h = home();
   mkStream(h);
@@ -1236,6 +1274,83 @@ test("critic -alt retry refuses a board-hashed -alt target", { skip: process.pla
     assert.match(escLines(h)[0], /findings-hashed/);
   } finally {
     restoreEnv(saved, keys);
+  }
+});
+
+test("findings-hashed: a round naming the findings path refuses even after the file was overwritten", async () => {
+  const h = home();
+  mkStream(h);
+  const runDir = path.join(h, "reports", "t1");
+  fs.mkdirSync(runDir, { recursive: true });
+  const findings = path.join(runDir, "findings-r1.md");
+  const original = "VERDICT: APPROVED\nBLAST RADIUS:\n- none\n";
+  const overwritten = "VERDICT: CHANGES_REQUESTED\nBLAST RADIUS:\n- x\n";
+  fs.writeFileSync(findings, overwritten); // the file was overwritten once after the board hashed it
+  const sha = crypto.createHash("sha256").update(original).digest("hex"); // recorded sha no longer matches
+  const repo = mkBoardTicket(h, "t1", {
+    rounds: [{
+      n: 1, at: at(), counted: true, worker: { outcome: "done" },
+      critic: { source: "receipt", alias: "critic", model: "m", free: true, free_source: "agent:critic", critic_verdict: "APPROVED", effective: "APPROVED", reasons: [], findings_sha256: sha, receipt_sha256: null },
+      reviewed_sha: "abc", cost: 0, senior_needed: false,
+      findings, // board.mjs cmdRound records the absolute findings path
+    }],
+  });
+  mkTicket(h, "t1", { repo });
+  const out = path.join(runDir, "worker-r1.md");
+  const tp = path.join(runDir, "ticket.json");
+  fs.writeFileSync(out, "done\n");
+  inHome(h, () => {
+    appendEvent("m6a", evQ("t1/worker-r1", out, tp));
+    appendEvent("m6a", evDone("t1/worker-r1", out));
+    // A stored r1 decision replays against a findings file the board recorded by path.
+    appendAck("m6a", "run:t1/worker-r1:done", `ACTION critic ${tp} ${out} ${findings} 1`, { ticket: "t1" });
+  });
+  const saved = { ...process.env };
+  Object.assign(process.env, DRY);
+  try {
+    const r = await inHome(h, () => handleEvent("m6a", "run:t1/worker-r1:done", undefined));
+    assert.equal(r.outcome, "findings-hashed", JSON.stringify(r));
+    assert.equal(fs.readFileSync(findings, "utf8"), overwritten, "the overwritten file is not rewritten");
+    assert.ok(!fs.existsSync(path.join(runDir, "critic-prompt-r1.md")), "no critic prompt written");
+    assert.equal(escLines(h).length, 1);
+    assert.match(escLines(h)[0], /findings-hashed/);
+  } finally {
+    restoreEnv(saved, Object.keys(DRY));
+  }
+});
+
+test("old-shape round: source=scope with no fenced_source and no findings is neither session-driven nor findings-hashed", async () => {
+  const h = home();
+  mkStream(h);
+  const runDir = path.join(h, "reports", "t1");
+  fs.mkdirSync(runDir, { recursive: true });
+  const findings = path.join(runDir, "findings-r1.md");
+  fs.writeFileSync(findings, "VERDICT: APPROVED\nBLAST RADIUS:\n- none\n");
+  const repo = mkBoardTicket(h, "t1", {
+    rounds: [{
+      n: 1, at: at(), counted: true, worker: { outcome: "done" },
+      critic: { source: "scope", alias: null, model: null, free: false, free_source: "scope-check", critic_verdict: "APPROVED", effective: "CHANGES_REQUESTED", reasons: [], findings_sha256: "0".repeat(64), receipt_sha256: null },
+      reviewed_sha: "abc", cost: 0, senior_needed: false,
+    }],
+  });
+  mkTicket(h, "t1", { repo });
+  const out = path.join(runDir, "worker-r1.md");
+  const tp = path.join(runDir, "ticket.json");
+  fs.writeFileSync(out, "done\n");
+  inHome(h, () => {
+    appendEvent("m6a", evQ("t1/worker-r1", out, tp));
+    appendEvent("m6a", evDone("t1/worker-r1", out));
+    appendAck("m6a", "run:t1/worker-r1:done", `ACTION critic ${tp} ${out} ${findings} 1`, { ticket: "t1" });
+  });
+  const saved = { ...process.env };
+  Object.assign(process.env, DRY);
+  try {
+    const r = await inHome(h, () => handleEvent("m6a", "run:t1/worker-r1:done", undefined));
+    assert.equal(r.outcome, "critic", JSON.stringify(r));
+    assert.match(String(r.line ?? ""), /^critic r1/, "the desk still drives the critic as today");
+    assert.equal(fs.readFileSync(findings, "utf8"), "VERDICT: APPROVED\nBLAST RADIUS:\n- none\n", "no findings-hashed write");
+  } finally {
+    restoreEnv(saved, Object.keys(DRY));
   }
 });
 

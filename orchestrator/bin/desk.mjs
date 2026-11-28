@@ -1054,9 +1054,11 @@ function boardTicketFor(ticket) {
 // reads as not driven. A run is session-driven when either of these holds:
 // (1) its ticket.json carries `"driver": "session"` — the orchestrator writes it once, before the first
 // dispatch, when the session will run the critic and the merge for that run itself; (2) its board ticket
-// has a recorded round whose critic ran natively (`critic.source === "native"`, what board.mjs stores at
-// ~:1057-1071 for `board round --native-critic`; a literal `native_critic`/`native-critic` round field is
-// accepted too) — so a session is running its own critic.
+// has a recorded round whose critic ran natively — `critic.source === "native"` (what board.mjs stores at
+// ~:1067-1081 for `board round --native-critic`) or `critic.fenced_source === "native"` (the scope fence at
+// board.mjs ~:1154-1165 keeps the original source there when it replaces a native critic with `source:
+// "scope"`); a literal `native_critic`/`native-critic` round field is accepted too — so a session running
+// its own critic stays session-driven even when that native round was scope-fenced.
 // A live `held_session` or a live `assignment.session` does NOT make a run session-driven: every
 // orchestrator claims its stream and hands its `--stream` runs to the desk by design, so keying on the
 // claim would stop the desk driving every normal run.
@@ -1076,7 +1078,7 @@ export function sessionDriven(stream, ticketPath) {
       const native = b.rounds.find((r) => {
         if (!r || typeof r !== "object") return false;
         const c = r.critic;
-        if (c && typeof c === "object" && c.source === "native") return true;
+        if (c && typeof c === "object" && (c.source === "native" || c.fenced_source === "native")) return true;
         return r.native_critic != null || r["native-critic"] != null;
       });
       if (native) return { driven: true, why: `board round ${native.n ?? "?"} ran a native critic` };
@@ -1109,7 +1111,9 @@ function boardFinalOf(ticket) {
 
 // Findings-hashed: the board already recorded this exact findings file — a round whose critic's
 // `findings_sha256` matches the file's current sha256, or a round carrying the findings path itself
-// (older board shapes). Rewriting or re-reviewing it would overwrite the hashed record the board keeps
+// (board.mjs cmdRound records `findings` = path.resolve(--findings) on every done round from this change on;
+// rounds written before it carry no path, so for them only the hash clause protects).
+// Rewriting or re-reviewing it would overwrite the hashed record the board keeps
 // (2026-11-27: the desk overwrote findings-r<N>.md after `board round` hashed it). Never throws.
 function findingsRecorded(ticket, findingsPath) {
   try {

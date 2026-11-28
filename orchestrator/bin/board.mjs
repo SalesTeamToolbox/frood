@@ -1153,6 +1153,9 @@ function cmdRound(ctx, id) {
           if (!reasons.length) reasons.push(`scope check failed: ${fence.error ?? "the diff could not be computed"}`);
           roundCritic = {
             source: "scope",
+            // The fence replaces the critic with a scope review, but keeps the original source so
+            // the desk can still recognise a round the session ran natively (fenced_source: "native").
+            fenced_source: critic.source,
             alias: null,
             model: null,
             free: false,
@@ -1172,6 +1175,10 @@ function cmdRound(ctx, id) {
         worker,
         critic: roundCritic,
         reviewed_sha: head,
+        // The absolute findings path whose text the board hashed at ~:1049 — desk.mjs
+        // findingsRecorded() matches a critic replay against it. Non-done rounds take no
+        // --findings and record no field here.
+        findings: path.resolve(need(o, "findings")),
         cost,
         senior_needed: false,
       };
