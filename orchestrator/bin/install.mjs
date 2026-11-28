@@ -260,11 +260,14 @@ export function check({ log = console.log } = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// Workstation guard + box-wide suite lock (Linux only).
+// Workstation guard + box-wide suite lock + /tmp sweep (Linux only).
 //
 //   agent-priority.mjs  -> <home>/.local/lib/frood-workstation/agent-priority.mjs
 //   suite-lock.sh       -> <home>/.local/lib/frood-workstation/suite-lock.sh
+//   tmp-sweep.mjs       -> <home>/.local/lib/frood-workstation/tmp-sweep.mjs
 //   *.service           -> <home>/.config/systemd/user/frood-agent-priority.service
+//   frood-tmp-sweep.service + frood-tmp-sweep.timer
+//                       -> <home>/.config/systemd/user/ (hourly /tmp sweep)
 //
 // Never run from a worktree: install copies them to ~/.local/lib/frood-workstation/ and the
 // unit is executed from there. ORCH_SYSTEMCTL overrides the systemctl binary (tests).
@@ -279,9 +282,14 @@ export function workstationUnitDir() {
 }
 
 const WORKSTATION_UNIT = "frood-agent-priority.service";
+const WORKSTATION_SWEEP_TIMER = "frood-tmp-sweep.timer";
+const WORKSTATION_SWEEP_SERVICE = "frood-tmp-sweep.service";
 const WS_AGENT_SRC = path.join(REPO, "ops", "workstation", "agent-priority.mjs");
 const WS_LOCK_SRC = path.join(REPO, "ops", "workstation", "suite-lock.sh");
 const WS_UNIT_SRC = path.join(REPO, "ops", "workstation", "frood-agent-priority.service");
+const WS_SWEEP_SRC = path.join(REPO, "ops", "workstation", "tmp-sweep.mjs");
+const WS_SWEEP_SERVICE_SRC = path.join(REPO, "ops", "workstation", "frood-tmp-sweep.service");
+const WS_SWEEP_TIMER_SRC = path.join(REPO, "ops", "workstation", "frood-tmp-sweep.timer");
 
 // A sandbox home is set (ORCH_HOME) but no systemctl binary was requested (ORCH_SYSTEMCTL unset):
 // install copies the files there but never calls the real systemctl, which would operate on the
@@ -322,20 +330,32 @@ export function installWorkstation({ log = console.log, dryRun = false } = {}) {
   const unitDir = workstationUnitDir();
   const guardDest = path.join(libDir, "agent-priority.mjs");
   const lockDest = path.join(libDir, "suite-lock.sh");
+  const sweepDest = path.join(libDir, "tmp-sweep.mjs");
   const unitDest = path.join(unitDir, WORKSTATION_UNIT);
+  const sweepServiceDest = path.join(unitDir, WORKSTATION_SWEEP_SERVICE);
+  const sweepTimerDest = path.join(unitDir, WORKSTATION_SWEEP_TIMER);
 
   let guardChanged = false;
   let lockChanged = false;
   let unitChanged = false;
+  let sweepChanged = false;
+  let sweepServiceChanged = false;
+  let sweepTimerChanged = false;
   if (!dryRun) {
     guardChanged = wsCopyIfDiffers(WS_AGENT_SRC, guardDest);
     lockChanged = wsCopyIfDiffers(WS_LOCK_SRC, lockDest);
+    sweepChanged = wsCopyIfDiffers(WS_SWEEP_SRC, sweepDest);
     unitChanged = wsCopyIfDiffers(WS_UNIT_SRC, unitDest);
+    sweepServiceChanged = wsCopyIfDiffers(WS_SWEEP_SERVICE_SRC, sweepServiceDest);
+    sweepTimerChanged = wsCopyIfDiffers(WS_SWEEP_TIMER_SRC, sweepTimerDest);
   } else {
     for (const [src, dest] of [
       [WS_AGENT_SRC, guardDest],
       [WS_LOCK_SRC, lockDest],
+      [WS_SWEEP_SRC, sweepDest],
       [WS_UNIT_SRC, unitDest],
+      [WS_SWEEP_SERVICE_SRC, sweepServiceDest],
+      [WS_SWEEP_TIMER_SRC, sweepTimerDest],
     ]) {
       let cur;
       try {
@@ -347,7 +367,7 @@ export function installWorkstation({ log = console.log, dryRun = false } = {}) {
       if (cur !== next) log(`workstation: would copy ${dest}  <- ${path.relative(REPO, src)}`);
     }
     log("workstation: dry run — no files written, systemctl not called");
-    return { guardChanged, lockChanged, unitChanged, dryRun: true };
+    return { guardChanged, lockChanged, sweepChanged, unitChanged, sweepServiceChanged, sweepTimerChanged, dryRun: true };
   }
 
   const sand = sandboxHome();
@@ -363,13 +383,14 @@ export function installWorkstation({ log = console.log, dryRun = false } = {}) {
       throw err;
     }
     execFileSync(systemctl, ["--user", "enable", "--now", WORKSTATION_UNIT], { timeout: 15000 });
+    execFileSync(systemctl, ["--user", "enable", "--now", WORKSTATION_SWEEP_TIMER], { timeout: 15000 });
     if (guardChanged) {
       execFileSync(systemctl, ["--user", "restart", WORKSTATION_UNIT], { timeout: 15000 });
     }
   } else {
     log("workstation: sandbox home, systemctl not called");
   }
-  return { guardChanged, lockChanged, unitChanged };
+  return { guardChanged, lockChanged, sweepChanged, unitChanged, sweepServiceChanged, sweepTimerChanged };
 }
 
 export function checkWorkstation({ log = console.log } = {}) {
@@ -381,11 +402,17 @@ export function checkWorkstation({ log = console.log } = {}) {
   const unitDir = workstationUnitDir();
   const guardDest = path.join(libDir, "agent-priority.mjs");
   const lockDest = path.join(libDir, "suite-lock.sh");
+  const sweepDest = path.join(libDir, "tmp-sweep.mjs");
   const unitDest = path.join(unitDir, WORKSTATION_UNIT);
+  const sweepServiceDest = path.join(unitDir, WORKSTATION_SWEEP_SERVICE);
+  const sweepTimerDest = path.join(unitDir, WORKSTATION_SWEEP_TIMER);
   for (const [src, dest] of [
     [WS_AGENT_SRC, guardDest],
     [WS_LOCK_SRC, lockDest],
+    [WS_SWEEP_SRC, sweepDest],
     [WS_UNIT_SRC, unitDest],
+    [WS_SWEEP_SERVICE_SRC, sweepServiceDest],
+    [WS_SWEEP_TIMER_SRC, sweepTimerDest],
   ]) {
     let cur;
     try {
@@ -425,6 +452,20 @@ export function checkWorkstation({ log = console.log } = {}) {
     log(`DRIFT: ${WORKSTATION_UNIT} is not active (is-active: ${active || "<none>"})`);
     drift += 1;
   }
+  let timerActive = "";
+  try {
+    timerActive = execFileSync(systemctl, ["--user", "is-active", WORKSTATION_SWEEP_TIMER], {
+      encoding: "utf8",
+      timeout: 15000,
+    }).trim();
+  } catch {
+    // is-active exited non-zero -> not active
+    timerActive = "";
+  }
+  if (timerActive !== "active") {
+    log(`DRIFT: ${WORKSTATION_SWEEP_TIMER} is not active (is-active: ${timerActive || "<none>"})`);
+    drift += 1;
+  }
   return { ok: drift === 0, drift };
 }
 
@@ -441,6 +482,11 @@ export function uninstallWorkstation({ log = console.log } = {}) {
   if (!sand) {
     const systemctl = process.env.ORCH_SYSTEMCTL || "systemctl";
     try {
+      execFileSync(systemctl, ["--user", "disable", "--now", WORKSTATION_SWEEP_TIMER], { timeout: 15000 });
+    } catch {
+      // best effort: the timer may not be enabled
+    }
+    try {
       execFileSync(systemctl, ["--user", "disable", "--now", WORKSTATION_UNIT], { timeout: 15000 });
     } catch {
       // best effort: the unit may not be enabled
@@ -453,10 +499,13 @@ export function uninstallWorkstation({ log = console.log } = {}) {
   }
   const unitDir = workstationUnitDir();
   const unitDest = path.join(unitDir, WORKSTATION_UNIT);
+  const sweepServiceDest = path.join(unitDir, WORKSTATION_SWEEP_SERVICE);
+  const sweepTimerDest = path.join(unitDir, WORKSTATION_SWEEP_TIMER);
   const libDir = workstationLibDir();
   const guardDest = path.join(libDir, "agent-priority.mjs");
   const lockDest = path.join(libDir, "suite-lock.sh");
-  for (const f of [unitDest, guardDest, lockDest]) {
+  const sweepDest = path.join(libDir, "tmp-sweep.mjs");
+  for (const f of [unitDest, sweepServiceDest, sweepTimerDest, guardDest, lockDest, sweepDest]) {
     try {
       fs.rmSync(f);
     } catch {

@@ -635,9 +635,14 @@ handler: orchestrator/ops/workstation/suite-lock.sh suite_lock_acquire / suite_l
 decides: one pinned full suite at a time across every repo sharing one box-wide SUITE_LOCK_ROOT queue (arrival-order, heartbeat, two-read stale break, token-checked release); `suite_lock_acquire` fails fast (return 2, ERROR line) when the lock root cannot be placed (unset SUITE_LOCK_ROOT/HOME and no passwd home, or an unwritable root); the Makefile test recipe traps TERM/INT to kill its pytest child and release the lock (exit 143/130); every acquire/release/break/skip is appended to $SUITE_LOCK_DIR/history.jsonl (rotated at 1 MiB to .1)
 
 ### Test-run temp dirs (run-tmp)
-handler: orchestrator/tests/support/run-tmp.mjs (preloaded by orchestrator/package.json `test`), tests/conftest.py `_sweep` / `_RUN_TMP`
+handler: orchestrator/tests/support/run-tmp.mjs (preloaded by orchestrator/package.json `test`), tests/conftest.py `_sweep` / `_RUN_TMP`, ops/train.sh `train_tmp` (private TMPDIR for the pytest and node --test children, removed on every exit path)
 decides: every orchestrator `npm test` run and every pytest session writes its temp dirs under one private root (TMPDIR) that is removed at exit; a root older than 6 h left by a killed run is swept at the next start
-trap: only runs that load the preload are covered — `npm test` and every pytest run; a bare `node --test <file>` (the train's per-file node step, targeted worker runs) still writes to the real /tmp
+trap: a bare `node --test <file>` outside the train (targeted worker runs) and worktrees on pre-b1bb3217 branches still write to the real /tmp; the hourly frood-tmp-sweep timer removes their leftovers after 6 h
+
+### /tmp sweep (frood-tmp-sweep)
+handler: orchestrator/ops/workstation/tmp-sweep.mjs sweep / selectEntries (frood-tmp-sweep.service + .timer, hourly; installed by orchestrator/bin/install.mjs installWorkstation)
+decides: which top-level /tmp entries are removed — own uid, dir or regular file (never a symlink/socket), name in PATTERNS and not in DENY, not held open or as cwd by a live own-uid process, entry and everything to depth 2 untouched for 6 h; tmp-sweep.off pauses it; --dry-run; one JSON line per run in ~/.local/state/frood-workstation/tmp-sweep.log
+trap: a new test temp prefix is not swept until it is added to PATTERNS
 
 ### Frood systemd user service
 handler: ops/frood_service.py install / render_unit; ops/systemd/frood.service

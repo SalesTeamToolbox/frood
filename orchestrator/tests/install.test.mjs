@@ -267,13 +267,23 @@ test("no (cc|oc)-only marker survives either render of any command file", () => 
 
 // --------------------------------------------------------------- workstation install
 
-// Fake systemctl: logs every argv line to sysdir/calls.log and prints `active` for is-active.
-// `isActiveOutput` overrides what is-active prints (to exercise the inactive drift case).
+// Fake systemctl: logs every argv line to sysdir/calls.log and prints the
+// is-active answer. `isActiveOutput` is either one answer for both units
+// (the priority service and the sweep timer) or
+// { "frood-agent-priority.service": <answer>, "frood-tmp-sweep.timer": <answer> }
+// so the service and the timer can differ; the default stays active for both,
+// so existing cases behave as before.
 function makeFakeSystemctl(sysdir, isActiveOutput = "active") {
+  const outputs =
+    typeof isActiveOutput === "string"
+      ? { "frood-agent-priority.service": isActiveOutput, "frood-tmp-sweep.timer": isActiveOutput }
+      : isActiveOutput;
+  const svc = outputs["frood-agent-priority.service"] ?? "active";
+  const tmr = outputs["frood-tmp-sweep.timer"] ?? "active";
   const fake = path.join(sysdir, "systemctl");
   fs.writeFileSync(
     fake,
-    `#!/bin/sh\nprintf '%s\\n' "$*" >> "${sysdir}/calls.log"\ncase "$2" in is-active) echo "${isActiveOutput}";; esac\nexit 0\n`,
+    `#!/bin/sh\nprintf '%s\\n' "$*" >> "${sysdir}/calls.log"\ncase "$2 $3" in "is-active frood-agent-priority.service") echo "${svc}";; "is-active frood-tmp-sweep.timer") echo "${tmr}";; esac\nexit 0\n`,
   );
   fs.chmodSync(fake, 0o755);
   return fake;
@@ -301,12 +311,19 @@ test("workstation install copies libs + unit and enables via the fake systemctl"
   assert.equal(r.status, 0, r.stderr + r.stdout);
   assert.ok(fs.existsSync(path.join(wsLib(home), "agent-priority.mjs")), "guard installed");
   assert.ok(fs.existsSync(path.join(wsLib(home), "suite-lock.sh")), "lock installed");
+  assert.ok(fs.existsSync(path.join(wsLib(home), "tmp-sweep.mjs")), "sweep installed");
   assert.ok(fs.existsSync(path.join(wsUnit(home), "frood-agent-priority.service")), "unit installed");
+  assert.ok(fs.existsSync(path.join(wsUnit(home), "frood-tmp-sweep.service")), "sweep service installed");
+  assert.ok(fs.existsSync(path.join(wsUnit(home), "frood-tmp-sweep.timer")), "sweep timer installed");
   const calls = fs.readFileSync(path.join(sysdir, "calls.log"), "utf8").trim().split("\n").filter(Boolean);
   assert.ok(calls.includes("--user daemon-reload"), "daemon-reload: " + JSON.stringify(calls));
   assert.ok(
     calls.includes("--user enable --now frood-agent-priority.service"),
     "enable --now: " + JSON.stringify(calls),
+  );
+  assert.ok(
+    calls.includes("--user enable --now frood-tmp-sweep.timer"),
+    "enable --now timer: " + JSON.stringify(calls),
   );
   // --check is clean after install
   assert.equal(runWs(home, fake, "--check").status, 0, "--check after install: " + runWs(home, fake, "--check").stdout);
@@ -330,9 +347,30 @@ test("workstation --check detects drift and missing copies", () => {
   assert.equal(missing.status, 1, "missing copy is drift");
   assert.match(missing.stdout, /DRIFT missing: .*suite-lock\.sh/);
 
+  fs.rmSync(path.join(wsLib(home), "tmp-sweep.mjs"));
+  const missingSweep = runWs(home, fake, "--check");
+  assert.equal(missingSweep.status, 1, "missing sweep copy is drift");
+  assert.match(missingSweep.stdout, /DRIFT missing: .*tmp-sweep\.mjs/);
+
   // reinstall restores and --check is clean again
   assert.equal(runWs(home, fake).status, 0);
   assert.equal(runWs(home, fake, "--check").status, 0);
+});
+
+test("workstation --check reports an inactive sweep timer as drift", () => {
+  const home = freshHome();
+  const sysdir = tmp2();
+  const active = makeFakeSystemctl(sysdir);
+  assert.equal(runWs(home, active).status, 0);
+  assert.equal(runWs(home, active, "--check").status, 0);
+  // Same installed files, but the timer (and only the timer) reports inactive.
+  const timerDown = makeFakeSystemctl(sysdir, {
+    "frood-agent-priority.service": "active",
+    "frood-tmp-sweep.timer": "inactive",
+  });
+  const drifted = runWs(home, timerDown, "--check");
+  assert.equal(drifted.status, 1, "inactive timer is drift");
+  assert.match(drifted.stdout, /DRIFT: frood-tmp-sweep\.timer is not active/);
 });
 
 test("workstation --check reports inactive unit as drift", () => {
@@ -359,10 +397,14 @@ test("workstation --uninstall-workstation removes copies and unit, leaves state 
   const u = runWs(home, fake, "--uninstall-workstation");
   assert.equal(u.status, 0, u.stderr + u.stdout);
   assert.ok(!fs.existsSync(path.join(wsUnit(home), "frood-agent-priority.service")), "unit removed");
+  assert.ok(!fs.existsSync(path.join(wsUnit(home), "frood-tmp-sweep.service")), "sweep service removed");
+  assert.ok(!fs.existsSync(path.join(wsUnit(home), "frood-tmp-sweep.timer")), "sweep timer removed");
   assert.ok(!fs.existsSync(path.join(wsLib(home), "agent-priority.mjs")), "guard removed");
   assert.ok(!fs.existsSync(path.join(wsLib(home), "suite-lock.sh")), "lock removed");
+  assert.ok(!fs.existsSync(path.join(wsLib(home), "tmp-sweep.mjs")), "sweep removed");
   assert.ok(fs.existsSync(path.join(stateDir, "sentinel")), "state dir left intact");
   const calls = fs.readFileSync(path.join(sysdir, "calls.log"), "utf8").trim().split("\n").filter(Boolean);
+  assert.ok(calls.includes("--user disable --now frood-tmp-sweep.timer"), "disable timer: " + JSON.stringify(calls));
   assert.ok(calls.includes("--user disable --now frood-agent-priority.service"), "disable --now: " + JSON.stringify(calls));
   assert.ok(calls.includes("--user daemon-reload"), "daemon-reload after uninstall: " + JSON.stringify(calls));
 });
@@ -402,7 +444,10 @@ test("workstation install in a sandbox home never calls systemctl", () => {
   assert.equal(r.status, 0, r.stderr + r.stdout);
   assert.ok(fs.existsSync(path.join(wsLib(home), "agent-priority.mjs")), "guard copied");
   assert.ok(fs.existsSync(path.join(wsLib(home), "suite-lock.sh")), "lock copied");
+  assert.ok(fs.existsSync(path.join(wsLib(home), "tmp-sweep.mjs")), "sweep copied");
   assert.ok(fs.existsSync(path.join(wsUnit(home), "frood-agent-priority.service")), "unit copied");
+  assert.ok(fs.existsSync(path.join(wsUnit(home), "frood-tmp-sweep.service")), "sweep service copied");
+  assert.ok(fs.existsSync(path.join(wsUnit(home), "frood-tmp-sweep.timer")), "sweep timer copied");
   assert.match(r.stdout, /workstation: sandbox home, systemctl not called/);
   // --check is clean and does not probe the real unit state
   const c = runSandbox("--check");
@@ -446,10 +491,14 @@ test("workstation --dry-run never writes files or calls systemctl", () => {
   assert.equal(r.status, 0, r.stderr + r.stdout);
   assert.match(r.stdout, /workstation: would copy/, "should print would-copy lines");
   assert.match(r.stdout, /workstation: dry run — no files written/, "should print dry run notice");
+  assert.match(r.stdout, /tmp-sweep\.mjs/, "should list the sweep copy");
+  assert.match(r.stdout, /frood-tmp-sweep\.timer/, "should list the sweep timer");
   // No files written
   assert.ok(!fs.existsSync(path.join(wsLib(home), "agent-priority.mjs")), "guard not written in dry run");
   assert.ok(!fs.existsSync(path.join(wsLib(home), "suite-lock.sh")), "lock not written in dry run");
+  assert.ok(!fs.existsSync(path.join(wsLib(home), "tmp-sweep.mjs")), "sweep not written in dry run");
   assert.ok(!fs.existsSync(path.join(wsUnit(home), "frood-agent-priority.service")), "unit not written in dry run");
+  assert.ok(!fs.existsSync(path.join(wsUnit(home), "frood-tmp-sweep.timer")), "timer not written in dry run");
   // Fake systemctl never called
   const callsLog = path.join(sysdir, "calls.log");
   assert.ok(!fs.existsSync(callsLog) || fs.readFileSync(callsLog, "utf8").trim() === "", "fake systemctl must never be called in dry run");

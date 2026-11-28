@@ -1,0 +1,10 @@
+[Unit]
+Description=Hourly Frood /tmp sweep backstop
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target
