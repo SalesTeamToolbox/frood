@@ -32,9 +32,9 @@
 //   to ~/.config/orchestrator/slot-decisions.log (on admission and on allowed changes only).
 // - Machine-wide Nvidia provider slot: a run whose model starts with `nvidia/` first claims one of the lock dirs
 //   `provider-nvidia-<i>` beside the worker slots, then a machine slot. One API key means one 429 budget, so Nvidia
-//   runs are capped across every ticket and role. The cap is adaptive: NVIDIA_SLOTS_MAX (default 3) with no recent
-//   429; an Nvidia rate-limit/quota classification is recorded in provider-nvidia.state.json and for
-//   NVIDIA_COOLDOWN_MS (default 600000) the cap is 1, then it steps up one per further quiet cooldown. NVIDIA_SLOTS=N
+//   runs are capped across every ticket and role. The cap is adaptive: NVIDIA_SLOTS_MAX (default 10) with no recent
+//   429; an Nvidia rate-limit/quota classification is recorded in provider-nvidia.state.json, halves the cap
+//   (never below 1), and it steps back up one per quiet NVIDIA_COOLDOWN_MS (default 300000). NVIDIA_SLOTS=N
 //   (positive integer) is a fixed cap that turns adaptive off. In-flight runs keep their slot; only new admissions
 //   see a lower cap. Cap changes are logged to slot-decisions.log. Waiting takes no machine slot and does not spend
 //   --timeout-min; a chain hop to a non-Nvidia agent holds none. ORCH_NVIDIA_POLL_MS (default 3000) is the poll

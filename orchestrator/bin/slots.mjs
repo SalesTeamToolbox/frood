@@ -144,21 +144,27 @@ function decisionLogFile(env = process.env) {
 
 // ---- Nvidia provider cap -----------------------------------------------------------------------------------
 // NVIDIA_SLOTS=N (positive integer) is a fixed cap and turns the adaptive mode off. Unset (or not a positive
-// integer): adaptive. NVIDIA_SLOTS_MAX (default 3) with no recent 429; within NVIDIA_COOLDOWN_MS (default 600000)
-// of the last Nvidia 429 the cap is 1, then it steps up one per further quiet cooldown:
-//   cap = min(max, 1 + floor((now - last429) / cooldown)).
+// integer): adaptive. NVIDIA_SLOTS_MAX (default 10) with no recent 429. A 429 halves the cap (floor
+// max(1, floor(max/2))), then it steps up one per quiet NVIDIA_COOLDOWN_MS (default 300000):
+//   cap = min(max, max(1, floor(max/2)) + floor((now - last429) / cooldown)).
+// Measured 2026-11-26..28: 89 Nvidia runs, 6 hit a 429 and all 6 resumed on their session (0 failed), while
+// waiting for a slot under the old cap of 3 (1 after any 429, +1 per 10 min) cost 2.2 h. A 429 is a pause, not
+// a failure, so the cap only backs off by half.
 // Pure: takes env, now and state ({ last429 } or null); the state file helpers below do the I/O.
 const nvInt = (v) => (/^[1-9]\d*$/.test(String(v ?? "").trim()) ? Number(String(v).trim()) : null);
+export const NVIDIA_DEFAULT_MAX = 10;
+export const NVIDIA_DEFAULT_COOLDOWN_MS = 300000;
 
 export function nvidiaCap({ env = process.env, now = Date.now(), state = null } = {}) {
   const fixed = nvInt(env.NVIDIA_SLOTS);
   if (fixed !== null) return { cap: fixed, fixed: true, max: fixed, last429: state?.last429 ?? null };
-  const max = nvInt(env.NVIDIA_SLOTS_MAX) ?? 3;
-  const cooldown = nvInt(env.NVIDIA_COOLDOWN_MS) ?? 600000;
+  const max = nvInt(env.NVIDIA_SLOTS_MAX) ?? NVIDIA_DEFAULT_MAX;
+  const cooldown = nvInt(env.NVIDIA_COOLDOWN_MS) ?? NVIDIA_DEFAULT_COOLDOWN_MS;
   const last = Number.isFinite(state?.last429) ? state.last429 : null;
   if (last === null) return { cap: max, fixed: false, max, last429: null };
   const quiet = Math.max(0, now - last);
-  return { cap: Math.min(max, 1 + Math.floor(quiet / cooldown)), fixed: false, max, last429: last };
+  const floor = Math.max(1, Math.floor(max / 2));
+  return { cap: Math.min(max, floor + Math.floor(quiet / cooldown)), fixed: false, max, last429: last };
 }
 
 const nvidiaStateFile = (dir) => path.join(dir, "provider-nvidia.state.json");

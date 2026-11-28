@@ -2270,9 +2270,11 @@ test("nvidia slot: a slot whose owner pid is dead is reclaimed; a live one is no
 test("nvidia cap: admission is by live-holder count, not slot index (cap 1, slots 2 and 3 held, slot 1 free)", async () => {
   const savedHome = process.env.ORCH_HOME;
   const savedSlots = process.env.NVIDIA_SLOTS;
+  const savedMax = process.env.NVIDIA_SLOTS_MAX;
   process.env.ORCH_HOME = tmp();
   CLEAN.push(process.env.ORCH_HOME);
   delete process.env.NVIDIA_SLOTS;
+  process.env.NVIDIA_SLOTS_MAX = "2"; // a 429 halves 2 -> 1
   try {
     const { acquireProviderSlot } = await import("../bin/oc-worker.mjs");
     const { nvidiaCapNow, recordNvidia429 } = await import("../bin/slots.mjs");
@@ -2304,6 +2306,8 @@ test("nvidia cap: admission is by live-holder count, not slot index (cap 1, slot
     if (savedHome === undefined) delete process.env.ORCH_HOME;
     else process.env.ORCH_HOME = savedHome;
     if (savedSlots !== undefined) process.env.NVIDIA_SLOTS = savedSlots;
+    if (savedMax === undefined) delete process.env.NVIDIA_SLOTS_MAX;
+    else process.env.NVIDIA_SLOTS_MAX = savedMax;
   }
 });
 
@@ -2380,10 +2384,10 @@ test("nvidia slot: waiting for the slot does not consume --timeout-min", async (
 // ---- adaptive cap (round 2) ---------------------------------------------------------------------------------
 // startNvidia deletes NVIDIA_SLOTS and runs under a temp ORCH_HOME, so neither the slot dir nor the 429 state
 // file of this machine can leak in.
-test("nvidia cap: no recent 429 and NVIDIA_SLOTS unset admits 3 at once; a 4th waits", async () => {
+test("nvidia cap: no recent 429, NVIDIA_SLOTS unset, NVIDIA_SLOTS_MAX=3 admits 3 at once; a 4th waits", async () => {
   const home = tmp();
   CLEAN.push(home);
-  const runs = [1, 2, 3, 4].map((i) => startNvidia(home, `r${i}`, { delay: 4000, extraEnv: { WORKER_SLOTS: "6" } }) /* machine cap out of the way */);
+  const runs = [1, 2, 3, 4].map((i) => startNvidia(home, `r${i}`, { delay: 4000, extraEnv: { WORKER_SLOTS: "6", NVIDIA_SLOTS_MAX: "3" } }) /* machine cap out of the way */);
   for (let i = 0; i < 60 && runs.filter((r) => r.started()).length < 3; i++) await sleep(100); // a loaded host starts slowly
   await sleep(300); // the fourth has had its chance
   assert.equal(runs.filter((r) => r.started()).length, 3, "exactly three nvidia runs are admitted");
@@ -2392,14 +2396,15 @@ test("nvidia cap: no recent 429 and NVIDIA_SLOTS unset admits 3 at once; a 4th w
   assert.ok(results.every((r) => r.code === 0));
 });
 
-test("nvidia cap: a 429 inside the cooldown caps new admissions at 1", async () => {
+test("nvidia cap: a 429 inside the cooldown halves the cap (max 2 -> 1)", async () => {
   const home = tmp();
   CLEAN.push(home);
   fs.mkdirSync(slotDir_(home), { recursive: true });
   fs.writeFileSync(path.join(slotDir_(home), "provider-nvidia.state.json"), JSON.stringify({ last429: Date.now() }));
-  const a = startNvidia(home, "a", { delay: 1200 });
+  // NVIDIA_SLOTS_MAX=2: a 429 halves it to 1, so the second run must wait.
+  const a = startNvidia(home, "a", { delay: 1200, extraEnv: { NVIDIA_SLOTS_MAX: "2" } });
   await sleep(400);
-  const b = startNvidia(home, "b", { delay: 100 });
+  const b = startNvidia(home, "b", { delay: 100, extraEnv: { NVIDIA_SLOTS_MAX: "2" } });
   await sleep(500);
   assert.ok(a.started());
   assert.ok(!b.started(), "b waits: the cap is 1 inside the cooldown");
