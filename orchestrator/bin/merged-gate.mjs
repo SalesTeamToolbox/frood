@@ -142,13 +142,20 @@ async function waitForGroupEmpty(pid, graceMs) {
 
 // Run one gate step asynchronously in its own process group so a timeout can kill the
 // whole group (spawnSync only signals the direct child, which does not forward TERM).
-// Returns { label, exit, seconds, timed_out, output, failed, reason }.
+// On timeout: SIGTERM the group AND arm a hard SIGKILL at TERM + KILL_GRACE_MS no
+// matter what — even when the leader ignores TERM and `done` below never resolves on
+// its own. Then wait for the group to drain (a grandchild's TERM trap, e.g. the test
+// recipe releasing the suite lock, gets up to KILL_GRACE_MS) before reporting. The
+// leader exiting early does NOT cancel the grace. Never awaits the leader's exit alone.
+// Returns { label, exit, seconds, timed_out, output, failed, reason } with seconds
+// measured after the drain.
 async function runStep(label, argv, cwd, timeoutS) {
   console.error(`${PROG_NAME}: running ${label} (timeout ${timeoutS}s)`);
   const started = Date.now();
   let stdout = "", stderr = "";
   let timedOut = false;
   let termTime = 0;
+  let hardKill = null;
   const child = spawn(argv[0], argv.slice(1), {
     cwd, detached: true,
     stdio: ["ignore", "pipe", "pipe"],
@@ -166,23 +173,33 @@ async function runStep(label, argv, cwd, timeoutS) {
     timedOut = true;
     termTime = Date.now();
     killGroup(child.pid, "SIGTERM");
+    // Hard bound, armed at the moment of the TERM and independent of `done`:
+    // SIGKILL the group at TERM + KILL_GRACE_MS even if the leader ignores TERM.
+    // Cleared after the drain wait below.
+    hardKill = setTimeout(() => killGroup(child.pid, "SIGKILL"), KILL_GRACE_MS);
   }, timeoutS * 1000);
   const result = await done;
   clearTimeout(timer);
   currentChild = null;
-  const seconds = Math.round((Date.now() - started) / 1000);
-  const record = { label, exit: null, seconds, timed_out: false, output: output(), failed: false, reason: "" };
+  const record = { label, exit: null, seconds: 0, timed_out: false, output: output(), failed: false, reason: "" };
   if (result.kind === "error") {
+    if (hardKill) clearTimeout(hardKill);
+    record.seconds = Math.round((Date.now() - started) / 1000);
     record.failed = true;
     record.reason = `spawn error: ${result.code}`;
     return record;
   }
   if (timedOut) {
-    // let the whole group drain (grandchild TERM traps, e.g. suite_lock_release) before
-    // escalating; only SIGKILL if it is still alive after KILL_GRACE_MS since the TERM
+    // The leader exiting early does NOT cancel the grace: the grandchild's TERM
+    // cleanup gets up to KILL_GRACE_MS since the TERM, and the armed hard timer
+    // SIGKILLs at the deadline regardless of what already exited.
     const remaining = KILL_GRACE_MS - (Date.now() - termTime);
     const empty = await waitForGroupEmpty(child.pid, remaining > 0 ? remaining : 0);
     if (!empty) killGroup(child.pid, "SIGKILL");
+    if (hardKill) clearTimeout(hardKill);
+    // Brief drain so SIGKILLed stragglers are reaped before cleanup runs.
+    await waitForGroupEmpty(child.pid, 2000);
+    record.seconds = Math.round((Date.now() - started) / 1000);
     record.failed = true;
     record.timed_out = true;
     record.reason = `timed out after ${timeoutS}s`;
@@ -190,6 +207,7 @@ async function runStep(label, argv, cwd, timeoutS) {
   }
   // no-timeout path: reap any straggler left in the process group
   killGroup(child.pid, "SIGKILL");
+  record.seconds = Math.round((Date.now() - started) / 1000);
   record.exit = result.code === null ? null : result.code;
   if (result.code === null) record.reason = `killed by SIG${result.signal}`;
   record.failed = record.exit !== 0;
@@ -212,8 +230,8 @@ async function main() {
   if (top.status !== 0) die(2, `${repo} is not a git repo`);
   repo = top.stdout.trim();
 
-  const gitDir = runGit(repo, ["rev-parse", "--git-dir", "--path-format=absolute"]);
-  const commonDir = runGit(repo, ["rev-parse", "--git-common-dir", "--path-format=absolute"]);
+  const gitDir = runGit(repo, ["rev-parse", "--path-format=absolute", "--git-dir"]);
+  const commonDir = runGit(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
   if (gitDir.status !== 0 || commonDir.status !== 0) die(2, `${repo} is not a git repo`);
   if (gitDir.stdout.trim() !== commonDir.stdout.trim()) {
     die(2, `${repo} is a linked worktree; pass the main checkout`);
@@ -313,7 +331,9 @@ async function main() {
     const tail = tailLines(failedStep.output);
     const reason = failedStep.reason || `exit ${failedStep.exit}`;
     const firstLine = `FAIL ${sha} ${failedStep.label}: ${reason}`;
-    logAppend(`${firstLine}\n${failedStep.output}\nlog: ${logPath}\n`);
+    // The step's output is already in the log (appended per step above); here add
+    // only the summary line and the log path so a failing log is not ~2x size.
+    logAppend(`${firstLine}\nlog: ${logPath}\n`);
     if (json) console.log(JSON.stringify(summary("fail", failedStep.label, reason, stepRecords, tail)));
     else {
       console.log(firstLine);

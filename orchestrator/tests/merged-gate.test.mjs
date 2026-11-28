@@ -254,8 +254,10 @@ test("timeout kills the group: MERGED_GATE_TIMEOUT_S=1, sleep 4 gate -> timed ou
   const marker = path.join(os.tmpdir(), `mg-timeout-marker-${process.pid}-${t.id}`);
   try {
     fs.mkdirSync(path.join(repo.root, ".opencode", "board"), { recursive: true });
+    // Nested sh: the grandchild owns the marker write, so a present marker proves
+    // only the leader was killed (group-kill failure), not the whole group.
     fs.writeFileSync(path.join(repo.root, ".opencode", "board", "adapter.json"),
-      JSON.stringify({ base: "origin/main", gates: [["sh", "-c", `sleep 4; touch ${marker}`]] }));
+      JSON.stringify({ base: "origin/main", gates: [["sh", "-c", `sh -c 'sleep 4; touch ${marker}'`]] }));
     repo.git(["add", ".opencode/board/adapter.json"]);
     repo.git(["commit", "-q", "-m", "adapter"]);
 
@@ -264,7 +266,7 @@ test("timeout kills the group: MERGED_GATE_TIMEOUT_S=1, sleep 4 gate -> timed ou
     const r = spawnGate(home, ["--repo", repo.root], { MERGED_GATE_TIMEOUT_S: "1" });
     const elapsed = Date.now() - started;
     assert.equal(r.status, 1, `expected exit 1: ${r.stderr}`);
-    assert.ok(r.stdout.includes(`FAIL ${sha} sh -c sleep 4; touch ${marker}: timed out after 1s`));
+    assert.ok(r.stdout.includes(`FAIL ${sha} sh -c sh -c 'sleep 4; touch ${marker}': timed out after 1s`));
     assert.ok(elapsed < 20000, `expected finish < 20s, took ${elapsed}ms`);
     assertNoScratchWorktrees(home);
     // wait 5s, then assert the marker is absent (sleep's shell was killed, not orphaned)
@@ -281,17 +283,48 @@ test("timeout kills the group: MERGED_GATE_TIMEOUT_S=1, sleep 4 gate -> timed ou
 });
 
 // ---------------------------------------------------------------------------
-// signal: SIGTERM merged-gate itself while a TERM-ignoring gate runs
+// timeout: TERM-ignoring gate still honours MERGED_GATE_TIMEOUT_S (finding 1)
 // ---------------------------------------------------------------------------
 
-test("signal: SIGTERM merged-gate while a TERM-ignoring gate runs -> exit 143, worktree gone, marker absent", async (t) => {
+test("timeout: TERM-ignoring gate -> timed out after 1s in < 20s, wt-* gone", (t) => {
   const repo = makeRepo();
   const home = makeHome();
-  const marker = path.join(os.tmpdir(), `mg-signal-marker-${process.pid}-${t.id}`);
   try {
     fs.mkdirSync(path.join(repo.root, ".opencode", "board"), { recursive: true });
     fs.writeFileSync(path.join(repo.root, ".opencode", "board", "adapter.json"),
-      JSON.stringify({ base: "origin/main", gates: [["sh", "-c", `trap '' TERM INT; while true; do sleep 1; done`]] }));
+      JSON.stringify({ base: "origin/main", gates: [["sh", "-c", "trap '' TERM INT; while true; do sleep 1; done"]] }));
+    repo.git(["add", ".opencode/board/adapter.json"]);
+    repo.git(["commit", "-q", "-m", "adapter"]);
+
+    const sha = headSha(repo.root, repo.git);
+    const started = Date.now();
+    // spawnGate passes timeout: 60000, so a regression fails here instead of stalling.
+    const r = spawnGate(home, ["--repo", repo.root], { MERGED_GATE_TIMEOUT_S: "1" });
+    const elapsed = Date.now() - started;
+    assert.equal(r.status, 1, `expected exit 1: ${r.stderr}`);
+    assert.ok(r.stdout.includes(`FAIL ${sha} sh -c trap '' TERM INT; while true; do sleep 1; done: timed out after 1s`),
+      `unexpected stdout: ${r.stdout.trim().split(/\r?\n/)[0]}`);
+    assert.ok(elapsed < 20000, `expected finish < 20s, took ${elapsed}ms`);
+    assertNoScratchWorktrees(home);
+  } finally {
+    cleanupDirs(repo.root, home);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// signal: SIGTERM merged-gate itself while a TERM-ignoring gate runs
+// ---------------------------------------------------------------------------
+
+test("signal: SIGTERM merged-gate while a TERM-ignoring gate runs -> exit 143, worktree gone, heartbeat stops", async (t) => {
+  const repo = makeRepo();
+  const home = makeHome();
+  // Heartbeat the gate appends to: merged-gate must kill the whole group, so the
+  // file must stop growing after merged-gate exits (an orphaned writer would grow it).
+  const hb = path.join(os.tmpdir(), `mg-signal-hb-${process.pid}-${t.id}`);
+  try {
+    fs.mkdirSync(path.join(repo.root, ".opencode", "board"), { recursive: true });
+    fs.writeFileSync(path.join(repo.root, ".opencode", "board", "adapter.json"),
+      JSON.stringify({ base: "origin/main", gates: [["sh", "-c", `trap '' TERM INT; while true; do echo tick >> ${hb}; sleep 0.2; done`]] }));
     repo.git(["add", ".opencode/board/adapter.json"]);
     repo.git(["commit", "-q", "-m", "adapter"]);
 
@@ -299,19 +332,33 @@ test("signal: SIGTERM merged-gate while a TERM-ignoring gate runs -> exit 143, w
     const child = spawn(process.execPath, [BIN, "--repo", repo.root], {
       env, stdio: ["ignore", "pipe", "pipe"],
     });
-    let stdout = "";
-    child.stdout.on("data", (d) => { stdout += d.toString(); });
-    // let merged-gate spawn and run the TERM-ignoring gate, then SIGTERM merged-gate itself
-    await new Promise((r) => setTimeout(r, 1000));
-    try { process.kill(child.pid, "SIGTERM"); } catch {}
-    const status = await new Promise((resolve) => child.on("exit", (code) => resolve(code)));
-    assert.equal(status, 143, `expected exit 143: ${stdout}`);
-    assertNoScratchWorktrees(home);
-    // wait, then assert the marker is absent (the gate's sleep was killed, not orphaned)
-    await new Promise((r) => setTimeout(r, 3000));
-    assert.equal(fs.existsSync(marker), false, "marker should be absent (group killed)");
+    // Watchdog: async spawn has no `timeout` option, so bound it by hand — SIGKILL
+    // the child if the test below ever stalls, and always SIGKILL in `finally`.
+    const watchdog = setTimeout(() => { try { child.kill("SIGKILL"); } catch {} }, 60000);
+    try {
+      let stdout = "";
+      child.stdout.on("data", (d) => { stdout += d.toString(); });
+      // let merged-gate spawn and run the TERM-ignoring gate, then SIGTERM merged-gate itself
+      await new Promise((r) => setTimeout(r, 2000));
+      try { process.kill(child.pid, "SIGTERM"); } catch {}
+      // Bounded exit await: resolve "timeout" instead of hanging forever.
+      const status = await Promise.race([
+        new Promise((resolve) => child.on("exit", (code) => resolve(code))),
+        new Promise((resolve) => setTimeout(() => resolve("timeout"), 60000)),
+      ]);
+      assert.equal(status, 143, `expected exit 143: ${stdout}`);
+      assertNoScratchWorktrees(home);
+      const sizeBefore = fs.existsSync(hb) ? fs.statSync(hb).size : 0;
+      assert.ok(sizeBefore > 0, "gate should have written heartbeats before SIGTERM");
+      // wait, then assert the heartbeat did not grow (the gate's loop was killed, not orphaned)
+      await new Promise((r) => setTimeout(r, 3000));
+      assert.equal(fs.statSync(hb).size, sizeBefore, "heartbeat must not grow after merged-gate exit (group killed)");
+    } finally {
+      clearTimeout(watchdog);
+      try { child.kill("SIGKILL"); } catch {}
+    }
   } finally {
-    try { fs.rmSync(marker, { force: true }); } catch {}
+    try { fs.rmSync(hb, { force: true }); } catch {}
     cleanupDirs(repo.root, home);
   }
 });
