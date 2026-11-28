@@ -1148,8 +1148,10 @@ class TestTrainTmp:
         # child — either way a frood-train-* ancestor that is gone afterwards.
         trains = [p for p in [recorded, *recorded.parents] if re.match(r"^frood-train-", p.name)]
         assert trains, recorded
-        assert trains[-1].parent == tt
-        assert all(not p.exists() for p in trains)
+        # trains[0] is the innermost: when this test itself runs inside a
+        # train, tmp_path sits under that outer (still live) frood-train-*.
+        assert trains[0].parent == tt
+        assert not trains[0].exists()
         assert list(tt.glob("frood-train-*")) == []
         receipt = parse_receipt(reports_root, ticket)
         assert receipt["train_tmp"] == "private"
