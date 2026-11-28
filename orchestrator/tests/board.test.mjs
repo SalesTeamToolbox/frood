@@ -2179,12 +2179,23 @@ test("round: a done round records findings as the resolved absolute path", () =>
   const c = mk();
   workingTicket(c, "fnd-rec");
   const sha = landBlastFile(c);
-  // relative --findings is resolved to absolute on the done round record
-  const r = round(c, "fnd-rec", { reviewed: sha, findings: "findings/approved.md" });
+  const findingsAbs = fixture(c, "findings/approved.md"); // creates the file, returns its absolute path
+  // board runs with cwd: c.repo, so pass a genuinely relative --findings and
+  // assert the done round record stores it resolved to absolute (the proof the
+  // whole findings-hashed guard depends on: desk.mjs path.resolve()s the target
+  // too, and they must be equal).
+  const findingsRel = path.relative(c.repo, findingsAbs);
+  const r = board(c, "round", "fnd-rec", "--owner", "s1",
+    "--worker-receipt", fixture(c, "receipts/worker-done.json"),
+    "--findings", findingsRel,
+    "--critic-receipt", fixture(c, "receipts/critic-paid.json"),
+    "--reviewed-sha", sha);
   assert.equal(r.status, 0, r.stderr);
   const ro = r.ticket.rounds[0];
   assert.equal(ro.counted, true);
-  assert.equal(ro.findings, path.resolve(c.root, "inputs", "findings", "approved.md"), "relative --findings resolved to absolute");
+  assert.equal(ro.findings, findingsAbs, "relative --findings resolved to absolute");
+  // Sanity: the recorded value is not the relative string we handed in.
+  assert.notEqual(ro.findings, findingsRel, "board did not store the relative string verbatim");
 });
 
 test("round: non-done rounds record no findings field", () => {
@@ -2387,6 +2398,19 @@ test("scope round: an unfenced round records no fenced_source", () => {
   assert.equal(ro.critic.source, "receipt");
   assert.equal(ro.critic.effective, "APPROVED");
   assert.equal(ro.critic.fenced_source, undefined, "no fence, no fenced_source");
+});
+
+test("scope round: a native-critic round inside scope keeps source=native and no fenced_source", () => {
+  const c = mk();
+  workingTicket(c, "native-in"); // scope "bin/**"; landBlastFile commits bin/load.test.mjs — in scope
+  const sha = landBlastFile(c);
+  const r = round(c, "native-in", { reviewed: sha, native: "sonnet", findings: "findings/approved.md", critic: null });
+  assert.equal(r.status, 0, r.stderr);
+  const ro = r.ticket.rounds[0];
+  assert.equal(ro.counted, true);
+  assert.equal(ro.critic.source, "native", "in-scope native round is not fenced");
+  assert.equal(ro.critic.fenced_source, undefined, "no fence, no fenced_source");
+  assert.equal(ro.critic.effective, "APPROVED");
 });
 
 // ---------------------------------------------------------------- scope normalisation + `scope` amend (ws-guard-followups)
