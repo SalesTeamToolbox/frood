@@ -127,7 +127,7 @@ for (const state of ["off", "unknown", "on", "over", "under"]) {
     if (state === "off") assert.equal(line, "OFF");
     if (state === "unknown") assert.equal(line, "UNKNOWN (no snapshot)");
     assert.match(line, new RegExp(`^${state.toUpperCase()}\\b`));
-    const head = `pace: ${line}\n${state === "over" ? OVER_ADVICE + "\n" + OVER_ROLES + "\n" : ""}`;
+    const head = `pace: ${line}\n${state === "over" ? OVER_ADVICE + "\n" + OVER_ROLES + "\nburn: burn 60m: 0.0M (opus 0%) top:\n" : ""}`;
     const body = state === "under" ? underBody() : FULL;
     if (state === "under") {
       assert.match(body, /^worker {9}use cc-worker \(pace UNDER\), fallback worker-nvidia 👁$/m);
@@ -138,7 +138,7 @@ for (const state of ["off", "unknown", "on", "over", "under"]) {
     assert.equal(full.stdout, head + body);
     // under changes exactly the 4 policy lines; scout, orchestrator and every other line are as captured
     const gold = FULL.split("\n");
-    const got = full.stdout.split("\n").slice(state === "over" ? 3 : 1);
+    const got = full.stdout.split("\n").slice(state === "over" ? 4 : 1);
     assert.equal(got.length, gold.length);
     const changed = got.map((l, k) => (l === gold[k] ? null : l.split(/\s/)[0])).filter(Boolean);
     assert.deepEqual(changed, state === "under" ? ["worker", "worker-strong", "critic", "senior"] : []);

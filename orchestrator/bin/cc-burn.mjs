@@ -39,7 +39,8 @@ const num = (v) => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
 /** Weighted tokens of one usage record. */
 export function weightedTokens(u) {
   const usage = u ?? {};
-  return num(usage.input_tokens) + num(usage.cache_creation_input_tokens)
+  return WEIGHTS.input * num(usage.input_tokens)
+    + WEIGHTS.cache_creation * num(usage.cache_creation_input_tokens)
     + WEIGHTS.output * num(usage.output_tokens)
     + WEIGHTS.cache_read * num(usage.cache_read_input_tokens);
 }
@@ -64,14 +65,16 @@ export function isAutomatic(content) {
 /** Fresh session accumulator. */
 function newSession(session, project) {
   return {
-    session, project, calls: 0, weighted: 0, byModel: {},
+    session, project, calls: 0, weighted: 0, byModel: {}, byModelCalls: {},
     subagentWeighted: 0, maxCtx: 0, userTurns: 0, autoTurns: 0,
-    label: null, aiTitle: null, firstUser: null, files: [],
+    label: null, aiTitle: null, firstUserString: null, files: [],
   };
 }
 
+/** Weighted tokens of one call, split per model family for `byModel`. */
 function addCall(sess, usage, model, isSubagent) {
   sess.calls++;
+  sess.byModelCalls[modelFamily(model)] = (sess.byModelCalls[modelFamily(model)] ?? 0) + 1;
   const w = weightedTokens(usage);
   sess.weighted += w;
   const fam = modelFamily(model);
@@ -81,10 +84,24 @@ function addCall(sess, usage, model, isSubagent) {
   if (ctx > sess.maxCtx) sess.maxCtx = ctx;
 }
 
+/** Extract the user-visible string content, or null when there is none
+ *  (e.g. an array of tool_result blocks is not a user turn). */
+function userStringContent(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    for (const block of content) {
+      if (block && block.type === "text" && typeof block.text === "string") return block.text;
+    }
+  }
+  return null;
+}
+
 function addUserTurn(sess, content) {
+  const s = userStringContent(content);
+  if (s == null) return;        // tool-result array: not a user turn
   sess.userTurns++;
-  if (sess.firstUser == null) sess.firstUser = String(content ?? "");
-  if (isAutomatic(content)) sess.autoTurns++;
+  if (sess.firstUserString == null) sess.firstUserString = s;
+  if (isAutomatic(s)) sess.autoTurns++;
 }
 
 /** Collect per-session burn over [windowStartMs, nowMs] from *.jsonl under dir.
@@ -95,6 +112,9 @@ function addUserTurn(sess, content) {
 export async function collectSessions(dir, windowStartMs, nowMs) {
   const sessions = new Map();
   let files = 0, lines = 0, skipped = 0, errors = 0;
+  // A missing or unreadable root propagates so main() prints the stderr line;
+  // per-file errors inside the tree are swallowed below.
+  try { fs.statSync(dir); } catch (e) { throw e; }
   const walk = async (d) => {
     let ents;
     try { ents = fs.readdirSync(d, { withFileTypes: true }); } catch { return; }
@@ -150,10 +170,11 @@ function finish(sess) {
   const wokenToWait = autoShare > AUTO_SHARE_WAIT && sess.maxCtx > MAX_CTX_WAIT;
   const label = sess.aiTitle != null
     ? sess.aiTitle
-    : (sess.firstUser != null ? sess.firstUser.slice(0, 60) : "");
+    : (sess.firstUserString != null ? sess.firstUserString.slice(0, 60) : "");
   return {
     session: sess.session, project: sess.project, calls: sess.calls,
     weighted: sess.weighted, byModel: { ...sess.byModel },
+    byModelCalls: { ...sess.byModelCalls },
     subagentWeighted: sess.subagentWeighted,
     subagentShare: sess.weighted > 0 ? sess.subagentWeighted / sess.weighted : 0,
     maxCtx: sess.maxCtx, userTurns, autoTurns: sess.autoTurns, wokenToWait,
@@ -162,7 +183,7 @@ function finish(sess) {
   };
 }
 
-const mNum = (n) => (n / 1e6).toFixed(1);
+export const mNum = (n) => (n / 1e6).toFixed(1);
 
 /** Build the full report object. */
 export function buildReport({ sessions, files, lines, skipped, errors }, windowMin, nowMs) {
@@ -178,26 +199,18 @@ export function buildReport({ sessions, files, lines, skipped, errors }, windowM
     for (const [fam, w] of Object.entries(s.byModel)) {
       const cell = byModel[fam] ?? { weighted: 0, calls: 0 };
       cell.weighted += w;
-      // calls per model: sum session calls only when that model family has weight (approx per call).
+      cell.calls += s.byModelCalls[fam] ?? 0;
       byModel[fam] = cell;
     }
   }
-  // calls per model family: re-derive from sessions (a session's calls split evenly is wrong;
-  // instead count a session's calls under its top family).
-  for (const s of list) {
-    let top = "other", topW = 0;
-    for (const [fam, w] of Object.entries(s.byModel)) if (w > topW) { top = fam; topW = w; }
-    if (byModel[top]) byModel[top].calls += s.calls;
-  }
-  const totalM = totalWeighted / 1e6;
   const opus = Number(byModel.opus?.weighted ?? 0);
   const opusPct = totalWeighted > 0 ? Math.round((opus / totalWeighted) * 100) : 0;
   return {
     windowMin, nowMs, windowStartMs,
-    totalWeighted, totalM, totalCalls, opusPct, waitCount,
+    totalWeighted, totalCalls, opusPct, waitCount,
     files, lines, skipped, errors,
     byModel,
-    sessions: list.slice(0, TOP_N),
+    sessions: list,
   };
 }
 
@@ -223,13 +236,13 @@ const fAuto = (s) => `${s.autoTurns}/${s.userTurns}`;
 /** Human-readable text table. */
 export function textTable(report) {
   const out = [];
-  out.push(`cc-burn ${report.windowMin}m: total ${report.totalM}M weighted, ${report.totalCalls} calls`);
+  out.push(`cc-burn ${report.windowMin}m: total ${mNum(report.totalWeighted)}M weighted, ${report.totalCalls} calls`);
   out.push(`by model:`);
   const models = Object.entries(report.byModel).sort((a, b) => b[1].weighted - a[1].weighted);
   for (const [fam, c] of models) out.push(`  ${fam.padEnd(8)} ${mNum(c.weighted)}M  ${c.calls} calls`);
   out.push(`top sessions:`);
   out.push(`  weighted     calls  maxCtx  auto/user  label`);
-  for (const s of report.sessions) {
+  for (const s of report.sessions.slice(0, TOP_N)) {
     const mark = s.wokenToWait ? "WAIT  " : "      ";
     out.push(`  ${mark}${mNum(s.weighted).padStart(8)} ${String(s.calls).padStart(5)} ${fCtx(s.maxCtx).padStart(6)} ${fAuto(s).padStart(9)} ${s.label}`);
   }

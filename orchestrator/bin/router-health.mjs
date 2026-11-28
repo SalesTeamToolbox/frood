@@ -518,7 +518,13 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     if (pace.state === "over" || (Number.isFinite(pace.five_hour) && pace.five_hour >= 60)) {
       try {
         const now = Date.now();
-        const collected = await collectSessions(ccBurnProjectsDir(), now - 60 * 60 * 1000, now);
+        // A missing/unreadable transcript tree yields an empty burn report, not a skipped line.
+        let collected;
+        try {
+          collected = await collectSessions(ccBurnProjectsDir(), now - 60 * 60 * 1000, now);
+        } catch {
+          collected = { sessions: new Map(), files: 0, lines: 0, skipped: 0, errors: 0 };
+        }
         const report = buildReport(collected, 60, now);
         const bl = lineText(report);
         if (bl) console.log(`burn: ${bl}`);

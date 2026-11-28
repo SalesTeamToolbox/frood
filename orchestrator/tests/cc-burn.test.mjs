@@ -9,7 +9,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
   collectSessions, buildReport, lineText, weightedTokens, modelFamily, isAutomatic,
-  AUTO_MARKERS, WEIGHTS, WINDOW_DEFAULT_MIN,
+  AUTO_MARKERS, WEIGHTS, WINDOW_DEFAULT_MIN, mNum,
 } from "../bin/cc-burn.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -50,6 +50,13 @@ const aLine = ({ id = "m", model = "claude-opus-5-5", at = inWin(), inp = 0, out
 const uLine = ({ id = "u", at = inWin(), content = "hello" } = {}) =>
   JSON.stringify({ type: "user", timestamp: at, message: { id, role: "user", content } }) + "\n";
 
+// A user line whose content is an array of tool_result blocks: not a user turn.
+const toolResultLine = ({ id = "u", at = inWin() } = {}) =>
+  JSON.stringify({
+    type: "user", timestamp: at,
+    message: { id, role: "user", content: [{ type: "tool_result", tool_use_id: "tu_1", content: "ok" }] },
+  }) + "\n";
+
 test("weightTokens + family + automatic markers are exported and correct", () => {
   const u = { input_tokens: 1000, output_tokens: 100, cache_creation_input_tokens: 500, cache_read_input_tokens: 1000 };
   assert.equal(weightedTokens(u), 1000 + 500 + 5 * 100 + 0.1 * 1000);
@@ -76,6 +83,7 @@ test("two sessions, subagent attribution, out-of-window line, unparsable line", 
     aLine({ at: outWin(), inp: 999999 }), // outside window -> not counted
     "not json at all\n",                 // unparsable -> skipped
     uLine({ content: "normal question" }),
+    toolResultLine(),                                              // tool results: not a user turn
   ]);
   // Session B: subagent file, wake-up user turns, 200k context -> woken-to-wait.
   s.write("hash-b/sess-b.jsonl", [
@@ -133,6 +141,20 @@ test("empty tree -> exit 0 and empty report (CLI)", () => {
   assert.equal(rt.status, 0, rt.stderr);
 });
 
+test("unreadable tree -> exit 0, empty report, stderr line", () => {
+  const missing = path.join(os.tmpdir(), "ccb-missing-" + Date.now());
+  const r = spawnSync(process.execPath, [BIN, "--json"], {
+    env: { ...process.env, ORCH_HOME: missing, ORCH_NOW_MS: String(NOW) },
+    encoding: "utf8", timeout: 30000,
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(r.stderr.length > 0, `expected a stderr line, got: ${JSON.stringify(r.stderr)}`);
+  const rep = JSON.parse(r.stdout);
+  assert.equal(rep.totalWeighted, 0);
+  assert.equal(rep.totalCalls, 0);
+  assert.deepEqual(rep.sessions, []);
+});
+
 test("--json shape", () => {
   const s = sandbox();
   s.write("hash-a/sess-a.jsonl", [aLine({ model: "claude-opus-5-5", inp: 1000, out: 100 }), uLine({ content: "hi" })]);
@@ -141,11 +163,12 @@ test("--json shape", () => {
   const rep = JSON.parse(r.stdout);
   assert.equal(rep.windowMin, 60);
   assert.equal(rep.nowMs, NOW);
-  assert.equal(Number(rep.totalM).toFixed(1), (rep.totalWeighted / 1e6).toFixed(1));
+  assert.ok(Number.isFinite(rep.totalWeighted));
+  assert.equal(mNum(rep.totalWeighted), (rep.totalWeighted / 1e6).toFixed(1));
   assert.ok(typeof rep.opusPct === "number");
   assert.ok(Array.isArray(rep.sessions));
   const sess = rep.sessions[0];
-  assert.ok(["session", "project", "calls", "weighted", "byModel", "subagentShare", "maxCtx", "userTurns", "autoTurns", "wokenToWait", "label", "files"].every((k) => k in sess));
+  assert.ok(["session", "project", "calls", "weighted", "byModel", "byModelCalls", "subagentShare", "maxCtx", "userTurns", "autoTurns", "wokenToWait", "label", "files"].every((k) => k in sess));
 });
 
 test("--line text and <= 200 chars", () => {
