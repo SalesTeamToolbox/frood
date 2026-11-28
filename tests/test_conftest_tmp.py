@@ -35,11 +35,16 @@ def test_session_tmpdir_is_private_run_root(tmp_path, conftest_mod):
     assert str(tmp_path).startswith(run_tmp)
 
 
-def test_only_one_session_root_exists(conftest_mod):
-    """This session created exactly one frood-pytest-* root under its base."""
-    base = conftest_mod._TMP_BASE
-    roots = [e for e in os.listdir(base) if conftest_mod._SWEEP_RE.match(e)]
-    assert roots == [os.path.basename(conftest_mod._RUN_TMP)]
+def test_no_nested_session_root(conftest_mod):
+    """No frood-pytest-* root nested inside this session's own _RUN_TMP.
+
+    (Counted against the shared _TMP_BASE this would be flaky: other sessions
+    on this box run pytest concurrently, each with its own root.)
+    """
+    import glob
+
+    assert glob.glob(os.path.join(conftest_mod._RUN_TMP, "frood-pytest-*")) == []
+    assert os.path.dirname(conftest_mod._RUN_TMP) == conftest_mod._TMP_BASE
 
 
 def test_child_python_sees_same_tempdir(conftest_mod):
