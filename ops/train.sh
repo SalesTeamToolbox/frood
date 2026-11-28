@@ -110,6 +110,15 @@ tests_source="none"
 tests_list=""
 tests_receipt_lines=""
 
+# Private temp root for the test children (2026-11-28 inode exhaustion: a bare
+# `node --test` does not load run-tmp.mjs, so the train gives its pytest and
+# node --test children a private TMPDIR removed on every exit path). Declared
+# here with the other globals BEFORE the trap block: the script runs
+# `set -u`, and an early exit (lint exit 2, no tests, lock unavailable) runs
+# the EXIT trap before this would otherwise be assigned. Every read uses
+# ${train_tmp:-}.
+train_tmp=""
+
 write_receipt() {
   local status="$1" exit_code="$2" detail="${3:-}"
   cat >"$receipt" <<EOF
@@ -255,6 +264,23 @@ release_our_lock() {
   fi
 }
 
+# Remove the private train temp root on every exit path. Only a path whose
+# basename matches frood-train-* is ever removed (never an empty or unrelated
+# path). Idempotent: safe to run from both kill_child_release_exit and the
+# EXIT trap.
+cleanup_train_tmp() {
+  local base=""
+  if [ -n "${train_tmp:-}" ]; then
+    base="$(basename -- "$train_tmp")"
+  fi
+  case "$base" in
+    frood-train-*)
+      rm -rf -- "$train_tmp" || true
+      ;;
+  esac
+  train_tmp=""
+}
+
 # Kill a running test child (its whole process group, since timeout does not
 # forward signals), wait up to 2 s, KILL if still alive, then release the lock
 # and exit with the given code.
@@ -271,6 +297,7 @@ kill_child_release_exit() {
     fi
     wait "$child_pid" 2>/dev/null || true
   fi
+  cleanup_train_tmp
   release_our_lock
   exit "$code"
 }
@@ -284,7 +311,7 @@ on_hup()  { kill_child_release_exit 129; }
 trap 'on_term' TERM
 trap 'on_int' INT
 trap 'on_hup' HUP
-trap 'release_our_lock' EXIT
+trap 'cleanup_train_tmp; release_our_lock' EXIT
 
 # ── take the box-wide suite lock right before the test gate ─────────────
 # Lint (above) stays outside the lock: it is cheap and must not queue.
@@ -327,6 +354,19 @@ tests_receipt_lines="$tests_receipt_lines
 suite_lock_wait_s: $suite_lock_wait_s
 suite_lock: $suite_lock_line"
 
+# Private train temp root for the test children only — never exported
+# script-wide, so the train's own files (receipts, logs under $report_dir)
+# never land in it. Passed as env prefixes to the two test children in
+# run_test_file only. The EXIT trap (and kill_child_release_exit) removes it.
+if ! train_tmp="$(mktemp -d "${TMPDIR:-/tmp}/frood-train-XXXXXX")"; then
+  train_tmp=""
+  write_receipt "test failure" 1 "detail: cannot create train temp dir"
+  echo "train: cannot create train temp dir" >&2
+  exit 1
+fi
+tests_receipt_lines="$tests_receipt_lines
+train_tmp: private"
+
 # Run one test file under the lock, in the background so a TERM/INT trap can
 # kill the child. `set -m` gives the background job its own process group, so
 # the trap addresses the whole group (-$child_pid) rather than just the
@@ -336,11 +376,11 @@ run_test_file() {
   set -m
   case "$f" in
     *.py)
-      timeout -k 10 "$TRAIN_PYTEST_TIMEOUT" "$PYTEST_PYTHON" -m pytest "$f" -q >>"$pytest_log" 2>&1 < /dev/null &
+      TMPDIR="$train_tmp" TMP="$train_tmp" TEMP="$train_tmp" timeout -k 10 "$TRAIN_PYTEST_TIMEOUT" "$PYTEST_PYTHON" -m pytest "$f" -q >>"$pytest_log" 2>&1 < /dev/null &
       child_pid=$!
       ;;
     *.test.mjs|*.test.js)
-      timeout -k 10 "$TRAIN_NODE_TIMEOUT" node --test "$f" >>"$node_test_log" 2>&1 < /dev/null &
+      TMPDIR="$train_tmp" TMP="$train_tmp" TEMP="$train_tmp" timeout -k 10 "$TRAIN_NODE_TIMEOUT" node --test "$f" >>"$node_test_log" 2>&1 < /dev/null &
       child_pid=$!
       ;;
   esac

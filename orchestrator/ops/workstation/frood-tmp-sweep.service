@@ -1,0 +1,9 @@
+[Unit]
+Description=Frood /tmp sweep backstop (hourly stale test temp cleanup)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env node %h/.local/lib/frood-workstation/tmp-sweep.mjs
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=600

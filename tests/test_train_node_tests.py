@@ -156,6 +156,25 @@ LOCKENV_PY = (
     '    with open(os.environ["TRAIN_FIXTURE_ENVFILE"], "w") as fh:\n'
     '        fh.write(os.environ.get("FROOD_SUITE_LOCK_HELD", ""))\n'
 )
+RECORD_NODE = (
+    'import test from "node:test";\nimport assert from "node:assert/strict";\nimport fs from "node:fs";\nimport os from "node:os";\n'
+    "fs.writeFileSync(process.env.TRAIN_FIXTURE_TMPDIR_RECORD, os.tmpdir());\n"
+    'test("passes", () => { assert.ok(true); });\n'
+)
+RECORD_PY = (
+    "import os\nimport tempfile\n"
+    "def test_records_tmpdir():\n"
+    '    with open(os.environ["TRAIN_FIXTURE_TMPDIR_RECORD"], "w") as fh:\n'
+    "        fh.write(tempfile.gettempdir())\n"
+)
+SLEEP_RECORD_NODE = (
+    'import test from "node:test";\nimport fs from "node:fs";\nimport os from "node:os";\n'
+    "fs.writeFileSync(process.env.TRAIN_FIXTURE_PIDFILE, String(process.pid));\n"
+    "fs.writeFileSync(process.env.TRAIN_FIXTURE_TMPDIR_RECORD, os.tmpdir());\n"
+    'test("sleeps past the timeout", () => {\n'
+    "  return new Promise((r) => setTimeout(r, 10000));\n"
+    "});\n"
+)
 
 
 class TestPythonConvention:
@@ -540,6 +559,7 @@ class TestReceiptOrder:
             "local_head_sha:",
             "tests_source:",
             "tests:",
+            "train_tmp:",
         ]
         indices = [next(i for i, l in enumerate(lines) if l.startswith(o)) for o in order]
         assert indices == sorted(indices), f"receipt line order wrong: {lines}"
@@ -1050,3 +1070,182 @@ class TestSuiteLock:
         assert dead, f"node child pid {pid} still alive after train.sh returned"
         # The lock must be released.
         assert not (slroot / "held").exists(), "held/ still present after SIGHUP"
+
+
+class TestTrainTmp:
+    """The train's test children get a private TMPDIR removed on every exit path.
+
+    Every case passes TMPDIR=<tmp_path>/tt (created first) to train.sh, so the
+    train dir is made under it; the test globs <tmp_path>/tt/frood-train-* to
+    assert it is gone (never the real /tmp). Every subprocess is bounded
+    (run_train timeout=120, Popen wait/join timeouts below).
+    """
+
+    @staticmethod
+    def _tt(tmp_path: Path) -> Path:
+        tt = tmp_path / "tt"
+        tt.mkdir()
+        return tt
+
+    def test_node_tmpdir_is_private_and_removed(self, tmp_path):
+        ticket = "node-tmp-ticket"
+        bin_dir = tmp_path / "bin"
+        make_stub_ruff(bin_dir)
+        reports_root = tmp_path / "reports"
+        tt = self._tt(tmp_path)
+        record = tmp_path / "tmpdir-record"
+        repo = make_fixture(
+            tmp_path,
+            ticket,
+            tracked_files={"t.test.mjs": RECORD_NODE},
+            untracked_files={
+                ".opencode/board/tickets/node-tmp-ticket.json": (
+                    '{"schema":1,"id":"node-tmp-ticket","stage":"working",'
+                    '"blast_radius":[{"caller":"c","expect":"unchanged",'
+                    '"test":"t.test.mjs"}]}'
+                ),
+            },
+        )
+        res = run_train(
+            repo,
+            ticket,
+            bin_dir,
+            reports_root,
+            env_extra={"TMPDIR": str(tt), "TRAIN_FIXTURE_TMPDIR_RECORD": str(record)},
+        )
+        assert res.returncode == 0, res.stderr
+        recorded = Path(record.read_text())
+        assert re.match(r"^frood-train-", recorded.name), recorded
+        assert recorded.parent == tt
+        assert not recorded.exists()
+        assert list(tt.glob("frood-train-*")) == []
+        receipt = parse_receipt(reports_root, ticket)
+        assert receipt["train_tmp"] == "private"
+
+    def test_pytest_tmpdir_is_private_and_removed(self, tmp_path):
+        ticket = "py-tmp-ticket"
+        bin_dir = tmp_path / "bin"
+        make_stub_ruff(bin_dir)
+        reports_root = tmp_path / "reports"
+        tt = self._tt(tmp_path)
+        record = tmp_path / "tmpdir-record"
+        repo = make_fixture(
+            tmp_path,
+            ticket,
+            tracked_files={"tests/test_py-tmp-ticket.py": RECORD_PY},
+        )
+        res = run_train(
+            repo,
+            ticket,
+            bin_dir,
+            reports_root,
+            env_extra={"TMPDIR": str(tt), "TRAIN_FIXTURE_TMPDIR_RECORD": str(record)},
+        )
+        assert res.returncode == 0, res.stderr
+        recorded = Path(record.read_text())
+        # The fixture has no conftest, so gettempdir() is the train root
+        # itself; with the repo's conftest it would be a frood-pytest-*
+        # child — either way a frood-train-* ancestor that is gone afterwards.
+        trains = [p for p in [recorded, *recorded.parents] if re.match(r"^frood-train-", p.name)]
+        assert trains, recorded
+        # trains[0] is the innermost: when this test itself runs inside a
+        # train, tmp_path sits under that outer (still live) frood-train-*.
+        assert trains[0].parent == tt
+        assert not trains[0].exists()
+        assert list(tt.glob("frood-train-*")) == []
+        receipt = parse_receipt(reports_root, ticket)
+        assert receipt["train_tmp"] == "private"
+
+    def test_term_mid_test_removes_train_tmp(self, tmp_path):
+        ticket = "sleep-tmp-ticket"
+        bin_dir = tmp_path / "bin"
+        make_stub_ruff(bin_dir)
+        reports_root = tmp_path / "reports"
+        tt = self._tt(tmp_path)
+        slroot = tmp_path / "slroot"
+        pidfile = tmp_path / "pidfile"
+        record = tmp_path / "tmpdir-record"
+        repo = make_fixture(
+            tmp_path,
+            ticket,
+            tracked_files={"z.sleep.test.mjs": SLEEP_RECORD_NODE},
+            untracked_files={
+                ".opencode/board/tickets/sleep-tmp-ticket.json": (
+                    '{"schema":1,"id":"sleep-tmp-ticket","stage":"working",'
+                    '"blast_radius":[{"caller":"c","expect":"unchanged",'
+                    '"test":"z.sleep.test.mjs"}]}'
+                ),
+            },
+            copy_lock_lib=True,
+        )
+        env = os.environ.copy()
+        # Never leak an inherited FROOD_SUITE_LOCK_HELD/SUITE_LOCK into train.sh.
+        env.pop("FROOD_SUITE_LOCK_HELD", None)
+        env.pop("SUITE_LOCK", None)
+        env["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
+        env["FROOD_REPORTS_ROOT"] = str(reports_root)
+        env["SUITE_LOCK_ROOT"] = str(slroot)
+        env["TMPDIR"] = str(tt)
+        env["TRAIN_NODE_TIMEOUT"] = "600"
+        env["TRAIN_FIXTURE_PIDFILE"] = str(pidfile)
+        env["TRAIN_FIXTURE_TMPDIR_RECORD"] = str(record)
+        env["SUITE_LOCK_POLL"] = "1"
+        env["SUITE_LOCK_STALE"] = "5"
+        proc = subprocess.Popen(
+            ["bash", "ops/train.sh", ticket],
+            cwd=repo,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        # Wait until the test child recorded its tmpdir and the lock is held.
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if record.exists() and pidfile.exists() and (slroot / "held").exists():
+                break
+            time.sleep(0.05)
+        else:
+            proc.kill()
+            proc.wait(timeout=5)
+            err = proc.stderr.read() if proc.stderr else ""
+            raise AssertionError("train never reached the test child: " + err[:500])
+        recorded = Path(record.read_text())
+        assert re.match(r"^frood-train-", recorded.name), recorded
+        pid = int(pidfile.read_text())
+        proc.terminate()  # SIGTERM
+        rc = proc.wait(timeout=30)
+        err = proc.stderr.read() if proc.stderr else ""
+        assert rc == 143, f"expected exit 143, got {rc}: {err}"
+        # The test child must be gone.
+        dead = False
+        for _ in range(50):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                dead = True
+                break
+            except PermissionError:
+                dead = True
+                break
+            time.sleep(0.1)
+        assert dead, f"node child pid {pid} still alive after train.sh returned"
+        # The train temp root is gone and the lock is released.
+        assert list(tt.glob("frood-train-*")) == [], list(tt.iterdir())
+        assert not (slroot / "held").exists(), "held/ still present after SIGTERM"
+
+    def test_lint_failure_exits_2_without_setu_error(self, tmp_path):
+        ticket = "any-tmp-ticket"
+        bin_dir = tmp_path / "bin"
+        make_stub_ruff(bin_dir, exit_code=1)  # lint failure
+        reports_root = tmp_path / "reports"
+        tt = self._tt(tmp_path)
+        repo = make_fixture(
+            tmp_path,
+            ticket,
+            tracked_files={"tests/test_any-tmp-ticket.py": PASS_PY},
+        )
+        res = run_train(repo, ticket, bin_dir, reports_root, env_extra={"TMPDIR": str(tt)})
+        assert res.returncode == 2, res.stderr
+        assert "unbound variable" not in res.stderr
+        assert list(tt.glob("frood-train-*")) == []
