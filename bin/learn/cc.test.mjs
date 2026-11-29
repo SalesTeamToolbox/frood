@@ -68,7 +68,7 @@ test("isoToMs converts ISO strings and returns null for bad input", () => {
 test("readClaudeCodeJSONL parses assistant/user/custom-title lines", () => {
   const dir = makeTmpHome();
   const file = writeJsonl(dir, "sess_abc.jsonl", [
-    JSON.stringify({ type: "custom-title", customTitle: "My Session", timestamp: "2026-01-01T00:00:00Z", sessionId: "sess_abc" }),
+    JSON.stringify({ type: "custom-title", customTitle: "My Session", sessionId: "sess_abc" }),
     JSON.stringify({
       type: "assistant",
       message: { model: "claude-sonnet", content: [{ type: "text", text: "hello" }] },
@@ -444,6 +444,75 @@ test("events() custom-title resolves at from last-valid-earlier / first-valid-la
   // ref.line points at the title line (line 2 in each two-line file).
   assert.equal(byTitle["Title A"].ref.line, 2);
   assert.equal(byTitle["Title B"].ref.line, 1);
+  rmSync(home, { recursive: true, force: true });
+});
+
+test("events() since/until filter applies to a custom-title row's resolved at", () => {
+  const home = makeTmpHome();
+  const projectsDir = path.join(home, ".claude", "projects");
+  const projDir = path.join(projectsDir, "repo");
+  fs.mkdirSync(projDir, { recursive: true });
+  const file = path.join(projDir, "sess-1.jsonl");
+  // Title T0 first (no ts) -> first valid later = 00:01.
+  // User at 00:01 -> prompt at 00:01.
+  // Title T1 after it (no ts) -> last valid earlier = 00:01.
+  // User at 00:03 -> prompt at 00:03.
+  fs.writeFileSync(
+    file,
+    [
+      JSON.stringify({ type: "custom-title", customTitle: "T0", sessionId: "sess-1" }),
+      ccLine("2026-01-01T00:01:00Z", "user", "sess-1", null, "/r", { content: [{ type: "text", text: "p1" }] }),
+      JSON.stringify({ type: "custom-title", customTitle: "T1", sessionId: "sess-1" }),
+      ccLine("2026-01-01T00:03:00Z", "user", "sess-1", null, "/r", { content: [{ type: "text", text: "p3" }] }),
+    ].join("\n") + "\n",
+    "utf8",
+  );
+  const since = new Date("2026-01-01T00:02:00Z").getTime();
+  const onlyLate = Array.from(withEnv("HOME", home, () => events({ since })));
+  assert.deepEqual(onlyLate.map((r) => r.kind), ["prompt"]);
+  assert.equal(onlyLate[0].ref.line, 4);
+
+  const until = new Date("2026-01-01T00:02:00Z").getTime();
+  const onlyEarly = Array.from(withEnv("HOME", home, () => events({ until })));
+  assert.deepEqual(onlyEarly.map((r) => r.kind), ["title", "prompt", "title"]);
+  assert.equal(onlyEarly[0].data.title, "T0");
+  assert.equal(onlyEarly[0].at, "2026-01-01T00:01:00.000Z");
+  assert.equal(onlyEarly[1].kind, "prompt");
+  assert.equal(onlyEarly[2].data.title, "T1");
+  assert.equal(onlyEarly[2].at, "2026-01-01T00:01:00.000Z");
+  // mtimes of the fixture source dir are untouched by a read-only sweep.
+  const before = fs.statSync(file).mtimeMs;
+  Array.from(withEnv("HOME", home, () => events({ since, until })));
+  assert.equal(fs.statSync(file).mtimeMs, before);
+  rmSync(home, { recursive: true, force: true });
+});
+
+test("events() since/until accept ISO string bounds (normalised via msBound)", () => {
+  const home = makeTmpHome();
+  const projectsDir = path.join(home, ".claude", "projects");
+  const projDir = path.join(projectsDir, "repo");
+  fs.mkdirSync(projDir, { recursive: true });
+  const file = path.join(projDir, "sess-1.jsonl");
+  fs.writeFileSync(
+    file,
+    [
+      ccLine("2026-01-01T00:01:00Z", "user", "sess-1", null, "/r", { content: [{ type: "text", text: "early" }] }),
+      ccLine("2026-01-01T00:02:00Z", "user", "sess-1", null, "/r", { content: [{ type: "text", text: "mid" }] }),
+      ccLine("2026-01-01T00:03:00Z", "user", "sess-1", null, "/r", { content: [{ type: "text", text: "late" }] }),
+    ].join("\n") + "\n",
+    "utf8",
+  );
+  // ISO string bounds must filter the same as epoch-ms bounds.
+  const isoRows = withEnv("HOME", home, () =>
+    Array.from(events({ since: "2026-01-01T00:01:30Z", until: "2026-01-01T00:02:30Z" })),
+  );
+  assert.deepEqual(isoRows.map((r) => r.kind), ["prompt"]);
+  assert.equal(isoRows.length, 1);
+  assert.equal(isoRows[0].at, "2026-01-01T00:02:00.000Z");
+  const msRows = withEnv("HOME", home, () =>
+    Array.from(events({ since: new Date("2026-01-01T00:01:30Z").getTime(), until: new Date("2026-01-01T00:02:30Z").getTime() })),
+  );
+  assert.deepEqual(msRows.map((r) => r.at), isoRows.map((r) => r.at));
   rmSync(home, { recursive: true, force: true });
 });
 

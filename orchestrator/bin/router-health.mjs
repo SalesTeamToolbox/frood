@@ -511,7 +511,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     console.log(`pace: ${paceStatusLine(pace)}`);
     if (pace.state === "over") {
       console.log("pace: OVER — conserve: no Fable senior unless guarded; scouts haiku");
-      console.log("pace: OVER — critic and senior via oc-worker --role, not Agent(critic|senior) unless guarded");
+      console.log("pace: OVER — critic and senior via oc-worker --role, not Agent(critic|senior) unless guarded (enforced by hooks/pace-agent-gate.js once registered)");
     }
     // Burn meter (orch-token-diet-d1): when OVER or the 5-hour window is >= 60%, print one
     // `burn:` line computed in-process from cc-burn (never a child process; a throw prints nothing).

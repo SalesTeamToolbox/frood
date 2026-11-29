@@ -34,6 +34,7 @@ You are a worker. You implement exactly one ticket Mandate and report back.
   it says where a screen, route, handler or model actually lives and what else shares that path. You do not own
   the map's contents, but a symbol you rename or move is a map line the critic will hold this commit to.
 - Run the Mandate's test command and fix until it passes. Never weaken or delete a test to make it pass.
+- Run only the Mandate's test command. Never add a full-suite run of your own: the merge gate runs the full suite.
 - A size budget in a Mandate is a scope signal, not a target: never compress formatting, join lines or strip
   comments to meet it. If you go over, finish the work readably and report the overrun and why.
 - Commit on the ticket branch: stage files by name (never `git add -A`, `.`, or `commit -a`). Never push, merge, deploy, or touch another worktree.

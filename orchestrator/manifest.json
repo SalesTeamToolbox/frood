@@ -170,6 +170,13 @@
       ]
     },
     {
+      "src": "hooks/pace-agent-gate.js",
+      "kind": "hooks",
+      "harness": [
+        "cc"
+      ]
+    },
+    {
       "src": "agents/orchestrator.md",
       "kind": "agents",
       "harness": [
