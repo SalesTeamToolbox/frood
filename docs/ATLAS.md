@@ -496,6 +496,7 @@ decides: which OpenCode agent pool to dispatch first for a worker run; worker-nv
 - session routing: `--role <r> --session <id>` (r in PACE_POLICY) with an id not starting `ses_` is a Claude session → chain [<r's cc agent>, today's chain] in any pace state (e.g. `--role critic` → cc-critic) (no pace decision, `prepended` false); a `ses_` id keeps today's chain
 - vision: orchestrator/bin/oc-worker.mjs filterVisionChain keeps cc-worker (Claude reads images with Read); runChain's first hop reuses `a` (session, --model) only when chain[0] is `a.agent`, so a filtered-out first agent never runs under the next agent's pool key
 - idle session woken by peer-mail → hooks/peer-mail-wake.js (Claude Code Stop hook, asyncRewake; polls the mailbox and exits 2 to wake the idle model)
+trap: `notice:` subjects (case-insensitive, after optional whitespace) never wake — they are marked announced and appended as one JSON line `{at, id, from, subject}` to `notices.jsonl`, and the hook keeps polling; only non-notice mail exits 2 (orchestrator/hooks/peer-mail-wake.js)
 
 ### oc-worker dispatch preflight
 handler: orchestrator/bin/oc-worker.mjs (--stream ticket.json preflight, caller-cwd --out/--report resolution); orchestrator/bin/board.mjs create (blast-radius test: refusal)

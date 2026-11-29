@@ -218,6 +218,113 @@ test("no mailbox file, then it appears with mail -> exit 2", async () => {
   assert.match(r.stderr, /msg_l/);
 });
 
+// ---------------------------------------------------------------- notice relay
+
+test("notice-only poll: no exit 2, notices.jsonl gains lines, second poll does not re-append", async () => {
+  const d = tmpDir("pmw-");
+  const mbox = path.join(d, "m.db");
+  makeMailbox(mbox, [
+    { id: "msg_n1", to: SESSION, from_title: "desk", subject: "notice: build finished" },
+    { id: "msg_n2", to: SESSION, from_title: "desk", subject: "  NOTICE: progress only" },
+  ]);
+  const notices = path.join(d, ".config", "orchestrator", "notices.jsonl");
+  const { ps, kill, wait } = startHook({ orchHome: d, mailbox: mbox }, JSON.stringify({ session_id: SESSION }));
+  let woke = false;
+  try { await waitWithTimeout(wait, 700, "stayed-alive probe"); woke = true; } catch { /* stayed alive: good */ }
+  assert.equal(woke, false, "notice-only mail woke the hook (exited 2)");
+  kill();
+  const res = await waitWithTimeout(wait, 3000, "hook did not exit after kill");
+  assert.equal(res.code, 0, `killed hook exited ${res.code} (${res.signal})`);
+  const lines = () => fs.readFileSync(notices, "utf8").trim().split("\n").filter(Boolean);
+  assert.equal(lines().length, 2, `notices.jsonl has ${lines().length} lines, expected 2`);
+  const ids = new Set(lines().map((l) => JSON.parse(l).id));
+  assert.ok(ids.has("msg_n1") && ids.has("msg_n2"), `notices.jsonl ids: ${[...ids]}`);
+  const announced = JSON.parse(fs.readFileSync(announcedFile(d), "utf8"));
+  assert.deepEqual(announced, ["msg_n1", "msg_n2"], "both notices announced");
+
+  // Second poll with the same announced state: stays alive, no re-append.
+  const before = lines().length;
+  const { ps: s2, wait: w2 } = startHook({ orchHome: d, mailbox: mbox }, JSON.stringify({ session_id: SESSION }));
+  let woke2 = false;
+  try { await waitWithTimeout(w2, 700, "stayed-alive probe 2"); woke2 = true; } catch { /* stayed alive: good */ }
+  assert.equal(woke2, false, "second notice poll woke the hook");
+  s2.kill();
+  const res2 = await waitWithTimeout(w2, 3000, "second hook did not exit after kill");
+  assert.equal(res2.code, 0, `second hook exited ${res2.code} (${res2.signal})`);
+  assert.equal(lines().length, before, "second poll re-appended notices to notices.jsonl");
+});
+
+test("notice-only poll with more than 200 unread: no re-append across polls (no duplicate growth)", async () => {
+  const d = tmpDir("pmw-");
+  const mbox = path.join(d, "m.db");
+  const COUNT = 221; // over the announced slice(-200) cap
+  const rows = [];
+  for (let i = 0; i < COUNT; i++) {
+    rows.push({ id: `msg_big_${i}`, to: SESSION, from_title: "desk", subject: `notice: big ${i}` });
+  }
+  makeMailbox(mbox, rows);
+  const notices = path.join(d, ".config", "orchestrator", "notices.jsonl");
+  const { ps, kill, wait } = startHook({ orchHome: d, mailbox: mbox }, JSON.stringify({ session_id: SESSION }));
+  let woke = false;
+  try { await waitWithTimeout(wait, 700, "stayed-alive probe"); woke = true; } catch { /* stayed alive: good */ }
+  assert.equal(woke, false, "notice-only mail woke the hook (exited 2)");
+  let readLines = () => fs.existsSync(notices) ? fs.readFileSync(notices, "utf8").trim().split("\n").filter(Boolean) : [];
+  // Wait for the first poll to relay all COUNT notices (one appendFileSync writes them all at once).
+  await waitWithTimeout((async () => {
+    for (let i = 0; i < 40; i++) { if (readLines().length >= COUNT) return; await new Promise((r) => setTimeout(r, 50)); }
+    throw new Error(`notices.jsonl never reached ${COUNT} lines`);
+  })(), 5000, "notices.jsonl did not gain all notices");
+  assert.equal(readLines().length, COUNT, `notices.jsonl has ${readLines().length} lines after first poll, expected ${COUNT}`);
+  // A second tick must not re-append anything.
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(readLines().length, COUNT, `notices.jsonl re-appended on second poll: ${readLines().length} lines`);
+  const ids = new Set(readLines().map((l) => JSON.parse(l).id));
+  assert.equal(ids.size, COUNT, `notices.jsonl distinct ids ${ids.size} != line count ${readLines().length}`);
+  kill();
+  const res = await waitWithTimeout(wait, 3000, "hook did not exit after kill");
+  assert.equal(res.code, 0, `killed hook exited ${res.code} (${res.signal})`);
+});
+
+test("mixed poll: exit 2 lists only non-notice messages plus (+N notices in notices.jsonl)", async () => {
+  const d = tmpDir("pmw-");
+  const mbox = path.join(d, "m.db");
+  makeMailbox(mbox, [
+    { id: "msg_n", to: SESSION, from_title: "desk", subject: "notice: still waiting" },
+    { id: "msg_a", to: SESSION, from_title: "critic", subject: "CHANGES_REQUESTED on blast radius" },
+  ]);
+  const notices = path.join(d, ".config", "orchestrator", "notices.jsonl");
+  const { ps, wait } = startHook({ orchHome: d, mailbox: mbox }, JSON.stringify({ session_id: SESSION }));
+  const r = await waitWithTimeout(wait, 5000, "mixed poll did not exit 2");
+  assert.equal(r.code, 2, `expected exit 2, got ${r.code}`);
+  assert.match(r.stderr, /peer-mail: 1 new message\(s\)/);
+  assert.match(r.stderr, /msg_a/);
+  assert.match(r.stderr, /CHANGES_REQUESTED on blast radius/);
+  assert.match(r.stderr, /peer_read/);
+  assert.match(r.stderr, /peer_ack/);
+  assert.doesNotMatch(r.stderr, /msg_n/);
+  assert.doesNotMatch(r.stderr, /still waiting/);
+  assert.match(r.stderr, /\(\+1 notices in notices\.jsonl\)/);
+  const lines = fs.readFileSync(notices, "utf8").trim().split("\n").filter(Boolean);
+  assert.equal(lines.length, 1, `notices.jsonl has ${lines.length} lines, expected 1`);
+  assert.equal(JSON.parse(lines[0]).id, "msg_n", "notice line recorded");
+  const announced = JSON.parse(fs.readFileSync(announcedFile(d), "utf8"));
+  assert.deepEqual(announced, ["msg_n", "msg_a"], "both mixed-poll messages announced");
+});
+
+test("notice: inside a subject (not a prefix) still wakes", async () => {
+  const d = tmpDir("pmw-");
+  const mbox = path.join(d, "m.db");
+  makeMailbox(mbox, [{ id: "msg_x", to: SESSION, from_title: "desk", subject: "desk: ESCALATE notice: something" }]);
+  const notices = path.join(d, ".config", "orchestrator", "notices.jsonl");
+  const { ps, wait } = startHook({ orchHome: d, mailbox: mbox }, JSON.stringify({ session_id: SESSION }));
+  const r = await waitWithTimeout(wait, 5000, "non-prefix notice did not wake");
+  assert.equal(r.code, 2, `expected exit 2, got ${r.code}`);
+  assert.match(r.stderr, /msg_x/);
+  assert.match(r.stderr, /desk: ESCALATE notice: something/);
+  assert.doesNotMatch(r.stderr, /notices\.jsonl/);
+  assert.ok(!fs.existsSync(notices), "no notices.jsonl for a non-notice subject");
+});
+
 // ---------------------------------------------------------------- max-min deadline (exit 0)
 
 test("exit 0 at PEER_WAKE_MAX_MIN with nothing found", async () => {
