@@ -280,6 +280,20 @@ export function writePassLog(lowered, eperm, errors, roots) {
 
 // --- spike sampler ----------------------------------------------------------
 
+// MEMORY GUARD (report-only, never kills): app.slice carries
+// ManagedOOMSwap=kill + ManagedOOMMemoryPressure=kill, so systemd-oomd kills
+// the biggest swap user in app.slice — the Claude desktop scope when a test
+// run's memory counts to it (2026-11-28: three app-scope kills in one
+// evening). suite-run.sh moves suites to a sibling unit; this guard only
+// reports: each loop pass sums memory.current over every
+// app-com.anthropic.Claude-*.scope and, when the sum passes FROOD_MEM_WARN
+// (bytes or NN%, default 70% of MemTotal), appends one rate-limited line
+// (sum, largest scope, top-5 RSS) to <stateDir>/memory-guard.log.
+// Under-to-over transitions always log; while over, at most one line per
+// 300 s. The rate-limit state lives on the loop state object (loopMemGuard)
+// and the clock (seconds) is injectable, so tests drive memoryGuardCheck /
+// doMemoryGuard with fakes and never touch a real cgroup.
+
 // Parse "some avg10 = N" (and variants like "full avg10") from /proc/pressure/cpu text.
 function psiSomeAvg10(text) {
   const m = String(text || "").match(/\bsome\s+avg10=([0-9.]+)/);
@@ -413,6 +427,151 @@ function repoSegment(cwd, home) {
   return seg ? `${home}/projects/${seg}` : null;
 }
 
+// --- memory guard (report-only, never kills) ---------------------------------
+
+function cgroupRoot() {
+  return process.env.FROOD_CGROUP_ROOT || "/sys/fs/cgroup";
+}
+
+function meminfoPath() {
+  return process.env.FROOD_MEMINFO || "/proc/meminfo";
+}
+
+function memGuardLogFile() {
+  return path.join(stateDir(), "memory-guard.log");
+}
+
+// Threshold in bytes from FROOD_MEM_WARN ("70%" or plain bytes) over
+// memTotalBytes (null when /proc/meminfo could not be read). An explicit byte
+// value never needs the total; a percent or the default without a total, or a
+// non-numeric value with no total to default from, returns null (guard skips).
+export function parseMemThreshold(raw, memTotalBytes) {
+  if (raw !== undefined && raw !== null) {
+    const s = String(raw).trim();
+    if (s !== "") {
+      const pct = s.match(/^([0-9]+(?:\.[0-9]+)?)%$/);
+      if (pct) {
+        if (memTotalBytes === null || memTotalBytes === undefined) return null;
+        return Math.floor(memTotalBytes * Number(pct[1]) / 100);
+      }
+      const n = Number(s);
+      if (Number.isFinite(n) && n >= 0) return Math.floor(n);
+    }
+  }
+  if (memTotalBytes === null || memTotalBytes === undefined) return null;
+  return Math.floor(memTotalBytes * 0.7);
+}
+
+export function readMemTotal(meminfoText) {
+  const m = String(meminfoText || "").match(/^MemTotal:\s+(\d+)\s*kB/m);
+  return m ? Number(m[1]) * 1024 : null;
+}
+
+// Sum memory.current over every app-com.anthropic.Claude-*.scope under the
+// user slice. A scope that vanishes mid-read (ENOENT) is skipped.
+export function readClaudeScopes(root, uid) {
+  const dir = path.join(root, `user.slice/user-${uid}.slice/user@${uid}.service/app.slice`);
+  let names;
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return { sum: 0, scopes: [] };
+  }
+  const scopes = [];
+  for (const n of names) {
+    if (!n.startsWith("app-com.anthropic.Claude-") || !n.endsWith(".scope")) continue;
+    try {
+      const bytes = Number(fs.readFileSync(path.join(dir, n, "memory.current"), "utf8").trim());
+      if (!Number.isFinite(bytes)) continue;
+      scopes.push({ name: n, bytes });
+    } catch {
+      // vanished scope: skip
+    }
+  }
+  return { sum: scopes.reduce((a, s) => a + s.bytes, 0), scopes };
+}
+
+export function largestScope(scopes) {
+  let best = null;
+  for (const s of scopes) {
+    if (!best || s.bytes > best.bytes) best = s;
+  }
+  return best;
+}
+
+// "pid:comm:MiB" for the top n entries of a runPass-style procs map by RSS.
+// Names only, never argv/cwd: nothing vault-sensitive can appear here.
+export function topProcsByRss(procs, n = 5) {
+  return [...procs.values()]
+    .filter((p) => p.rssKiB !== null && Number.isFinite(p.rssKiB))
+    .sort((a, b) => b.rssKiB - a.rssKiB)
+    .slice(0, n)
+    .map((p) => `${p.pid}:${p.comm}:${Math.round(p.rssKiB / 1024)}MiB`);
+}
+
+// Rate-limited guard decision. Pure except for mutating `state`
+// ({ over, lastLog }) — a field on the loop state; `nowSec` is the injected
+// clock (seconds). Under-to-over transitions always produce a line; while
+// over, at most one line per 300 s; while under, never.
+export function memoryGuardCheck({ sumBytes, largest, top5, warnBytes, nowSec, state }) {
+  const over = sumBytes >= warnBytes;
+  let line = null;
+  if (over && (!state.over || nowSec - state.lastLog >= 300)) {
+    line = `over sum=${sumBytes} largest=${largest ? `${largest.name}=${largest.bytes}` : "none"} top=${top5.join(" ")}`;
+    state.over = true;
+    state.lastLog = nowSec;
+  } else if (!over) {
+    state.over = false;
+  }
+  return { over, line };
+}
+
+export function writeMemoryGuardLog(line) {
+  try {
+    fs.mkdirSync(stateDir(), { recursive: true });
+    const lf = memGuardLogFile();
+    if (fs.existsSync(lf)) {
+      try {
+        if (fs.statSync(lf).size > LOG_MAX) fs.renameSync(lf, lf + ".1");
+      } catch {
+        // rotation is best-effort
+      }
+    }
+    fs.appendFileSync(lf, `${line}\n`);
+  } catch {
+    // logging must never break a pass
+  }
+}
+
+// Impure glue: read the scopes, decide, append. Returns { over, wrote } and
+// never throws, so the loop can call it unconditionally.
+export function doMemoryGuard({ procs = null, nowSec = Math.floor(Date.now() / 1000), state = loopMemGuard } = {}) {
+  try {
+    const { sum, scopes } = readClaudeScopes(cgroupRoot(), process.getuid());
+    let memTotal = null;
+    try {
+      memTotal = readMemTotal(fs.readFileSync(meminfoPath(), "utf8"));
+    } catch {
+      memTotal = null;
+    }
+    const warnBytes = parseMemThreshold(process.env.FROOD_MEM_WARN, memTotal);
+    if (warnBytes === null) return { over: false, wrote: false };
+    const top5 = procs ? topProcsByRss(procs, 5) : [];
+    const { over, line } = memoryGuardCheck({
+      sumBytes: sum,
+      largest: largestScope(scopes),
+      top5,
+      warnBytes,
+      nowSec,
+      state,
+    });
+    if (line) writeMemoryGuardLog(`${new Date(nowSec * 1000).toISOString()} ${line}`);
+    return { over, wrote: line !== null };
+  } catch {
+    return { over: false, wrote: false };
+  }
+}
+
 // Module scope: the run loop's sleep timer and its resolver, so a signal can
 // interrupt the 15 s wait instead of stalling a `systemctl restart` behind it.
 // Pause-transition state: doPass prints `paused` once on entering pause and
@@ -424,6 +583,9 @@ let lastPaused = false;
 // On the first pass there is no previous sample, so nothing is logged.
 let prevTicks = null;
 let prevTs = null;
+// Memory-guard rate-limit state: the loop's own field, passed to
+// memoryGuardCheck as `state` (tests pass their own object instead).
+const loopMemGuard = { over: false, lastLog: 0 };
 
 function doPass({ sample = false } = {}) {
   const result = runPass({
@@ -510,6 +672,12 @@ function doPass({ sample = false } = {}) {
     prevTs = now;
   } catch {
     // A sampler failure must never break or slow the renice pass.
+  }
+  // --- memory guard (loop only, never --once, never tests): report-only. ---
+  try {
+    doMemoryGuard({ procs: result.procs });
+  } catch {
+    // A guard failure must never break or slow the renice pass.
   }
   return { paused: false, ...result };
 }

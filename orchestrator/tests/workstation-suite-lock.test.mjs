@@ -135,9 +135,13 @@ test("make test: SIGTERM to the make pid kills the pytest child and releases the
   const root = tmp();
   const bin = tmp();
   const pidfile = path.join(bin, "pytest.pid");
-  const fake = writeFake(bin, "fake-pytest", '#!/bin/sh\necho $$ > "$FAKE_PYTEST_PIDFILE"\nexec sleep 60\n');
+  // The pidfile path crosses into the pytest process through suite-run.sh's
+  // explicit env allowlist, so it must be FROOD_*-prefixed — an unlisted
+  // variable (e.g. FAKE_PYTEST_PIDFILE) would never reach a pytest child
+  // running inside the transient unit, by design (never the whole env).
+  const fake = writeFake(bin, "fake-pytest", '#!/bin/sh\necho $$ > "$FROOD_TEST_PYTEST_PIDFILE"\nexec sleep 60\n');
   const child = spawn("make", ["-C", REPO_ROOT, "test", `PYTEST=${fake}`], {
-    env: { ...process.env, SUITE_LOCK_ROOT: root, SUITE_LOCK_POLL: "0.2", FAKE_PYTEST_PIDFILE: pidfile },
+    env: { ...process.env, SUITE_LOCK_ROOT: root, SUITE_LOCK_POLL: "0.2", FROOD_TEST_PYTEST_PIDFILE: pidfile },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let fakePid = null;

@@ -5,7 +5,7 @@ import os from "os";
 import path from "path";
 import { fileURLToPath } from "node:url";
 import { spawn, spawnSync } from "node:child_process";
-import { runPass, writePassLog, realSetPriority, spikeSample, readProc, ticksOf, redactEntry } from "../ops/workstation/agent-priority.mjs";
+import { runPass, writePassLog, realSetPriority, spikeSample, readProc, ticksOf, redactEntry, parseMemThreshold, readMemTotal, readClaudeScopes, largestScope, topProcsByRss, memoryGuardCheck, doMemoryGuard } from "../ops/workstation/agent-priority.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const WORKSTATION = path.join(HERE, "..", "ops", "workstation");
@@ -860,4 +860,188 @@ test("redactEntry: a word merely containing 'vault' is not redacted", () => {
   const r = redact({ argv: ["node", "vaultwarden-sync.mjs"], cwd: "/tmp/fakehome/projects/foo", agentRoot: { pid: 1, comm: "claude" } });
   assert.equal(r.vault, false);
   assert.equal(r.repo, "/tmp/fakehome/projects/foo");
+});
+
+// ----------------------------------------------------------- memory guard
+
+function fakeCgroup(scopes) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ws-memcg-"));
+  const dir = path.join(root, `user.slice/user-${ME}.slice/user@${ME}.service/app.slice`);
+  fs.mkdirSync(dir, { recursive: true });
+  for (const [name, bytes] of Object.entries(scopes)) {
+    const sd = path.join(dir, name);
+    fs.mkdirSync(sd, { recursive: true });
+    if (bytes !== null) fs.writeFileSync(path.join(sd, "memory.current"), `${bytes}\n`);
+  }
+  return root;
+}
+
+function memProcs() {
+  // pid -> rssKiB; 1001 is the largest.
+  return makeProcs([
+    procEntry(1000, { comm: "claude", ticks: 10, rssKiB: 10240 }),
+    procEntry(1001, { comm: "node", ticks: 10, rssKiB: 204800 }),
+    procEntry(1002, { comm: "bash", ticks: 10, rssKiB: 1024 }),
+    procEntry(1003, { comm: "sleep", ticks: 10, rssKiB: 512 }),
+    procEntry(1004, { comm: "foo", ticks: 10, rssKiB: 256 }),
+    procEntry(1005, { comm: "gone", ticks: 10, rssKiB: null }),
+    procEntry(1006, { comm: "tiny", ticks: 10, rssKiB: 128 }),
+  ]);
+}
+
+// Save/restore the four env vars the memory guard reads.
+function withMemEnv(vars, fn) {
+  const keys = ["FROOD_CGROUP_ROOT", "FROOD_MEM_WARN", "FROOD_MEMINFO", "FROOD_WS_STATE"];
+  const saved = {};
+  for (const k of keys) saved[k] = process.env[k];
+  for (const k of keys) delete process.env[k];
+  Object.assign(process.env, vars);
+  try {
+    fn();
+  } finally {
+    for (const k of keys) delete process.env[k];
+    for (const [k, v] of Object.entries(saved)) {
+      if (v !== undefined) process.env[k] = v;
+    }
+  }
+}
+
+function memLines(stateDir) {
+  const lf = path.join(stateDir, "memory-guard.log");
+  if (!fs.existsSync(lf)) return [];
+  return fs.readFileSync(lf, "utf8").split("\n").filter((l) => l.trim() !== "");
+}
+
+test("parseMemThreshold: percent, bytes, invalid, empty, no-total", () => {
+  assert.equal(parseMemThreshold("50%", 1000), 500);
+  assert.equal(parseMemThreshold("70%", 32519252 * 1024), Math.floor(32519252 * 1024 * 0.7));
+  assert.equal(parseMemThreshold("123", 1000), 123);
+  assert.equal(parseMemThreshold("  99  ", 1000), 99);
+  assert.equal(parseMemThreshold("abc", 1000), 700, "invalid falls back to 70%");
+  assert.equal(parseMemThreshold("", 1000), 700, "empty falls back to 70%");
+  assert.equal(parseMemThreshold(undefined, 1000), 700, "unset falls back to 70%");
+  assert.equal(parseMemThreshold("123", null), 123, "explicit bytes need no total");
+  assert.equal(parseMemThreshold("50%", null), null, "percent without a total cannot evaluate");
+  assert.equal(parseMemThreshold("abc", null), null, "invalid without a total cannot evaluate");
+});
+
+test("readMemTotal: parses MemTotal kB, null on garbage", () => {
+  assert.equal(readMemTotal("MemTotal:       32519252 kB\nMemFree: 123 kB\n"), 32519252 * 1024);
+  assert.equal(readMemTotal("garbage"), null);
+  assert.equal(readMemTotal(""), null);
+});
+
+test("readClaudeScopes: two scopes summed, missing file skipped, others ignored", () => {
+  const root = fakeCgroup({
+    "app-com.anthropic.Claude-1.scope": 100000000,
+    "app-com.anthropic.Claude-2.scope": 50000000,
+    "app-com.anthropic.Claude-3.scope": null, // dir exists, no memory.current
+    "app-org.chromium.Chromium-9.scope": 999999999, // not a Claude scope
+  });
+  try {
+    const { sum, scopes } = readClaudeScopes(root, ME);
+    assert.equal(sum, 150000000, "only the two readable Claude scopes are summed");
+    assert.equal(scopes.length, 2);
+    assert.equal(largestScope(scopes).name, "app-com.anthropic.Claude-1.scope");
+    assert.equal(largestScope(scopes).bytes, 100000000);
+    assert.equal(largestScope([]), null);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("readClaudeScopes: missing cgroup root gives an empty sum", () => {
+  const { sum, scopes } = readClaudeScopes("/definitely/does/not/exist", ME);
+  assert.equal(sum, 0);
+  assert.deepEqual(scopes, []);
+});
+
+test("topProcsByRss: sorted desc, MiB, null skipped, top 5", () => {
+  const top = topProcsByRss(memProcs(), 5);
+  assert.deepEqual(top, [
+    "1001:node:200MiB",
+    "1000:claude:10MiB",
+    "1002:bash:1MiB",
+    "1003:sleep:1MiB",
+    "1004:foo:0MiB",
+  ]);
+});
+
+test("memoryGuardCheck: transition logs, repeat within 300 s does not, later does", () => {
+  const largest = { name: "app-com.anthropic.Claude-1.scope", bytes: 100 };
+  const base = { sumBytes: 150, largest, top5: ["1:a:1MiB"], warnBytes: 100 };
+  const state = { over: false, lastLog: 0 };
+  const r0 = memoryGuardCheck({ ...base, nowSec: 0, state });
+  assert.equal(r0.over, true);
+  assert.ok(r0.line && r0.line.includes("sum=150"), "first over-transition logs");
+  const r1 = memoryGuardCheck({ ...base, nowSec: 1, state });
+  assert.equal(r1.over, true);
+  assert.equal(r1.line, null, "still over 1 s later: no second line");
+  const r2 = memoryGuardCheck({ ...base, nowSec: 301, state });
+  assert.ok(r2.line, "still over 301 s later: second line");
+  const under = memoryGuardCheck({ ...base, sumBytes: 10, nowSec: 302, state });
+  assert.equal(under.over, false);
+  assert.equal(under.line, null, "under never logs");
+  assert.equal(state.over, false, "under clears the latched state");
+  const r3 = memoryGuardCheck({ ...base, nowSec: 400, state });
+  assert.ok(r3.line, "over again after under: a new transition line");
+});
+
+test("doMemoryGuard: rate-limit transitions against a fake cgroup root (t=0,1 / t=0,301)", () => {
+  const root = fakeCgroup({
+    "app-com.anthropic.Claude-11.scope": 100000000,
+    "app-com.anthropic.Claude-22.scope": 50000000,
+  });
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "ws-memstate-"));
+  try {
+    withMemEnv({ FROOD_CGROUP_ROOT: root, FROOD_MEM_WARN: "100000000", FROOD_WS_STATE: stateDir }, () => {
+      const s1 = { over: false, lastLog: 0 };
+      assert.equal(doMemoryGuard({ procs: memProcs(), nowSec: 0, state: s1 }).wrote, true);
+      assert.equal(doMemoryGuard({ procs: memProcs(), nowSec: 1, state: s1 }).wrote, false);
+      assert.deepEqual(memLines(stateDir).length, 1, "over at t=0 and t=1 gives 1 line");
+      const line = memLines(stateDir)[0];
+      assert.match(line, /sum=150000000/);
+      assert.match(line, /app-com\.anthropic\.Claude-11\.scope=100000000/);
+      assert.match(line, /1001:node:200MiB/);
+    });
+    const stateDir2 = fs.mkdtempSync(path.join(os.tmpdir(), "ws-memstate-"));
+    withMemEnv({ FROOD_CGROUP_ROOT: root, FROOD_MEM_WARN: "100000000", FROOD_WS_STATE: stateDir2 }, () => {
+      const s2 = { over: false, lastLog: 0 };
+      doMemoryGuard({ procs: memProcs(), nowSec: 0, state: s2 });
+      doMemoryGuard({ procs: memProcs(), nowSec: 301, state: s2 });
+      assert.deepEqual(memLines(stateDir2).length, 2, "over at t=0 and t=301 gives 2 lines");
+    });
+    fs.rmSync(stateDir2, { recursive: true, force: true });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("doMemoryGuard: under gives 0 lines; over, under, over gives 2", () => {
+  const root = fakeCgroup({ "app-com.anthropic.Claude-11.scope": 100000000 });
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "ws-memstate-"));
+  try {
+    withMemEnv({ FROOD_CGROUP_ROOT: root, FROOD_MEM_WARN: "999999999999", FROOD_WS_STATE: stateDir }, () => {
+      const r = doMemoryGuard({ procs: memProcs(), nowSec: 0, state: { over: false, lastLog: 0 } });
+      assert.equal(r.over, false);
+      assert.deepEqual(memLines(stateDir).length, 0, "under gives 0 lines");
+    });
+    const stateDir2 = fs.mkdtempSync(path.join(os.tmpdir(), "ws-memstate-"));
+    withMemEnv({ FROOD_CGROUP_ROOT: root, FROOD_MEM_WARN: "100", FROOD_WS_STATE: stateDir2 }, () => {
+      const s = { over: false, lastLog: 0 };
+      doMemoryGuard({ procs: memProcs(), nowSec: 0, state: s });
+      withMemEnv({ FROOD_CGROUP_ROOT: root, FROOD_MEM_WARN: "999999999999", FROOD_WS_STATE: stateDir2 }, () => {
+        doMemoryGuard({ procs: memProcs(), nowSec: 10, state: s });
+      });
+      withMemEnv({ FROOD_CGROUP_ROOT: root, FROOD_MEM_WARN: "100", FROOD_WS_STATE: stateDir2 }, () => {
+        doMemoryGuard({ procs: memProcs(), nowSec: 20, state: s });
+      });
+      assert.deepEqual(memLines(stateDir2).length, 2, "over, under, over gives 2 lines");
+    });
+    fs.rmSync(stateDir2, { recursive: true, force: true });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
 });
