@@ -31,7 +31,7 @@ function makeHome(withPace) {
     const fake = path.join(home, "fake-pace.mjs");
     fs.writeFileSync(
       fake,
-      `console.log(${JSON.stringify({ state: "over", line: OVER_LINE, reason: "projected >= 95" })});\nprocess.exit(0);\n`,
+      `console.log(JSON.stringify(${JSON.stringify({ state: "over", line: OVER_LINE, reason: "projected >= 95" })}));\nprocess.exit(0);\n`,
     );
     return { home, pace: fake };
   }
@@ -57,7 +57,6 @@ function assertAllow(r, msg) {
 }
 
 function assertDeny(r, msg, mustInclude) {
-  console.error(`DEBUG ${msg}: status=${r.status} stdout=${JSON.stringify(r.stdout)} stderr=${JSON.stringify(r.stderr)} error=${JSON.stringify(r.error)}`);
   assert.equal(r.status, 0, `${msg}: expected exit 0 (hook never throws), got ${r.status}`);
   let j;
   try { j = JSON.parse(r.stdout.trim()); } catch { assert.fail(`${msg}: deny output not JSON: ${JSON.stringify(r.stdout)}`); }
@@ -158,7 +157,7 @@ test("over + Explore model opus -> deny", () => {
   const { home, pace } = makeHome();
   const r = runHook(home, pace, agentInput({ subagent_type: "Explore", model: "opus" }));
   assertDeny(r, "Explore opus", [OVER_LINE]);
-  logContains(home, `${SESSION} Explore - deny`);
+  logContains(home, `${SESSION} Explore opus deny`);
 });
 
 test("over + Explore model haiku -> allow", () => {
@@ -201,21 +200,21 @@ test("over + claude-code-guide -> allow", () => {
 
 test("on + worker -> allow", () => {
   const { home } = makeHome(false);
-  fs.writeFileSync(path.join(home, "fake-pace.mjs"), `console.log(${JSON.stringify({ state: "on", line: "ON wk 10%→12%" })});\nprocess.exit(0);\n`);
+  fs.writeFileSync(path.join(home, "fake-pace.mjs"), `console.log(JSON.stringify(${JSON.stringify({ state: "on", line: "ON wk 10%→12%" })}));\nprocess.exit(0);\n`);
   const r = runHook(home, path.join(home, "fake-pace.mjs"), agentInput({ subagent_type: "worker" }));
   assertAllow(r, "on worker");
 });
 
 test("under + worker -> allow", () => {
   const { home } = makeHome(false);
-  fs.writeFileSync(path.join(home, "fake-pace.mjs"), `console.log(${JSON.stringify({ state: "under", line: "UNDER ..." })});\nprocess.exit(0);\n`);
+  fs.writeFileSync(path.join(home, "fake-pace.mjs"), `console.log(JSON.stringify(${JSON.stringify({ state: "under", line: "UNDER ..." })}));\nprocess.exit(0);\n`);
   const r = runHook(home, path.join(home, "fake-pace.mjs"), agentInput({ subagent_type: "worker" }));
   assertAllow(r, "under worker");
 });
 
 test("unknown + worker -> allow", () => {
   const { home } = makeHome(false);
-  fs.writeFileSync(path.join(home, "fake-pace.mjs"), `console.log(${JSON.stringify({ state: "unknown", reason: "no snapshots" })});\nprocess.exit(0);\n`);
+  fs.writeFileSync(path.join(home, "fake-pace.mjs"), `console.log(JSON.stringify(${JSON.stringify({ state: "unknown", reason: "no snapshots" })}));\nprocess.exit(0);\n`);
   const r = runHook(home, path.join(home, "fake-pace.mjs"), agentInput({ subagent_type: "worker" }));
   assertAllow(r, "unknown worker");
 });
@@ -246,10 +245,10 @@ test("fake sleeps past the (overridden 1 s) timeout -> allow", () => {
   assertAllow(r, "slow fake");
 });
 
-test("missing cc-pace (no ORCH_PACE_BIN) -> allow", () => {
+test("missing cc-pace (ORCH_PACE_BIN points nowhere) -> allow", () => {
   const { home } = makeHome(false);
-  // no pace binary at all; hook must not crash
-  const r = runHook(home, null, agentInput({ subagent_type: "worker" }));
+  // a pace binary that does not exist; hook must fail open, not crash
+  const r = runHook(home, path.join(home, "no-such-pace.mjs"), agentInput({ subagent_type: "worker" }));
   assertAllow(r, "missing pace");
 });
 

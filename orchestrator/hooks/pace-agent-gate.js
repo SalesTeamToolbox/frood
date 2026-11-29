@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
  * pace-agent-gate hook (Claude Code PreToolUse, matcher `Agent|Task`).
- * Managed in the Frood repo's orchestrator/ directory ({{ORCH_REPO}}/orchestrator/hooks) — edit there, then install.
+ * Managed in the Frood repo's orchestrator/ directory ({{ORCH_REPO}}/hooks) — edit there, then install.
  *
  * Registered on Claude Code's `PreToolUse` event:
  *   {"matcher":"Agent|Task","hooks":[{"type":"command","command":"node ~/.claude/hooks/pace-agent-gate.js","timeout":8}]}
  *
  * Reads hook JSON from stdin: tool_name, tool_input.subagent_type, tool_input.model, tool_input.prompt.
- * Reads the pace once: node {{ORCH_REPO}}/orchestrator/bin/cc-pace.mjs status --json (spawnSync, 4000 ms timeout;
+ * Reads the pace once: node {{ORCH_REPO}}/bin/cc-pace.mjs status --json (spawnSync, 4000 ms timeout;
  * ORCH_PACE_BIN overrides the path for tests; PACE_GATE_TIMEOUT_MS overrides the timeout).
  *
  * Denies only when state === "over" AND one of:
@@ -17,7 +17,7 @@
  *
  * Deny = prints {"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny",
  * "permissionDecisionReason":"<reason>"}} and exits 0. The reason names the pace line (.line) and the replacement:
- *   a: "Claude pace OVER (<line>). Run it off Claude: node {{ORCH_REPO}}/orchestrator/bin/oc-worker.mjs --role <subagent_type>
+ *   a: "Claude pace OVER (<line>). Run it off Claude: node {{ORCH_REPO}}/bin/oc-worker.mjs --role <subagent_type>
  *       --dir <worktree> --prompt <file> --out <file>. Guarded path? put "PACE_GATE: guarded <path>" in the prompt."
  *   b: "Claude pace OVER (<line>). Pass model: "haiku", or use scout."
  *
@@ -59,19 +59,20 @@ function timeoutMs() {
   return Number.isFinite(t) && t > 0 ? t : DEFAULT_TIMEOUT_MS;
 }
 
-/** cc-pace.mjs: the {{ORCH_REPO}} token is replaced by the installer; in a worktree it resolves relative to this hook. */
+/** cc-pace.mjs: the {{ORCH_REPO}} token (= the orchestrator dir) is replaced by the installer;
+ * in a worktree it resolves relative to this hook. */
 function paceBin() {
   if (process.env.ORCH_PACE_BIN) return process.env.ORCH_PACE_BIN;
-  const installed = path.resolve("{{ORCH_REPO}}/orchestrator/bin/cc-pace.mjs");
+  const installed = path.resolve("{{ORCH_REPO}}/bin/cc-pace.mjs");
   if (fs.existsSync(installed)) return installed;
   return path.join(__dirname, "..", "bin", "cc-pace.mjs");
 }
 
-/** Repo root for the deny-reason command line: real after install, worktree-relative here. */
+/** Orchestrator dir for the deny-reason command line: real after install, hook-relative here. */
 function repoRoot() {
   const installed = path.resolve("{{ORCH_REPO}}");
   if (fs.existsSync(installed)) return installed;
-  return path.join(__dirname, "..", "..");
+  return path.join(__dirname, "..");
 }
 
 function readPace() {
@@ -173,13 +174,13 @@ async function main() {
     if (isDenyRole) {
       // worker/worker-strong: never released. critic/senior: released by the override line.
       if (override && OVERRIDE_ROLES.has(subagentType)) return allowLogged(sessionId, subagentType, model);
-      const reason = `Claude pace OVER (${pace.line || pace.reason}). Run it off Claude: node ${path.join(repoRoot(), "orchestrator", "bin", "oc-worker.mjs")} --role ${subagentType} --dir <worktree> --prompt <file> --out <file>. Guarded path? put "PACE_GATE: guarded <path>" in the prompt.`;
+      const reason = `Claude pace OVER (${pace.line || pace.reason}). Run it off Claude: node ${path.join(repoRoot(), "bin", "oc-worker.mjs")} --role ${subagentType} --dir <worktree> --prompt <file> --out <file>. Guarded path? put "PACE_GATE: guarded <path>" in the prompt.`;
       return deny(reason, sessionId, subagentType, model);
     }
 
     if (isBuiltin && (noModel || claudeModel)) {
       if (override) return allowLogged(sessionId, subagentType, model);
-      const reason = `Claude pace OVER (${pace.line || pace.reason}). Pass model: "haiku", or use scout.`;
+      const reason = `Claude pace OVER (${pace.line || pace.reason}). pass model: "haiku", or use scout.`;
       return deny(reason, sessionId, subagentType, model);
     }
 

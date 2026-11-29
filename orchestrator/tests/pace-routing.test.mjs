@@ -27,7 +27,7 @@ const GOLD = path.join(HERE, "fixtures", "router-health-golden");
 const FULL = fs.readFileSync(path.join(GOLD, "full.txt"), "utf8");
 const FRESH = fs.readFileSync(path.join(GOLD, "if-stale-fresh.txt"), "utf8");
 const OVER_ADVICE = "pace: OVER — conserve: no Fable senior unless guarded; scouts haiku";
-const OVER_ROLES = "pace: OVER — critic and senior via oc-worker --role, not Agent(critic|senior) unless guarded";
+const OVER_ROLES = "pace: OVER — critic and senior via oc-worker --role, not Agent(critic|senior) unless guarded (enforced by hooks/pace-agent-gate.js once registered)";
 /** The golden with `roles` on an `under` pace: `use cc-<role> (pace UNDER), fallback <today's use>` (cc-pacing-v2 A4). */
 function underBody(roles = ["worker", "worker-strong", "critic", "senior"]) {
   let b = FULL;
