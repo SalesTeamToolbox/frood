@@ -9,7 +9,11 @@
 //   - no TOKEN SURFACE section / no entries -> INVALID   (token surface check is mandatory)
 //   - any BLAST RADIUS line whose first word (after a leading skip run of checkboxes, non-letter
 //     characters, and single-letter list markers `a.`/`a)`; bullets `-`/`*`/`+` are always entries)
-//     is UNREQUESTED (any case) -> CHANGES_REQUESTED, whatever follows; unchanged/intended first word,
+//     is UNREQUESTED (any case) -> CHANGES_REQUESTED, whatever follows — EXCEPT a line whose whole
+//     remainder after the tag is `none` or `none found` (any case, optional trailing punctuation), which
+//     counts as NO tag: it neither approves nor requests changes (the critic wrote "UNREQUESTED — none
+//     found", i.e. there is nothing unrequested). `UNREQUESTED — none; a.js:3 …` still requests changes;
+//     unchanged/intended first word,
 //     closed by emphasis/brackets then a separator (` — ` ` – ` ` -- ` ` - ` `:` `|`) or end of line
 //     -> does not count; any other line (old format) -> today's separator walk plus the no-dash-separator
 //     fail safe -> CHANGES_REQUESTED if UNREQUESTED is in tag position.
@@ -135,7 +139,13 @@ export function gate(text, { free = false } = {}) {
     const first = body.match(TAG);
     const tag = first ? first[0] : "";
     if (IS_TAG.test(tag)) {
-      if (IS_UNREQ.test(tag)) return true; // rule 2: UNREQUESTED first word -> counts, whatever follows
+      if (IS_UNREQ.test(tag)) {
+        // "- UNREQUESTED — none found." is NO tag: the whole remainder after the tag is `none`/`none found`.
+        // Anything more (`none; a.js:3 …`) still counts.
+        const rest = body.slice(tag.length).replace(CLOSE, "").replace(/^[\s:|—–-]+/, "").trim();
+        if (/^none(\s+found)?\s*[.,;:!?)\]}'"—–-]*$/i.test(rest)) return false;
+        return true; // rule 2: UNREQUESTED first word -> counts, whatever follows
+      }
       // rule 3: unchanged/intended first word, closed then separator/EOL -> does not count
       const closed = body.slice(tag.length).replace(CLOSE, "");
       if (TAG_CLOSE.test(closed)) return false;

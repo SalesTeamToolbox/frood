@@ -390,6 +390,40 @@ test("decorated unchanged/intended blast lines stay APPROVED", () => {
   }
 });
 
+// Pass bar (so-desk-safety): "- UNREQUESTED — none found." is NO tag — the critic found nothing
+// unrequested — so an APPROVED verdict stands. A real UNREQUESTED line still requests changes.
+test("UNREQUESTED tag with a none remainder is NO tag (so-desk-safety)", () => {
+  const nones = [
+    "- UNREQUESTED — none found.",
+    "- UNREQUESTED — none",
+    "- UNREQUESTED — none.",
+    "- UNREQUESTED — none found.",
+    "- unrequested — None Found.",
+    "- UNREQUESTED: none",
+    "- **UNREQUESTED** — none found.",
+  ];
+  for (const blast of nones) {
+    const r = gate(doc("APPROVED", blast));
+    assert.equal(r.effective, "APPROVED", blast);
+    assert.equal(r.overridden, false, blast);
+    assert.equal(r.unrequested.length, 0, blast);
+  }
+});
+
+test("UNREQUESTED tag with more than none still requests changes (so-desk-safety)", () => {
+  const blasts = [
+    "- UNREQUESTED — a.js:3: changed",
+    "- UNREQUESTED — none; a.js:3: changed",
+    "- UNREQUESTED — none found in a.js",
+  ];
+  for (const blast of blasts) {
+    const r = gate(doc("APPROVED", blast));
+    assert.equal(r.effective, "CHANGES_REQUESTED", blast);
+    assert.equal(r.overridden, true, blast);
+    assert.equal(r.unrequested.length, 1, blast);
+  }
+});
+
 // ---------------- TOKEN SURFACE (this ticket) ----------------
 
 test("missing TOKEN SURFACE section is INVALID", () => {
