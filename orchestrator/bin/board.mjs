@@ -14,7 +14,10 @@
 //                                     working; claim/reopen carry it over; `dispatch.mjs` and `desk.mjs status` read it)
 //   scope <id> --scope <a,b,...> --reason <text> --by <who> [--expect-epoch N]
 //                                     (amends a queued/working ticket's scope: create-time checks, senior-reason
-//                                      union, EGM-trigger rules; refused on any other stage)
+//                                      union, EGM-trigger rules, and re-parses the Mandate's blast radius;
+//                                      when the parsed list differs from the stored one it replaces it — create's blast-radius
+//                                      refusals (empty list; a changed-expectation bullet with no test) apply first, so nothing
+//                                      is written; refused on any other stage)
 //   release <id> --owner <s>   |   release <id> --force --by human --note <text>
 //   fail <id> --note <text>     |   unblock <id> --by human --note <text>
 //   close <id> --by human --sha <sha> --note <text>   (human-only: queued|working|ready|blocked → closed,

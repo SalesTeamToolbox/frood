@@ -2555,6 +2555,40 @@ test("scope: re-parses the Mandate's blast radius and replaces the stored list (
   assert.equal(h.note, "split the ticket; scope bin/a.mjs -> bin/a.mjs; blast_radius `run()` in `bin/a.mjs` -> `run()` in `bin/b.mjs`", "note ends with the blast_radius part");
 });
 
+test("scope: two callers on each side; note joins them with ` | `", { timeout: 30_000 }, () => {
+  const c = mk();
+  const mandate = blastMandate(c.root, "blast-two", [
+    "- `run()` in `bin/a1.mjs` — unchanged",
+    "- `run()` in `bin/a2.mjs` — unchanged",
+  ]);
+  board(c, "create", "blast-two", "--mandate", mandate, "--scope", "bin/a.mjs");
+  // Split the ticket mid-flight: the Mandate now names callers b1 and b2 instead of a1 and a2.
+  fs.writeFileSync(mandate, blastText("blast-two", [
+    "- `run()` in `bin/b1.mjs` — unchanged",
+    "- `run()` in `bin/b2.mjs` — unchanged",
+  ]));
+  const r = board(c, "scope", "blast-two", "--scope", "bin/a.mjs", "--reason", "two callers each side", "--by", "rick");
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.ticket.blast_radius.map((b) => b.caller), ["`run()` in `bin/b1.mjs`", "`run()` in `bin/b2.mjs`"], "callers are now [B1, B2]");
+  const h = r.ticket.history.at(-1);
+  assert.equal(h.cmd, "scope");
+  assert.equal(h.note, "two callers each side; scope bin/a.mjs -> bin/a.mjs; blast_radius `run()` in `bin/a1.mjs` | `run()` in `bin/a2.mjs` -> `run()` in `bin/b1.mjs` | `run()` in `bin/b2.mjs`", "note joins several callers with ` | `");
+});
+
+test("scope: expect-only change; note is `blast_radius A -> A`", { timeout: 30_000 }, () => {
+  const c = mk();
+  const mandate = blastMandate(c.root, "blast-expect", ["- `run()` in `bin/a.mjs` — unchanged"]);
+  board(c, "create", "blast-expect", "--mandate", mandate, "--scope", "bin/a.mjs");
+  // Only the expectation changes: same caller, new expect that names a test.
+  fs.writeFileSync(mandate, blastText("blast-expect", ["- `run()` in `bin/a.mjs` — now returns 2; test: tests/a.test.mjs"]));
+  const r = board(c, "scope", "blast-expect", "--scope", "bin/a.mjs", "--reason", "expect only", "--by", "rick");
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.ticket.blast_radius, [{ caller: "`run()` in `bin/a.mjs`", expect: "now returns 2", test: "tests/a.test.mjs" }], "stored entry keeps the new expect and test");
+  const h = r.ticket.history.at(-1);
+  assert.equal(h.cmd, "scope");
+  assert.equal(h.note, "expect only; scope bin/a.mjs -> bin/a.mjs; blast_radius `run()` in `bin/a.mjs` -> `run()` in `bin/a.mjs`", "same caller on both sides: blast_radius A -> A");
+});
+
 test("scope: an unchanged Mandate keeps blast_radius and writes no blast_radius part", { timeout: 30_000 }, () => {
   const c = mk();
   board(c, "create", "blast-same", "--mandate", c.mandate, "--scope", "bin/**");
