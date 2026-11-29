@@ -435,7 +435,7 @@ function ccIsDenial(text, isError) {
 // custom-title line from the last valid earlier line, and a pending-title buffer
 // resolves it from the first valid later line (else the file mtime). Never
 // throws; a missing projectsDir yields nothing.
-export function* events({ projectsDir = claudeProjectsDir(), since = null, until = null } = {}) {
+export function* events({ projectsDir = claudeProjectsDir(), since = null, until = null, skip = () => false } = {}) {
   const sinceMs = msBound(since);
   const untilMs = msBound(until);
   if (!projectsDir) return;
@@ -447,6 +447,7 @@ export function* events({ projectsDir = claudeProjectsDir(), since = null, until
   try {
     for (const project of fs.readdirSync(projectsDir)) {
       const projDir = path.join(projectsDir, project);
+      if (skip(projDir)) continue;
       let projStat;
       try { projStat = fs.statSync(projDir); } catch { continue; }
       if (!projStat.isDirectory()) continue;
@@ -474,6 +475,7 @@ export function* events({ projectsDir = claudeProjectsDir(), since = null, until
   files.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
 
   for (const { file, subagent, base } of files) {
+    if (skip(file)) continue;
     // Skip a file whose mtime < since.
     let stat;
     try { stat = fs.statSync(file); } catch { continue; }

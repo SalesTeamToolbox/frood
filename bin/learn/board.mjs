@@ -73,7 +73,7 @@ export function streamBoardIntegrityFindings(streamName, deniedBoardSessions) {
 // Time-window sweep over board tickets. For each repo in `repos` (default []),
 // `<repo>/.opencode/board/tickets/*.json` history[] entries -> board_step rows.
 //   {at, source:"board", session, harness:"train", repo, stream:null, kind, data:{id,cmd,from,to}, ref:{file,path:"history[<i>]"}}
-export function* events({ repos = [], since = null, until = null } = {}) {
+export function* events({ repos = [], since = null, until = null, skip = () => false } = {}) {
   const sinceMs = msBound(since);
   const untilMs = msBound(until);
   for (const repo of repos) {
@@ -83,6 +83,7 @@ export function* events({ repos = [], since = null, until = null } = {}) {
     files.sort();
     for (const file of files) {
       const p = path.join(ticketsDir, file);
+      if (skip(p)) continue;
       let board;
       try { board = JSON.parse(fs.readFileSync(p, "utf8")); } catch { continue; }
       if (!board || typeof board !== "object" || !Array.isArray(board.history)) continue;

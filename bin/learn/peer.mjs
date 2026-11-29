@@ -56,8 +56,9 @@ FROM messages m LEFT JOIN peers p ON p.session_id = m.from_session`;
 //    data:{to, status}, ref:{db, table:"messages", id}}
 // session = from_session; harness from peers.harness (claude -> claude-code,
 // else as-is). data never carries subject or body.
-export function* events({ since = null, until = null } = {}) {
-  for (const row of readPeerMailMessages({ since, until })) {
+export function* events({ since = null, until = null, dbPath = mailboxDb(), skip = () => false } = {}) {
+  if (skip(dbPath)) return;
+  for (const row of readPeerMailMessages({ since, until, dbPath })) {
     yield {
       at: row.at,
       source: "peer",
@@ -67,7 +68,7 @@ export function* events({ since = null, until = null } = {}) {
       stream: null,
       kind: "peer_send",
       data: { to: row.to_session, status: row.status },
-      ref: { db: mailboxDb(), table: "messages", id: row.id },
+      ref: { db: dbPath, table: "messages", id: row.id },
     };
   }
 }

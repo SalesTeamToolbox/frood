@@ -13,6 +13,7 @@ import {
   isExcluded,
   timeline,
 } from "./timeline.mjs";
+import { events as ccEvents } from "./cc.mjs";
 
 function makeTmpHome() {
   return mkdtempSync(path.join(tmpdir(), "learn-timeline-test-"));
@@ -64,6 +65,14 @@ test("normaliseAt: ISO string with offset +0530 (no colon)", () => {
   assert.equal(normaliseAt("2026-11-27T09:03:11+0530"), "2026-11-27T03:33:11.000Z");
 });
 
+test("normaliseAt rejects offset-less datetime (TZ-dependent)", () => {
+  assert.equal(normaliseAt("2026-11-27T09:03:11"), null);
+});
+
+test("normaliseAt rejects date-only string", () => {
+  assert.equal(normaliseAt("2026-11-27"), null);
+});
+
 test("normaliseAt: garbage -> null", () => {
   assert.equal(normaliseAt(null), null);
   assert.equal(normaliseAt(undefined), null);
@@ -92,14 +101,22 @@ test("buildIdentity: canonical = id for canonical sources, aliases resolve", () 
   assert.equal(iden.canonical("local_1"), "cli_1");
 });
 
-test("buildIdentity: unresolved alias stays its own node, resolved:false", () => {
+test("buildIdentity: empty cliSessionId is no alias (alias stays own node, resolved:false)", () => {
   const iden = buildIdentity({
-    desktopMeta: [{ localId: "local_2", cliSessionId: null, title: "T" }],
+    desktopMeta: [{ localId: "local_2", cliSessionId: "", title: "T" }],
   });
   assert.equal(iden.canonical("local_2"), "local_2");
   const node = iden.nodes.get("local_2");
   assert.ok(node);
   assert.equal(node.resolved, false);
+});
+
+test("buildIdentity: null cliSessionId is no alias", () => {
+  const iden = buildIdentity({
+    desktopMeta: [{ localId: "local_3", cliSessionId: null, title: "T" }],
+  });
+  assert.equal(iden.canonical("local_3"), "local_3");
+  assert.equal(iden.nodes.get("local_3").resolved, false);
 });
 
 test("buildIdentity: nodes Map contains canonical and alias nodes", () => {
@@ -189,86 +206,92 @@ test("isExcluded: metaExclusions", () => {
   try {
     const note = path.join(home, "Vault", "note.md");
     assert.ok(withEnv("HOME", home, () => isExcluded(note, { metaExclusions: [note] })));
-    // a non-vault path under home: only metaExclusions can exclude it
     const other = path.join(home, "projects", "x.md");
     assert.ok(withEnv("HOME", home, () => isExcluded(other, { metaExclusions: [other], includeScratch: true })));
     assert.ok(!withEnv("HOME", home, () => isExcluded(other, { metaExclusions: [], includeScratch: true })));
   } finally { rmSync(home, { recursive: true, force: true }); }
   assert.equal(isExcluded(null), false);
   assert.equal(isExcluded(undefined), false);
+  // {file} object form
+  const th = makeTmpHome();
+  try {
+    assert.ok(withEnv("HOME", th, () => isExcluded({ file: path.join(th, "Vault", "n.md") })));
+    assert.ok(!isExcluded({ file: "/opt/keep/n.md" }));
+  } finally { rmSync(th, { recursive: true, force: true }); }
 });
 
 // ---------------------------------------------------------------------------
 // timeline
 // ---------------------------------------------------------------------------
 
-test("timeline: merges rows, normalises at, maps session, sorts by (at, source, ref)", () => {
+test("timeline: keeps all Event fields, normalises at, maps session, data.alias on remap", () => {
   const iden = buildIdentity({
     desktopMeta: [{ localId: "local_1", cliSessionId: "cli_1" }],
   });
-  const genA = function* () {
-    yield { at: "2026-11-27T09:03:11-05:00", source: "cc", session: "local_1", ref: { file: "/a.md" } };
-    yield { at: 1700000000, source: "oc", session: "ses_9", ref: { file: "/b.md" } };
+  const gen = function* () {
+    yield {
+      at: "2026-11-27T09:03:11-05:00",
+      source: "cc",
+      session: "local_1",
+      harness: "claude-code",
+      repo: "/r",
+      stream: null,
+      kind: "prompt",
+      data: { text: "hi" },
+      ref: { file: "/a.jsonl", line: 7 },
+    };
+    yield {
+      at: 1700000000,
+      source: "oc",
+      session: "ses_9",
+      harness: "opencode",
+      repo: null,
+      stream: null,
+      kind: "tool_call",
+      data: { name: "bash" },
+      ref: { file: "/b.jsonl", line: 3 },
+    };
   };
-  const genB = function* () {
-    yield { at: "2026-11-27T14:03:11Z", source: "desk", session: "ses_9", ref: { file: "/c.md" } };
-  };
-  const rows = timeline({ sources: [genA, genB], identity: iden });
-  assert.equal(rows.length, 3);
-  // sorted by at: 1700000000 (2023-11-14) first, then the two 2026-11-27T14:03:11Z rows (cc < desk).
+  const rows = timeline({ sources: [gen], identity: iden });
+  assert.equal(rows.length, 2);
+  // sorted by at: 1700000000 (2023-11-14) first
   assert.equal(rows[0].at, "2023-11-14T22:13:20.000Z");
   assert.equal(rows[0].source, "oc");
   assert.equal(rows[0].session, "ses_9");
+  assert.equal(rows[0].kind, "tool_call");
+  assert.deepEqual(rows[0].data, { name: "bash" });
+  assert.deepEqual(rows[0].ref, { file: "/b.jsonl", line: 3 });
+  assert.equal(rows[0].ref.line, 3);
+
   assert.equal(rows[1].at, "2026-11-27T14:03:11.000Z");
   assert.equal(rows[1].source, "cc");
-  assert.equal(rows[1].session, "cli_1"); // local_1 -> cli_1 via identity
-  assert.equal(rows[2].at, "2026-11-27T14:03:11.000Z");
-  assert.equal(rows[2].source, "desk");
-  assert.equal(rows[2].session, "ses_9");
+  // local_1 -> cli_1 via identity, original id recorded in data.alias
+  assert.equal(rows[1].session, "cli_1");
+  assert.equal(rows[1].data.alias, "local_1");
+  assert.equal(rows[1].data.text, "hi");
+  assert.deepEqual(rows[1].ref, { file: "/a.jsonl", line: 7 });
 });
 
-test("timeline: drops excluded refs (Vault never opened)", () => {
-  const opened = [];
-  const realOpenSync = fs.openSync;
-  const realReadFileSync = fs.readFileSync;
-  fs.openSync = (...args) => { opened.push(String(args[0])); return realOpenSync.apply(fs, args); };
-  fs.readFileSync = (...args) => { opened.push(String(args[0])); return realReadFileSync.apply(fs, args); };
-  try {
-    const home = makeTmpHome();
-    try {
-      const vaultPath = path.join(home, "Vault", "secret.md");
-      const goodPath = path.join(home, "good.md");
-      const gen = function* () {
-        yield { at: "2026-11-27T09:03:11Z", source: "cc", session: "ses_1", ref: { file: vaultPath } };
-        yield { at: "2026-11-27T09:04:11Z", source: "cc", session: "ses_1", ref: { file: goodPath } };
-      };
-      // includeScratch: true so the /tmp-backed fixture home isn't wrongly
-      // treated as scratch; the Vault check is independent of that flag.
-      const rows = withEnv("HOME", home, () => timeline({ sources: [gen], includeScratch: true }));
-      assert.equal(rows.length, 1);
-      assert.equal(rows[0].ref, goodPath);
-      // Vault path must never be opened (timeline never opens files; the stub
-      // records any open and it must stay empty).
-      assert.equal(opened.length, 0, `files were opened: ${opened.join(",")}`);
-    } finally { rmSync(home, { recursive: true, force: true }); }
-  } finally {
-    fs.openSync = realOpenSync;
-    fs.readFileSync = realReadFileSync;
-  }
+test("timeline: sort key is (at, source, JSON of ref)", () => {
+  const gen = function* () {
+    yield { at: "2026-11-27T09:03:11Z", source: "cc", session: "s1", ref: { file: "/b.md", line: 2 } };
+    yield { at: "2026-11-27T09:03:11Z", source: "cc", session: "s1", ref: { file: "/a.md", line: 1 } };
+    yield { at: "2026-11-27T09:03:11Z", source: "desk", session: "s1", ref: { file: "/a.md", line: 1 } };
+  };
+  const rows = timeline({ sources: [gen] });
+  assert.equal(rows[0].ref.file, "/a.md"); // cc, ref /a.md < /b.md
+  assert.equal(rows[1].ref.file, "/b.md");
+  assert.equal(rows[2].source, "desk"); // cc < desk at same at
 });
 
 test("timeline: deterministic — same inputs twice -> identical JSON", () => {
   const gen = function* () {
-    yield { at: "2026-11-27T09:03:11Z", source: "cc", session: "ses_1", ref: { file: "/b.md" } };
-    yield { at: "2026-11-27T09:03:11Z", source: "cc", session: "ses_1", ref: { file: "/a.md" } };
+    yield { at: "2026-11-27T09:03:11Z", source: "cc", session: "s1", ref: { file: "/b.md" } };
+    yield { at: "2026-11-27T09:03:11Z", source: "cc", session: "s1", ref: { file: "/a.md" } };
   };
   const a = JSON.stringify(timeline({ sources: [gen] }));
   const b = JSON.stringify(timeline({ sources: [gen] }));
   assert.equal(a, b);
-  // within one run, /a.md sorts before /b.md at equal (at, source)
-  const rows = timeline({ sources: [gen] });
-  assert.equal(rows[0].ref, "/a.md");
-  assert.equal(rows[1].ref, "/b.md");
 });
 
 test("timeline: bare generator function accepted as source", () => {
@@ -278,9 +301,50 @@ test("timeline: bare generator function accepted as source", () => {
   const rows = timeline({ sources: [gen] });
   assert.equal(rows.length, 1);
   assert.equal(rows[0].source, "cc");
+  assert.equal(rows[0].ref.file, "/a.md");
 });
 
 test("timeline: missing source yields nothing, never throws", () => {
   assert.deepEqual(timeline({ sources: [] }), []);
   assert.deepEqual(timeline({ sources: [(function* () {})()] }), []);
+});
+
+// ---------------------------------------------------------------------------
+// timeline: drops excluded refs before anything is opened (real generator)
+// ---------------------------------------------------------------------------
+
+test("timeline: cc events() never opens a Vault transcript file (skip before open)", () => {
+  const home = makeTmpHome();
+  try {
+    // A cc transcript under $HOME/Vault (excluded) and one under $HOME/keep (not excluded).
+    const vaultProj = path.join(home, "Vault", "proj");
+    fs.mkdirSync(vaultProj, { recursive: true });
+    fs.writeFileSync(
+      path.join(vaultProj, "sess-vault.jsonl"),
+      '{"type":"user","message":{"content":"vault"},"timestamp":"2026-01-01T00:01:00Z","sessionId":"ses_v"}',
+    );
+    const vaultFile = path.join(vaultProj, "sess-vault.jsonl");
+
+    const opened = [];
+    const realReadFileSync = fs.readFileSync;
+    fs.readFileSync = function (file) {
+      opened.push(String(file));
+      return realReadFileSync.apply(this, arguments);
+    };
+    try {
+      const rows = withEnv("HOME", home, () =>
+        Array.from(
+          ccEvents({
+            projectsDir: path.join(home, "Vault"),
+            skip: (p) => isExcluded({ file: p }, { includeScratch: true }),
+          }),
+        ),
+      );
+      // Vault transcript excluded -> not yielded, never opened
+      assert.deepEqual(rows, []);
+      assert.ok(!opened.some((f) => f === vaultFile), `Vault file was opened: ${opened.join(",")}`);
+    } finally {
+      fs.readFileSync = realReadFileSync;
+    }
+  } finally { rmSync(home, { recursive: true, force: true }); }
 });

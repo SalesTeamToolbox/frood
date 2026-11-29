@@ -4,7 +4,17 @@
 // Turns the rows emitted by the bin/learn/* events() generators into one
 // timeline: timestamps normalised to ISO-8601 UTC, one canonical id per
 // session (identity join), excluded refs dropped before anything is opened,
-// and rows sorted by (at, source, ref) so output is deterministic.
+// and rows sorted by (at, source, JSON of ref) so output is deterministic.
+//
+// Every source generator receives a `skip(path)` predicate (bound at call
+// time) and checks it before opening any file/db path. timeline() passes
+// `skip: (p) => isExcluded({file: p}, opts)` so Vault/.vault/scratch refs
+// are never opened by the source.
+//
+// Rows keep every Event field (plan § Schemas: at, source, session, harness,
+// repo, stream, kind, data, ref); only `at` is normalised and `session` is
+// mapped through identity. When a session is remapped, data.alias holds the
+// original id. `ref` is kept as the original object (file/path/line).
 //
 // Reads no files except through the module exports it imports
 // (cc.desktopSessionsDir for desktopAliases), so every function here is
@@ -12,18 +22,18 @@
 // ---------------------------------------------------------------------------
 
 import fs from "fs";
+import os from "os";
 import path from "path";
 import { desktopSessionsDir } from "./cc.mjs";
-import { isoToMs, msBound } from "./util.mjs";
 
 // Coerce one timestamp to an ISO-8601 UTC string, or null.
 //
-// Accepted shapes:
+// Accepted shapes (exactly four):
 //   * unix ms — number or numeric string >= 1e12
 //   * unix s  — number or numeric string < 1e12
 //   * sqlite time_created — integer ms (same as unix ms)
-//   * ISO string with a local offset (…-05:00, …+0530) or Z
-// Anything else -> null.
+//   * ISO string with Z or an explicit local offset (±hh:mm / ±hhmm)
+// Anything else — including offset-less datetimes and date-only strings — -> null.
 export function normaliseAt(x) {
   if (x == null) return null;
   if (typeof x === "number") {
@@ -41,7 +51,9 @@ export function normaliseAt(x) {
       const d = new Date(ms);
       return isNaN(d.getTime()) ? null : d.toISOString();
     }
-    // ISO string, possibly with a local offset (Z or ±hh:mm / ±hhmm).
+    // ISO string: require Z or an explicit offset so offset-less datetimes and
+    // date-only strings are rejected (and the result is not TZ-dependent).
+    if (!/[Zz]$|[+-]\d{2}:?\d{2}$/.test(trimmed)) return null;
     const d = parseIsoOffset(trimmed);
     return d ? d.toISOString() : null;
   }
@@ -64,7 +76,7 @@ function parseIsoOffset(s) {
 // `ses_` id. Aliases: desktop `local_` id (via cliSessionId), peer-mail
 // `session_id` (= $CLAUDE_CODE_SESSION_ID for CC, `ses_` for OC), stream
 // `held_session`, board `by`. An alias that resolves to nothing stays its own
-// node with resolved:false (never dropped).
+// node with resolved:false (never dropped). An empty cliSessionId is no alias.
 export function buildIdentity({
   peers = [],
   desktopMeta = [],
@@ -72,7 +84,7 @@ export function buildIdentity({
   boardSteps = [],
 } = {}) {
   const nodes = new Map();
-  const desktopTarget = new Map(); // localId -> cliSessionId (or null)
+  const desktopTarget = new Map(); // localId -> cliSessionId (null or "" means none)
 
   const register = (id, resolved) => {
     if (id == null || String(id) === "") return;
@@ -80,26 +92,23 @@ export function buildIdentity({
     if (!nodes.has(key)) nodes.set(key, { id: key, resolved: !!resolved });
   };
 
-  // Canonical sources: peer session_id, stream held_session, board by.
   for (const p of peers) register(p.session_id, true);
   for (const s of streams) register(s.held_session, true);
   for (const b of boardSteps) register(b.by, true);
 
-  // Desktop aliases: localId -> cliSessionId.
   for (const d of desktopMeta) {
     const localId = String(d.localId);
     register(localId, false);
-    desktopTarget.set(localId, d.cliSessionId == null ? null : String(d.cliSessionId));
-    if (d.cliSessionId) register(d.cliSessionId, true);
+    const cli = d.cliSessionId == null ? null : String(d.cliSessionId);
+    desktopTarget.set(localId, cli);
+    if (cli) register(cli, true);
   }
 
-  // Canonical form of an id: desktop aliases resolve to cliSessionId when known,
-  // otherwise the id is its own canonical (unresolved node).
   function canonical(id) {
     if (id == null) return id;
     const key = String(id);
     const target = desktopTarget.get(key);
-    if (target != null) return target;
+    if (target) return target; // "" or null -> not an alias, stays its own node
     return key;
   }
 
@@ -152,13 +161,18 @@ export function desktopAliases() {
   return out;
 }
 
-// True for any ref path under ~/Vault, ~/.vault, or a Claude project dir whose
-// slug marks scratch/tmp (`-tmp-`, `/tmp/`, `scratchpad`) unless includeScratch,
-// plus anything in metaExclusions (default []).
+// True for any ref (string or {file, ...} object) under ~/Vault, ~/.vault,
+// a Claude project dir whose slug marks scratch/tmp (`-tmp-`, `/tmp/`,
+// `scratchpad`) unless includeScratch, plus anything in metaExclusions (default []).
 export function isExcluded(ref, { includeScratch = false, metaExclusions = [] } = {}) {
   if (ref == null) return false;
-  const p = String(ref);
-  const home = process.env.HOME || process.env.USERPROFILE || require("os").homedir();
+  let p;
+  if (typeof ref === "string") p = ref;
+  else if (typeof ref === "object") {
+    p = ref.file != null ? String(ref.file) : ref.path != null ? String(ref.path) : null;
+  } else p = String(ref);
+  if (p == null) return false;
+  const home = process.env.HOME || process.env.USERPROFILE || os.homedir();
   const vaultHome = path.join(home, "Vault");
   const vaultDot = path.join(home, ".vault");
   if (p === vaultHome || p.startsWith(vaultHome + path.sep)) return true;
@@ -177,13 +191,13 @@ function refPath(row) {
   return row.ref.file != null ? String(row.ref.file) : row.ref.path != null ? String(row.ref.path) : null;
 }
 
-// Merge the given generators' rows into one timeline, sorted by (at, source,
-// ref). sources is an array of { source, events } where events({since, until})
-// is a generator (a bare generator function is also accepted).
-//
-// Rows are filtered: excluded refs are dropped before anything is opened
-// (timeline itself never opens files — it only reads row.ref), `at` is
-// normalised via normaliseAt, and `session` is mapped through identity.canonical.
+// Merge the given generators' rows into one timeline, sorted by
+// (at, source, JSON of ref). Each source's events({since, until, skip}) is
+// called with a skip predicate; sources check it before opening any path.
+// timeline() passes skip: (p) => isExcluded({file: p}, opts) so excluded refs
+// are dropped before the source opens them. Rows keep every Event field;
+// only `at` is normalised and `session` is mapped through identity. When a
+// session is remapped, data.alias holds the original id.
 export function timeline({
   sources = [],
   since = null,
@@ -191,16 +205,17 @@ export function timeline({
   includeScratch = false,
   metaExclusions = [],
   identity,
+  skip,
 } = {}) {
   const iden = identity || buildIdentity({});
+  const sourceSkip = skip != null ? skip : (p) => isExcluded({ file: p }, { includeScratch, metaExclusions });
   const rows = [];
 
   for (const src of sources) {
-    // A source is a generator function/iterable, or { events } wrapping one.
     const events = src && src.events ? src.events : src;
     let iter;
     try {
-      iter = events({ since, until });
+      iter = events({ since, until, skip: sourceSkip });
     } catch {
       continue;
     }
@@ -208,12 +223,14 @@ export function timeline({
     for (const row of iter) {
       if (!row || typeof row !== "object") continue;
       const rp = refPath(row);
-      if (isExcluded(rp, { includeScratch, metaExclusions })) continue;
+      if (isExcluded(rp != null ? { file: rp } : null, { includeScratch, metaExclusions })) continue;
       const at = normaliseAt(row.at);
-      const source = row.source;
       const session = iden.canonical(row.session);
-      const ref = rp != null ? rp : "";
-      rows.push({ at, source, session, ref, row });
+      const out = { ...row, at, session };
+      if (row.session != null && session !== row.session) {
+        out.data = { ...row.data, alias: row.session };
+      }
+      rows.push(out);
     }
   }
 
@@ -222,8 +239,10 @@ export function timeline({
     const bAt = b.at == null ? "" : b.at;
     if (aAt !== bAt) return aAt < bAt ? -1 : 1;
     if (a.source !== b.source) return a.source < b.source ? -1 : 1;
-    return a.ref < b.ref ? -1 : a.ref > b.ref ? 1 : 0;
+    const aRef = JSON.stringify(a.ref);
+    const bRef = JSON.stringify(b.ref);
+    return aRef < bRef ? -1 : aRef > bRef ? 1 : 0;
   });
 
-  return rows.map(({ at, source, session, ref }) => ({ at, source, session, ref }));
+  return rows;
 }

@@ -129,3 +129,30 @@ test("peer events() window filter, unmapped harness kept as-is, missing source",
     finally { rmSync(gone, { recursive: true, force: true }); }
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test("peer events() binds mailboxDb at call time, not at first next()", () => {
+  const a = makeTmpHome();
+  const b = makeTmpHome();
+  try {
+    const msgSql = (id, ts, from, to, status) =>
+      `INSERT INTO messages VALUES ('${id}',${ts},'${from}','t','br','${to}','s','b','${status}',0);`;
+    const schema = [
+      "CREATE TABLE messages (id TEXT PRIMARY KEY, ts INTEGER NOT NULL, from_session TEXT NOT NULL, from_title TEXT NOT NULL DEFAULT '', from_branch TEXT NOT NULL DEFAULT '', to_session TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'unread', expires_at INTEGER NOT NULL);",
+      "CREATE TABLE peers (session_id TEXT PRIMARY KEY, harness TEXT NOT NULL DEFAULT 'claude', title TEXT NOT NULL DEFAULT '', directory TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '', first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL);",
+      "INSERT INTO peers VALUES ('ses_a','claude','A','/d','b',1,2),('ses_x','claude','X','/d','b',1,2);",
+    ];
+    writeMailbox(a, [...schema, msgSql("msg-a", 1700000100000, "ses_a", "ses_b", "unread")]);
+    writeMailbox(b, [...schema, msgSql("msg-b", 1700000200000, "ses_x", "ses_c", "read")]);
+    // Call events() while HOME == a (binds dbPath to a's mailbox), then switch HOME to b
+    // and iterate: must still read a's msg-a, never b's msg-b.
+    let iter;
+    withEnv("HOME", a, () => { iter = events(); });
+    const rows = withEnv("HOME", b, () => Array.from(iter));
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].ref.id, "msg-a");
+    assert.equal(rows[0].session, "ses_a");
+  } finally {
+    rmSync(a, { recursive: true, force: true });
+    rmSync(b, { recursive: true, force: true });
+  }
+});

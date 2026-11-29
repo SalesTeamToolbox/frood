@@ -119,3 +119,23 @@ test("desk events() binds orchRoot at call time, not at first next()", () => {
     rmSync(b, { recursive: true, force: true });
   }
 });
+
+test("desk events() skips the escalations file before opening it (skip predicate)", () => {
+  const home = makeTmpHome();
+  try {
+    const esc = writeDesk(home, "escalations.jsonl", [
+      JSON.stringify({ at: "2026-01-01T00:01:00Z", stream: "fx", key: "k1", reason: "ESCALATE x" }),
+    ].join("\n") + "\n");
+    const opened = [];
+    const realReadFileSync = fs.readFileSync;
+    fs.readFileSync = function (file) {
+      opened.push(String(file));
+      return realReadFileSync.apply(this, arguments);
+    };
+    try {
+      const rows = withEnv("HOME", home, () => Array.from(events({ skip: (path) => path === esc })));
+      assert.deepEqual(rows, []);
+      assert.ok(!opened.includes(esc), `skipped escalations was opened: ${opened.join(",")}`);
+    } finally { fs.readFileSync = realReadFileSync; }
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});

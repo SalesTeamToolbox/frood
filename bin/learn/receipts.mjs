@@ -36,7 +36,7 @@ export function readWorkerReceipts(streamName) {
 // run-key ticket slug. `data` never carries message text.
 // harness = receipt.harness || e.harness, else null; "claude" and "cc-worker"
 // are remapped to "claude-code" per the M1b harness ruling.
-export function* events({ since = null, until = null, orch = orchRoot() } = {}) {
+export function* events({ since = null, until = null, orch = orchRoot(), skip = () => false } = {}) {
   const sinceMs = msBound(since);
   const untilMs = msBound(until);
   let files;
@@ -45,6 +45,7 @@ export function* events({ since = null, until = null, orch = orchRoot() } = {}) 
   for (const file of files) {
     const stream = file.slice(0, -".events.jsonl".length);
     const p = path.join(orch, "streams", file);
+    if (skip(p)) continue;
     let content;
     try { content = fs.readFileSync(p, "utf8"); } catch { continue; }
     for (const line of content.split("\n")) {
@@ -60,6 +61,7 @@ export function* events({ since = null, until = null, orch = orchRoot() } = {}) 
       const out = e.out;
       if (!out || typeof out !== "string") continue;
       const receiptPath = `${out}.receipt.json`;
+      if (skip(receiptPath)) continue;
       let receipt;
       try { receipt = JSON.parse(fs.readFileSync(receiptPath, "utf8")); } catch { continue; }
       if (!receipt || typeof receipt !== "object") continue;

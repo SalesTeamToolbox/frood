@@ -104,9 +104,10 @@ const PEER_TOOL_SUFFIXES = ["peer_send", "peer_inbox", "peer_ack"];
 // first next(): a caller that iterates later (after restoring HOME) must not open a
 // different db (2026-11-29: a test iterated after HOME was restored and read the real
 // 400 MB opencode.db, OOM-killing the box).
-export function* events({ since = null, until = null, dbPath = opencodeDb() } = {}) {
+export function* events({ since = null, until = null, dbPath = opencodeDb(), skip = () => false } = {}) {
   const sinceMs = msBound(since);
   const untilMs = msBound(until);
+  if (skip(dbPath)) return;
 
   const inWindow = (atMs) => {
     if (sinceMs != null && atMs < sinceMs) return false;
