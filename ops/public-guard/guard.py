@@ -45,10 +45,13 @@ TRUST_ROOT = "/"
 # reads the real system config dir. A real hook run never sees PYTEST_CURRENT_TEST, and
 # even if every variable were forged the installed system copy is immune: system_mode()
 # ignores the switch when its own file is owned by uid 0 (TRUSTED_UID) or lies under
-# /etc/public-guard (SYSTEM_DIR). The defaults below are captured at import so test
-# monkeypatching of TRUSTED_UID/SYSTEM_DIR cannot accidentally make a test copy immune.
+# SYSTEM_DIR (/etc/public-guard), the system lib dir install.sh uses
+# (/usr/local/lib/public-guard) or the user config dir (~/.config/public-guard). The
+# defaults below are captured at import so test monkeypatching of TRUSTED_UID/SYSTEM_DIR
+# cannot accidentally make a test copy immune.
 _TEST_NO_SYSTEM = "PYTEST_CURRENT_TEST" in os.environ
 _SYSTEM_DIR_DEFAULT = SYSTEM_DIR
+_SYSTEM_LIB_DIR_DEFAULT = "/usr/local/lib/public-guard"
 _TRUSTED_UID_DEFAULT = TRUSTED_UID
 CACHE_TTL = 24 * 3600
 POLICY_FILES = (".public-guard-allow", ".gitleaks.toml")
@@ -116,7 +119,9 @@ def system_mode() -> bool:
     # Test-only escape hatch: force non-system mode so the suite never reads the real
     # system config dir. Honoured only under pytest (_TEST_NO_SYSTEM) with the env var
     # set, and never for an installed/trusted guard.py copy (its own file owned by
-    # TRUSTED_UID or under SYSTEM_DIR), so a real hook run can never be downgraded just
+    # TRUSTED_UID, or lying under SYSTEM_DIR /etc/public-guard, the system lib dir
+    # /usr/local/lib/public-guard that install.sh --system uses, or the user config dir
+    # ~/.config/public-guard), so a real hook run can never be downgraded just
     # by setting environment variables.
     if _TEST_NO_SYSTEM and os.environ.get("PUBLIC_GUARD_TEST_NO_SYSTEM") == "1":
         guard_file = os.path.realpath(__file__)
@@ -127,6 +132,12 @@ def system_mode() -> bool:
                 trusted = True
             sys_root = os.path.realpath(_SYSTEM_DIR_DEFAULT)
             if guard_file == sys_root or guard_file.startswith(sys_root + os.sep):
+                trusted = True
+            lib_root = os.path.realpath(_SYSTEM_LIB_DIR_DEFAULT)
+            if guard_file == lib_root or guard_file.startswith(lib_root + os.sep):
+                trusted = True
+            user_conf = os.path.join(home(), ".config", "public-guard")
+            if guard_file == user_conf or guard_file.startswith(user_conf + os.sep):
                 trusted = True
         except OSError:
             pass
@@ -485,10 +496,11 @@ def redact_text(text: str, deny) -> str:
 
     Splits on "\n" only (like diff/audit scanning), keeps the terminator, and matches
     each body with a trailing "\r" stripped (re-appended in output). Denylist spans are
-    collected both per "\n"-line body (diff/audit model) and per splitlines() segment of
-    each body (commit-message model), mapped back to line coordinates and merged, so a
-    hit under either line model is redacted. All spans are collected against the
-    original line and merged, so an earlier entry cannot partially rewrite a later
+    collected per "\n"-line body (diff/audit model), per the unstripped part (so matches
+    crossing "\r", e.g. re:acme\\s / re:\\bjane\\W, are not leaked) and per splitlines()
+    segment of each body (commit-message model), mapped back to line coordinates and
+    merged, so a hit under any line model is redacted. All spans are collected against
+    the original line and merged, so an earlier entry cannot partially rewrite a later
     entry's match and leak its tail.
     """
     parts = text.split("\n")
@@ -505,6 +517,15 @@ def redact_text(text: str, deny) -> str:
         for rx in deny:
             for m in rx.finditer(body):
                 spans.append((m.start(), m.end(), True))
+        # CRLF fail-open pass: match against the unstripped "\n"-line part (keeps "\r"),
+        # clipping each span end to len(body) so the "\r" terminator is re-appended
+        # unchanged. Entries like re:acme\s / re:\bjane\W match the scan but are leaked
+        # when matching only the stripped body.
+        for rx in deny:
+            for m in rx.finditer(part):
+                start, end = m.start(), min(m.end(), len(body))
+                if end > start:
+                    spans.append((start, end, True))
         # Commit-message model: match per splitlines() segment, offsets mapped back.
         for seg_start, seg_end in _splitlines_positions(body):
             for rx in deny:
@@ -1223,12 +1244,14 @@ def cmd_redact(args: list[str]) -> int:
         sys.stderr.write("PUBLIC-GUARD: redact: input over 50 MB; refusing (fail closed)\n")
         return 2
     try:
+        # load_denylist() and redact_text() are fail-closed: any error (bad denylist, a
+        # pathological entry, a decode/redaction problem) blocks with nothing on stdout.
         deny = load_denylist()
-    except GuardError:
+        text = redact_text(data.decode("utf-8", "replace"), deny)
+    except Exception:  # noqa: BLE001 - fail closed on any denylist/redaction error
         # denylist path/entries never appear on stderr: reason is generic and path-free
         sys.stderr.write("PUBLIC-GUARD: redact: denylist unavailable (fail closed)\n")
         return 2
-    text = redact_text(data.decode("utf-8", "replace"), deny)
     sys.stdout.buffer.write(text.encode("utf-8"))
     sys.stdout.buffer.flush()
     return 0
