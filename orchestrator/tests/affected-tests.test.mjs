@@ -67,13 +67,27 @@ function lockRoot() {
   return tmp();
 }
 
+// Child-process env: copy process.env but delete the suite-launch variables,
+// so the CLI (and anything it spawns under --run) is hermetic however the
+// suite itself was launched (see spawnEnv in workstation-suite-lock.test.mjs:
+// a parent `make test ORCH_NODE=1` leaks ORCH_NODE=1 through MAKEFLAGS).
+function spawnEnv(extra = {}) {
+  const env = { ...process.env };
+  delete env.MAKEFLAGS;
+  delete env.MFLAGS;
+  delete env.MAKELEVEL;
+  delete env.ORCH_NODE;
+  delete env.FROOD_SUITE_LOCK_HELD;
+  return { ...env, ...extra };
+}
+
 // Run the CLI. Returns the spawnSync result (status/stdout/stderr).
 function cli(dir, args, { cwd, timeout = 25000, extraEnv } = {}) {
   return spawnSync(process.execPath, [CLI, "--dir", dir, ...args], {
     cwd: cwd ?? dir,
     encoding: "utf8",
     timeout,
-    env: { ...process.env, SUITE_LOCK_ROOT: lockRoot(), ...(extraEnv ?? {}) },
+    env: spawnEnv({ SUITE_LOCK_ROOT: lockRoot(), ...(extraEnv ?? {}) }),
   });
 }
 
@@ -168,7 +182,7 @@ test("no orchestrator change selects nothing (mode none, empty stdout)", () => {
     cwd: d,
     encoding: "utf8",
     timeout: 25000,
-    env: { ...process.env, SUITE_LOCK_ROOT: lockRoot() },
+    env: spawnEnv({ SUITE_LOCK_ROOT: lockRoot() }),
   });
   assert.equal(nodded.status, 0, nodded.stderr);
   assert.equal(JSON.parse(nodded.stdout).mode, "none");

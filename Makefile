@@ -31,7 +31,7 @@ test:  ## Run test suite (stop on first failure; waits for the box-wide suite lo
 	echo "make check: orchestrator/ unchanged vs origin/main, node suite skipped"; \
 	else \
 	echo "make check: orchestrator/ changed vs origin/main, running the orchestrator node suite"; \
-	FROOD_SUITE_LOCK_HELD=1 sh -c '$(ORCH_NODE_CMD)'; \
+	( unset MAKEFLAGS MFLAGS MAKELEVEL ORCH_NODE; exec env FROOD_SUITE_LOCK_HELD=1 sh -c '$(ORCH_NODE_CMD)' ); \
 	fi; fi; exit $$?; fi; \
 	. "$(CURDIR)/orchestrator/ops/workstation/suite-lock.sh"; \
 	suite_lock_acquire "frood make test ($(CURDIR))" || exit 1; \
@@ -52,7 +52,7 @@ test:  ## Run test suite (stop on first failure; waits for the box-wide suite lo
 	echo "make check: orchestrator/ unchanged vs origin/main, node suite skipped"; \
 	else \
 	echo "make check: orchestrator/ changed vs origin/main, running the orchestrator node suite"; \
-	FROOD_SUITE_LOCK_HELD=1 sh -c '$(ORCH_NODE_CMD)' & pid=$$!; \
+	( unset MAKEFLAGS MFLAGS MAKELEVEL ORCH_NODE; exec env FROOD_SUITE_LOCK_HELD=1 sh -c '$(ORCH_NODE_CMD)' ) & pid=$$!; \
 	wait $$pid; rc=$$?; \
 	fi; fi; \
 	trap - TERM INT; \

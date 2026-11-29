@@ -102,7 +102,7 @@ test("make -n test recipe sources, acquires and releases the box-wide lock", () 
   // SUITE_LOCK=0 must not remove the recipe text (it only skips at run time).
   const r = spawnSync("make", ["-n", "test"], {
     cwd: REPO_ROOT,
-    env: { ...process.env, SUITE_LOCK: "0" },
+    env: spawnEnv({ SUITE_LOCK: "0" }),
     encoding: "utf8",
   });
   assert.equal(r.status, 0, "make -n test succeeded: " + r.stderr);
@@ -131,16 +131,33 @@ function writeFake(dir, name, body) {
   return p;
 }
 
+// Child-process env for spawning make: copy process.env but delete the
+// suite-launch variables, so a nested `make` is hermetic however the suite
+// itself was launched. A parent `make test ORCH_NODE=1` exports ORCH_NODE=1
+// to every child through MAKEFLAGS (command-line variables are inherited by
+// every child make), which would otherwise make the nested make run the
+// node step recursively; FROOD_SUITE_LOCK_HELD=1 would silently switch the
+// recipe to its short-circuit branch.
+function spawnEnv(extra = {}) {
+  const env = { ...process.env };
+  delete env.MAKEFLAGS;
+  delete env.MFLAGS;
+  delete env.MAKELEVEL;
+  delete env.ORCH_NODE;
+  delete env.FROOD_SUITE_LOCK_HELD;
+  return { ...env, ...extra };
+}
+
 test("make test: SIGTERM to the make pid kills the pytest child and releases the lock", { timeout: 30_000 }, async () => {
   const root = tmp();
   const bin = tmp();
   const pidfile = path.join(bin, "pytest.pid");
   const fake = writeFake(bin, "fake-pytest", '#!/bin/sh\necho $$ > "$FAKE_PYTEST_PIDFILE"\nexec sleep 60\n');
   const child = spawn("make", ["-C", REPO_ROOT, "test", `PYTEST=${fake}`], {
-    // Pin the locked branch: under `affected-tests --run` (or train.sh) the
-    // ambient FROOD_SUITE_LOCK_HELD=1 would otherwise take the short-circuit
-    // branch, which never creates `held`, and the poll below would time out.
-    env: { ...process.env, SUITE_LOCK_ROOT: root, SUITE_LOCK_POLL: "0.2", FAKE_PYTEST_PIDFILE: pidfile, FROOD_SUITE_LOCK_HELD: "0" },
+    // Pin the locked branch (see spawnEnv): the ambient suite env would
+    // otherwise switch the recipe to its short-circuit branch, which never
+    // creates `held`, and the poll below would time out.
+    env: spawnEnv({ SUITE_LOCK_ROOT: root, SUITE_LOCK_POLL: "0.2", FAKE_PYTEST_PIDFILE: pidfile }),
     stdio: ["ignore", "pipe", "pipe"],
   });
   let fakePid = null;
@@ -172,19 +189,16 @@ test("make test: SIGTERM to the make pid kills the pytest child and releases the
   }
 });
 
-test("make test: a pytest that exits 0 leaves make at 0 with the lock released", { timeout: 90_000 }, () => {
+test("make test: a pytest that exits 0 leaves make at 0 with the lock released", { timeout: 30_000 }, () => {
   const root = tmp();
   const bin = tmp();
   const fake = writeFake(bin, "ok-pytest", "#!/bin/sh\nexit 0\n");
   const r = spawnSync("make", ["-C", REPO_ROOT, "test", `PYTEST=${fake}`], {
-    // Pin the locked branch (see above): this case asserts the lock is
+    // Pin the locked branch (see spawnEnv): this case asserts the lock is
     // released, which is only exercised when the recipe acquires it.
-    env: { ...process.env, SUITE_LOCK_ROOT: root, SUITE_LOCK_POLL: "0.2", FROOD_SUITE_LOCK_HELD: "0" },
+    env: spawnEnv({ SUITE_LOCK_ROOT: root, SUITE_LOCK_POLL: "0.2" }),
     encoding: "utf8",
-    // Generous spawn budget: on a box with several suites queued the inner
-    // make can stall long past the usual sub-second run (load 22 observed
-    // 2026-11-29); the trap still bounds a real hang via the test timeout.
-    timeout: 80000,
+    timeout: 25000,
   });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(fs.existsSync(path.join(root, "held")), false, "the normal path releases the lock");
@@ -610,31 +624,31 @@ function writeOrchFakes(bin) {
   return { fakePytest, fakeNode };
 }
 
-function runMakeTest(dir, { pytestExit = "0", nodeExit = "0", held = false } = {}) {
+function runMakeTest(dir, { pytestExit = "0", nodeExit = "0", held = false, cmdlineOrchNode = true } = {}) {
   const root = tmp();
   const bin = tmp();
   const marker = path.join(bin, "marker");
   const { fakePytest, fakeNode } = writeOrchFakes(bin);
-  const r = spawnSync(
-    "make",
-    ["-C", dir, "test", "ORCH_NODE=1", `PYTEST=${fakePytest}`, `ORCH_NODE_CMD=${fakeNode}`],
-    {
-      env: {
-        ...process.env,
-        SUITE_LOCK_ROOT: root,
-        SUITE_LOCK_POLL: "0.2",
-        AFF_PYTEST_EXIT: pytestExit,
-        AFF_NODE_EXIT: nodeExit,
-        AFF_MARKER: marker,
-        // The non-held cases exercise the locked branch; pin it so an ambient
-        // FROOD_SUITE_LOCK_HELD=1 (e.g. under `affected-tests --run`) cannot
-        // silently switch them to the short-circuit branch.
-        FROOD_SUITE_LOCK_HELD: held ? "1" : "0",
-      },
-      encoding: "utf8",
-      timeout: 55000,
-    },
-  );
+  const args = ["-C", dir, "test", `PYTEST=${fakePytest}`, `ORCH_NODE_CMD=${fakeNode}`];
+  // ORCH_NODE travels on the command line in the real gate (`make test
+  // ORCH_NODE=1`); the regression case below omits it to prove a leaked env
+  // alone cannot switch the node step on.
+  if (cmdlineOrchNode) args.push("ORCH_NODE=1");
+  const r = spawnSync("make", args, {
+    env: spawnEnv({
+      SUITE_LOCK_ROOT: root,
+      SUITE_LOCK_POLL: "0.2",
+      AFF_PYTEST_EXIT: pytestExit,
+      AFF_NODE_EXIT: nodeExit,
+      AFF_MARKER: marker,
+      // The held case exercises the short-circuit branch; the rest exercise
+      // the locked branch. Absent means the locked branch (the recipe
+      // defaults an unset FROOD_SUITE_LOCK_HELD to 0).
+      ...(held ? { FROOD_SUITE_LOCK_HELD: "1" } : {}),
+    }),
+    encoding: "utf8",
+    timeout: 55000,
+  });
   return { r, root, marker };
 }
 
@@ -687,4 +701,35 @@ test("make test ORCH_NODE=1 under FROOD_SUITE_LOCK_HELD=1 with orchestrator/ unc
     "skipped line: " + r.stdout + r.stderr,
   );
   assert.equal(fs.existsSync(marker), false, "the node step did not run");
+});
+
+test("nested make test with ORCH_NODE=1 leaked via MAKEFLAGS does not run the node step", { timeout: 60_000 }, () => {
+  // Mirrors the pre-fix `make check` suite env: a command-line variable
+  // travels in MAKEFLAGS to every child make, and the suite ran under
+  // FROOD_SUITE_LOCK_HELD=1, so the nested make used to run the full node
+  // suite recursively. The child env is sanitised, so without ORCH_NODE on
+  // the command line the nested make must behave as ORCH_NODE=0 even though
+  // the repo is changed.
+  const saved = {
+    MAKEFLAGS: process.env.MAKEFLAGS,
+    MAKELEVEL: process.env.MAKELEVEL,
+    FROOD_SUITE_LOCK_HELD: process.env.FROOD_SUITE_LOCK_HELD,
+  };
+  process.env.MAKEFLAGS = "ORCH_NODE=1";
+  process.env.MAKELEVEL = "1";
+  process.env.FROOD_SUITE_LOCK_HELD = "1";
+  try {
+    const dir = orchNodeRepo();
+    fs.writeFileSync(path.join(dir, "orchestrator", "changed.txt"), "new\n");
+    const { r, marker } = runMakeTest(dir, { cmdlineOrchNode: false });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(fs.existsSync(marker), false, "the leaked ORCH_NODE=1 must not run the node step");
+    assert.ok(!r.stdout.includes("running the orchestrator node suite"), "no running line: " + r.stdout);
+    assert.ok(!r.stdout.includes("node suite skipped"), "no skipped line either (ORCH_NODE=0): " + r.stdout);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
 });
