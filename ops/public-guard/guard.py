@@ -8,6 +8,7 @@ Subcommands:
   pre-commit                            (git pre-commit hook; scans the staged diff)
   audit [--history] [<repo-path>]       (scan a whole repo before making it public)
   is-public <remote-url>                (print public|private|unknown)
+  redact                              (stdin -> redacted stdout; fail closed)
 
 There is deliberately NO environment variable, flag or file that skips a block.
 The only way past a finding is a human typing the repo name at /dev/tty.
@@ -413,6 +414,31 @@ def private_path_hits(text: str):
             if m.group(1).lower() in PLACEHOLDER_NAMES:
                 continue
             yield m.group(0)
+
+
+MAX_INPUT = 50 * 1024 * 1024  # bytes: refuse to redact larger input, fail closed
+
+
+def home_form(hit: str) -> str:
+    """Home-relative form of a PRIVATE_PATH_RES match (home dir, drive, or -home- slug) -> ~/."""
+    norm = hit.replace("\\", "/")
+    if re.match(r"^[A-Za-z]:/", norm):
+        norm = norm[2:]  # drop the drive letter; the rest is a /home/ or /Users/ path
+    if norm.startswith("/home/") or norm.startswith("/Users/"):
+        parts = norm.split("/")
+        return "~/" + "/".join(parts[3:])
+    if re.fullmatch(r"-home-[A-Za-z0-9_]+-", norm):
+        return "~"
+    return hit
+
+
+def redact_text(text: str, deny) -> str:
+    """Redact every denylist match (scan semantics) and every private path in `text`."""
+    for rx in deny:
+        text = rx.sub("[redacted]", text)
+    for hit in private_path_hits(text):
+        text = text.replace(hit, home_form(hit))
+    return text
 
 
 def forbidden_match(path: str):
@@ -1060,6 +1086,35 @@ def cmd_is_public(args: list[str]) -> int:
     return 0
 
 
+def cmd_redact(args: list[str]) -> int:
+    """redact: stdin (UTF-8, errors=replace) -> redacted stdout, exit 0.
+
+    Fail closed: on any denylist error (missing, unreadable, untrusted system-mode
+    config, bad regex) or input over 50 MB, write nothing to stdout, a one-line
+    reason to stderr, exit 2. Denylist entries never appear on stdout or stderr.
+    """
+    if args:
+        sys.stderr.write("PUBLIC-GUARD: redact: takes no arguments\n")
+        return 2
+    try:
+        data = sys.stdin.buffer.read()
+    except OSError as exc:
+        sys.stderr.write(f"PUBLIC-GUARD: redact: cannot read stdin: {exc}\n")
+        return 2
+    if len(data) > MAX_INPUT:
+        sys.stderr.write("PUBLIC-GUARD: redact: input over 50 MB; refusing (fail closed)\n")
+        return 2
+    try:
+        deny = load_denylist()
+    except GuardError as exc:
+        # the denylist itself is never part of the reason
+        sys.stderr.write(f"PUBLIC-GUARD: redact: {exc}\n")
+        return 2
+    sys.stdout.write(redact_text(data.decode("utf-8", "replace"), deny))
+    sys.stdout.flush()
+    return 0
+
+
 def main(argv: list[str]) -> int:
     if not argv or argv[0] in ("-h", "--help"):
         sys.stdout.write(__doc__ or "")
@@ -1076,6 +1131,8 @@ def main(argv: list[str]) -> int:
             return cmd_audit(rest)
         if cmd == "is-public":
             return cmd_is_public(rest)
+        if cmd == "redact":
+            return cmd_redact(rest)
         sys.stderr.write(f"unknown command {cmd}\n")
         return 2
     except GuardError as exc:

@@ -11,6 +11,7 @@ for guard.py's private-path scan.
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 import pty
@@ -80,7 +81,7 @@ class Env:
         self.guard = self.src / "guard.py"
         self.install_sh = self.src / "install.sh"
 
-    def run(self, cmd, cwd=None, env_extra=None, drop=(), input_=None, check=False):
+    def run(self, cmd, cwd=None, env_extra=None, drop=(), input_=None, check=False, timeout=None):
         env = dict(self.base)
         for k in drop:
             env.pop(k, None)
@@ -93,6 +94,7 @@ class Env:
             text=True,
             input=input_,
             start_new_session=True,  # no controlling tty: agent-shell conditions
+            timeout=timeout,
         )
         if check:
             assert res.returncode == 0, f"{cmd} failed: {res.stdout}\n{res.stderr}"
@@ -1266,3 +1268,112 @@ def test_readme_states_the_limits_plainly():
     for phrase in ("string tripwire", "printf --no-ver", "passwordless sudo", "push protection"):
         assert phrase in text, phrase
     assert len(text.splitlines()) <= 40
+
+
+# ------------------------------------------------------------------------------ redact
+
+
+def run_redact(env, text: str = "", timeout: float = 30):
+    return env.run([PYTHON, str(env.guard), "redact"], input_=text, timeout=timeout)
+
+
+def test_redact_literal_entry(env):
+    res = run_redact(env, f"contact {DENY_EMAIL} now\n")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == "contact [redacted] now\n"
+    assert DENY_EMAIL not in res.stdout and DENY_EMAIL not in res.stderr
+
+
+def test_redact_re_entry(env):
+    env.write_denylist("re:sk-or-v1-[0-9a-f]+")
+    res = run_redact(env, f"key {OR_KEY} done\n")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == "key [redacted] done\n"
+    assert OR_KEY not in res.stdout and OR_KEY not in res.stderr
+
+
+def test_redact_literal_is_case_insensitive(env):
+    res = run_redact(env, f"Contact {DENY_EMAIL.upper()} Now\n")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == "Contact [redacted] Now\n"
+    assert DENY_EMAIL.upper() not in res.stdout
+
+
+def test_redact_home_path(env):
+    res = run_redact(env, f"path={HOME_PATH}\n")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == "path=~/projects/x\n"
+
+
+def test_redact_windows_and_slug_paths(env):
+    # Assemble the private paths at runtime so no contiguous private-path pattern
+    # appears in this committed source (guard.py's own scan runs on the staged diff).
+    hit = "C:" + "\\Users\\" + "zed42\\notes.txt and build/" + "-home-" + "zed42-out/log\n"
+    res = run_redact(env, hit)
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == "~" + "/notes.txt and build/" + "~out/log\n"
+
+
+def test_redact_idempotent(env):
+    text = f"contact {DENY_EMAIL} at {HOME_PATH}; see {HOME_PATH}\n"
+    once = run_redact(env, text).stdout
+    assert once == "contact [redacted] at ~/projects/x; see ~/projects/x\n"
+    twice = run_redact(env, once).stdout
+    assert twice == once
+
+
+def test_redact_missing_denylist_exits_2(env):
+    (env.guard_dir / "denylist.txt").unlink()
+    res = run_redact(env, "hello\n")
+    assert res.returncode == 2
+    assert res.stdout == ""
+    assert res.stderr.strip()
+    assert DENY_EMAIL not in res.stdout + res.stderr
+
+
+def test_redact_bad_regex_exits_2_and_never_echoes_entry(env):
+    env.write_denylist("re:([")
+    res = run_redact(env, "hello\n")
+    assert res.returncode == 2, res.stderr
+    assert res.stdout == ""
+    assert res.stderr.strip()
+    assert "re:([" not in res.stderr
+
+
+def test_redact_empty_denylist_paths_still_redacted(env):
+    env.write_denylist()
+    res = run_redact(env, f"path={HOME_PATH}\n")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == "path=~/projects/x\n"
+
+
+def test_redact_no_hits_is_byte_identical(env):
+    text = "nothing secret here\njust normal text, line 3\n"
+    res = run_redact(env, text)
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == text
+
+
+def test_redact_input_over_50mb_exits_2(env):
+    big = "x" * (50 * 1024 * 1024 + 1)
+    res = run_redact(env, big, timeout=60)
+    assert res.returncode == 2, res.stderr
+    assert res.stdout == ""
+
+
+def test_redact_system_mode_untrusted_denylist_exits_2(sysmode, monkeypatch, capsys):
+    g, sysdir = sysmode
+    (sysdir / "denylist.txt").chmod(0o666)  # untrusted config in system mode
+    monkeypatch.setattr(sys, "stdin", _Stdin(b"hello\n"))
+    assert g.cmd_redact([]) == 2
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert out.err.strip()
+    assert DENY_EMAIL not in out.out + out.err
+
+
+class _Stdin:
+    """Fake stdin exposing .buffer, as cmd_redact reads sys.stdin.buffer."""
+
+    def __init__(self, data: bytes):
+        self.buffer = io.BytesIO(data)

@@ -21,6 +21,7 @@ Repos using the pre-commit framework: `pre-commit install` refuses while core.ho
     ops/public-guard/github-harden.sh <owner/repo>             # secret scanning + push protection
     cp ops/public-guard/ci/secret-scan.yml <repo>/.github/workflows/secret-scan.yml
 Fix every finding (rewrite history if committed) until audit exits 0.
+    python3 ops/public-guard/guard.py redact          # stdin -> redacted stdout; fail closed on any denylist error
 
 ## What it checks (pre-push to a public remote; pre-commit on the staged diff)
 - gitleaks over pushed commits incl. merge resolutions and tag messages; config read from the REMOTE
