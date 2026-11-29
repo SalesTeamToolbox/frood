@@ -514,7 +514,7 @@ handler: orchestrator/bin/oc-worker.mjs (runWorker: while slots are held a syste
 decides: idle and lid-switch sleep are blocked only while a run is active; UPower battery-critical suspend and logind `sleep` requests from other tools are not inhibited
 
 ### frood-learn per-run opencode join
-handler: bin/frood-learn.mjs (perRunOpencodeFindings: readStreamEvents queued/run-done → opencode.db session_message + session_part)
+handler: bin/frood-learn.mjs (perRunOpencodeFindings: readStreamEvents (bin/learn/stream.mjs) queued/run-done → opencode.db session_message via dbQuery, sessionToolParts (bin/learn/oc.mjs) for after-kill parts)
 decides: start delay, after-kill activity and long tool calls per run; why a worker timed out / kept working
 
 ### frood-learn Claude Code child review

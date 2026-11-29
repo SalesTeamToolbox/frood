@@ -40,6 +40,13 @@ import {
   resolveDesktopSessionTitle,
 } from "./learn/cc.mjs";
 export { resolveDesktopSessionId, resolveDesktopSessionTitle };
+import { orchRoot, opencodeDb } from "./learn/paths.mjs";
+import { dbQuery } from "./learn/sqlite.mjs";
+import { readOpenCodeSession, sessionFirstMessageAtOrAfter, sessionToolParts } from "./learn/oc.mjs";
+import { readDeskDaemonLogs, readStreamEscalations } from "./learn/desk.mjs";
+import { readStreamState, readStreamEvents, readStreamHandoffs } from "./learn/stream.mjs";
+import { readWorkerReceipts } from "./learn/receipts.mjs";
+import { streamBoardIntegrityFindings } from "./learn/board.mjs";
 
 // ---------------------------------------------------------------------------
 // Phase / lens definitions — PROCESS-ORIENTED
@@ -168,7 +175,7 @@ function autoDetectStream(args) {
 }
 
 function findStreamBySession(sessionId) {
-  const streamsDir = path.join(ORCH_ROOT, "streams");
+  const streamsDir = path.join(orchRoot(), "streams");
   if (!fs.existsSync(streamsDir)) return null;
 
   const files = fs.readdirSync(streamsDir).filter(f => f.endsWith(".json"));
@@ -185,7 +192,7 @@ function findStreamBySession(sessionId) {
 }
 
 function findStreamByRepo(cwd, repoName) {
-  const streamsDir = path.join(ORCH_ROOT, "streams");
+  const streamsDir = path.join(orchRoot(), "streams");
   if (!fs.existsSync(streamsDir)) return null;
 
   const files = fs.readdirSync(streamsDir).filter(f => f.endsWith(".json"));
@@ -211,7 +218,7 @@ function findStreamByRepo(cwd, repoName) {
 }
 
 function findRecentActiveStream() {
-  const streamsDir = path.join(ORCH_ROOT, "streams");
+  const streamsDir = path.join(orchRoot(), "streams");
   if (!fs.existsSync(streamsDir)) return null;
 
   const files = fs.readdirSync(streamsDir).filter(f => f.endsWith(".json"));
@@ -234,7 +241,7 @@ function findRecentActiveStream() {
 }
 
 function listAvailableStreams() {
-  const streamsDir = path.join(ORCH_ROOT, "streams");
+  const streamsDir = path.join(orchRoot(), "streams");
   if (!fs.existsSync(streamsDir)) {
     console.error("  (no streams found)");
     return;
@@ -254,65 +261,9 @@ function listAvailableStreams() {
 }
 
 // ---------------------------------------------------------------------------
-// OpenCode session analysis (reads from opencode.db)
+// OpenCode session analysis (reads from opencode.db via bin/learn/oc.mjs).
 // ---------------------------------------------------------------------------
 
-const OPENCODE_DB = path.join(process.env.HOME || process.env.USERPROFILE, ".local", "share", "opencode", "opencode.db");
-
-// Existence of opencode.db is checked once per run (the check ran on every OpenCode
-// child before, printing "not found" once per child). The db itself is never copied:
-// it is shared by every OpenCode session and would leak other sessions' transcripts.
-let openCodeDbChecked = null;
-function openCodeDbAvailable() {
-  if (openCodeDbChecked === null) {
-    openCodeDbChecked = fs.existsSync(OPENCODE_DB);
-    if (!openCodeDbChecked) console.error(`OpenCode database not found at ${OPENCODE_DB}`);
-  }
-  return openCodeDbChecked;
-}
-
-function readOpenCodeSession(sessionId) {
-  if (!openCodeDbAvailable()) return null;
-
-  // Get session info - use JSON output mode
-  const sessionQuery = `
-    SELECT json_group_array(json_object(
-      'id', id,
-      'title', title,
-      'time_created', time_created,
-      'time_updated', time_updated
-    )) FROM session_v2 WHERE id = '${sessionId.replace(/'/g, "''")}'
-  `;
-  const sessionResult = spawnSync("sqlite3", [OPENCODE_DB, sessionQuery], { encoding: "utf8", timeout: 30000 });
-  if (sessionResult.status !== 0 || !sessionResult.stdout.trim() || sessionResult.stdout.trim() === "[]") {
-    return null;
-  }
-  const sessions = JSON.parse(sessionResult.stdout.trim());
-  if (!sessions.length) return null;
-  const session = sessions[0];
-
-  // Get messages - use JSON output to avoid pipe separator issues
-  const messagesQuery = `
-    SELECT json_group_array(json_object(
-      'type', type,
-      'data', data,
-      'time_created', time_created
-    )) FROM session_message WHERE session_id = '${sessionId.replace(/'/g, "''")}' ORDER BY seq
-  `;
-  const messagesResult = spawnSync("sqlite3", [OPENCODE_DB, messagesQuery], { encoding: "utf8", timeout: 30000 });
-  if (messagesResult.status !== 0 || !messagesResult.stdout.trim() || messagesResult.stdout.trim() === "[]") {
-    session.messages = [];
-    return session;
-  }
-  const messagesData = JSON.parse(messagesResult.stdout.trim());
-  session.messages = messagesData.map(m => ({
-    type: m.type,
-    data: JSON.parse(m.data),
-    time_created: m.time_created,
-  }));
-
-  return session;
-}
 
 // Shared session analysis used by both the OpenCode reader (opencode.db) and the
 // Claude Code reader (JSONL transcripts). Produces the phase-5 lens findings
@@ -632,12 +583,12 @@ function resolveOcModel(eventModel, session, out) {
   // json_group_array, unlike the plain PRAGMA which sqlite3 emits pipe-separated.
   // Fails safe to null.
   const cols = dbQuery(
-    OPENCODE_DB,
+    opencodeDb(),
     "SELECT json_group_array(json_object('name', name)) FROM pragma_table_info('session_v2')",
   );
   if (!cols || !cols.some((c) => c && c.name === "model")) return null;
   const rows = dbQuery(
-    OPENCODE_DB,
+    opencodeDb(),
     `SELECT json_group_array(json_object('model', model)) FROM session_v2 WHERE id = '${session.replace(/'/g, "''")}'`,
   );
   if (rows && rows.length && rows[0].model) return rows[0].model;
@@ -824,7 +775,7 @@ function reviewChild(child, streamName) {
   if (child.harness === "opencode") {
     const session = readOpenCodeSession(child.session);
     if (!session) {
-      report.note = `OpenCode session ${child.session} not found in ${OPENCODE_DB}`;
+      report.note = `OpenCode session ${child.session} not found in ${opencodeDb()}`;
       return report;
     }
     parsed = {
@@ -914,125 +865,6 @@ function reviewChild(child, streamName) {
 // Real session data readers
 // ---------------------------------------------------------------------------
 
-// Orchestrator data lives in ~/.config/orchestrator (not in the project)
-const ORCH_ROOT = path.join(process.env.HOME || process.env.USERPROFILE, ".config", "orchestrator");
-
-function readDeskDaemonLogs() {
-  const logPath = path.join(ORCH_ROOT, "desk-daemon", "daemon.log");
-  if (!fs.existsSync(logPath)) return [];
-  const content = fs.readFileSync(logPath, "utf8");
-  return content.split("\n").filter(line => line.trim());
-}
-
-function readStreamState(streamName) {
-  const streamPath = path.join(ORCH_ROOT, "streams", `${streamName}.json`);
-  if (!fs.existsSync(streamPath)) return null;
-  return JSON.parse(fs.readFileSync(streamPath, "utf8"));
-}
-
-function readStreamEvents(streamName) {
-  const eventsPath = path.join(ORCH_ROOT, "streams", `${streamName}.events.jsonl`);
-  if (!fs.existsSync(eventsPath)) return [];
-  return fs.readFileSync(eventsPath, "utf8").split("\n")
-    .filter(l => l.trim())
-    .map(l => { try { return JSON.parse(l); } catch { return null; } })
-    .filter(Boolean);
-}
-
-// The escalations the desk daemon recorded for ONE stream. dpage writes a row per escalation, stream
-// included, so this is the per-stream source; daemon.log interleaves every stream and is not.
-function readStreamEscalations(streamName) {
-  const p = path.join(ORCH_ROOT, "desk-daemon", "escalations.jsonl");
-  if (!fs.existsSync(p)) return [];
-  return fs.readFileSync(p, "utf8").split("\n")
-    .filter(l => l.trim())
-    .map(l => { try { return JSON.parse(l); } catch { return null; } })
-    .filter(e => e && e.stream === streamName);
-}
-
-// The report directories a stream's runs wrote to: every event's `out` sits in its ticket's run dir,
-// wherever that repo lives. This is what ties a receipt to a stream.
-function streamRunDirs(streamName) {
-  return [...new Set(readStreamEvents(streamName).map(e => (e.out ? path.dirname(e.out) : null)).filter(Boolean))];
-}
-
-// Stream cross-check (default stream run): a ticket on the stream whose branch is
-// merged to local main but whose board record has empty rounds/gates/signoffs.
-// deniedBoardSessions are sessions whose child review produced a high
-// blocked-actions (denied board/handoff write) finding, linked into the finding.
-function streamBoardIntegrityFindings(streamName, deniedBoardSessions) {
-  const findings = [];
-  for (const dir of streamRunDirs(streamName)) {
-    let ticket;
-    try {
-      ticket = JSON.parse(fs.readFileSync(path.join(dir, "ticket.json"), "utf8"));
-    } catch {
-      continue;
-    }
-    const { ticket: tid, branch, repo } = ticket || {};
-    if (!tid || !branch || !repo) continue;
-    let board;
-    try {
-      board = JSON.parse(fs.readFileSync(path.join(repo, ".opencode", "board", "tickets", `${tid}.json`), "utf8"));
-    } catch {
-      continue;
-    }
-    if (!board || typeof board !== "object") continue;
-    // Merged = branch is an ancestor of the repo's local main.
-    let merged = false;
-    try {
-      const mb = spawnSync("git", ["-C", repo, "merge-base", "--is-ancestor", branch, "main"], {
-        encoding: "utf8",
-        timeout: 10000,
-      });
-      merged = mb.status === 0;
-    } catch {
-      merged = false;
-    }
-    if (!merged) continue;
-    const rounds = board.rounds, gates = board.gates, signoffs = board.signoffs;
-    const empty = Array.isArray(rounds) && rounds.length === 0
-      && Array.isArray(gates) && gates.length === 0
-      && Array.isArray(signoffs) && signoffs.length === 0;
-    if (!empty) continue;
-    let detail = `board ticket ${tid} merged with no recorded rounds/gates/signoffs`;
-    const evidence = [];
-    const linked = deniedBoardSessions.filter(Boolean);
-    if (linked.length) {
-      detail += `; a board write was denied in session ${linked.join(", ")}`;
-      evidence.push(...linked);
-    }
-    findings.push({
-      area: "board",
-      focus: `board ticket ${tid}`,
-      lens: "board-integrity",
-      status: "analyzed",
-      severity: "high",
-      detail,
-      recommendation: "Record the round/gate/signoff on the board ticket (or re-run the blocked board write from a session with permission) so the desk can merge it.",
-      evidence,
-      source: "session-data",
-    });
-  }
-  return findings;
-}
-
-// Worker receipts of this stream's runs only (all rounds). Until 2026-11-24 this read every ticket dir
-// under both report roots, so a review of one stream reported totals for all of them.
-function readWorkerReceipts(streamName) {
-  const receipts = [];
-  for (const dir of streamRunDirs(streamName)) {
-    if (!fs.existsSync(dir)) continue;
-    for (const f of fs.readdirSync(dir).sort()) {
-      if (!/^worker-r\d+\.md\.receipt\.json$/.test(f)) continue;
-      try {
-        receipts.push(JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")));
-      } catch {}
-    }
-  }
-  return receipts;
-}
-
 function readCriticFindings(reportDir) {
   // Check both project and global opencode reports
   const reportPaths = [
@@ -1066,14 +898,8 @@ function countCriticRounds(reportDir) {
   return max;
 }
 
-function readStreamHandoffs(streamName) {
-  const streamPath = path.join(ORCH_ROOT, "streams", `${streamName}.json`);
-  if (!fs.existsSync(streamPath)) return null;
-  return JSON.parse(fs.readFileSync(streamPath, "utf8"));
-}
-
 function readPeerMailEvents() {
-  const peerMailDir = path.join(ORCH_ROOT, "peer-mail");
+  const peerMailDir = path.join(orchRoot(), "peer-mail");
   if (!fs.existsSync(peerMailDir)) return [];
   const files = fs.readdirSync(peerMailDir);
   const events = [];
@@ -1216,42 +1042,10 @@ function buildRunTimeline(events) {
   return runs;
 }
 
-function dbQuery(dbPath, sql) {
-  if (!fs.existsSync(dbPath)) return null;
-  const result = spawnSync("sqlite3", [dbPath, sql], { encoding: "utf8", timeout: 30000 });
-  if (result.status !== 0) return null;
-  const out = result.stdout.trim();
-  if (!out || out === "[]") return null;
-  try { return JSON.parse(out); } catch { return null; }
-}
-
-// First session_message at/after fromMs; returns its time_created (ms) or null.
-function sessionFirstMessageAtOrAfter(dbPath, sessionId, fromMs) {
-  const safe = sessionId.replace(/'/g, "''");
-  const sql = `SELECT json_group_array(json_object('time_created', time_created)) FROM session_message WHERE session_id = '${safe}' AND time_created >= ${fromMs} ORDER BY seq LIMIT 1`;
-  const rows = dbQuery(dbPath, sql);
-  if (!rows || !rows.length) return null;
-  return Number(rows[0].time_created);
-}
-
-// Tool session_part rows for a session in (fromMs, toMs]; parsed data.
-function sessionToolParts(dbPath, sessionId, fromMs, toMs) {
-  const safe = sessionId.replace(/'/g, "''");
-  const upper = toMs ? `AND time_updated <= ${toMs}` : "";
-  const sql = `SELECT json_group_array(json_object('message_id', message_id, 'ordinal', ordinal, 'data', data, 'time_created', time_created, 'time_updated', time_updated)) FROM session_part WHERE session_id = '${safe}' AND type = 'tool' AND time_updated > ${fromMs} ${upper} ORDER BY time_updated`;
-  const rows = dbQuery(dbPath, sql);
-  if (!rows || !rows.length) return [];
-  return rows.map((r) => {
-    let data = null;
-    try { data = JSON.parse(r.data); } catch {}
-    return { message_id: r.message_id, ordinal: r.ordinal, time_created: r.time_created, time_updated: r.time_updated, data };
-  });
-}
-
 // Per-run opencode join findings for one stream.
 function perRunOpencodeFindings(stream) {
   const findings = [];
-  const dbPath = OPENCODE_DB;
+  const dbPath = opencodeDb();
   if (!fs.existsSync(dbPath)) return findings;
 
   const events = readStreamEvents(stream);
@@ -1275,7 +1069,7 @@ function perRunOpencodeFindings(stream) {
           const rc = done.out ? JSON.parse(fs.readFileSync(done.out + ".receipt.json", "utf8")) : null;
           if (rc && Number.isFinite(rc.queued_s)) receiptQueuedS = rc.queued_s;
         } catch {}
-        const firstMsg = receiptQueuedS === null ? sessionFirstMessageAtOrAfter(dbPath, done.session, qMs) : null;
+        const firstMsg = receiptQueuedS === null ? sessionFirstMessageAtOrAfter(done.session, qMs) : null;
         if (receiptQueuedS !== null || firstMsg !== null) {
           const delayMs = receiptQueuedS !== null ? receiptQueuedS * 1000 : firstMsg - qMs;
           if (delayMs > 120 * 1000) {
@@ -1310,7 +1104,7 @@ function perRunOpencodeFindings(stream) {
           break;
         }
       }
-      const parts = sessionToolParts(dbPath, done.session, afterKillFrom, resumeBoundMs);
+      const parts = sessionToolParts(done.session, afterKillFrom, resumeBoundMs);
       let toolCalls = 0;
       const gitWrites = [];
       let lastUpdated = afterKillFrom;
@@ -1341,7 +1135,7 @@ function perRunOpencodeFindings(stream) {
     }
 
     // --- long tool calls: shell part duration > 5 min, or still open at run-done ---
-    const allParts = sessionToolParts(dbPath, done.session, 0, null);
+    const allParts = sessionToolParts(done.session, 0, null);
     for (const p of allParts) {
       const data = p.data;
       const state = data && data.state;
@@ -1468,7 +1262,7 @@ function analyzeCommunicationPatterns(stream, args) {
   }
 
   // Cross-harness sync -> cross-harness-sync lens (not in phase 1, but we can add it)
-  const peerMailDir = path.join(ORCH_ROOT, "peer-mail");
+  const peerMailDir = path.join(orchRoot(), "peer-mail");
   if (fs.existsSync(peerMailDir)) {
     findings.push({
       area: "cross-harness-sync",
