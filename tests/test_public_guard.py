@@ -1314,6 +1314,41 @@ def test_redact_windows_and_slug_paths(env):
     assert res.stdout == "~" + "/notes.txt and build/" + "~out/log\n"
 
 
+def test_redact_windows_case_variants(env):
+    # Assembled at runtime: no contiguous private-path pattern in committed source.
+    u = "zed42"
+    variants = [
+        "c:" + "\\users\\" + u + "\\notes.txt",
+        "C:/" + "users/" + u + "/x",
+        "/Users/" + u + "/z",
+    ]
+    inp = " ".join(variants) + "\n"
+    res = run_redact(env, inp)
+    assert res.returncode == 0, res.stderr
+    # every home path collapses to ~/... and no private segment leaks
+    assert res.stdout == "~/notes.txt ~/x ~/z\n"
+    for needle in (u, "Users", "users", "\\", "C:"):
+        assert needle not in res.stdout, (needle, res.stdout)
+
+
+def test_redact_non_utf8_stdin_decodes_replace(inproc, monkeypatch):
+    g = inproc
+    monkeypatch.setattr(sys, "stdin", _Stdin(b"caf\xff\xfe\n"))
+    captured = _BufOut()
+    monkeypatch.setattr(sys, "stdout", captured)
+    assert g.cmd_redact([]) == 0
+    assert captured.buffer.getvalue() == b"caf" + "\ufffd\ufffd".encode("utf-8") + b"\n"
+
+
+def test_redact_exit_2_keeps_stdout_empty_when_input_has_hit(env):
+    (env.guard_dir / "denylist.txt").unlink()
+    res = run_redact(env, f"contact {DENY_EMAIL}\n")
+    assert res.returncode == 2, res.stderr
+    assert res.stdout == ""
+    assert res.stderr.strip()
+    assert DENY_EMAIL not in res.stdout + res.stderr
+
+
 def test_redact_idempotent(env):
     text = f"contact {DENY_EMAIL} at {HOME_PATH}; see {HOME_PATH}\n"
     once = run_redact(env, text).stdout
@@ -1377,3 +1412,13 @@ class _Stdin:
 
     def __init__(self, data: bytes):
         self.buffer = io.BytesIO(data)
+
+
+class _BufOut:
+    """stdout stand-in whose .buffer captures the bytes cmd_redact writes."""
+
+    def __init__(self):
+        self.buffer = io.BytesIO()
+
+    def flush(self):
+        pass

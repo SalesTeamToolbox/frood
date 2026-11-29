@@ -420,16 +420,20 @@ MAX_INPUT = 50 * 1024 * 1024  # bytes: refuse to redact larger input, fail close
 
 
 def home_form(hit: str) -> str:
-    """Home-relative form of a PRIVATE_PATH_RES match (home dir, drive, or -home- slug) -> ~/."""
+    """Home-relative form of a PRIVATE_PATH_RES match: home dir, drive, or slug -> ~/ (or ~).
+
+    The hit already includes the username and its trailing separator, so the result never
+    carries the username; anything this cannot classify yields [redacted], never the raw hit.
+    """
     norm = hit.replace("\\", "/")
-    if re.match(r"^[A-Za-z]:/", norm):
-        norm = norm[2:]  # drop the drive letter; the rest is a /home/ or /Users/ path
-    if norm.startswith("/home/") or norm.startswith("/Users/"):
-        parts = norm.split("/")
-        return "~/" + "/".join(parts[3:])
-    if re.fullmatch(r"-home-[A-Za-z0-9_]+-", norm):
+    segs = [s for s in norm.split("/") if s]
+    if segs and re.fullmatch(r"[A-Za-z]:", segs[0]):
+        segs.pop(0)  # drop a drive letter; what remains is a home/users path
+    if segs and segs[0].lower() in ("home", "users"):
+        return "~/"
+    if re.fullmatch(r"-home-[A-Za-z0-9_]+-", hit):
         return "~"
-    return hit
+    return "[redacted]"
 
 
 def redact_text(text: str, deny) -> str:
@@ -1097,21 +1101,23 @@ def cmd_redact(args: list[str]) -> int:
         sys.stderr.write("PUBLIC-GUARD: redact: takes no arguments\n")
         return 2
     try:
-        data = sys.stdin.buffer.read()
-    except OSError as exc:
-        sys.stderr.write(f"PUBLIC-GUARD: redact: cannot read stdin: {exc}\n")
+        # Read only one byte past the cap so a huge stdin is never fully allocated.
+        data = sys.stdin.buffer.read(MAX_INPUT + 1)
+    except OSError:
+        sys.stderr.write("PUBLIC-GUARD: redact: cannot read stdin (fail closed)\n")
         return 2
     if len(data) > MAX_INPUT:
         sys.stderr.write("PUBLIC-GUARD: redact: input over 50 MB; refusing (fail closed)\n")
         return 2
     try:
         deny = load_denylist()
-    except GuardError as exc:
-        # the denylist itself is never part of the reason
-        sys.stderr.write(f"PUBLIC-GUARD: redact: {exc}\n")
+    except GuardError:
+        # denylist path/entries never appear on stderr: reason is generic and path-free
+        sys.stderr.write("PUBLIC-GUARD: redact: denylist unavailable (fail closed)\n")
         return 2
-    sys.stdout.write(redact_text(data.decode("utf-8", "replace"), deny))
-    sys.stdout.flush()
+    text = redact_text(data.decode("utf-8", "replace"), deny)
+    sys.stdout.buffer.write(text.encode("utf-8"))
+    sys.stdout.buffer.flush()
     return 0
 
 
