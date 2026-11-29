@@ -1,14 +1,17 @@
 #!/usr/bin/env node
 // Machine-wide worker slots: a load-based cap that replaces the fixed WORKER_SLOTS default.
 //
-//   readSample()   -> { cpuSomeAvg300, load5, nproc, memAvailGiB, source } | null   (PSI / loadavg / meminfo)
-//   slotConfig(env, cliSlots) -> { mode: "fixed", n } | { mode: "dynamic", min, max }
-//   allowedSlots(sample, cfg, state, now) -> { allowed, max, reason, state }
+//   readSample({ procRoot, lockRoot }) -> { cpuSomeAvg300, load5, nproc, memAvailGiB, source, suiteLockHeld } | null
+//   slotConfig(env, cliSlots) -> { mode: "fixed", n } | { mode: "dynamic", min, max, suiteCpuCeil, workerGib }
+//   allowedSlots(sample, cfg, state, now, held) -> { allowed, max, reason, state }
+//   suiteLockHeld(lockRoot) -> boolean  (<root>/held/owner younger than 300 s; read failures false)
 //   decisionLog(cfg, entry) -> appends one JSON line to slot-decisions.log (rotation past maxLines)
 //
 // Pure except the explicit sampler/log functions; every file read is sync readFileSync, called once per poll.
 // All env reads go through `env` (in tests: a temp fixture object, never the real process.env).
 // procRoot defaults to ORCH_PROC_ROOT || "/proc" — every test points it at a temp fixtures dir.
+// suiteLockHeld defaults to SUITE_LOCK_ROOT (or ~/.local/state/frood-workstation/suite-lock); every test points
+// it at a temp dir without a fresh held/owner so no test inherits the real box-wide lock.
 // The decision log lives under ORCH_HOME like slotDir() in oc-worker.mjs.
 
 import fs from "node:fs";
@@ -19,6 +22,27 @@ import path from "node:path";
 
 function procRoot(env = process.env) {
   return env.ORCH_PROC_ROOT || "/proc";
+}
+
+// Box-wide suite lock root: SUITE_LOCK_ROOT wins, else ~/.local/state/frood-workstation/suite-lock.
+// Read failures anywhere below mean "not held" — a missing lock never looks like load.
+function suiteLockRoot(env = process.env) {
+  if (env.SUITE_LOCK_ROOT) return env.SUITE_LOCK_ROOT;
+  let home;
+  try { home = os.homedir(); } catch { home = ""; }
+  return home ? path.join(home, ".local", "state", "frood-workstation", "suite-lock") : "";
+}
+
+// true when <root>/held/owner exists and its mtime is under 300 s old (the holder's heartbeat is 30 s;
+// the lock's stale window is 300 s). Any read failure -> false.
+export function suiteLockHeld(lockRoot) {
+  const root = lockRoot || suiteLockRoot();
+  try {
+    const st = fs.statSync(path.join(root, "held", "owner"));
+    return Date.now() - st.mtimeMs < 300_000;
+  } catch {
+    return false;
+  }
 }
 
 // A source string describing where each sample field came from (for the null-sample reason text).
@@ -32,7 +56,8 @@ function sampleSource(root) {
 
 // Read one 5-minute load sample from /proc-ish files. Returns null when any source is missing or
 // unparsable (no /proc on Windows/macOS, no PSI file, no MemAvailable line).
-export function readSample({ procRoot: root } = {}) {
+// `lockRoot` overrides SUITE_LOCK_ROOT for tests; every sample carries suiteLockHeld.
+export function readSample({ procRoot: root, lockRoot: lock } = {}) {
   const r = root || procRoot();
   let cpuSomeAvg300, load5, nproc, memAvailGiB;
   try {
@@ -64,7 +89,7 @@ export function readSample({ procRoot: root } = {}) {
   }
   nproc = os.availableParallelism();
   if (!Number.isFinite(nproc) || nproc < 1) return null;
-  return { cpuSomeAvg300, load5, nproc, memAvailGiB, source: sampleSource(r) };
+  return { cpuSomeAvg300, load5, nproc, memAvailGiB, source: sampleSource(r), suiteLockHeld: suiteLockHeld(lock) };
 }
 
 // ---- slotConfig --------------------------------------------------------------
@@ -90,7 +115,15 @@ export function slotConfig(env, cliSlots) {
     const min = posInt("WORKER_SLOTS_MIN", String(env.WORKER_SLOTS_MIN ?? 2));
     const max = posInt("WORKER_SLOTS_MAX", String(env.WORKER_SLOTS_MAX ?? 10));
     if (min > max) throw new Error(`invalid WORKER_SLOTS_MIN/MAX: min ${min} > max ${max}`);
-    return { mode: "dynamic", min, max };
+    // The adaptive knobs resolve here (env injected) so allowedSlots/isClear stay pure;
+    // hand-built test cfgs without these keys fall back to the documented constants via `??`.
+    return {
+      mode: "dynamic",
+      min,
+      max,
+      suiteCpuCeil: suiteCpuCeil(env),
+      workerGib: workerGib(env),
+    };
   }
   const n = posInt("WORKER_SLOTS", raw);
   return { mode: "fixed", n };
@@ -98,31 +131,61 @@ export function slotConfig(env, cliSlots) {
 
 // ---- allowedSlots ------------------------------------------------------------
 
-const CLEAR_CPU = 20;      // PSI some avg300 under 20% = the box is not waiting on CPU
-const CLEAR_MEM_GIB = 4;   // more than 4 GiB MemAvailable
+const CLEAR_CPU = 20;      // PSI some avg300 under 20% = the box is not waiting on CPU (no suite held)
+const CLEAR_MEM_GIB = 4;   // more than 4 GiB MemAvailable (always enforced, suite held or not)
 const CLEAR_FOR_MS = 60_000; // once clear, stay at min for this long before rising to max
+const SLOTS_SUITE_CPU_CEIL = 40; // PSI ceiling while a suite holds the box-wide lock (bounded load, not a reason to floor)
+const SLOTS_WORKER_GIB = 0.8;    // measured GiB RSS per worker for the memory ceiling
 
-function isClear(sample) {
-  return sample.cpuSomeAvg300 < CLEAR_CPU
-    && sample.load5 < 0.75 * sample.nproc
-    && sample.memAvailGiB > CLEAR_MEM_GIB;
+// Resolve the two env knobs once (in slotConfig, with env injected) so allowedSlots/isClear stay pure.
+// `""`, non-finite, and non-positive values mean unset -> the documented default.
+function suiteCpuCeil(env = process.env) {
+  const raw = env.SLOTS_SUITE_CPU_CEIL;
+  if (raw === undefined || raw === "") return SLOTS_SUITE_CPU_CEIL;
+  const v = Number(raw);
+  return Number.isFinite(v) && v > 0 ? v : SLOTS_SUITE_CPU_CEIL;
+}
+function workerGib(env = process.env) {
+  const raw = env.SLOTS_WORKER_GIB;
+  if (raw === undefined || raw === "") return SLOTS_WORKER_GIB;
+  const v = Number(raw);
+  return Number.isFinite(v) && v > 0 ? v : SLOTS_WORKER_GIB;
 }
 
-function reasonText(allowed, max, sample, source, mode) {
+function isClear(sample, suiteCpuCeil) {
+  const suiteHeld = Boolean(sample.suiteLockHeld);
+  const ceil = suiteHeld ? suiteCpuCeil : CLEAR_CPU; // no suite: always the 20% CPU rule
+  if (sample.cpuSomeAvg300 >= ceil) return false; // suite held: up to suiteCpuCeil% cpu wait is bounded load
+  if (!suiteHeld && sample.load5 >= 0.75 * sample.nproc) return false; // no suite: the 0.75*nproc load rule
+  return sample.memAvailGiB > CLEAR_MEM_GIB;
+}
+
+function reasonText(allowed, max, sample, source, mode, suiteHeld, memCeiling) {
   if (mode === "fixed") return `slots ${allowed}/${max} (fixed)`;
   if (sample === null) return `slots ${allowed}/${max} (no load sample: ${source})`;
-  return `slots ${allowed}/${max} (cpu wait ${sample.cpuSomeAvg300}%, load ${sample.load5}, ${sample.memAvailGiB.toFixed(0)} GiB free)`;
+  let core;
+  if (suiteHeld) {
+    // under a suite hold the load rule is ignored: cpu wait is judged against the suite ceiling only
+    core = `suite held, cpu wait ${sample.cpuSomeAvg300}%, ${sample.memAvailGiB.toFixed(0)} GiB free`;
+  } else {
+    core = `cpu wait ${sample.cpuSomeAvg300}%, load ${sample.load5}, ${sample.memAvailGiB.toFixed(0)} GiB free`;
+  }
+  let reason = `slots ${allowed}/${max} (${core})`;
+  if (memCeiling !== null) reason += ` (mem ceiling ${memCeiling})`;
+  return reason;
 }
 
-export function allowedSlots(sample, cfg, state, now) {
+export function allowedSlots(sample, cfg, state, now, held) {
   state = state || { clearSince: null };
+  const cpuCeil = cfg.suiteCpuCeil ?? SLOTS_SUITE_CPU_CEIL;
+  const wGib = cfg.workerGib ?? SLOTS_WORKER_GIB;
   let allowed, clearSince = state.clearSince;
   if (cfg.mode === "fixed") {
     allowed = cfg.n;
   } else if (sample === null) {
     allowed = cfg.min;
     clearSince = null;
-  } else if (!isClear(sample)) {
+  } else if (!isClear(sample, cpuCeil)) {
     allowed = cfg.min;
     clearSince = null;
   } else {
@@ -130,9 +193,21 @@ export function allowedSlots(sample, cfg, state, now) {
     if (clearSince === null) clearSince = now;
     allowed = now - clearSince >= CLEAR_FOR_MS ? cfg.max : cfg.min;
   }
+  // Memory ceiling, always applied after the clear/not-clear decision (dynamic mode only).
+  // allowed = min(allowed, max(cfg.min, held + floor((MemAvailable - 4 GiB) / wGib))); never below cfg.min.
+  let memCeiling = null;
+  if (cfg.mode === "dynamic" && sample !== null && Number.isFinite(sample.memAvailGiB)) {
+    const h = Number.isFinite(held) ? held : 0;
+    const headroomGiB = Math.max(0, sample.memAvailGiB - CLEAR_MEM_GIB);
+    const memAllowed = Math.max(cfg.min, h + Math.floor(headroomGiB / wGib));
+    if (memAllowed < allowed) {
+      allowed = memAllowed;
+      memCeiling = memAllowed;
+    }
+  }
   return { allowed, max: cfg.mode === "fixed" ? cfg.n : cfg.max,
     reason: reasonText(allowed, cfg.mode === "fixed" ? cfg.n : cfg.max, sample,
-      sample == null ? String(procRoot()) : sample.source, cfg.mode),
+      sample == null ? String(procRoot()) : sample.source, cfg.mode, Boolean(sample?.suiteLockHeld), memCeiling),
     state: { clearSince } };
 }
 

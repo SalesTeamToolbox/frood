@@ -685,7 +685,7 @@ export async function acquireSlot(nOrCfg, { pollMs = 3000, deadline = Infinity, 
       else sample = injectedSample !== undefined ? injectedSample : readSample();
     }
     const prevClearSince = state.clearSince;
-    const { allowed, max, reason, state: newState } = allowedSlots(sample, cfg, state, now);
+    const { allowed, max, reason, state: newState } = allowedSlots(sample, cfg, state, now, heldCount());
     state = newState;
     if (shared && state.clearSince !== prevClearSince) {
       writeClearState(slotDir(), state); // write failures swallowed — never changes admission
@@ -1363,7 +1363,7 @@ function streamPreflight(a) {
   const run = runName(a);
   // Queue-time snapshot of the slot decision (fresh sample, clearSince: null) — not the admission outcome.
   const slotsNow = Date.now();
-  const slotsReason = allowedSlots(readSample(), a.slotCfg, { clearSince: null }, slotsNow).reason;
+  const slotsReason = allowedSlots(readSample(), a.slotCfg, { clearSince: null }, slotsNow, heldCount()).reason;
   const ev = { key: `run:${run}:queued`, kind: "queued", run, out, pid: process.pid, pid_start: processStart(process.pid), agent: a.agent, ticket: path.join(path.dirname(out), "ticket.json"), slots: slotsReason + (isNvidiaModel(a.model || agentModel(a.agent)) ? `; nvidia ${providerHeld("nvidia")}/${nvidiaCapNow(slotDir()).cap}` : "") + (isCcAgent(a.agent) ? `; ${ccSlotKey(a.agent)} ${providerHeld(ccSlotKey(a.agent))}` : "") };
   let added;
   try {

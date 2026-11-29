@@ -10,9 +10,10 @@ import { fileURLToPath } from "node:url";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BIN = path.join(HERE, "..", "bin", "dispatch.mjs");
 const CLEAN = [];
-after(() => {
-  for (const d of CLEAN) fs.rmSync(d, { recursive: true, force: true, maxRetries: 10 });
-});
+// Hermetic suite-lock root for every spawned CLI child: a temp dir with no held/owner, so readSample()
+// reports suiteLockHeld: false and no child inherits the real box-wide lock (held during `make check`).
+const DISPATCH_LOCK_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "orch-dispatch-lockroot-"));
+CLEAN.push(DISPATCH_LOCK_ROOT);
 
 function mk(adapterExtra = {}) {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), "orch-dispatch-"));
@@ -497,10 +498,22 @@ function procRoot(psi, load, mem) {
   fs.writeFileSync(path.join(root, "meminfo"), mem || "MemAvailable: 13500000 kB\n");
   return root;
 }
-function runProc(repo, root, ...args) {
+function runProc(repo, root, ...rest) {
+  // every call gets a fresh temp ORCH_HOME so heldCount() never touches the real ~/.config slot dir;
+  // a trailing object is extra env (e.g. { SUITE_LOCK_ROOT }).
+  let extraEnv = {};
+  const args = [];
+  for (const a of rest) {
+    if (a !== null && typeof a === "object" && !Array.isArray(a)) { extraEnv = a; continue; }
+    args.push(a);
+  }
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "orch-dispatch-home-"));
+  CLEAN.push(home);
+  // Every child gets the temp lock root (no held/owner) unless the caller overrides it; never the real lock.
+  const childEnv = { ...process.env, SUITE_LOCK_ROOT: DISPATCH_LOCK_ROOT, ORCH_PROC_ROOT: root, ORCH_HOME: home, WORKER_SLOTS: "", ...extraEnv };
   return spawnSync(process.execPath, [BIN, ...args, "--repo", repo], {
     encoding: "utf8",
-    env: { ...process.env, ORCH_PROC_ROOT: root, WORKER_SLOTS: "" },
+    env: childEnv,
   });
 }
 
@@ -550,6 +563,34 @@ test("cap --kind build auto: integer cap unchanged", () => {
   const c = runProc(repo, root, "cap", "--kind", "build", "--json");
   assert.equal(c.status, 0, c.stderr);
   assert.deepEqual(JSON.parse(c.stdout), { kind: "build", running: 0, max: 3, ok: true });
+});
+
+test("cap --kind build auto: suite hold raises the CPU ceiling so busy load still allows max", () => {
+  const repo = mk({ max_parallel: { build: "auto" } });
+  const root = procRoot("some avg300=25\n", "9.00 0.83 1.00\n", "MemAvailable: 13500000 kB\n"); // PSI 25 < 40, load 9 > 0.75*nproc
+  const lockRoot = fs.mkdtempSync(path.join(os.tmpdir(), "orch-dispatch-lock-"));
+  CLEAN.push(lockRoot);
+  fs.mkdirSync(path.join(lockRoot, "held"), { recursive: true });
+  fs.writeFileSync(path.join(lockRoot, "held", "owner"), "suite\n");
+  fs.utimesSync(path.join(lockRoot, "held", "owner"), (Date.now() - 10000) / 1000, (Date.now() - 10000) / 1000); // fresh -> held
+  const c = runProc(repo, root, "cap", "--kind", "build", "--json", { SUITE_LOCK_ROOT: lockRoot });
+  assert.equal(c.status, 0, c.stderr);
+  const s = JSON.parse(c.stdout);
+  assert.equal(s.max, 10, "suite held + busy load -> max, not min");
+  assert.match(s.reason, /suite held/, "reason names the suite hold");
+  assert.match(s.reason, /\(advisory\)$/);
+});
+
+test("cap --kind build auto: low memory applies the mem ceiling with no suite held", () => {
+  const repo = mk({ max_parallel: { build: "auto" } });
+  const root = procRoot("some avg300=5\n", "0.53 0.83 1.00\n", "MemAvailable: 5000000 kB\n"); // ~4.8 GiB -> headroom < 1 worker
+  const lockRoot = fs.mkdtempSync(path.join(os.tmpdir(), "orch-dispatch-lock-"));
+  CLEAN.push(lockRoot);
+  const c = runProc(repo, root, "cap", "--kind", "build", "--json", { SUITE_LOCK_ROOT: lockRoot });
+  assert.equal(c.status, 0, c.stderr);
+  const s = JSON.parse(c.stdout);
+  assert.equal(s.max, 2, "mem ceiling clamps to min (held 0, headroom < 0.8 GiB)");
+  assert.match(s.reason, /mem ceiling 2/, "reason names the mem ceiling");
 });
 
 test("cap --kind train auto: usage error (auto only valid for build)", () => {

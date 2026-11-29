@@ -199,6 +199,44 @@ test("slots: two holders, third waits until one releases; dead owner is reclaime
   delete process.env.ORCH_HOME;
 });
 
+test("acquireSlot: a suite hold admits above the floor despite high load5; without it the floor holds", async () => {
+  process.env.ORCH_HOME = tmp();
+  process.env.ORCH_PROC_ROOT = tmp();
+  const dir = slotDir();
+  fs.mkdirSync(dir, { recursive: true });
+  const T = 100000;
+  const me = process.pid;
+  // floor slots old enough that the burst guard passes (claimed 30 s ago > 20 s window)
+  for (const n of [1, 2]) {
+    fs.mkdirSync(path.join(dir, `slot-${n}`), { recursive: true });
+    fs.writeFileSync(path.join(dir, `slot-${n}`, "owner"), JSON.stringify({ pid: me, since: new Date(T - 30000).toISOString() }));
+  }
+  // a fresh suite hold under a temp SUITE_LOCK_ROOT (never the real lock)
+  const lockRoot = tmp();
+  fs.mkdirSync(path.join(lockRoot, "held"), { recursive: true });
+  fs.writeFileSync(path.join(lockRoot, "held", "owner"), "suite\n");
+  fs.utimesSync(path.join(lockRoot, "held", "owner"), (Date.now() - 10000) / 1000, (Date.now() - 10000) / 1000);
+  const oldSuiteLockRoot = process.env.SUITE_LOCK_ROOT;
+  process.env.SUITE_LOCK_ROOT = lockRoot;
+  const cfg = { mode: "dynamic", min: 2, max: 10 };
+  const busySuite = () => ({ cpuSomeAvg300: 25, load5: 9, nproc: 8, memAvailGiB: 13, source: "x", suiteLockHeld: true });
+  const busyNoSuite = () => ({ cpuSomeAvg300: 25, load5: 9, nproc: 8, memAvailGiB: 13, source: "x", suiteLockHeld: false });
+  // under the suite hold: load rule ignored, PSI 25 < 40, mem fine -> allowed = 10 -> slot-3 admitted
+  const release = await acquireSlot(cfg, { pollMs: 10, sample: busySuite, now: T, state: { clearSince: T - 120000 }, deadline: T + 5000 });
+  assert.ok(fs.existsSync(path.join(dir, "slot-3")), "slot-3 admitted under a suite hold despite load5 9");
+  release();
+  // same busy sample, no suite held: load rule wins -> min -> nothing above the floor
+  if (oldSuiteLockRoot === undefined) delete process.env.SUITE_LOCK_ROOT;
+  else process.env.SUITE_LOCK_ROOT = oldSuiteLockRoot;
+  await assert.rejects(
+    acquireSlot(cfg, { pollMs: 10, sample: busyNoSuite, now: T, state: { clearSince: T - 120000 }, deadline: T - 1 }),
+    /no free worker slot/,
+  );
+  assert.ok(!fs.existsSync(path.join(dir, "slot-3")), "no slot above the floor without the suite hold");
+  delete process.env.ORCH_HOME;
+  delete process.env.ORCH_PROC_ROOT;
+});
+
 test("never spawns through a shell (Mandate text travels in argv)", async () => {
   const src = fs.readFileSync(BIN, "utf8");
   assert.doesNotMatch(src, /shell:\s*true|shell:\s*process\.platform/);
