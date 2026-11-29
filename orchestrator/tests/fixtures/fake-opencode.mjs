@@ -26,6 +26,9 @@
 //                            nothing (an attempted-only escape: path recorded, no completed write)
 //   capture-scratch -> records ORCH_SCRATCH, whether it exists and the
 //                    message into FAKE_OC_RECORD, then finishes like ok
+//   progress-slow -> one tool_use (bash, FAKE_OC_SECRET_CMD or a default command) + one text event,
+//                    then waits FAKE_OC_PROGRESS_MS (default 2500) before finishing like ok, so a
+//                    detached launcher can relay a progress line while the child is still running
 //
 // Every `run` invocation is bounded by FAKE_OC_MAX_MS (default 300000 ms = 5 min): a timer exits the
 // process with code 124 once it elapses, and is unref()ed so it never delays a normal exit. No test needs
@@ -150,6 +153,16 @@ if (mode === "escape-edit-attempted") {
 if (mode === "capture-scratch") {
   const scratch = process.env.ORCH_SCRATCH || "";
   fs.writeFileSync(process.env.FAKE_OC_RECORD, JSON.stringify({ scratch, existed: !!scratch && fs.existsSync(scratch), message: argv[argv.length - 1] }));
+  mode = "ok";
+}
+if (mode === "progress-slow") {
+  // One tool_use plus one text event up front (the launcher's live relay has something to show),
+  // then a pause before the normal finish so the relay fires while the child is still running.
+  const ev = (type, part) => process.stdout.write(JSON.stringify({ type, sessionID: session, part: { sessionID: session, messageID: "msg_2", ...part } }) + "\n");
+  const secretCmd = process.env.FAKE_OC_SECRET_CMD || "npm test";
+  ev("tool_use", { type: "tool", tool: "bash", state: { status: "completed", input: { command: secretCmd } } });
+  ev("text", { type: "text", text: "working through the checklist" });
+  await new Promise((r) => setTimeout(r, Number(process.env.FAKE_OC_PROGRESS_MS || 2500)));
   mode = "ok";
 }
 if (mode === "drop") dropEvents();

@@ -39,6 +39,14 @@
 //   see a lower cap. Cap changes are logged to slot-decisions.log. Waiting takes no machine slot and does not spend
 //   --timeout-min; a chain hop to a non-Nvidia agent holds none. ORCH_NVIDIA_POLL_MS (default 3000) is the poll
 //   interval. The queued event's `slots` names it (`nvidia <held>/<cap>`); the receipt has `provider_slot`.
+// - Live progress: while a run is live, `[Nm] …` lines stream on stderr (stdout stays exactly the
+//   one receipt JSON line): one per agent event (tool command/path/pattern, never the tool's output;
+//   short text; short error; step events print nothing), one per resume retry and fallback hop, plus a
+//   `waiting (no output …)` heartbeat when nothing was printed for ORCH_PROGRESS_QUIET_MIN minutes
+//   (default 5, fractional allowed). Prompt bodies are never printed; obvious secrets in a shown command
+//   (Bearer tokens, sk-…/ghp_… keys, *_KEY/*_TOKEN/*_SECRET/PASSWORD= values, Authorization: headers) are
+//   masked as `***`; every line is capped at 120 chars. ORCH_PROGRESS=0 turns all progress lines off.
+//   Detached launchers relay the child's log live (poll ORCH_DETACHED_POLL_MS, default 1000 ms).
 // - Visible slot waits: while waiting for either the worker slot (`acquireSlot`) or the Nvidia provider slot
 //   (`acquireProviderSlot`), oc-worker prints one stderr line when each wait begins and again at most once a
 //   minute: `oc-worker: waiting for a worker slot (cap <n> <fixed|dynamic>; held by pid <p> <agent> <title>, …)`
@@ -140,8 +148,9 @@
 // - Detached runs (detachRun): a cc agent run (or any run with --detach) survives its launcher. The launching oc-worker
 //   re-spawns itself (same argv, env marker ORCH_DETACHED_CHILD=1) in a new session and process group (POSIX setsid),
 //   stdin ignored, the child's stderr to <out>.detached.log and its stdout to <out>.detached.out (<out> is the --out path,
-//   or its default beside the prompt). The launcher prints `oc-worker: detached run pid <n>, log <path>` on stderr, waits,
-//   then copies the child's stderr and stdout to its own and exits with the child's code: a foreground caller sees the
+//   or its default beside the prompt). The launcher prints `oc-worker: detached run pid <n>, log <path>` on stderr, relays
+//   new log bytes to its own stderr live (poll ~1 s, ORCH_DETACHED_POLL_MS), then on child exit writes only the unseen
+//   remainder plus the child's stdout, and exits with the child's code: a foreground caller sees the
 //   same output and status. SIGTERM / SIGINT / SIGHUP to the launcher exit it (143 / 130 / 129) WITHOUT signalling the
 //   child, so a Claude Code session that ends its turn no longer kills the run; signal the child pid to stop the run.
 //   --no-detach runs in process (the old behaviour). Windows never detaches. OpenCode agents detach only with --detach.
@@ -970,6 +979,86 @@ export function statusLine(text) {
   return m ? m[1].trim().slice(0, 200) : "";
 }
 
+// Live progress (stderr only — stdout stays the one receipt JSON line). progressLine formats one
+// agent event as a short `[Nm] ...` line; the attempt loop writes it with one process.stderr.write,
+// and the watchdog prints a heartbeat when nothing was printed for the quiet window. Pure.
+const PROGRESS_MAX = 120;
+
+// Obvious secrets in a shown command are replaced with `***`. Never the tool's output, only the
+// input summary progressLine already selected — masking is a second fence on that string.
+export function maskSecrets(s) {
+  return String(s)
+    .replace(/[Bb]earer\s+[^\s'";]+/g, "Bearer ***")
+    .replace(/[Aa]uthorization\s*:\s*[^\s'";]+/g, "Authorization: ***")
+    .replace(/\b(sk-[A-Za-z0-9_-]{4,}|ghp_[A-Za-z0-9_]{4,}|gho_[A-Za-z0-9_]{4,}|xox[bap]-[A-Za-z0-9-]+)\b/g, "***")
+    .replace(/((?:[A-Za-z0-9_]*?(?:KEY|TOKEN|SECRET|PASSWORD))\s*=\s*["']?)([^"'\s;]+)/gi, "$1***");
+}
+
+function progressFormat(elapsedMs, body) {
+  const min = progressMinutes(elapsedMs);
+  const line = `[${min}m] ${body}`.replace(/\s+/g, " ").trim();
+  return line.length > PROGRESS_MAX ? line.slice(0, PROGRESS_MAX - 1) + "…" : line;
+}
+
+// First renderable input of a tool call: a command, path or pattern — never the tool's output,
+// and never a raw input dump: inputs can hold file contents or a subagent prompt, so without a
+// recognised field the line shows the tool name alone.
+function toolInputSummary(input) {
+  if (input == null) return "";
+  if (typeof input === "string") return input;
+  if (typeof input !== "object") return String(input);
+  for (const k of ["command", "cmd", "path", "file_path", "file", "filePath", "pattern", "query", "url"]) {
+    const v = input[k];
+    if (typeof v === "string" && v.trim()) return v;
+  }
+  return "";
+}
+
+export function progressLine(event, { elapsedMs = 0, agentKind = "opencode" } = {}) {
+  if (!event || typeof event !== "object") return null;
+  void agentKind; // opencode and claude shapes are told apart by their fields, not the caller
+  const type = event.type;
+  if (type === "step_start" || type === "step_finish") return null;
+  if (type === "result" || type === "system" || type === "system-init") return null; // never echo final text
+  if (type === "tool_use") {
+    const part = event.part || {};
+    const tool = typeof part.tool === "string" ? part.tool : null;
+    if (!tool) return null;
+    const summary = maskSecrets(toolInputSummary(part.state && part.state.input));
+    return progressFormat(elapsedMs, summary ? `tool ${tool}: ${summary}` : `tool ${tool}`);
+  }
+  if (type === "text") {
+    const t = event.part && typeof event.part.text === "string" ? event.part.text : null;
+    if (!t || !t.trim()) return null;
+    return progressFormat(elapsedMs, `text: ${maskSecrets(t)}`);
+  }
+  if (type === "error") {
+    const e = event.error;
+    const msg = e == null ? "" : typeof e === "string" ? e : (e.message || e.text || JSON.stringify(e));
+    if (!String(msg).trim()) return progressFormat(elapsedMs, "error");
+    return progressFormat(elapsedMs, `error: ${maskSecrets(String(msg))}`);
+  }
+  if (type === "assistant") {
+    const blocks = event.message && Array.isArray(event.message.content) ? event.message.content : null;
+    if (!blocks) return null;
+    const tool = blocks.find((c) => c && c.type === "tool_use");
+    if (tool) {
+      const name = typeof tool.name === "string" && tool.name ? tool.name : "tool";
+      const summary = maskSecrets(toolInputSummary(tool.input));
+      return progressFormat(elapsedMs, summary ? `tool ${name}: ${summary}` : `tool ${name}`);
+    }
+    const text = blocks.find((c) => c && c.type === "text" && typeof c.text === "string" && c.text.trim());
+    if (text) return progressFormat(elapsedMs, `text: ${maskSecrets(text.text)}`);
+    return null;
+  }
+  return null;
+}
+
+// Whole minutes since the run started, for `[Nm]` progress prefixes.
+export function progressMinutes(elapsedMs) {
+  return Math.max(0, Math.floor(Number(elapsedMs) / 60000) || 0);
+}
+
 function readText(p) {
   try {
     return fs.readFileSync(p, "utf8");
@@ -1350,6 +1439,10 @@ export function opencodeModelSet(now = Date.now()) {
 
 async function runChain(a) {
   if (a.ticket) attachTicket(a); // no ticket, no run: this is the only gate between the board and a launch
+  const chainStart = Date.now(); // progress `[Nm]` lines on fallback hops measure from here
+  const chainProgress = process.env.ORCH_PROGRESS !== "0"
+    ? (body) => process.stderr.write(progressFormat(Date.now() - chainStart, body) + "\n")
+    : () => {};
   const fullChain = [a.agent, ...(a.fallback || [])];
   const { chain, fallback } = filterVisionChain(fullChain, a);
   const hops = [];
@@ -1411,6 +1504,7 @@ async function runChain(a) {
     markPool(cls);
     if (i === chain.length - 1) break; // nothing left to move to: this failure is the result
     hops.push({ agent, model, session: r.session, error: (r.errors[0] || "").slice(0, 200) });
+    chainProgress(`fallback ${chain[i + 1]} (${maskSecrets(cls.reason || "pool error")})`);
   }
   if (fallback && r) {
     visionFallbackWarning = true;
@@ -1642,6 +1736,20 @@ export async function runWorker(a) {
   // still runs release() in the finally below.
   startInhibitor();
   const started = Date.now();
+  // Live progress: `[Nm] …` lines on stderr while the run is live (stdout stays the receipt
+  // JSON line). ORCH_PROGRESS=0 turns every progress line off. The heartbeat rides the
+  // attempt watchdog below — no new timer loop.
+  const progressOn = process.env.ORCH_PROGRESS !== "0";
+  const progressQuietMs = (() => {
+    const n = Number(process.env.ORCH_PROGRESS_QUIET_MIN ?? 5);
+    return Number.isFinite(n) && n > 0 ? n * 60000 : 0;
+  })();
+  const progressAt = { lastPrint: 0, lastBeat: 0 };
+  const progressEmit = (body) => {
+    if (!progressOn) return;
+    process.stderr.write(progressFormat(Date.now() - started, body) + "\n");
+    progressAt.lastPrint = Date.now();
+  };
   let effectiveDeadline = started + a.timeoutMin * 60000; // one wall-clock budget for every attempt together
   // Grace: once extended, the dashboard's OVERDUE check must see the extended deadline.
   const graceMin = Number.isFinite(a.graceMin) ? a.graceMin : 15;
@@ -1785,8 +1893,19 @@ export async function runWorker(a) {
         buf += d;
         let i;
         while ((i = buf.indexOf("\n")) >= 0) {
-          lines.push(buf.slice(0, i));
+          const line = buf.slice(0, i);
           buf = buf.slice(i + 1);
+          lines.push(line);
+          // Live progress: one stderr line per agent event, never the prompt body.
+          if (progressOn && line.trim().startsWith("{")) {
+            let ev = null;
+            try { ev = JSON.parse(line); } catch {}
+            const pl = ev && progressLine(ev, { elapsedMs: Date.now() - started, agentKind: isCc ? "claude" : "opencode" });
+            if (pl) {
+              process.stderr.write(pl + "\n"); // line-buffered: one write per progress line
+              progressAt.lastPrint = Date.now();
+            }
+          }
         }
       });
       child.stderr.on("data", (d) => (stderr += d));
@@ -1829,6 +1948,15 @@ export async function runWorker(a) {
         }
         lastTick = now;
         maxSilence = Math.max(maxSilence, Date.now() - lastOut);
+        // Progress heartbeat: nothing printed for the quiet window — at most one line per window.
+        if (progressOn && progressQuietMs > 0 && !killReason) {
+          const sincePrint = now - (progressAt.lastPrint || started);
+          if (sincePrint >= progressQuietMs && now - progressAt.lastBeat >= progressQuietMs) {
+            progressAt.lastBeat = now;
+            progressAt.lastPrint = now;
+            process.stderr.write(progressFormat(now - started, `waiting (no output ${progressMinutes(now - lastOut)}m)`) + "\n");
+          }
+        }
         if (idleMin > 0 && !killReason && Date.now() - lastOut > idleMin * 60000) {
           const hung = findHungTool();
           if (hung) {
@@ -1944,6 +2072,7 @@ export async function runWorker(a) {
         : resumeReason === "truncated" ? "output token limit"
         : (classifyErrors.find((e) => classify([e])?.reason === resumeReason) || errors[0] || "dropped").slice(0, 80);
       resumed.push({ session: sum.session, reason: why, seconds: Math.round((Date.now() - t0) / 1000) });
+      progressEmit(`retry ${a.agent} (${maskSecrets(why)})`);
       if (waitMs > 0) await new Promise((res) => { const t = setTimeout(res, waitMs); sig.wake = () => { clearTimeout(t); res(); }; });
       sig.wake = null;
       const msg =
@@ -2306,12 +2435,58 @@ export function detachRun(a, argv) {
   });
   if (!child.pid) return true; // the error handler exits
   console.error(`oc-worker: detached run pid ${child.pid}, log ${log}`);
+  // Live relay: follow <out>.detached.log while the child runs (poll ~1 s with an fd + offset)
+  // and write new bytes to our stderr, so a background panel shows progress live. On child exit
+  // only the unseen remainder is written, then .detached.out to stdout — exit code and signal
+  // behaviour (a launcher signal never touches the child) are unchanged.
+  const relayMs = (() => {
+    const n = Number(process.env.ORCH_DETACHED_POLL_MS ?? 1000);
+    return Number.isFinite(n) && n > 0 ? n : 1000;
+  })();
+  let relayFd = null;
+  let relayOff = 0;
+  try { relayFd = fs.openSync(log, "r"); } catch {}
+  const relayRead = () => {
+    if (relayFd == null) return null;
+    try {
+      const size = fs.fstatSync(relayFd).size;
+      if (size <= relayOff) return null;
+      const buf = Buffer.alloc(size - relayOff);
+      fs.readSync(relayFd, buf, 0, buf.length, relayOff);
+      relayOff = size;
+      return buf;
+    } catch {
+      return null;
+    }
+  };
+  const relayClose = () => {
+    if (relayFd != null) { try { fs.closeSync(relayFd); } catch {} relayFd = null; }
+  };
+  const relay = setInterval(() => {
+    const buf = relayRead();
+    if (buf && buf.length) process.stderr.write(buf);
+  }, relayMs);
+  if (typeof relay.unref === "function") relay.unref(); // the child handle keeps the launcher alive, not the poll
+  child.on("error", () => {
+    clearInterval(relay);
+    relayClose();
+  });
   child.on("exit", (code, signal) => {
+    clearInterval(relay);
+    const tail = relayRead(); // only the unseen remainder — already-relayed bytes are never repeated
+    const followed = relayFd != null; // false only when the log open failed and nothing was relayed
+    relayClose();
     const status = code ?? (signal ? 128 + (os.constants.signals[signal] || 0) : 5);
     const done = () => process.exit(status);
     process.stdout.on("error", done); // a closed caller pipe must not change the exit code
     process.stderr.on("error", done);
-    process.stderr.write(readText(log), () => process.stdout.write(readText(stdoutFile), done));
+    const flushTail = tail && tail.length ? (next) => process.stderr.write(tail, next) : (next) => next();
+    if (!followed) {
+      // The log could not be followed (open failed): fall back to the whole file once.
+      process.stderr.write(readText(log), () => process.stdout.write(readText(stdoutFile), done));
+    } else {
+      flushTail(() => process.stdout.write(readText(stdoutFile), done));
+    }
   });
   return true;
 }
