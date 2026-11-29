@@ -446,7 +446,7 @@ topic: docs/atlas/routes.md
 
 ### orchestrator parallel dispatch
 handler: orchestrator/bin/dispatch.mjs (plan: independence check, cap: concurrency limit); orchestrator/bin/board.mjs session (assignment.session); orchestrator/bin/desk.mjs status (ticketSessions)
-decides: which board tickets may run in their own sessions at once (both edit a file, one edits a file the other's blast-radius caller names, or `depends:` means serial; two callers of the same file do not — dispatch.mjs overlapOf/fileSetsOf), which are held (in flight, or queue priority: an older queued EGM-cleared ticket within adapter `queue_priority_hours`, default 48), and whether the build cap leaves room — build cap may be `auto` (slots.mjs); exact shared files named in adapter `merge_friendly` (default `docs/ATLAS.md`) never serialise when both tickets name the exact file, and a blast-radius test outside the ticket's scope is run-only and does not count
+decides: which board tickets may run in their own sessions at once (both edit a file, one edits a file the other's blast-radius caller names, or `depends:` means serial; two callers of the same file do not — dispatch.mjs overlapOf/fileSetsOf), which are held (in flight, or queue priority: an older queued EGM-cleared ticket within adapter `queue_priority_hours`, default 48), and whether the build cap leaves room — build cap may be `auto` (slots.mjs); the train cap counts live train markers (`.opencode/board/trains/<ticket>.json`, held by `ops/train.sh` from before lint until every exit), not `ready` tickets, so several `ready` tickets depart one after another — exact shared files named in adapter `merge_friendly` (default `docs/ATLAS.md`) never serialise when both tickets name the exact file, and a blast-radius test outside the ticket's scope is run-only and does not count
 trap: merge-friendly skips only the edit-vs-edit check; a glob or directory scope over the file (e.g. `docs/**`, `docs`) and a caller naming it still conflict; a textual merge conflict stops the merge (keep both sections, re-run gates); gates run on the ticket branch, not the merged tree, so a semantic clash between two atlas edits shows on the next ticket's atlas test
 
 ### dispatch.mjs status + statusline segment
@@ -514,7 +514,7 @@ handler: orchestrator/bin/oc-worker.mjs (runWorker: while slots are held a syste
 decides: idle and lid-switch sleep are blocked only while a run is active; UPower battery-critical suspend and logind `sleep` requests from other tools are not inhibited
 
 ### frood-learn per-run opencode join
-handler: bin/frood-learn.mjs (perRunOpencodeFindings: readStreamEvents queued/run-done → opencode.db session_message + session_part)
+handler: bin/frood-learn.mjs (perRunOpencodeFindings: readStreamEvents (bin/learn/stream.mjs) queued/run-done → opencode.db session_message via dbQuery, sessionToolParts (bin/learn/oc.mjs) for after-kill parts)
 decides: start delay, after-kill activity and long tool calls per run; why a worker timed out / kept working
 
 ### frood-learn Claude Code child review
@@ -555,6 +555,7 @@ sibling traps: orchestrator/bin/desk-check.mjs (main imports the statusline side
 ### Claude weekly pace (cc-pace)
 handler: orchestrator/bin/cc-pace.mjs (`paceState` pure model, `reserve`, `projected`, `statusLine`, `ledgerShadow`; CLI `[status] [--json]`)
 decides: the pace state off / unknown / over / on / under from the cc-usage snapshots (newest `at` is current; recent slope over the last 24 h of the same weekly window when it spans >= 4 h), config `usage-limits.json` `cc` over defaults; last state for hysteresis in `<orchDir()>/cc-pace-state.json`
+Agent(worker|critic|senior) refused while OVER → orchestrator/hooks/pace-agent-gate.js (PreToolUse; fails open; PACE_GATE: guarded override; pace-gate.off)
 trap: `status` must print exactly one line <= 100 chars with no leading `pace` word and exit 0 for every state, because workers-view prints `pace: <first stdout line>`; `ORCH_NO_PACE=1` maps to `off`; `unknown`/`off` overwrite cc-pace-state.json too, so the `under` hysteresis memory restarts after a stale or disabled run (deliberate: fails toward the stricter 80 ceiling); routing reads it through orchestrator/bin/pace-read.mjs (child process, 10 s timeout, failure = `unknown`): oc-worker `--role <r>` puts r's cc agent (PACE_POLICY) first on `under` (see 'oc-worker --role worker chain'), and router-health prints the `pace:` line, so both also rewrite cc-pace-state.json; `status --json` (only) adds `line` (the exact text line) and `ledger` (shadow, cc-pacing-v2 A2: `ledgerShadow` gives `{k, rms, pairs, unmetered, scanned_at, nowcast_weekly, ledger_rate}` from the cc-ledger state read with `loadState`, or `null` with no ledger, `k` null, `scanned_at` older than `cc.ledger.fresh_minutes` (30) or no usable weekly/at); `nowcast_weekly = max(weekly, weekly + k·w(since at))`, `ledger_rate = k·w(24 h)/24`; the ledger NEVER changes the state, routing, the text line or cc-pace-state.json (`cc.ledger.mode` is always `shadow` until A5), and `status` never scans; receipts carry it as orchestrator/bin/pace-read.mjs `ccPaceRecord` `shadow: {nowcast_weekly, ledger_rate} | null` (a detached child re-records the launcher's `shadow`)
 
 ### Claude transcript ledger (cc-ledger)
@@ -637,6 +638,7 @@ trap: the command doc is .claude/commands/frood-cc.md, installed by ops/install.
 ### ops/train.sh step 2 (pinned tests)
 handler: ops/train.sh
 decides: which tests the train runs for a ticket (python convention → board ticket blast_radius test → Mandate tests: line) or refuses it with exit 1; venv-first rule — pytest and ruff run from the checkout's .venv/bin/ when executable, else python3 / ruff on PATH; PATH is never changed; test gate under the box-wide suite lock; receipt suite_lock / suite_lock_wait_s
+trap: the train holds a marker `.opencode/board/trains/<ticket>.json` (pid + /proc starttime, written via temp + ln, a live same-ticket marker refuses with exit 4) from before lint until every exit (EXIT/TERM/INT/HUP remove only its own marker); a stale pid, a reused pid, or junk never counts — `dispatch.mjs cap --kind train` ignores (never deletes) it
 
 ## Workstation (Linux)
 
@@ -647,13 +649,18 @@ sibling traps: oc-worker load-based slots
 
 ### box-wide suite lock
 handler: orchestrator/ops/workstation/suite-lock.sh suite_lock_acquire / suite_lock_release
-decides: one pinned full suite at a time across every repo sharing one box-wide SUITE_LOCK_ROOT queue (arrival-order, heartbeat, two-read stale break, token-checked release); `suite_lock_acquire` fails fast (return 2, ERROR line) when the lock root cannot be placed (unset SUITE_LOCK_ROOT/HOME and no passwd home, or an unwritable root); the Makefile test recipe runs pytest inside a suite-run.sh transient unit (own cgroup, MemoryMax) and traps TERM/INT to kill the suite-run.sh child (whose trap stops the unit) and release the lock (exit 143/130); every acquire/release/break/skip is appended to $SUITE_LOCK_DIR/history.jsonl (rotated at 1 MiB to .1)
+decides: one pinned full suite at a time across every repo sharing one box-wide SUITE_LOCK_ROOT queue (arrival-order, heartbeat, two-read stale break, token-checked release); `suite_lock_acquire` fails fast (return 2, ERROR line) when the lock root cannot be placed (unset SUITE_LOCK_ROOT/HOME and no passwd home, or an unwritable root); the Makefile test recipe runs pytest inside a suite-run.sh transient unit (own cgroup, MemoryMax) and traps TERM/INT to kill the suite-run.sh child (whose trap stops the unit) and release the lock (exit 143/130); `make check` (ORCH_NODE=1) also runs the orchestrator node suite in the same lock when orchestrator/ differs from origin/main; every acquire/release/break/skip is appended to $SUITE_LOCK_DIR/history.jsonl (rotated at 1 MiB to .1)
 
 ### frood suite-run (transient unit)
 handler: orchestrator/ops/workstation/suite-run.sh
 decides: one command in its own transient systemd user unit (`--wait --pipe --nice=10`, MemoryMax default SUITE_RUN_MEMORY_MAX or 6G with MemoryHigh at 5/6, RuntimeMaxSec 7200) forwarding exit code/stdout/stderr; systemd-run's own result block is tee-captured because --collect unloads the unit before a post-hoc show could read it; on unit Result=oom-kill prints `ERROR: suite unit hit MemoryMax=<size>` and exits 137; TERM/INT/HUP stop the unit and exit 143/130; without a systemd user bus (or with SUITE_RUN=0) the command runs directly (one WARN unless SUITE_RUN=0); failed units are reset-failed so no frood-suite-* unit lingers
 sibling traps: box-wide suite lock, workstation priority guard, ops/train.sh step 2 (pinned tests)
 trap: systemd-oomd kills the app scope by swap use (app.slice ManagedOOMSwap=kill) — a suite run started from a session counts to the Claude scope, so suite runs use their own sibling unit and a runaway suite (not the app) is the candidate; the priority-guard memory report only reports, never kills
+
+### which orchestrator tests a diff runs
+handler: orchestrator/bin/affected-tests.mjs (selector + --run); Makefile check (ORCH_NODE=1, the one full node run)
+decides: changed files vs merge-base(origin/main) -> tests that reference a changed bin module (transitively through importing bin modules), a changed test, or a changed path; FULL for package.json / no-window.mjs / unmapped helpers or ops files / >= 60% of test files / missing origin/main; review rounds run the selection, make check runs the full suite once
+sibling traps: box-wide suite lock
 
 ### Test-run temp dirs (run-tmp)
 handler: orchestrator/tests/support/run-tmp.mjs (preloaded by orchestrator/package.json `test`), tests/conftest.py `_sweep` / `_RUN_TMP`, ops/train.sh `train_tmp` (private TMPDIR for the pytest and node --test children, removed on every exit path)
