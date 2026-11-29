@@ -2530,3 +2530,157 @@ test("scope on a queued ticket adds an EGM trigger and re-pends; on working it r
   assert.match(w.stderr, /scope adds EGM trigger data-model; release the ticket and amend it while queued/);
   assert.deepEqual(JSON.parse(bytes(ticketFile(c, "scope-w"))).scope, ["bin/**"], "the refused amend wrote nothing");
 });
+
+// ---------------------------------------------------------------- scope: blast radius re-parse
+function blastText(name, bullets) {
+  return `# Ticket ${name}\n\n**Atlas refs consulted / updated?** no map\n\n**Blast radius:**\n\n${bullets.join("\n")}\n`;
+}
+function blastMandate(root, name, bullets) {
+  const mandate = path.join(root, `${name}.md`);
+  fs.writeFileSync(mandate, blastText(name, bullets));
+  return mandate;
+}
+
+test("scope: re-parses the Mandate's blast radius and replaces the stored list (caller A -> B)", { timeout: 30_000 }, () => {
+  const c = mk();
+  const mandate = blastMandate(c.root, "blast-ab", ["- `run()` in `bin/a.mjs` — unchanged"]);
+  board(c, "create", "blast-ab", "--mandate", mandate, "--scope", "bin/a.mjs");
+  // Split the ticket mid-flight: the Mandate now names caller b instead of a.
+  fs.writeFileSync(mandate, blastText("blast-ab", ["- `run()` in `bin/b.mjs` — unchanged"]));
+  const r = board(c, "scope", "blast-ab", "--scope", "bin/a.mjs", "--reason", "split the ticket", "--by", "rick");
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.ticket.blast_radius.map((b) => b.caller), ["`run()` in `bin/b.mjs`"], "callers are now [B]");
+  const h = r.ticket.history.at(-1);
+  assert.equal(h.cmd, "scope");
+  assert.equal(h.note, "split the ticket; scope bin/a.mjs -> bin/a.mjs; blast_radius `run()` in `bin/a.mjs` -> `run()` in `bin/b.mjs`", "note ends with the blast_radius part");
+});
+
+test("scope: an unchanged Mandate keeps blast_radius and writes no blast_radius part", { timeout: 30_000 }, () => {
+  const c = mk();
+  board(c, "create", "blast-same", "--mandate", c.mandate, "--scope", "bin/**");
+  const before = JSON.parse(bytes(ticketFile(c, "blast-same")));
+  const r = board(c, "scope", "blast-same", "--scope", "bin/**", "--reason", "just re-stating", "--by", "rick");
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.ticket.blast_radius, before.blast_radius, "blast_radius untouched");
+  const h = r.ticket.history.at(-1);
+  assert.equal(h.note, "just re-stating; scope bin/** -> bin/**", "no blast_radius part when the lists are equal");
+  assert.ok(!h.note.includes("blast_radius"), "no blast_radius part");
+});
+
+test("scope: a Mandate with no blast-radius bullets is refused and writes nothing", { timeout: 30_000 }, () => {
+  const c = mk();
+  const mandate = blastMandate(c.root, "blast-none", ["- `run()` in `bin/a.mjs` — unchanged"]);
+  board(c, "create", "blast-none", "--mandate", mandate, "--scope", "bin/**");
+  const before = bytes(ticketFile(c, "blast-none"));
+  const tBefore = JSON.parse(before);
+  // Drop the bullets entirely.
+  fs.writeFileSync(mandate, `# Ticket blast-none\n\n**Atlas refs consulted / updated?** no map\n\n## Notes\nnothing here\n`);
+  const r = board(c, "scope", "blast-none", "--scope", "bin/**", "--reason", "drop blast", "--by", "rick");
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stderr, /mandate has no blast-radius bullets/);
+  const after = bytes(ticketFile(c, "blast-none"));
+  assert.ok(Buffer.compare(before, after) === 0, "wrote nothing");
+  assert.equal(JSON.parse(after).epoch, tBefore.epoch, "epoch unchanged");
+  assert.equal(JSON.parse(after).history.length, tBefore.history.length, "no new history event");
+});
+
+test("scope: a changed-expectation bullet with no test is refused and writes nothing", { timeout: 30_000 }, () => {
+  const c = mk();
+  const mandate = blastMandate(c.root, "blast-notest", ["- `run()` in `bin/a.mjs` — unchanged; test: bin/a.test.mjs"]);
+  board(c, "create", "blast-notest", "--mandate", mandate, "--scope", "bin/**");
+  const before = bytes(ticketFile(c, "blast-notest"));
+  // Rewrite the Mandate to a changed-expectation bullet with no test.
+  fs.writeFileSync(mandate, blastText("blast-notest", ["- `run()` in `bin/a.mjs` — now it returns something else"]));
+  const r = board(c, "scope", "blast-notest", "--scope", "bin/**", "--reason", "change it", "--by", "rick");
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stderr, /changes expectations but names no test path/);
+  assert.ok(Buffer.compare(before, bytes(ticketFile(c, "blast-notest"))) === 0, "wrote nothing");
+});
+
+test("scope: an equal re-parse skips the create refusals, even for a changed bullet with no test", { timeout: 30_000 }, () => {
+  const c = mk();
+  const mandate = blastMandate(c.root, "blast-skip", ["- `run()` in `bin/a.mjs` — unchanged; test: bin/a.test.mjs"]);
+  board(c, "create", "blast-skip", "--mandate", mandate, "--scope", "bin/**");
+  // Hand-edit the stored list: drop the test from the bullet.
+  editTicket(c, "blast-skip", (t) => {
+    t.blast_radius = [{ caller: "`run()` in `bin/a.mjs`", expect: "now it returns something else" }];
+  });
+  // The Mandate parses to exactly that same list (changed-expectation bullet, no test).
+  fs.writeFileSync(mandate, blastText("blast-skip", ["- `run()` in `bin/a.mjs` — now it returns something else"]));
+  const r = board(c, "scope", "blast-skip", "--scope", "bin/**", "--reason", "unrelated amend", "--by", "rick");
+  assert.equal(r.status, 0, r.stderr, r.stderr);
+  assert.deepEqual(r.ticket.blast_radius, [{ caller: "`run()` in `bin/a.mjs`", expect: "now it returns something else" }], "stored list kept as-is");
+  const h = r.ticket.history.at(-1);
+  assert.equal(h.note, "unrelated amend; scope bin/** -> bin/**", "no blast_radius part because the lists are equal");
+});
+
+test("scope: re-parses and replaces blast_radius on a working ticket", { timeout: 30_000 }, () => {
+  const c = mk();
+  const mandate = blastMandate(c.root, "blast-work", ["- `run()` in `bin/a.mjs` — unchanged"]);
+  board(c, "create", "blast-work", "--mandate", mandate, "--scope", "bin/a.mjs");
+  assert.equal(board(c, "egm", "blast-work", "waive", "--reason", "no map in this fixture repo", "--by", "rick").status, 0);
+  const claimed = claim(c, "blast-work", "s1");
+  assert.equal(claimed.status, 0, claimed.stderr);
+  assert.equal(claimed.ticket.stage, "working");
+  // Re-point the Mandate at a different caller while the ticket is working.
+  fs.writeFileSync(mandate, blastText("blast-work", ["- `run()` in `bin/z.mjs` — unchanged"]));
+  const r = board(c, "scope", "blast-work", "--scope", "bin/a.mjs", "--reason", "re-point", "--by", "s1");
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.ticket.blast_radius.map((b) => b.caller), ["`run()` in `bin/z.mjs`"], "blast_radius replaced on a working ticket");
+  const h = r.ticket.history.at(-1);
+  assert.equal(h.note, "re-point; scope bin/a.mjs -> bin/a.mjs; blast_radius `run()` in `bin/a.mjs` -> `run()` in `bin/z.mjs`");
+});
+
+test("scope: a deleted Mandate is exit 2 with nothing written", { timeout: 30_000 }, () => {
+  const c = mk();
+  const mandate = blastMandate(c.root, "blast-gone", ["- `run()` in `bin/a.mjs` — unchanged"]);
+  board(c, "create", "blast-gone", "--mandate", mandate, "--scope", "bin/**");
+  const before = bytes(ticketFile(c, "blast-gone"));
+  fs.unlinkSync(mandate);
+  const r = board(c, "scope", "blast-gone", "--scope", "bin/**", "--reason", "gone", "--by", "rick");
+  assert.equal(r.status, 2, r.stderr);
+  assert.match(r.stderr, /mandate not found/);
+  assert.ok(Buffer.compare(before, bytes(ticketFile(c, "blast-gone"))) === 0, "wrote nothing");
+});
+
+test("scope: a stale --expect-epoch is exit 3 before the re-parse, ticket unchanged", { timeout: 30_000 }, () => {
+  const c = mk();
+  const mandate = blastMandate(c.root, "blast-ep", ["- `run()` in `bin/a.mjs` — unchanged"]);
+  board(c, "create", "blast-ep", "--mandate", mandate, "--scope", "bin/**");
+  // Bump the epoch with a real scope, then come back with a stale expectation.
+  assert.equal(board(c, "scope", "blast-ep", "--scope", "bin/**", "--reason", "bump", "--by", "rick").status, 0);
+  const before = bytes(ticketFile(c, "blast-ep"));
+  const tBefore = JSON.parse(before);
+  fs.writeFileSync(mandate, blastText("blast-ep", ["- `run()` in `bin/b.mjs` — unchanged"]));
+  const r = board(c, "scope", "blast-ep", "--scope", "bin/**", "--reason", "stale", "--by", "rick", "--expect-epoch", String(tBefore.epoch - 1));
+  assert.equal(r.status, 3, r.stderr);
+  assert.match(r.stderr, /epoch/);
+  const after = bytes(ticketFile(c, "blast-ep"));
+  assert.ok(Buffer.compare(before, after) === 0, "wrote nothing");
+  assert.equal(JSON.parse(after).epoch, tBefore.epoch, "epoch unchanged");
+});
+
+// ---------------------------------------------------------------- scope: blast radius end-to-end with dispatch plan
+test("scope: dropping a blast-radius caller merges two dispatch plan groups", { timeout: 60_000 }, () => {
+  const c = mk();
+  // Ticket X names a caller path that ticket Y edits => plan serialises them.
+  const xMan = blastMandate(c.root, "x-man", ["- `run()` in `bin/shared.mjs` — unchanged"]);
+  board(c, "create", "x-ticket", "--mandate", xMan, "--scope", "bin/x.mjs");
+  board(c, "create", "y-ticket", "--mandate", c.mandate, "--scope", "bin/shared.mjs");
+  const dispatch = (a, b) => {
+    const r = spawnSync(process.execPath, [path.join(HERE, "..", "bin", "dispatch.mjs"), "plan", a, b, "--repo", c.repo, "--json"], {
+      encoding: "utf8", env: c.env, timeout: 60_000,
+    });
+    assert.equal(r.status, 0, `dispatch plan ${a} ${b}: ${r.stderr}`);
+    return JSON.parse(r.stdout);
+  };
+  const before = dispatch("x-ticket", "y-ticket");
+  assert.ok(!before.groups.some((g) => g.includes("x-ticket") && g.includes("y-ticket")), "before: X calls shared.mjs and Y edits it, so they are not in one group");
+  // Rewrite X's Mandate to drop the caller, then scope X (restating its scope).
+  fs.writeFileSync(xMan, blastText("x-ticket", ["- `run()` in `bin/other.mjs` — unchanged"]));
+  const scoped = board(c, "scope", "x-ticket", "--scope", "bin/x.mjs", "--reason", "drop the shared caller", "--by", "rick");
+  assert.equal(scoped.status, 0, scoped.stderr);
+  assert.deepEqual(scoped.ticket.blast_radius.map((b) => b.caller), ["`run()` in `bin/other.mjs`"]);
+  const after = dispatch("x-ticket", "y-ticket");
+  assert.ok(after.groups.some((g) => g.includes("x-ticket") && g.includes("y-ticket")), "after: dropping the caller puts them in one group");
+});

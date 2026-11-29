@@ -79,10 +79,14 @@ locks/<id>.lock/    gitignored; mkdir lock, contains owner.json
 | `history` | object[] | `{at, cmd, from, to, by, note}` on every write except heartbeat |
 | `created`, `updated` | ISO-8601 UTC | future timestamps are treated as invalid |
 
-**Blast radius parsing (create):** in the Mandate, a line matching `/^\s*\**blast radius\b/i`, then the
+**Blast radius parsing (create, scope):** in the Mandate, a line matching `/^\s*\**blast radius\b/i`, then the
 following `- ` bullets until the next non-bullet, non-blank line. Each bullet → `{caller, expect}` split on the
 first ` — ` (no separator ⇒ `expect: "unchanged"`); an optional trailing `test: <path>` ⇒ `test`. Zero
-bullets ⇒ refuse. (Readiness #17, critic #5.)
+bullets ⇒ refuse. `create` stores the list as `ticket.blast_radius`; `scope` re-parses the same section and,
+when the list differs from the stored one, applies create's refusals (no bullets; a changed-expectation bullet
+with no `test`) before any mutation and replaces the stored list. Equal lists ⇒ nothing about the blast radius
+is checked or written, so an unrelated scope amend on a ticket whose stored list predates a create rule keeps
+working exactly as before. (Readiness #17, critic #5.)
 
 **Atlas line parsing (create):** the Mandate must carry an `Atlas refs consulted / updated?` line saying what
 the repo map (`docs/ATLAS.md`, `docs/atlas/`, or the map the repo's `CLAUDE.md`/`AGENTS.md` names) said about
@@ -114,7 +118,7 @@ Mandate stays the record, `create` only proves the question was answered. (atlas
 | `unblock` | `blocked` → `queued` | `--by human --note` (≥10 chars); lock must be free |
 | `egm reopen` | `working` → `queued` | owner; sets `egm.status: pending`, releases lock (mid-ticket trigger) |
 | `release` | `working` → `queued` | owner; or `--force --note` (human) |
-| `scope` | `queued`/`working` → same | `--scope`, `--reason`, `--by` (all required); create-time checks on the normalised scope, senior-reason union, EGM-trigger rules; refused on any other stage |
+| `scope` | `queued`/`working` → same | `--scope`, `--reason`, `--by` (all required); create-time checks on the normalised scope, senior-reason union, EGM-trigger rules; re-parses the Mandate's blast radius and replaces the stored list when it differs (create's refusals apply first; equal lists change nothing); refused on any other stage |
 | `fail` | any non-terminal → `failed` | `--note`; terminal |
 
 ## Commands — inputs, rules, outputs
@@ -139,12 +143,20 @@ Mandate stays the record, `create` only proves the question was answered. (atlas
 - **`scope <id> --scope <a,b,…> --reason <text> --by <who> [--expect-epoch N]`** — amends a `queued` or
   `working` ticket's scope with the create-time checks (normalisation, deny list, open-ended Mandate grant).
   `scope` becomes the normalised list (duplicates dropped, first-seen order); `senior.reasons` is a union —
-  old reasons stay, new `guarded path:` reasons append, `required` once true stays true; the history note is
-  `<reason>; scope <old> -> <new>`. EGM triggers `create` would compute (`data-model` when an entry matches
-  `egm_paths`, `many-modules` when the scope spans > 3 top-level directories) append to a `queued` ticket
-  (`required: true`, `status: "pending"`); on a `working` ticket a new trigger refuses with exit 1 (release
-  the ticket and amend it while queued). Refused on any other stage (exit 1); missing `--scope`/`--reason`/`--by`
-  is a usage error (exit 2). Never removes a senior reason or an EGM trigger.
+  old reasons stay, new `guarded path:` reasons append, `required` once true stays true. `scope` also re-parses
+  the Mandate's Blast radius section (the same `parseBlastRadius` `create` uses): when the re-parsed list
+  differs from the stored `blast_radius`, create's refusals apply first (no bullets ⇒ exit 1; a
+  changed-expectation bullet with no `test` ⇒ exit 1) and the stored list is replaced; the history note gains
+  `; blast_radius <old callers> -> <new callers>` (callers joined with ` | `). Equal lists ⇒ nothing about the
+  blast radius is checked or written and the note stays `<reason>; scope <old> -> <new>`, so an unrelated scope
+  amend on a ticket whose stored list predates a create rule keeps working exactly as before. EGM triggers
+  `create` would compute (`data-model` when an entry matches `egm_paths`, `many-modules` when the scope spans
+  > 3 top-level directories) append to a `queued` ticket (`required: true`, `status: "pending"`); on a
+  `working` ticket a new trigger refuses with exit 1 (release the ticket and amend it while queued). Refused on
+  any other stage (exit 1) — so a `ready` ticket's stale blast radius cannot be fixed by `scope`. Missing
+  `--scope`/`--reason`/`--by` is a usage error (exit 2); a stale `--expect-epoch` is exit 3 before the re-parse
+  and a missing Mandate is exit 2, both with nothing written. Never removes a senior reason or an EGM trigger;
+  a blast-radius change adds no trigger.
 - **`round <id> --owner <s> --worker-receipt <path> [--critic-receipt <path>] [--native-critic <alias>] --findings <path>`**
   - Receipts are the `<out>.receipt.json` files `oc-worker` writes (paths, never inline JSON).
   - Worker outcome from the receipt: `exit 0` + first line `RESULT: DONE` ⇒ `done`; `RESULT: BLOCKED: question` ⇒

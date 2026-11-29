@@ -1511,6 +1511,14 @@ function cmdSession(ctx, id) {
 // are never removed either — a new trigger on a queued ticket re-pends EGM,
 // while on a working ticket the amend is refused (release the ticket and amend
 // it while queued).
+//
+// The stored blast_radius goes stale when a ticket is split mid-flight and its
+// Mandate's Blast radius section is corrected. `scope` re-parses that section
+// (the same `parseBlastRadius` `create` uses) and, when the list differs,
+// applies create's refusals to it before any mutation and replaces the stored
+// list. When the lists are equal nothing about the blast radius is checked or
+// written, so an unrelated scope amend on a ticket whose stored list predates
+// a create rule keeps working exactly as before.
 function cmdScope(ctx, id) {
   const o = ctx.o;
   const rawScope = need(o, "scope");
@@ -1527,8 +1535,23 @@ function cmdScope(ctx, id) {
     }
     const mandPath = path.resolve(t.mandate_path);
     if (!isFile(mandPath)) throw new Usage(`mandate not found: ${mandPath}`);
-    const open = mandateScopeIsOpenEnded(fs.readFileSync(mandPath, "utf8"), scope);
+    const mand = fs.readFileSync(mandPath, "utf8");
+    const open = mandateScopeIsOpenEnded(mand, scope);
     if (open) throw new Refuse(`mandate scope is open-ended: "${open}"`);
+    // Re-parse the Mandate's Blast radius section the way create does. Equal lists mean
+    // nothing about the blast radius is checked or written. Different lists take create's
+    // refusals (empty list; a changed-expectation bullet with no test) before any mutation,
+    // then replace the stored list.
+    const freshBlast = parseBlastRadius(mand);
+    const blastChanged = JSON.stringify(freshBlast) !== JSON.stringify(t.blast_radius);
+    if (blastChanged) {
+      if (!freshBlast.length) throw new Refuse("mandate has no blast-radius bullets");
+      for (const b of freshBlast) {
+        if (!isUnchangedExpect(b.expect) && !b.test) {
+          throw new Refuse(`blast radius "${b.caller}" changes expectations but names no test path`);
+        }
+      }
+    }
     // The triggers `create` would compute on the new scope.
     const fresh = [];
     if (scope.some((s) => matchAny(s, ctx.adapter.egm_paths))) fresh.push("data-model");
@@ -1548,7 +1571,14 @@ function cmdScope(ctx, id) {
       t.egm.required = true;
       t.egm.status = "pending";
     }
-    o.note = [`${reason}; scope ${oldJoined} -> ${scope.join(",")}`];
+    if (blastChanged) {
+      const oldCallers = t.blast_radius.map((b) => b.caller).join(" | ");
+      const newCallers = freshBlast.map((b) => b.caller).join(" | ");
+      t.blast_radius = freshBlast;
+      o.note = [`${reason}; scope ${oldJoined} -> ${scope.join(",")}; blast_radius ${oldCallers} -> ${newCallers}`];
+    } else {
+      o.note = [`${reason}; scope ${oldJoined} -> ${scope.join(",")}`];
+    }
   });
 }
 
