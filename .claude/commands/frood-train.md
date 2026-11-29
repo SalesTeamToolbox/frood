@@ -21,5 +21,9 @@ Example:
 ```
 
 This runs `bash ops/train.sh <ticket>` from the Frood repo root. Exit codes:
-0 = pass, 1 = test failure, 2 = lint failure. Reports live under
-`~/.opencode/reports/frood-public/<ticket>/`.
+0 = pass, 1 = test failure, 2 = lint failure, 4 = same ticket already running.
+Reports live under `~/.opencode/reports/frood-public/<ticket>/`.
+
+With 2+ `ready` tickets, run `node orchestrator/bin/train-batch.mjs` instead of
+departing them one by one: one scratch merge, one locked suite run, per-ticket
+verify + shipped, one push.
