@@ -172,7 +172,7 @@ test("make test: SIGTERM to the make pid kills the pytest child and releases the
   }
 });
 
-test("make test: a pytest that exits 0 leaves make at 0 with the lock released", { timeout: 30_000 }, () => {
+test("make test: a pytest that exits 0 leaves make at 0 with the lock released", { timeout: 90_000 }, () => {
   const root = tmp();
   const bin = tmp();
   const fake = writeFake(bin, "ok-pytest", "#!/bin/sh\nexit 0\n");
@@ -181,7 +181,10 @@ test("make test: a pytest that exits 0 leaves make at 0 with the lock released",
     // released, which is only exercised when the recipe acquires it.
     env: { ...process.env, SUITE_LOCK_ROOT: root, SUITE_LOCK_POLL: "0.2", FROOD_SUITE_LOCK_HELD: "0" },
     encoding: "utf8",
-    timeout: 25000,
+    // Generous spawn budget: on a box with several suites queued the inner
+    // make can stall long past the usual sub-second run (load 22 observed
+    // 2026-11-29); the trap still bounds a real hang via the test timeout.
+    timeout: 80000,
   });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(fs.existsSync(path.join(root, "held")), false, "the normal path releases the lock");
