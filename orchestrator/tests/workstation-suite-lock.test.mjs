@@ -8,6 +8,7 @@ import { spawn, spawnSync } from "node:child_process";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const LOCK = path.join(HERE, "..", "ops", "workstation", "suite-lock.sh");
+const SUITE_RUN_SH = path.join(HERE, "..", "ops", "workstation", "suite-run.sh");
 const REPO_ROOT = path.join(HERE, "..", "..");
 const MAKEFILE = path.join(REPO_ROOT, "Makefile");
 
@@ -152,12 +153,16 @@ test("make test: SIGTERM to the make pid kills the pytest child and releases the
   const root = tmp();
   const bin = tmp();
   const pidfile = path.join(bin, "pytest.pid");
-  const fake = writeFake(bin, "fake-pytest", '#!/bin/sh\necho $$ > "$FAKE_PYTEST_PIDFILE"\nexec sleep 60\n');
+  // The pidfile path crosses into the pytest process through suite-run.sh's
+  // explicit env allowlist, so it must be FROOD_*-prefixed — an unlisted
+  // variable would never reach a pytest child running inside the transient
+  // unit, by design (never the whole env).
+  const fake = writeFake(bin, "fake-pytest", '#!/bin/sh\necho $$ > "$FROOD_TEST_PYTEST_PIDFILE"\nexec sleep 60\n');
   const child = spawn("make", ["-C", REPO_ROOT, "test", `PYTEST=${fake}`], {
     // Pin the locked branch (see spawnEnv): the ambient suite env would
     // otherwise switch the recipe to its short-circuit branch, which never
     // creates `held`, and the poll below would time out.
-    env: spawnEnv({ SUITE_LOCK_ROOT: root, SUITE_LOCK_POLL: "0.2", FAKE_PYTEST_PIDFILE: pidfile }),
+    env: spawnEnv({ SUITE_LOCK_ROOT: root, SUITE_LOCK_POLL: "0.2", FROOD_TEST_PYTEST_PIDFILE: pidfile }),
     stdio: ["ignore", "pipe", "pipe"],
   });
   let fakePid = null;
@@ -202,6 +207,50 @@ test("make test: a pytest that exits 0 leaves make at 0 with the lock released",
   });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(fs.existsSync(path.join(root, "held")), false, "the normal path releases the lock");
+});
+
+test("make test: SIGTERM with a TERM-ignoring pytest keeps the lock until the unit stops", { timeout: 30_000 }, async () => {
+  // Regression: with $$pid now the suite-run.sh wrapper, make's TERM cleanup
+  // must wait out the unit stop (TimeoutStopSec 10) before releasing the
+  // lock — otherwise the lock is released while the suite still runs.
+  const root = tmp();
+  const bin = tmp();
+  const pidfile = path.join(bin, "pytest.pid");
+  const fake = writeFake(bin, "stubborn-pytest", '#!/bin/sh\necho $$ > "$FROOD_TEST_PYTEST_PIDFILE"\ntrap "" TERM\nexec sleep 60\n');
+  const child = spawn("make", ["-C", REPO_ROOT, "test", `PYTEST=${fake}`], {
+    // Pin the locked branch (see spawnEnv): same short-circuit hazard as above.
+    env: spawnEnv({ SUITE_LOCK_ROOT: root, SUITE_LOCK_POLL: "0.2", FROOD_TEST_PYTEST_PIDFILE: pidfile }),
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let fakePid = null;
+  try {
+    await pollFor(() => fs.existsSync(pidfile) && fs.existsSync(path.join(root, "held")), 10000, "stubborn pytest start and lock held");
+    fakePid = Number(fs.readFileSync(pidfile, "utf8").trim());
+    assert.ok(Number.isInteger(fakePid) && fakePid > 0, "the pidfile holds the stubborn pytest pid");
+    child.kill("SIGTERM"); // the make pid only
+    await new Promise((r) => setTimeout(r, 3000));
+    assert.ok(fs.existsSync(path.join(root, "held")), "lock still held at 3 s: the unit stop is still in flight");
+    await pollFor(() => {
+      let alive = true;
+      try {
+        process.kill(fakePid, 0);
+      } catch {
+        alive = false;
+      }
+      return !alive && !fs.existsSync(path.join(root, "held"));
+    }, 15000, "stubborn pytest reaped by the unit stop and the lock released");
+    await pollFor(() => child.exitCode !== null || child.signalCode !== null, 5000, "make exit");
+    assert.ok(child.exitCode !== null || child.signalCode !== null, "make is gone after SIGTERM");
+  } finally {
+    try {
+      if (child.exitCode === null && child.signalCode === null && child.pid) child.kill("SIGKILL");
+    } catch {}
+    if (fakePid) {
+      try {
+        process.kill(fakePid, "SIGKILL");
+      } catch {}
+    }
+  }
 });
 
 test("make test trap with pytest not started (pid unset): SIGTERM still exits 143 and releases the lock", { timeout: 30_000 }, async () => {
@@ -605,6 +654,7 @@ function orchNodeRepo() {
   const orchOps = path.join(d, "orchestrator", "ops", "workstation");
   fs.mkdirSync(orchOps, { recursive: true });
   fs.symlinkSync(LOCK, path.join(orchOps, "suite-lock.sh"));
+  fs.symlinkSync(SUITE_RUN_SH, path.join(orchOps, "suite-run.sh"));
   fs.writeFileSync(path.join(d, "orchestrator", "seed.txt"), "seed\n");
   fs.writeFileSync(path.join(d, "Makefile"), `include ${MAKEFILE}\n`);
   g(["init", "-q"]);
@@ -615,7 +665,10 @@ function orchNodeRepo() {
 }
 
 function writeOrchFakes(bin) {
-  const fakePytest = writeFake(bin, "fake-pytest", '#!/bin/sh\nexit ${AFF_PYTEST_EXIT:-0}\n');
+  // The exit code crosses into the pytest child through suite-run.sh's
+  // explicit env allowlist, so it is FROOD_TEST_*-prefixed like the pidfile
+  // fakes above; the node-step fakes stay AFF_* (that step is not wrapped).
+  const fakePytest = writeFake(bin, "fake-pytest", '#!/bin/sh\nexit ${FROOD_TEST_PYTEST_EXIT:-0}\n');
   const fakeNode = writeFake(
     bin,
     "fake-node",
@@ -638,7 +691,7 @@ function runMakeTest(dir, { pytestExit = "0", nodeExit = "0", held = false, cmdl
     env: spawnEnv({
       SUITE_LOCK_ROOT: root,
       SUITE_LOCK_POLL: "0.2",
-      AFF_PYTEST_EXIT: pytestExit,
+      FROOD_TEST_PYTEST_EXIT: pytestExit,
       AFF_NODE_EXIT: nodeExit,
       AFF_MARKER: marker,
       // The held case exercises the short-circuit branch; the rest exercise
