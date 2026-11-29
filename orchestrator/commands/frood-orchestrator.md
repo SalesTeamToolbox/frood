@@ -246,8 +246,10 @@ via a `claude://` link, so every ticket session nests under the dispatcher. For 
 
 `node {{ORCH_REPO}}/bin/desk.mjs status` shows each ticket's session and stage; the dispatched streams' events arrive
 through the one `watch --events`, so a single desk session handles every escalation. The train stays serial: before
-departing a ticket, `dispatch.mjs cap --kind train --exclude <that ticket>` must pass (default 1: no other ticket
-may be in the train), and never run two suites at once (box-wide lock).
+departing a ticket, `dispatch.mjs cap --kind train --exclude <that ticket>` must pass (default 1: the cap counts
+trains running — live markers under `.opencode/board/trains/`, held by `ops/train.sh` — not `ready` tickets);
+when refused, wait for that train to end (its marker disappears) and re-run `cap`, so several `ready` tickets
+depart one after another. Never run two suites at once (box-wide lock).
 <!-- /cc-only -->
 <!-- oc-only -->
 OpenCode has no desktop session tool. Run the first group's tickets serially, or launch each as the headless
