@@ -44,7 +44,8 @@
 # held|skipped (FROOD_SUITE_LOCK_HELD)|skipped (SUITE_LOCK=0)|unlocked (no
 # lib).
 #
-# Train marker: right after argument parsing, train.sh holds a marker
+# Train marker: after the main-checkout paths are resolved (below `main_root`),
+# before lint, train.sh holds a marker
 # $main_root/.opencode/board/trains/<ticket>.json =
 # {"ticket", "pid": $$, "starttime": <field 22 of /proc/$$/stat, or null
 # when /proc is absent>, "started": ISO-8601 UTC, "host"} (host is

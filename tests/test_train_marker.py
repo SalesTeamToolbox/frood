@@ -23,6 +23,7 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -406,3 +407,62 @@ class TestMarkerSameTicket:
         res = run_train(repo, ticket, bin_dir, reports_root)
         assert res.returncode == 0, res.stderr
         assert not marker_path(repo, ticket).exists(), "stale marker was not replaced/removed"
+
+
+class TestMarkerSuiteLockWait:
+    def test_marker_present_while_waiting_on_suite_lock(self, tmp_path):
+        # EGM F: a train waiting on the suite lock counts as running — its
+        # marker is already held while it queues behind a live holder.
+        ticket = "marker-ticket"
+        bin_dir = tmp_path / "bin"
+        make_stub_ruff(bin_dir)
+        reports_root = tmp_path / "reports"
+        repo = make_fixture(
+            tmp_path,
+            ticket,
+            tracked_files={"tests/test_marker-ticket.py": PASS_PY},
+            copy_lock_lib=True,
+        )
+        slroot = tmp_path / "slroot"
+        held = slroot / "held"
+        held.mkdir(parents=True)
+        (held / "owner").write_text(
+            "train: fake live holder\npid 999, since now\ntoken fake-token\n"
+        )
+        stop = threading.Event()
+
+        def beat():
+            while not stop.is_set():
+                try:
+                    os.utime(held / "owner", None)
+                except FileNotFoundError:
+                    return
+                time.sleep(0.2)
+
+        beater = threading.Thread(target=beat, daemon=True)
+        beater.start()
+        proc = popen_train(
+            repo,
+            ticket,
+            bin_dir,
+            reports_root,
+            env_extra={"SUITE_LOCK_POLL": "1", "SUITE_LOCK_STALE": "3"},
+        )
+        try:
+            marker = marker_path(repo, ticket)
+            assert wait_for(marker), "marker never appeared while queued on the lock"
+            time.sleep(1.0)
+            assert proc.poll() is None, "train must still be waiting on the live holder"
+        finally:
+            stop.set()
+            beater.join(timeout=5)
+            shutil.rmtree(held, ignore_errors=True)
+        try:
+            rc = proc.wait(timeout=60)
+            _, err = proc.communicate(timeout=10)
+            assert rc == 0, err
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=30)
+        assert not marker_path(repo, ticket).exists(), "marker left behind after exit 0"

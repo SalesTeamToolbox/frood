@@ -223,6 +223,8 @@ test("cap train: dead-pid and junk markers are ignored", () => {
   const c = run(r, "cap", "--kind", "train", "--exclude", "b-one", "--json");
   assert.equal(c.status, 0, c.stderr);
   assert.deepEqual(JSON.parse(c.stdout), { kind: "train", running: 0, max: 1, ok: true });
+  assert.ok(fs.existsSync(path.join(r, ".opencode", "board", "trains", "a-one.json")), "dispatch never deletes a marker");
+  assert.ok(fs.existsSync(path.join(r, ".opencode", "board", "trains", "b-one.json")), "dispatch never deletes a marker");
 });
 
 test("cap train: starttime mismatch (pid reused) is ignored", () => {
