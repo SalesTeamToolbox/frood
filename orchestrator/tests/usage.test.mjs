@@ -216,10 +216,10 @@ test("goLedger never surfaces message content (bar 1)", () => {
 test("goCost prices unknown models at the max rate, -free at $0, and keeps DeepSeek peak (bar 6)", () => {
   const off = Date.UTC(2026, 10, 17, 12, 0, 0); // Tuesday, off-peak
   const peak = Date.UTC(2026, 10, 16, 2, 30, 0); // Monday 02:30 UTC
-  // Unknown model: highest rate in each column (input 0.37), unrated.
+  // Unknown model: highest rate in each column (input 3.00 = kimi-k3 now), unrated.
   const u = goCost("mystery-model", { input: 1e6 }, off);
   assert.equal(u.unrated, true);
-  assert.ok(Math.abs(u.usd - 0.37) < 1e-9, JSON.stringify(u));
+  assert.ok(Math.abs(u.usd - 3.00) < 1e-9, JSON.stringify(u));
   // -free model: $0, never unrated.
   assert.deepEqual(goCost("iceman-contributor-free", { input: 1e6, output: 1e6 }, off), { usd: 0, unrated: false });
   // DeepSeek peak x2 on input+output, cache untouched by the multiplier.
@@ -234,6 +234,27 @@ test("goCost prices unknown models at the max rate, -free at $0, and keeps DeepS
   // No tokens at all: $0, not unrated (the caller counts no_tokens).
   assert.deepEqual(goCost("mimo-v2.6-flash", {}, off), { usd: 0, unrated: false });
   assert.deepEqual(goCost("mystery-model", { input: null, output: null }, off), { usd: 0, unrated: false });
+});
+
+test("goCost prices deepseek-v4-pro, kimi-k3, glm-5.3 from their rows (go-pacing-rates)", () => {
+  // Same peak-hours helper as the DeepSeek test above: Monday 02:30 UTC is peak,
+  // Tuesday 12:00 UTC is off-peak.
+  const off = Date.UTC(2026, 10, 17, 12, 0, 0); // Tuesday, off-peak
+  const peak = Date.UTC(2026, 10, 16, 2, 30, 0); // Monday 02:30 UTC
+  assert.equal(isPeak(peak), true);
+  assert.equal(isPeak(off), false);
+  // deepseek-v4-pro: 0.70 + 1.39 = $2.09 off-peak (0.4 x list); peak x2 on input+output → $4.18
+  const dspOff = goCost("deepseek-v4-pro", { input: 1e6, output: 1e6 }, off);
+  assert.deepEqual(dspOff, { usd: 2.09, unrated: false });
+  const dspPeak = goCost("deepseek-v4-pro", { input: 1e6, output: 1e6 }, peak);
+  assert.deepEqual(dspPeak, { usd: 4.18, unrated: false });
+  // kimi-k3 and glm-5.3 from their rows, never unrated.
+  assert.deepEqual(goCost("kimi-k3", { input: 1e6, output: 1e6 }, off), { usd: 18.00, unrated: false });
+  assert.deepEqual(goCost("glm-5.3", { input: 1e6, output: 1e6 }, off), { usd: 5.80, unrated: false });
+  // Unknown-model fallback now uses the new column maxima: 3.00 in / 15.00 out / 0.30 cache read.
+  assert.ok(Math.abs(goCost("mystery-model", { input: 1e6 }, off).usd - 3.00) < 1e-9);
+  assert.ok(Math.abs(goCost("mystery-model", { output: 1e6 }, off).usd - 15.00) < 1e-9);
+  assert.ok(Math.abs(goCost("mystery-model", { cache_read: 1e6 }, off).usd - 0.30) < 1e-9);
 });
 
 test("goLedger counts unrated and tokenless rows; t is completed ?? time_created (bars 2, 6)", () => {
@@ -417,7 +438,7 @@ test("GO_MODEL_LIMITS: Claude-via-Go has no rate, prices at the max, unrated", (
   // highest rate in each column, counted unrated — never free.
   const c = goCost("claude-haiku-5-5", { input: 1e6 }, Date.UTC(2026, 10, 17, 12, 0, 0));
   assert.equal(c.unrated, true);
-  assert.ok(Math.abs(c.usd - 0.37) < 1e-9, JSON.stringify(c));
+  assert.ok(Math.abs(c.usd - 3.00) < 1e-9, JSON.stringify(c));
   // The limits columns still carry the plan's $15 rows, with the right minima.
   for (const [plan, column] of Object.entries(GO_MODEL_LIMITS)) {
     assert.equal(Math.min(...Object.values(column)), plan === "go" ? 15 : 60, `${plan} minimum`);
