@@ -13,14 +13,11 @@ import { isoToMs } from "./util.mjs";
 export const CHILD_ROLES = ["worker", "critic", "scout", "senior", "nested", "orchestrator"];
 
 // Where Claude Code top-level transcripts live, resolved at call time (lazy:
-// no import-time path constant in bin/learn/*).
-export function claudeProjectsDir() {
-  return path.join(
-    process.env.HOME || process.env.USERPROFILE || os.homedir(),
-    ".claude",
-    "projects",
-  );
-}
+// no import-time path constant in bin/learn/*). Defined in paths.mjs,
+// imported for internal use and re-exported so existing importers
+// (frood-learn.mjs, tests) keep working.
+import { claudeProjectsDir } from "./paths.mjs";
+export { claudeProjectsDir };
 
 export function readClaudeCodeJSONL(filePath, { preferAgentId = false } = {}) {
   let raw;
@@ -435,7 +432,10 @@ function ccIsDenial(text, isError) {
 // the plan schema (§ Schemas):
 //   {at, source:"cc", session, harness:"claude-code", repo, stream:null, kind, data, ref:{file, line}}
 // `data` never carries message text or tool inputs (privacy).
-// Never throws; a missing projectsDir yields nothing.
+// Each file is streamed line by line: a running last-valid timestamp resolves a
+// custom-title line from the last valid earlier line, and a pending-title buffer
+// resolves it from the first valid later line (else the file mtime). Never
+// throws; a missing projectsDir yields nothing.
 export function* events({ projectsDir = claudeProjectsDir(), since = null, until = null } = {}) {
   if (!projectsDir) return;
   if (!fs.existsSync(projectsDir)) return;
@@ -474,48 +474,57 @@ export function* events({ projectsDir = claudeProjectsDir(), since = null, until
 
   for (const { file, subagent, base } of files) {
     // Skip a file whose mtime < since.
-    if (since != null) {
-      let mtimeMs;
-      try { mtimeMs = fs.statSync(file).mtimeMs; } catch { continue; }
-      if (mtimeMs < since) continue;
-    }
+    let stat;
+    try { stat = fs.statSync(file); } catch { continue; }
+    if (since != null && stat.mtimeMs < since) continue;
 
     let content;
     try { content = fs.readFileSync(file, "utf8"); } catch { continue; }
+    const fileMtimeMs = stat.mtimeMs;
     const rawLines = content.split(/\r?\n/);
-    let fileMtimeMs = null;
-    try { fileMtimeMs = fs.statSync(file).mtimeMs; } catch {}
-    // Parse each line once and record its timestamp ms so a custom-title line
-    // without a timestamp can resolve `at` from a neighbor (finding 1). Real
-    // custom-title lines carry type/customTitle/sessionId but no timestamp.
-    const parsed = [];
+
+    // Running last valid timestamp in this file.
+    let lastValidTs = null;
+    // Custom-title lines without a timestamp, awaiting their first-valid-later
+    // timestamp (or the file mtime at end of file).
+    const pending = [];
+
+    // Build a title row, window-filtered. Returns null when the row is outside
+    // [since, until].
+    const titleRow = (v, lineNo, atMs, rowSession, rowCwd) => {
+      const at = new Date(atMs).toISOString();
+      if (since != null && atMs < since) return null;
+      if (until != null && atMs > until) return null;
+      return {
+        at,
+        source: "cc",
+        session: rowSession,
+        harness: "claude-code",
+        repo: rowCwd || null,
+        stream: null,
+        kind: "title",
+        data: { title: v.customTitle.trim() },
+        ref: { file, line: lineNo },
+      };
+    };
+
+    function* flushPending(atMs) {
+      while (pending.length) {
+        const { lineNo: pLineNo, v: pV, session: pSession, cwd: pCwd } = pending.shift();
+        const row = titleRow(pV, pLineNo, atMs, pSession, pCwd);
+        if (row) yield row;
+      }
+    }
+
     for (let i = 0; i < rawLines.length; i += 1) {
       const rawLine = rawLines[i];
+      const lineNo = i + 1;
       let v = null;
       let atMs = null;
       if (rawLine.trim()) {
         try { v = JSON.parse(rawLine); } catch {}
         if (v && typeof v === "object") atMs = isoToMs(v.timestamp);
       }
-      parsed.push({ lineNo: i + 1, v, atMs });
-    }
-    // lastValid[i]: last valid atMs at index <= i.
-    const lastValid = new Array(parsed.length);
-    let lv = null;
-    for (let i = 0; i < parsed.length; i += 1) {
-      if (parsed[i].atMs) lv = parsed[i].atMs;
-      lastValid[i] = lv;
-    }
-    // nextValid[i]: first valid atMs at index >= i.
-    const nextValid = new Array(parsed.length);
-    let nv = null;
-    for (let i = parsed.length - 1; i >= 0; i -= 1) {
-      if (parsed[i].atMs) nv = parsed[i].atMs;
-      nextValid[i] = nv;
-    }
-
-    for (let p = 0; p < parsed.length; p += 1) {
-      const { lineNo, v, atMs } = parsed[p];
       if (!v || typeof v !== "object") continue;
 
       const type = v.type;
@@ -528,36 +537,40 @@ export function* events({ projectsDir = claudeProjectsDir(), since = null, until
         ? (agentId || base.replace(/\.jsonl$/, "").replace(/^agent-/, "") || null)
         : (sessionId || path.basename(base, ".jsonl"));
 
-      // Resolve `at`: custom-title lines carry no timestamp on real transcripts,
-      // so use the last valid timestamp earlier in the file, else the first valid
-      // later, else the file mtime. Every other line type is skipped when it has
-      // no valid timestamp (the since/until window filter then applies to the
-      // resolved `at`).
-      let rowAtMs = atMs;
-      if (type === "custom-title" && typeof v.customTitle === "string" && v.customTitle.trim() && !rowAtMs) {
-        rowAtMs = lastValid[p] || nextValid[p + 1] || fileMtimeMs;
-      }
-      if (!rowAtMs) continue; // lines without a valid timestamp are skipped
-      const at = new Date(rowAtMs).toISOString();
+      const isTitle = type === "custom-title" && typeof v.customTitle === "string" && v.customTitle.trim();
 
-      // Drop rows with `at` outside [since, until] when given.
-      if (since != null && rowAtMs < since) continue;
-      if (until != null && rowAtMs > until) continue;
-
-      if (type === "custom-title" && typeof v.customTitle === "string" && v.customTitle.trim()) {
-        yield {
-          at,
-          source: "cc",
-          session,
-          harness: "claude-code",
-          repo: cwd || null,
-          stream: null,
-          kind: "title",
-          data: { title: v.customTitle.trim() },
-          ref: { file, line: lineNo },
-        };
+      // A custom-title line carries no timestamp on real transcripts: resolve
+      // `at` from the last valid earlier line, else buffer for the first valid
+      // later line.
+      if (isTitle && !atMs) {
+        if (lastValidTs !== null) {
+          const row = titleRow(v, lineNo, lastValidTs, session, cwd);
+          if (row) yield row;
+        } else {
+          pending.push({ lineNo, v, session, cwd });
+        }
         continue;
       }
+
+      if (atMs !== null) lastValidTs = atMs;
+      // First valid later timestamp resolves any buffered titles (they precede
+      // this line in the file, so emitting them here keeps path order).
+      yield* flushPending(atMs);
+
+      if (isTitle) {
+        // Title line with its own timestamp: at is that timestamp.
+        const row = titleRow(v, lineNo, atMs, session, cwd);
+        if (row) yield row;
+        continue;
+      }
+
+      // Lines without a valid timestamp are skipped.
+      if (!atMs) continue;
+      const at = new Date(atMs).toISOString();
+
+      // Drop rows with `at` outside [since, until] when given.
+      if (since != null && atMs < since) continue;
+      if (until != null && atMs > until) continue;
 
       if (type === "assistant" && msg) {
         const items = Array.isArray(msg.content) ? msg.content : [];
@@ -626,6 +639,15 @@ export function* events({ projectsDir = claudeProjectsDir(), since = null, until
           }
         }
         continue;
+      }
+    }
+
+    // Titles never resolved: file mtime as `at`.
+    if (fileMtimeMs) {
+      while (pending.length) {
+        const { lineNo: pLineNo, v: pV, session: pSession, cwd: pCwd } = pending.shift();
+        const row = titleRow(pV, pLineNo, fileMtimeMs, pSession, pCwd);
+        if (row) yield row;
       }
     }
   }
