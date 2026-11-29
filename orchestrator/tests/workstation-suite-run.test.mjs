@@ -187,6 +187,52 @@ test("MemoryHigh is 5/6 of --memory-max on the live unit", NEED_SYSTEMD, async (
   }
 });
 
+test("a stop that fails while the unit registers is retried until the unit dies", NEED_SYSTEMD, async () => {
+  // Senior note 2: the first `systemctl stop` calls fail (unit not yet
+  // registered); the trap must retry instead of releasing the caller while
+  // the suite runs. With the old single-stop code the script would block in
+  // `wait` until the sleep ended.
+  const fakebin = tmp("ws-sr-flaky-");
+  fs.writeFileSync(path.join(fakebin, "count"), "0");
+  fs.writeFileSync(path.join(fakebin, "systemctl"), [
+    "#!/bin/bash",
+    'if [ "$2" = "stop" ]; then',
+    '  n=$(cat "$FAKEBIN/count" 2>/dev/null || echo 0)',
+    '  echo $((n + 1)) > "$FAKEBIN/count"',
+    '  if [ "$n" -lt 2 ]; then echo "fake: unit not loaded" >&2; exit 1; fi',
+    "fi",
+    'exec /usr/bin/systemctl "$@"',
+    "",
+  ].join("\n"), { mode: 0o755 });
+  const child = spawn("/bin/bash", [SUITE_RUN, "--name", "test-retry", "--", "sleep", "30"], {
+    env: { ...process.env, PATH: `${fakebin}:/usr/bin:/bin`, FAKEBIN: fakebin },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stderr = "";
+  child.stdout.resume();
+  child.stderr.on("data", (d) => { stderr += d; });
+  const exited = new Promise((resolve) => child.on("close", (code) => resolve(code)));
+  try {
+    let unit = null;
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline) {
+      unit = trackUnitFromStderr(stderr);
+      if (unit) break;
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    assert.ok(unit, "saw the Running as unit line");
+    child.kill("SIGTERM"); // our own child
+    const code = await exited;
+    assert.equal(code, 143, `caller exits 143, got ${code}`);
+    assert.ok(unitGone(unit), "the unit is gone after the retried stop");
+    const stops = Number(fs.readFileSync(path.join(fakebin, "count"), "utf8").trim());
+    assert.ok(stops >= 3, `stop was retried (count=${stops})`);
+  } finally {
+    try { child.kill("SIGKILL"); } catch {}
+    await exited;
+  }
+});
+
 test("TERM stops a stubborn (TERM-ignoring) unit and the caller exits 143", NEED_SYSTEMD, async () => {
   const t0 = Date.now();
   const child = spawn("/bin/bash", [SUITE_RUN, "--name", "test-stub", "--", "bash", "-c", 'trap "" TERM; sleep 60'], {

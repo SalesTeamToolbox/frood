@@ -21,12 +21,15 @@
 #   SUITE_RUN=0   skip systemd entirely and run the command directly (no WARN)
 #
 # Without a working systemd user bus the command runs directly with one WARN on
-# stderr. Signals TERM/INT/HUP stop the unit (bounded by TimeoutStopSec) and
-# exit 143/130. When the unit's result is oom-kill, print an ERROR line and
+# stderr. Signals TERM/INT/HUP stop the unit (the stop is retried until the
+# systemd-run child has exited, bounded ~10 s, so a signal landing before the
+# unit registers cannot release the caller while the suite runs) and exit
+# 143/130. When the unit's result is oom-kill, print an ERROR line and
 # exit 137 so it is never read as a test failure. After every run the unit is
 # reset-failed: failed units are not always garbage-collected promptly
 # (CollectMode=inactive only sweeps them on a later manager event), and
-# reset-failed unloads the dead transient unit at once.
+# reset-failed unloads the dead transient unit at once. If no result line
+# was captured at all, the unit is stopped before exiting.
 #
 
 NAME="run"
@@ -132,15 +135,20 @@ fi
 
 # Explicit environment allowlist: systemd-run does not pass the caller's
 # environment through, so forward exactly these when set. Never the whole env.
+# Passed as --setenv=NAME (no value on argv: systemd-run takes the value from
+# its own environment, which the export below guarantees), so secrets never
+# sit on the command line or in the unit's properties — verified on
+# systemd 262, 2026-11-29.
 ENV_ARGS=()
 for _v in PATH HOME TMPDIR LANG LC_ALL VIRTUAL_ENV PYTHONPATH; do
   if [ -n "${!_v+x}" ]; then
-    ENV_ARGS+=(--setenv="$_v=${!_v}")
+    export "$_v" 2>/dev/null || true
+    ENV_ARGS+=(--setenv="$_v")
   fi
 done
 for _v in $(compgen -e); do
   case "$_v" in
-    FROOD_*|SUITE_LOCK*) ENV_ARGS+=(--setenv="$_v=${!_v}") ;;
+    FROOD_*|SUITE_LOCK*) ENV_ARGS+=(--setenv="$_v") ;;
   esac
 done
 
@@ -169,11 +177,37 @@ unload_unit() {
 }
 
 STOPPING=0
+LAUNCHING=0  # set to 1 immediately before the systemd-run fork below, so a
+             # trap can tell "signalled before launch" (exit at once) from
+             # "signalled after fork" (the unit may still register)
+
+# Bounded stop-until-exited: retry `stop` every 0.5 s up to ~10 s until the
+# systemd-run child has exited and the unit reports gone. A signal landing
+# after the fork but before the unit is registered (or before RUNPID is set)
+# makes a single `stop` fail on a not-yet-loaded unit; without the retry the
+# caller would exit while the suite goes on to run. An unset RUNPID counts as
+# not-exited (keep stopping — any unit registering inside the window is
+# caught by a later iteration); LAUNCHING=0 means the fork never happened.
+stop_unit_sync() {
+  local end=$((SECONDS + 10)) state
+  while :; do
+    timeout 5 systemctl --user stop "$UNIT" >/dev/null 2>&1
+    if [ -n "$RUNPID" ] && ! kill -0 "$RUNPID" 2>/dev/null; then
+      state=$(timeout 5 systemctl --user show -p ActiveState --value "$UNIT" 2>/dev/null)
+      case "$state" in ""|inactive|failed) return 0 ;; esac
+    elif [ "$LAUNCHING" = "0" ]; then
+      return 0
+    fi
+    [ $SECONDS -ge $end ] && return 1
+    sleep 0.5
+  done
+}
+
 on_term() {  # TERM/HUP -> stop the unit, reap the child, exit 143
   [ "$STOPPING" = "1" ] && return
   STOPPING=1
   trap '' TERM INT HUP
-  timeout 15 systemctl --user stop "$UNIT" >/dev/null 2>&1
+  stop_unit_sync
   wait "$RUNPID" 2>/dev/null
   unload_unit
   cleanup_cap
@@ -183,7 +217,7 @@ on_int() {  # INT -> same, exit 130
   [ "$STOPPING" = "1" ] && return
   STOPPING=1
   trap '' TERM INT HUP
-  timeout 15 systemctl --user stop "$UNIT" >/dev/null 2>&1
+  stop_unit_sync
   wait "$RUNPID" 2>/dev/null
   unload_unit
   cleanup_cap
@@ -192,6 +226,7 @@ on_int() {  # INT -> same, exit 130
 trap on_term TERM HUP
 trap on_int INT
 
+LAUNCHING=1
 systemd-run --user --unit="$UNIT" --wait --pipe \
   --nice=10 \
   "${HIGH_ARGS[@]}" \
@@ -220,6 +255,13 @@ if ! grep -q "^Running as unit:" "$CAP" 2>/dev/null; then
   echo "WARN: suite-run: unit failed to start, running directly" >&2
   cleanup_cap
   exec "${ORIG_ARGS[@]}"
+fi
+
+# No result line captured (systemd-run died, or the bus dropped the reply):
+# the unit may still be running with nobody watching it, so stop it before
+# exiting rather than leaving an orphan behind. Ignored errors: best-effort.
+if ! grep -q "Finished with result:" "$CAP" 2>/dev/null; then
+  timeout 15 systemctl --user stop "$UNIT" >/dev/null 2>&1
 fi
 
 RESULT="$(grep -E "^[[:space:]]*Finished with result:" "$CAP" 2>/dev/null | tail -1 | awk '{print $NF}')"
