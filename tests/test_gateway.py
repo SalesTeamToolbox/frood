@@ -8,6 +8,7 @@ an httpx.MockTransport and the credential db is a temp sqlite file.
 import json
 import logging
 import sqlite3
+import time
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -54,12 +55,18 @@ SSE_CHUNKS = [
 ]
 
 
-def _settings(**overrides) -> Settings:
+def _settings(tmp_path=None, **overrides) -> Settings:
     kw = {
         "frood_gateway_token": TOKEN,
         "gateway_go_base_url": BASE_URL,
         "gateway_go_models": MODELS,
     }
+    if tmp_path is not None:
+        # The pace guard reads this path per request; point it at a file that
+        # does not exist so the live ~/.config/orchestrator/go-usage.jsonl is
+        # never consulted and pace reads "unknown" (allowed). Tests that want
+        # to pin a snapshot pass gateway_go_usage_path in ``overrides``.
+        kw["gateway_go_usage_path"] = str(tmp_path / "go-usage.jsonl")
     kw.update(overrides)
     return Settings(**kw)
 
@@ -97,6 +104,7 @@ def _client_for(
     else:
         monkeypatch.setenv("OPENCODE_DB", str(db_path))
     gw_module._go_key_cache.clear()
+    gw_module._go_state_cache.clear()
     gw_module._crit_logged_hosts.clear()
     return TestClient(create_app())
 
@@ -132,10 +140,10 @@ def _streaming_handler(seen, chunks=SSE_CHUNKS):
 # -- bar 1: streaming passthrough -------------------------------------------
 
 
-def test_streaming_passthrough_bytes_in_order(monkeypatch):
+def test_streaming_passthrough_bytes_in_order(monkeypatch, tmp_path):
     """GW-01: SSE chunks arrive identical and in order through create_app."""
     seen: list = []
-    client = _client_for(monkeypatch, _settings(), _streaming_handler(seen))
+    client = _client_for(monkeypatch, _settings(tmp_path), _streaming_handler(seen))
     resp = client.post("/gw/v1/messages", json=_msg_body(stream=True), headers=AUTH_BEARER)
     assert resp.status_code == 200
     assert resp.content == b"".join(SSE_CHUNKS)
@@ -144,10 +152,49 @@ def test_streaming_passthrough_bytes_in_order(monkeypatch):
     assert resp.headers["x-accel-buffering"] == "no"
 
 
+def test_passthrough_ignores_live_go_snapshot(monkeypatch, tmp_path):
+    """GW-21: the /gw request path never consults the live go-usage snapshot.
+
+    HOME points at a temp dir whose go-usage.jsonl says weekly pct 99 with a
+    fresh ``at``. If the gateway read the live default
+    (~/.config/orchestrator/go-usage.jsonl), this request would be refused
+    429 (pace "over" vs the 90 % limit). _settings() instead points the
+    gateway at a missing temp file (pace "unknown", allowed), so the request
+    returns 200 - proving the live default is never consulted. The same
+    request with ``gateway_go_usage_path=<that 99 % file>`` is refused 429,
+    proving the setting - not HOME - is what the gateway reads.
+    """
+    fake_home = tmp_path / "home"
+    (fake_home / ".config" / "orchestrator").mkdir(parents=True)
+    snapshot = {"at": time.time(), "weekly": {"pct": 99, "status": "ok"}}
+    (fake_home / ".config" / "orchestrator" / "go-usage.jsonl").write_text(
+        json.dumps(snapshot) + "\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    seen: list = []
+    client = _client_for(monkeypatch, _settings(tmp_path), _streaming_handler(seen))
+    resp = client.post("/gw/v1/messages", json=_msg_body(stream=True), headers=AUTH_BEARER)
+    assert resp.status_code == 200
+
+    # Same request, same process: point the gateway at the 99 % snapshot =>
+    # refused 429, so the setting is what the gateway reads.
+    client2 = _client_for(
+        monkeypatch,
+        _settings(
+            tmp_path,
+            gateway_go_usage_path=str(fake_home / ".config" / "orchestrator" / "go-usage.jsonl"),
+        ),
+        _streaming_handler(seen),
+    )
+    resp2 = client2.post("/gw/v1/messages", json=_msg_body(stream=True), headers=AUTH_BEARER)
+    assert resp2.status_code == 429
+
+
 # -- bar 2: upstream request shape -------------------------------------------
 
 
-def test_upstream_request_shape(monkeypatch):
+def test_upstream_request_shape(monkeypatch, tmp_path):
     """GW-02: URL, headers and rewritten body seen by the mock upstream."""
     seen: list = []
 
@@ -159,7 +206,7 @@ def test_upstream_request_shape(monkeypatch):
             json={"id": "msg_1", "type": "message", "usage": {"input_tokens": 3}},
         )
 
-    client = _client_for(monkeypatch, _settings(), handler)
+    client = _client_for(monkeypatch, _settings(tmp_path), handler)
     body = _msg_body()
     resp = client.post(
         "/gw/v1/messages",
@@ -186,10 +233,10 @@ def test_upstream_request_shape(monkeypatch):
 # -- bar 3: stable session ids -----------------------------------------------
 
 
-def test_session_id_stable_per_conversation(monkeypatch):
+def test_session_id_stable_per_conversation(monkeypatch, tmp_path):
     """GW-03: same header/user_id => same x-opencode-session, else different."""
     seen: list = []
-    client = _client_for(monkeypatch, _settings(), _streaming_handler(seen))
+    client = _client_for(monkeypatch, _settings(tmp_path), _streaming_handler(seen))
 
     def post(extra_headers=None, extra_body=None):
         body = _msg_body(stream=True)
@@ -223,20 +270,20 @@ def test_session_id_stable_per_conversation(monkeypatch):
 # -- bar 4: auth ---------------------------------------------------------------
 
 
-def test_auth_missing_token_401(monkeypatch):
+def test_auth_missing_token_401(monkeypatch, tmp_path):
     """GW-04a: no credential => 401 Anthropic authentication_error."""
     seen: list = []
-    client = _client_for(monkeypatch, _settings(), _streaming_handler(seen))
+    client = _client_for(monkeypatch, _settings(tmp_path), _streaming_handler(seen))
     resp = client.post("/gw/v1/messages", json=_msg_body())
     assert resp.status_code == 401
     assert resp.json()["error"]["type"] == "authentication_error"
     assert seen == []
 
 
-def test_auth_wrong_token_401(monkeypatch):
+def test_auth_wrong_token_401(monkeypatch, tmp_path):
     """GW-04b: wrong credential => 401, upstream never called."""
     seen: list = []
-    client = _client_for(monkeypatch, _settings(), _streaming_handler(seen))
+    client = _client_for(monkeypatch, _settings(tmp_path), _streaming_handler(seen))
     resp = client.post(
         "/gw/v1/messages", json=_msg_body(), headers={"Authorization": "Bearer nope"}
     )
@@ -245,20 +292,22 @@ def test_auth_wrong_token_401(monkeypatch):
     assert seen == []
 
 
-def test_auth_bearer_and_key_ok(monkeypatch):
+def test_auth_bearer_and_key_ok(monkeypatch, tmp_path):
     """GW-04c: Bearer and x-api-key both authorize."""
     seen: list = []
-    client = _client_for(monkeypatch, _settings(), _streaming_handler(seen))
+    client = _client_for(monkeypatch, _settings(tmp_path), _streaming_handler(seen))
     assert client.post("/gw/v1/messages", json=_msg_body(), headers=AUTH_BEARER).status_code == 200
     assert client.post("/gw/v1/messages", json=_msg_body(), headers=AUTH_KEY).status_code == 200
     assert client.get("/gw/v1/models", headers=AUTH_KEY).status_code == 200
     assert len(seen) == 2
 
 
-def test_auth_empty_configured_token_503(monkeypatch):
+def test_auth_empty_configured_token_503(monkeypatch, tmp_path):
     """GW-04d: empty FROOD_GATEWAY_TOKEN => 503 for every route."""
     seen: list = []
-    client = _client_for(monkeypatch, _settings(frood_gateway_token=""), _streaming_handler(seen))
+    client = _client_for(
+        monkeypatch, _settings(tmp_path, frood_gateway_token=""), _streaming_handler(seen)
+    )
     for resp in (
         client.post("/gw/v1/messages", json=_msg_body(), headers=AUTH_BEARER),
         client.get("/gw/v1/models", headers=AUTH_BEARER),
@@ -272,12 +321,12 @@ def test_auth_empty_configured_token_503(monkeypatch):
 # -- bar 5: loopback ----------------------------------------------------------
 
 
-def test_non_loopback_host_503_and_critical(monkeypatch, caplog):
+def test_non_loopback_host_503_and_critical(monkeypatch, tmp_path, caplog):
     """GW-05a: DASHBOARD_HOST=0.0.0.0 => 503 plus one critical log."""
     seen: list = []
     client = _client_for(
         monkeypatch,
-        _settings(dashboard_host="0.0.0.0"),  # noqa: S104 — loopback-gate test target, never bound
+        _settings(tmp_path, dashboard_host="0.0.0.0"),  # noqa: S104 — loopback-gate test target, never bound
         _streaming_handler(seen),
     )
     with caplog.at_level(logging.CRITICAL, logger="frood.gateway"):
@@ -290,7 +339,7 @@ def test_non_loopback_host_503_and_critical(monkeypatch, caplog):
     assert "0.0.0.0" in criticals[0].getMessage()  # noqa: S104 — asserts the logged test value
 
 
-def test_non_loopback_client_403(monkeypatch):
+def test_non_loopback_client_403(monkeypatch, tmp_path):
     """GW-05b: a non-loopback client host is refused with 403."""
     seen: list = []
 
@@ -320,12 +369,12 @@ def test_non_loopback_client_403(monkeypatch):
 # -- bar 6: model routing -----------------------------------------------------
 
 
-def test_claude_models_refused(monkeypatch):
+def test_claude_models_refused(monkeypatch, tmp_path):
     """GW-06a: claude-* ids => 403 and the upstream is never called."""
     seen: list = []
     client = _client_for(
         monkeypatch,
-        _settings(gateway_go_models="claude-sonnet-4-6," + MODELS),
+        _settings(tmp_path, gateway_go_models="claude-sonnet-4-6," + MODELS),
         _streaming_handler(seen),
     )
     for model in ("claude-sonnet-4-6", "CLAUDE-x", "Claude-Opus-4-1"):
@@ -335,10 +384,10 @@ def test_claude_models_refused(monkeypatch):
     assert seen == []
 
 
-def test_unknown_model_404(monkeypatch):
+def test_unknown_model_404(monkeypatch, tmp_path):
     """GW-06b: unrouted id => 404 not_found_error, upstream never called."""
     seen: list = []
-    client = _client_for(monkeypatch, _settings(), _streaming_handler(seen))
+    client = _client_for(monkeypatch, _settings(tmp_path), _streaming_handler(seen))
     resp = client.post("/gw/v1/messages", json=_msg_body(model="gpt-zzz"), headers=AUTH_BEARER)
     assert resp.status_code == 404
     assert resp.json()["error"]["type"] == "not_found_error"
@@ -346,10 +395,10 @@ def test_unknown_model_404(monkeypatch):
     assert seen == []
 
 
-def test_count_tokens_404(monkeypatch):
+def test_count_tokens_404(monkeypatch, tmp_path):
     """GW-06c: count_tokens falls back to estimating (404 not_found_error)."""
     seen: list = []
-    client = _client_for(monkeypatch, _settings(), _streaming_handler(seen))
+    client = _client_for(monkeypatch, _settings(tmp_path), _streaming_handler(seen))
     resp = client.post("/gw/v1/messages/count_tokens", json=_msg_body(), headers=AUTH_BEARER)
     assert resp.status_code == 404
     assert resp.json()["error"]["type"] == "not_found_error"
@@ -371,7 +420,7 @@ def _error_handler(seen, status, payload):
 # -- bar 7: upstream errors ----------------------------------------------------
 
 
-def test_upstream_400_500_forwarded_unchanged(monkeypatch):
+def test_upstream_400_500_forwarded_unchanged(monkeypatch, tmp_path):
     """GW-07a: upstream 4xx/5xx status and body forwarded unchanged."""
     bodies = [
         (400, {"type": "error", "error": {"type": "invalid_request_error", "message": "bad"}}),
@@ -379,14 +428,16 @@ def test_upstream_400_500_forwarded_unchanged(monkeypatch):
     ]
     for status, payload in bodies:
         seen: list = []
-        client = _client_for(monkeypatch, _settings(), _error_handler(seen, status, payload))
+        client = _client_for(
+            monkeypatch, _settings(tmp_path), _error_handler(seen, status, payload)
+        )
         resp = client.post("/gw/v1/messages", json=_msg_body(), headers=AUTH_BEARER)
         assert resp.status_code == status
         assert resp.content == json.dumps(payload).encode()
         assert len(seen) == 1
 
 
-def test_upstream_streaming_error_status(monkeypatch):
+def test_upstream_streaming_error_status(monkeypatch, tmp_path):
     """GW-07b: streaming request with error status returns the body as JSON."""
     payload = {"type": "error", "error": {"type": "invalid_request_error", "message": "nope"}}
 
@@ -395,13 +446,13 @@ def test_upstream_streaming_error_status(monkeypatch):
             400, headers={"content-type": "application/json"}, content=json.dumps(payload).encode()
         )
 
-    client = _client_for(monkeypatch, _settings(), handler)
+    client = _client_for(monkeypatch, _settings(tmp_path), handler)
     resp = client.post("/gw/v1/messages", json=_msg_body(stream=True), headers=AUTH_BEARER)
     assert resp.status_code == 400
     assert resp.json() == payload
 
 
-def test_upstream_429_headers(monkeypatch):
+def test_upstream_429_headers(monkeypatch, tmp_path):
     """GW-07c: 429 adds x-should-retry:false and keeps retry-after."""
     payload = {"type": "error", "error": {"type": "rate_limit_error", "message": "slow"}}
 
@@ -412,7 +463,7 @@ def test_upstream_429_headers(monkeypatch):
             content=json.dumps(payload).encode(),
         )
 
-    client = _client_for(monkeypatch, _settings(), handler)
+    client = _client_for(monkeypatch, _settings(tmp_path), handler)
     resp = client.post("/gw/v1/messages", json=_msg_body(), headers=AUTH_BEARER)
     assert resp.status_code == 429
     assert resp.headers["x-should-retry"] == "false"
@@ -420,13 +471,13 @@ def test_upstream_429_headers(monkeypatch):
     assert resp.json() == payload
 
 
-def test_upstream_connect_error_502(monkeypatch):
+def test_upstream_connect_error_502(monkeypatch, tmp_path):
     """GW-07d: upstream connect error => 502 naming the host, no key."""
 
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("refused")
 
-    client = _client_for(monkeypatch, _settings(), handler)
+    client = _client_for(monkeypatch, _settings(tmp_path), handler)
     resp = client.post("/gw/v1/messages", json=_msg_body(), headers=AUTH_BEARER)
     assert resp.status_code == 502
     body_text = resp.text
@@ -436,13 +487,13 @@ def test_upstream_connect_error_502(monkeypatch):
     assert resp.json()["error"]["type"] == "api_error"
 
 
-def test_upstream_timeout_504(monkeypatch):
+def test_upstream_timeout_504(monkeypatch, tmp_path):
     """GW-07e: upstream timeout => 504 Anthropic api_error."""
 
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ReadTimeout("slow")
 
-    client = _client_for(monkeypatch, _settings(), handler)
+    client = _client_for(monkeypatch, _settings(tmp_path), handler)
     resp = client.post("/gw/v1/messages", json=_msg_body(), headers=AUTH_BEARER)
     assert resp.status_code == 504
     assert resp.json()["error"]["type"] == "api_error"
@@ -451,7 +502,7 @@ def test_upstream_timeout_504(monkeypatch):
 # -- bar 8: non-streaming passthrough ------------------------------------------
 
 
-def test_upstream_accept_encoding_identity(monkeypatch):
+def test_upstream_accept_encoding_identity(monkeypatch, tmp_path):
     """GW-16: upstream sees accept-encoding: identity (aiter_raw stays raw)."""
     seen: list = []
 
@@ -459,15 +510,15 @@ def test_upstream_accept_encoding_identity(monkeypatch):
         seen.append(request)
         return httpx.Response(200, headers={"content-type": "application/json"}, json={})
 
-    client = _client_for(monkeypatch, _settings(), handler)
+    client = _client_for(monkeypatch, _settings(tmp_path), handler)
     assert client.post("/gw/v1/messages", json=_msg_body(), headers=AUTH_BEARER).status_code == 200
     assert seen[0].headers["accept-encoding"] == "identity"
 
 
-def test_non_ascii_credentials_401(monkeypatch):
+def test_non_ascii_credentials_401(monkeypatch, tmp_path):
     """GW-17: non-ASCII credential bytes => 401, never a 500."""
     seen: list = []
-    client = _client_for(monkeypatch, _settings(), _streaming_handler(seen))
+    client = _client_for(monkeypatch, _settings(tmp_path), _streaming_handler(seen))
     for headers in (
         {b"authorization": b"Bearer \xff\xfe"},
         {b"x-api-key": b"\xff"},
@@ -478,20 +529,24 @@ def test_non_ascii_credentials_401(monkeypatch):
     assert seen == []
 
 
-def test_create_app_strict_loopback_by_default(monkeypatch):
+def test_create_app_strict_loopback_by_default(monkeypatch, tmp_path):
     """GW-18: create_app without the test override refuses TestClient host."""
     seen: list = []
-    client = _client_for(monkeypatch, _settings(), _streaming_handler(seen), test_client_host=None)
+    client = _client_for(
+        monkeypatch, _settings(tmp_path), _streaming_handler(seen), test_client_host=None
+    )
     resp = client.post("/gw/v1/messages", json=_msg_body(), headers=AUTH_BEARER)
     assert resp.status_code == 403
     assert seen == []
 
 
-def test_empty_models_routes_nothing(monkeypatch, caplog):
+def test_empty_models_routes_nothing(monkeypatch, tmp_path, caplog):
     """GW-19: explicit empty GATEWAY_GO_MODELS => empty table + warning."""
     seen: list = []
     with caplog.at_level(logging.WARNING, logger="frood.gateway"):
-        client = _client_for(monkeypatch, _settings(gateway_go_models=""), _streaming_handler(seen))
+        client = _client_for(
+            monkeypatch, _settings(tmp_path, gateway_go_models=""), _streaming_handler(seen)
+        )
     assert any("no Go models routed" in r.getMessage() for r in caplog.records)
     resp = client.post("/gw/v1/messages", json=_msg_body(), headers=AUTH_BEARER)
     assert resp.status_code == 404
@@ -511,7 +566,7 @@ def test_parse_routed_models_empty_vs_non_str():
     assert parse_routed_models(MagicMock()) == DEFAULT_GO_MODELS.split(",")
 
 
-def test_non_streaming_json_passthrough(monkeypatch):
+def test_non_streaming_json_passthrough(monkeypatch, tmp_path):
     """GW-08: non-streaming upstream JSON (incl. usage) returned unchanged."""
     seen: list = []
     payload = {
@@ -527,7 +582,7 @@ def test_non_streaming_json_passthrough(monkeypatch):
         seen.append(request)
         return httpx.Response(200, headers={"content-type": "application/json"}, json=payload)
 
-    client = _client_for(monkeypatch, _settings(), handler)
+    client = _client_for(monkeypatch, _settings(tmp_path), handler)
     resp = client.post("/gw/v1/messages", json=_msg_body(), headers=AUTH_BEARER)
     assert resp.status_code == 200
     assert "application/json" in resp.headers["content-type"]
@@ -537,10 +592,10 @@ def test_non_streaming_json_passthrough(monkeypatch):
 # -- bar 9: models list ---------------------------------------------------------
 
 
-def test_models_list(monkeypatch):
+def test_models_list(monkeypatch, tmp_path):
     """GW-09: GET /gw/v1/models lists exactly the routed ids; auth required."""
     seen: list = []
-    client = _client_for(monkeypatch, _settings(), _streaming_handler(seen))
+    client = _client_for(monkeypatch, _settings(tmp_path), _streaming_handler(seen))
     assert client.get("/gw/v1/models").status_code == 401
     resp = client.get("/gw/v1/models", headers=AUTH_BEARER)
     assert resp.status_code == 200
@@ -579,7 +634,7 @@ def test_key_env_wins_over_db(monkeypatch, tmp_path):
         seen.append(request)
         return httpx.Response(200, headers={"content-type": "application/json"}, json={})
 
-    client = _client_for(monkeypatch, _settings(), handler, go_key=GO_KEY, db_path=db)
+    client = _client_for(monkeypatch, _settings(tmp_path), handler, go_key=GO_KEY, db_path=db)
     assert client.get("/gw/v1/models", headers=AUTH_BEARER).status_code == 200
     assert client.post("/gw/v1/messages", json=_msg_body(), headers=AUTH_BEARER).status_code == 200
     assert seen[0].headers["x-api-key"] == GO_KEY
@@ -595,7 +650,7 @@ def test_key_from_sqlite_db(monkeypatch, tmp_path):
         seen.append(request)
         return httpx.Response(200, headers={"content-type": "application/json"}, json={})
 
-    client = _client_for(monkeypatch, _settings(), handler, go_key=None, db_path=db)
+    client = _client_for(monkeypatch, _settings(tmp_path), handler, go_key=None, db_path=db)
     resp = client.post("/gw/v1/messages", json=_msg_body(), headers=AUTH_BEARER)
     assert resp.status_code == 200
     assert seen[0].headers["x-api-key"] == DB_KEY
@@ -610,7 +665,7 @@ def test_key_missing_503_without_key_text(monkeypatch, tmp_path):
         return httpx.Response(200, headers={"content-type": "application/json"}, json={})
 
     client = _client_for(
-        monkeypatch, _settings(), handler, go_key=None, db_path=tmp_path / "nope.db"
+        monkeypatch, _settings(tmp_path), handler, go_key=None, db_path=tmp_path / "nope.db"
     )
     resp = client.post("/gw/v1/messages", json=_msg_body(), headers=AUTH_BEARER)
     assert resp.status_code == 503
@@ -628,7 +683,7 @@ def test_key_cached_after_first_db_success(monkeypatch, tmp_path):
         seen.append(request)
         return httpx.Response(200, headers={"content-type": "application/json"}, json={})
 
-    client = _client_for(monkeypatch, _settings(), handler, go_key=None, db_path=db)
+    client = _client_for(monkeypatch, _settings(tmp_path), handler, go_key=None, db_path=db)
     assert client.post("/gw/v1/messages", json=_msg_body(), headers=AUTH_BEARER).status_code == 200
     db.unlink()
     assert client.post("/gw/v1/messages", json=_msg_body(), headers=AUTH_BEARER).status_code == 200
@@ -638,7 +693,7 @@ def test_key_cached_after_first_db_success(monkeypatch, tmp_path):
 # -- bar 11: no secrets in logs --------------------------------------------------
 
 
-def test_no_secrets_in_logs(monkeypatch, caplog):
+def test_no_secrets_in_logs(monkeypatch, tmp_path, caplog):
     """GW-11: DEBUG logging of a streaming + 401-upstream run leaks nothing.
 
     GW-T3-b: the streaming leg carries real SSE chunks (not zero chunks).
@@ -653,10 +708,10 @@ def test_no_secrets_in_logs(monkeypatch, caplog):
             ).encode(),
         )
 
-    client = _client_for(monkeypatch, _settings(), _streaming_handler([], SSE_CHUNKS))
+    client = _client_for(monkeypatch, _settings(tmp_path), _streaming_handler([], SSE_CHUNKS))
     with caplog.at_level(logging.DEBUG):
         client.post("/gw/v1/messages", json=_msg_body(stream=True), headers=AUTH_BEARER)
-        client2 = _client_for(monkeypatch, _settings(), handler_401)
+        client2 = _client_for(monkeypatch, _settings(tmp_path), handler_401)
         client2.post("/gw/v1/messages", json=_msg_body(), headers=AUTH_BEARER)
     for record in caplog.records:
         text = record.getMessage()
@@ -684,7 +739,7 @@ def test_no_is_disconnected_in_relay():
     assert "is_disconnected" not in src
 
 
-def test_shared_client_closed_on_app_exit(monkeypatch):
+def test_shared_client_closed_on_app_exit(monkeypatch, tmp_path):
     """GW-T3-b: exiting TestClient(app) closes the shared upstream client."""
     closed: list[bool] = []
     original_aclose = httpx.AsyncClient.aclose
@@ -694,14 +749,14 @@ def test_shared_client_closed_on_app_exit(monkeypatch):
         await original_aclose(self)
 
     monkeypatch.setattr(httpx.AsyncClient, "aclose", spy_aclose)
-    client = _client_for(monkeypatch, _settings(), _streaming_handler([]))
+    client = _client_for(monkeypatch, _settings(tmp_path), _streaming_handler([]))
     with client:
         resp = client.post("/gw/v1/messages", json=_msg_body(stream=True), headers=AUTH_BEARER)
         assert resp.status_code == 200
     assert closed, "router on_shutdown must close the shared httpx client"
 
 
-def test_upstream_content_type_params_preserved(monkeypatch):
+def test_upstream_content_type_params_preserved(monkeypatch, tmp_path):
     """GW-T3-c: the upstream content-type passes through unchanged (parameters kept)."""
     payload = {"id": "msg_1", "type": "message"}
 
@@ -712,13 +767,13 @@ def test_upstream_content_type_params_preserved(monkeypatch):
             json=payload,
         )
 
-    client = _client_for(monkeypatch, _settings(), handler)
+    client = _client_for(monkeypatch, _settings(tmp_path), handler)
     resp = client.post("/gw/v1/messages", json=_msg_body(), headers=AUTH_BEARER)
     assert resp.status_code == 200
     assert resp.headers["content-type"] == "application/json; charset=utf-8"
 
 
-def test_streaming_content_type_params_preserved(monkeypatch):
+def test_streaming_content_type_params_preserved(monkeypatch, tmp_path):
     """GW-T3-c: streaming content-type parameters also pass through unchanged."""
 
     async def _achunks():
@@ -732,7 +787,7 @@ def test_streaming_content_type_params_preserved(monkeypatch):
             content=_achunks(),
         )
 
-    client = _client_for(monkeypatch, _settings(), handler)
+    client = _client_for(monkeypatch, _settings(tmp_path), handler)
     resp = client.post("/gw/v1/messages", json=_msg_body(stream=True), headers=AUTH_BEARER)
     assert resp.status_code == 200
     assert resp.headers["content-type"] == "text/event-stream; charset=utf-8"
@@ -742,9 +797,9 @@ def test_streaming_content_type_params_preserved(monkeypatch):
 # -- bar 12: security headers ------------------------------------------------------
 
 
-def test_security_headers_same_on_gw(monkeypatch):
+def test_security_headers_same_on_gw(monkeypatch, tmp_path):
     """GW-12: /gw responses carry the exact middleware header set."""
-    client = _client_for(monkeypatch, _settings(), _streaming_handler([]))
+    client = _client_for(monkeypatch, _settings(tmp_path), _streaming_handler([]))
     plain = client.get("/health")
     gw = client.get("/gw/v1/models", headers=AUTH_BEARER)
     names = [
@@ -768,7 +823,7 @@ def test_security_headers_same_on_gw(monkeypatch):
 # -- bar 13: config ---------------------------------------------------------------
 
 
-def test_config_gateway_fields_from_env(monkeypatch):
+def test_config_gateway_fields_from_env(monkeypatch, tmp_path):
     """GW-13: the four gateway fields read from env; token never generated."""
     monkeypatch.delenv("FROOD_GATEWAY_TOKEN", raising=False)
     monkeypatch.setenv("GATEWAY_GO_BASE_URL", "https://example.invalid/go/v1")
@@ -808,10 +863,10 @@ def test_mocked_dashboard_settings_gateway_fails_closed():
         assert resp.status_code == 503
 
 
-def test_invalid_json_and_missing_model(monkeypatch):
+def test_invalid_json_and_missing_model(monkeypatch, tmp_path):
     """Bad input => 400 invalid_request_error, upstream never called."""
     seen: list = []
-    client = _client_for(monkeypatch, _settings(), _streaming_handler(seen))
+    client = _client_for(monkeypatch, _settings(tmp_path), _streaming_handler(seen))
     resp = client.post(
         "/gw/v1/messages",
         content=b"not json",
