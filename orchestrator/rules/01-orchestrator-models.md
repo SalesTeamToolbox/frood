@@ -76,6 +76,11 @@ Orchestrator writes the ticket + Mandate → **worker** codes in the ticket work
      puts that cc agent first by itself. Any other pace state keeps today's chain.
      A `--session` never pace-prepends. `--role <role> --session <id>` with an id that does not start with
      `ses_` resumes on the role's cc agent, in any pace state. A `ses_` id keeps today's chain.
+     While the pace is OVER, the hooks/pace-agent-gate.js PreToolUse gate refuses Agent(worker|worker-strong|critic|senior)
+     and unpinned Claude built-ins (general-purpose/Explore/Plan/claude with no model, or opus/sonnet/fable); a
+     `PACE_GATE: guarded <reason>` prompt line releases critic/senior only (never worker/worker-strong), and
+     ~/.config/orchestrator/pace-gate.off disables the gate. The gate fails open and is not registered until the owner
+     adds it to ~/.claude/settings.json.
      A revision round after a cc receipt is `--agent <cc agent> --session <id>`.
      The desk's critic launch (`--role critic`) gets `cc-critic` by itself on UNDER. Its critic retry uses
      the unpaced chain, on purpose.
