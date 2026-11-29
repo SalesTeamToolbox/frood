@@ -34,8 +34,19 @@ MEMMAX="${SUITE_RUN_MEMORY_MAX:-6G}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --name) NAME="${2:-}"; shift 2 ;;
-    --memory-max) MEMMAX="${2:-}"; shift 2 ;;
+    --name|--memory-max)
+      # --name/--memory-max take a value: without one the shift below would
+      # fail without shifting and the loop would never terminate.
+      if [ $# -lt 2 ]; then
+        echo "usage: suite-run.sh [--name <unit>] [--memory-max <size>] -- <cmd...>" >&2
+        exit 2
+      fi
+      case "$1" in
+        --name) NAME="$2" ;;
+        --memory-max) MEMMAX="$2" ;;
+      esac
+      shift 2
+      ;;
     --) shift; break ;;
     -*) echo "ERROR: suite-run: unknown option $1" >&2; exit 2 ;;
     *) break ;;
@@ -47,10 +58,13 @@ if [ $# -eq 0 ]; then
   echo "usage: suite-run.sh [--name <unit>] [--memory-max <size>] -- <cmd...>" >&2
   exit 2
 fi
+# Untouched copy of the command: the direct fallbacks below run this, never
+# the resolved path (resolution can fail or rewrite argv[0]).
+ORIG_ARGS=("$@")
 
 # SUITE_RUN=0: direct, silent.
 if [ "${SUITE_RUN:-1}" = "0" ]; then
-  exec "$@"
+  exec "${ORIG_ARGS[@]}"
 fi
 
 warn_and_direct() {  # $1 = reason; the rest is the command, run directly
@@ -62,19 +76,26 @@ warn_and_direct() {  # $1 = reason; the rest is the command, run directly
 
 # Probes (each bounded): a systemd-run binary and a reachable user bus.
 if ! command -v systemd-run >/dev/null 2>&1; then
-  warn_and_direct "systemd-run not found" "$@"
+  warn_and_direct "systemd-run not found" "${ORIG_ARGS[@]}"
 fi
 if ! timeout 5 systemctl --user show-environment >/dev/null 2>&1; then
-  warn_and_direct "no systemd user bus" "$@"
+  warn_and_direct "no systemd user bus" "${ORIG_ARGS[@]}"
 fi
 
 # Resolve argv[0] to an absolute path: systemd-run does not use the caller's
 # PATH for the command, and the unit gets only the allowlisted environment.
+# A `command -v` result with no slash is a shell builtin, function or alias —
+# not runnable in a unit — so run it directly with the WARN instead of
+# rewriting it to a bogus $PWD path.
 CMD_ABS="$(command -v "$1" 2>/dev/null)" || CMD_ABS=""
 if [ -z "$CMD_ABS" ]; then
   echo "ERROR: suite-run: command not found: $1" >&2
   exit 127
 fi
+case "$CMD_ABS" in
+  */*) ;;
+  *) warn_and_direct "command is a shell builtin or function: $1" "${ORIG_ARGS[@]}" ;;
+esac
 case "$CMD_ABS" in
   /*) ;;
   # Make it absolute WITHOUT resolving symlinks (-s): the final component
@@ -129,8 +150,8 @@ done
 # --collect the unit is gone by the time systemd-run exits, and a post-hoc
 # `show -p Result` just returns defaults — verified 2026-11-29.
 CAP="$(mktemp "${TMPDIR:-/tmp}/frood-suite-run-XXXXXX.log" 2>/dev/null)" || \
-  warn_and_direct "cannot create temp file" "$@"
-exec {CAPFD}> >(tee "$CAP" >&2) || warn_and_direct "cannot capture output" "$@"
+  warn_and_direct "cannot create temp file" "${ORIG_ARGS[@]}"
+exec {CAPFD}> >(tee "$CAP" >&2) || warn_and_direct "cannot capture output" "${ORIG_ARGS[@]}"
 
 cleanup_cap() {
   exec {CAPFD}>&- 2>/dev/null || true
@@ -198,7 +219,7 @@ if ! grep -q "^Running as unit:" "$CAP" 2>/dev/null; then
   # unusable for this run, so run directly rather than fail opaquely.
   echo "WARN: suite-run: unit failed to start, running directly" >&2
   cleanup_cap
-  exec "$@"
+  exec "${ORIG_ARGS[@]}"
 fi
 
 RESULT="$(grep -E "^[[:space:]]*Finished with result:" "$CAP" 2>/dev/null | tail -1 | awk '{print $NF}')"

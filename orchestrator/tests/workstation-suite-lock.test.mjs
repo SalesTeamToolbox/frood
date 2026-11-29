@@ -186,6 +186,49 @@ test("make test: a pytest that exits 0 leaves make at 0 with the lock released",
   assert.equal(fs.existsSync(path.join(root, "held")), false, "the normal path releases the lock");
 });
 
+test("make test: SIGTERM with a TERM-ignoring pytest keeps the lock until the unit stops", { timeout: 30_000 }, async () => {
+  // Regression: with $$pid now the suite-run.sh wrapper, make's TERM cleanup
+  // must wait out the unit stop (TimeoutStopSec 10) before releasing the
+  // lock — otherwise the lock is released while the suite still runs.
+  const root = tmp();
+  const bin = tmp();
+  const pidfile = path.join(bin, "pytest.pid");
+  const fake = writeFake(bin, "stubborn-pytest", '#!/bin/sh\necho $$ > "$FROOD_TEST_PYTEST_PIDFILE"\ntrap "" TERM\nexec sleep 60\n');
+  const child = spawn("make", ["-C", REPO_ROOT, "test", `PYTEST=${fake}`], {
+    env: { ...process.env, SUITE_LOCK_ROOT: root, SUITE_LOCK_POLL: "0.2", FROOD_TEST_PYTEST_PIDFILE: pidfile },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let fakePid = null;
+  try {
+    await pollFor(() => fs.existsSync(pidfile) && fs.existsSync(path.join(root, "held")), 10000, "stubborn pytest start and lock held");
+    fakePid = Number(fs.readFileSync(pidfile, "utf8").trim());
+    assert.ok(Number.isInteger(fakePid) && fakePid > 0, "the pidfile holds the stubborn pytest pid");
+    child.kill("SIGTERM"); // the make pid only
+    await new Promise((r) => setTimeout(r, 3000));
+    assert.ok(fs.existsSync(path.join(root, "held")), "lock still held at 3 s: the unit stop is still in flight");
+    await pollFor(() => {
+      let alive = true;
+      try {
+        process.kill(fakePid, 0);
+      } catch {
+        alive = false;
+      }
+      return !alive && !fs.existsSync(path.join(root, "held"));
+    }, 15000, "stubborn pytest reaped by the unit stop and the lock released");
+    await pollFor(() => child.exitCode !== null || child.signalCode !== null, 5000, "make exit");
+    assert.ok(child.exitCode !== null || child.signalCode !== null, "make is gone after SIGTERM");
+  } finally {
+    try {
+      if (child.exitCode === null && child.signalCode === null && child.pid) child.kill("SIGKILL");
+    } catch {}
+    if (fakePid) {
+      try {
+        process.kill(fakePid, "SIGKILL");
+      } catch {}
+    }
+  }
+});
+
 test("make test trap with pytest not started (pid unset): SIGTERM still exits 143 and releases the lock", { timeout: 30_000 }, async () => {
   // The race senior review caught: a signal between trap installation and
   // `pid=$!` (pytest never started). The trap block is extracted from the

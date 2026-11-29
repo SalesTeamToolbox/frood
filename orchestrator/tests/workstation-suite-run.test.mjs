@@ -309,3 +309,20 @@ test("SUITE_RUN=0 runs directly with no WARN", async () => {
   assert.equal(r.stdout, "fb-3\n");
   assert.equal(r.stderr, "", "no WARN with SUITE_RUN=0");
 });
+
+test("an option missing its value exits 2 without hanging", async () => {
+  for (const args of [["--name"], ["--memory-max"]]) {
+    const r = await runSuiteRun(args, { timeoutMs: 15000 });
+    assert.equal(r.timedOut, false, `${args} must not hang`);
+    assert.equal(r.code, 2);
+    assert.match(r.stderr, /usage/);
+  }
+});
+
+test("a shell builtin runs directly with one WARN", NEED_SYSTEMD, async () => {
+  const r = await runSuiteRun(["--name", "test-bi", "--", "echo", "hi"]);
+  assert.equal(r.timedOut, false);
+  assert.equal(r.code, 0);
+  assert.equal(r.stdout, "hi\n");
+  assert.match(r.stderr, /WARN: suite-run: .*running directly/);
+});
