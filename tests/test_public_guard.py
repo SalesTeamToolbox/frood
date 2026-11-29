@@ -1464,30 +1464,121 @@ def test_redact_prefix_entry_over_home_path_does_not_leak_user(env):
     assert "zed42" not in res.stdout
 
 
-def test_redact_conf_dir_stays_under_fake_home(inproc, monkeypatch):
-    # With the test-only no-system switch on, conf_dir() stays under the fake HOME
-    # even when a real /etc/public-guard exists (system mode would otherwise win).
-    # Existence is checked with os.path.isdir only; nothing under it is read.
+def test_redact_split_on_newline_only_across_lone_cr(inproc):
+    # splitlines() would split "acme\rcorp" and leak it; split on "\n" only keeps it one body.
     g = inproc
-    monkeypatch.setenv("PUBLIC_GUARD_TEST_NO_SYSTEM", "1")
-    fake_home_conf = os.path.join(os.path.expanduser("~"), ".config", "public-guard")
-    if os.path.isdir("/etc/public-guard"):
-        monkeypatch.setattr(g, "SYSTEM_DIR", "/etc/public-guard")
-        monkeypatch.setattr(g, "PRIVATE_REMOTES_FILE", "/etc/public-guard/private-remotes.txt")
-    assert g.conf_dir() == fake_home_conf
+    deny = [g.re.compile(r"acme\s+corp")]
+    assert g.redact_text("x acme\rcorp y\n", deny) == "x [redacted] y\n"
 
 
-def test_redact_no_system_switch_ignored_when_installed(inproc, monkeypatch, tmp_path):
-    # When the running guard.py copy looks installed/trusted (owned by the default
-    # trusted uid), the no-system switch is ignored and real system mode applies.
+def test_redact_split_on_newline_only_across_x85(inproc):
     g = inproc
-    monkeypatch.setenv("PUBLIC_GUARD_TEST_NO_SYSTEM", "1")
-    monkeypatch.setattr(g, "_TRUSTED_UID_DEFAULT", os.getuid())
+    deny = [g.re.compile(r"acme\s+corp")]
+    assert g.redact_text("x acme\x85corp y\n", deny) == "x [redacted] y\n"
+
+
+def test_redact_split_on_newline_only_across_u2028(inproc):
+    g = inproc
+    deny = [g.re.compile(r"acme\s+corp")]
+    assert g.redact_text("x acme\u2028corp y\n", deny) == "x [redacted] y\n"
+
+
+def test_redact_dollar_anchor_with_crlf(inproc):
+    # scan passes body with trailing \r stripped for matching; $ matches end of body.
+    g = inproc
+    deny = [g.re.compile(r"^SECRET=$")]
+    assert g.redact_text("keep\nSECRET=\r\nend\n", deny) == "keep\n[redacted]\r\nend\n"
+
+
+def test_redact_crlf_terminators_preserved(inproc):
+    g = inproc
+    deny = [g.re.compile(r"acme\s+corp")]
+    assert g.redact_text("x acme\rcorp y\r\nz\n", deny) == "x [redacted] y\r\nz\n"
+
+
+def test_redact_idempotent_crlf(inproc):
+    g = inproc
+    deny = [g.re.compile(r"SECRET")]
+    text = "SECRET\r\nSECRET\n"
+    once = g.redact_text(text, deny)
+    assert once == "[redacted]\r\n[redacted]\n"
+    assert g.redact_text(once, deny) == once
+
+
+def test_redact_switch_positive(inproc, monkeypatch, tmp_path):
+    # User-owned tmp SYSTEM_DIR, TRUSTED_UID=getuid, copy NOT trusted (_TRUSTED_UID_DEFAULT=0).
+    g = inproc
     sysdir = tmp_path / "sys"
     sysdir.mkdir()
+    monkeypatch.setattr(g, "TRUSTED_UID", os.getuid())
+    monkeypatch.setattr(g, "_TRUSTED_UID_DEFAULT", 0)
     monkeypatch.setattr(g, "SYSTEM_DIR", str(sysdir))
     monkeypatch.setattr(g, "PRIVATE_REMOTES_FILE", str(sysdir / "private-remotes.txt"))
+    monkeypatch.delenv("PUBLIC_GUARD_TEST_NO_SYSTEM", raising=False)
+    # Switch unset: real system mode applies (dir owned by TRUSTED_UID).
     assert g.system_mode() is True
+    # Switch set under the pytest marker: forces user mode (copy not trusted).
+    monkeypatch.setenv("PUBLIC_GUARD_TEST_NO_SYSTEM", "1")
+    assert g.system_mode() is False
+
+
+def test_redact_switch_ignored_when_marker_absent(inproc, monkeypatch, tmp_path):
+    # The switch is honoured only under pytest (marker captured as _TEST_NO_SYSTEM).
+    g = inproc
+    sysdir = tmp_path / "sys"
+    sysdir.mkdir()
+    monkeypatch.setattr(g, "TRUSTED_UID", os.getuid())
+    monkeypatch.setattr(g, "_TRUSTED_UID_DEFAULT", 0)
+    monkeypatch.setattr(g, "SYSTEM_DIR", str(sysdir))
+    monkeypatch.setattr(g, "PRIVATE_REMOTES_FILE", str(sysdir / "private-remotes.txt"))
+    monkeypatch.setattr(g, "_TEST_NO_SYSTEM", False)  # marker absent
+    monkeypatch.setenv("PUBLIC_GUARD_TEST_NO_SYSTEM", "1")
+    # Switch ignored: real system mode applies.
+    assert g.system_mode() is True
+
+
+def test_redact_switch_immune_uid_rule(inproc, monkeypatch, tmp_path):
+    # Installed copy trusted by uid: switch set but system mode stays on.
+    g = inproc
+    sysdir = tmp_path / "sys"
+    sysdir.mkdir()
+    monkeypatch.setattr(g, "TRUSTED_UID", os.getuid())
+    monkeypatch.setattr(g, "_TRUSTED_UID_DEFAULT", os.getuid())  # copy trusted by uid
+    monkeypatch.setattr(g, "SYSTEM_DIR", str(sysdir))
+    monkeypatch.setattr(g, "PRIVATE_REMOTES_FILE", str(sysdir / "private-remotes.txt"))
+    monkeypatch.setenv("PUBLIC_GUARD_TEST_NO_SYSTEM", "1")
+    assert g.system_mode() is True
+
+
+def test_redact_switch_immune_dir_rule(inproc, monkeypatch, tmp_path):
+    # Installed copy trusted by dir (guard file lives under _SYSTEM_DIR_DEFAULT).
+    g = inproc
+    sysdir = tmp_path / "sys"
+    sysdir.mkdir()
+    monkeypatch.setattr(g, "TRUSTED_UID", os.getuid())
+    monkeypatch.setattr(g, "_TRUSTED_UID_DEFAULT", 0)  # not trusted by uid
+    monkeypatch.setattr(g, "_SYSTEM_DIR_DEFAULT", os.path.dirname(os.path.realpath(g.__file__)))
+    monkeypatch.setattr(g, "SYSTEM_DIR", str(sysdir))
+    monkeypatch.setattr(g, "PRIVATE_REMOTES_FILE", str(sysdir / "private-remotes.txt"))
+    monkeypatch.setenv("PUBLIC_GUARD_TEST_NO_SYSTEM", "1")
+    # Trusted via dir rule -> escape hatch skipped -> real system mode (dir owned by getuid).
+    assert g.system_mode() is True
+
+
+def test_redact_conf_dir_stays_under_fake_home(inproc, monkeypatch):
+    # With the switch on, conf_dir() stays under the fake HOME even if a trusted
+    # real system dir exists. Existence checked with os.path.isdir only; nothing read.
+    g = inproc
+    monkeypatch.setattr(g, "TRUSTED_UID", 0)
+    fake_home_conf = os.path.join(os.path.expanduser("~"), ".config", "public-guard")
+    monkeypatch.setenv("PUBLIC_GUARD_TEST_NO_SYSTEM", "1")
+    assert g.conf_dir() == fake_home_conf
+    # With the switch absent, a trusted real system dir would win. Existence checked
+    # with os.path.isdir only; nothing under it is read.
+    if os.path.isdir("/etc/public-guard"):
+        monkeypatch.setattr(g, "SYSTEM_DIR", "/etc/public-guard")
+        monkeypatch.delenv("PUBLIC_GUARD_TEST_NO_SYSTEM", raising=False)
+        assert g.conf_dir() == "/etc/public-guard"
 
 
 class _Stdin:

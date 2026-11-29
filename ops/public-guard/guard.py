@@ -465,26 +465,65 @@ def home_form(hit: str) -> str:
     return "[redacted]"
 
 
+# Line break regex mirroring str.splitlines(): \r\n is one break, then \n \r \v \f
+# \x1c-\x1e \x85 \u2028 \u2029. Diff/audit scanning splits on "\n" only; commit-message
+# scanning uses splitlines(). redact_text covers both models.
+_LINE_BREAK_RE = re.compile(r"\r\n|[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]")
+
+
+def _splitlines_positions(s: str):
+    """Yield (start, end) of each str.splitlines() segment of `s`."""
+    start = 0
+    for m in _LINE_BREAK_RE.finditer(s):
+        yield (start, m.start())
+        start = m.end()
+    yield (start, len(s))
+
+
 def redact_text(text: str, deny) -> str:
     """Redact every denylist match (scan semantics) and every private path in `text`.
 
-    Processes line by line, mirroring Scanner.text which is fed one line at a time, so
-    anchored re: entries (^ / $ / \\A / \\Z) match per line. All entry spans are collected
-    against the original line and merged, so an earlier entry cannot partially rewrite a
-    later entry's match and leak its tail.
+    Splits on "\n" only (like diff/audit scanning), keeps the terminator, and matches
+    each body with a trailing "\r" stripped (re-appended in output). Denylist spans are
+    collected both per "\n"-line body (diff/audit model) and per splitlines() segment of
+    each body (commit-message model), mapped back to line coordinates and merged, so a
+    hit under either line model is redacted. All spans are collected against the
+    original line and merged, so an earlier entry cannot partially rewrite a later
+    entry's match and leak its tail.
     """
-    parts = text.splitlines(keepends=True)
+    parts = text.split("\n")
     out = []
-    for part in parts:
-        if part.endswith("\r\n"):
-            body, term = part[:-2], "\r\n"
-        elif part.endswith("\n"):
-            body, term = part[:-1], "\n"
-        elif part.endswith("\r"):
-            body, term = part[:-1], "\r"
-        else:
-            body, term = part, ""
-        out.append(_redact_line(body, deny) + term)
+    for i, part in enumerate(parts):
+        term = "\n" if i < len(parts) - 1 else ""
+        cr = ""
+        body = part
+        if body.endswith("\r"):
+            body = body[:-1]
+            cr = "\r"
+        spans = []
+        # Diff/audit model: match against the "\n"-line body (trailing \r stripped).
+        for rx in deny:
+            for m in rx.finditer(body):
+                spans.append((m.start(), m.end(), True))
+        # Commit-message model: match per splitlines() segment, offsets mapped back.
+        for seg_start, seg_end in _splitlines_positions(body):
+            for rx in deny:
+                for m in rx.finditer(body[seg_start:seg_end]):
+                    spans.append((seg_start + m.start(), seg_start + m.end(), True))
+        for start, end, hit in private_path_spans(body):
+            spans.append((start, end, False))
+        merged = _merge_spans(spans)
+        if not merged:
+            out.append(body + cr + term)
+            continue
+        pieces = []
+        prev = 0
+        for start, end, any_deny in merged:
+            pieces.append(body[prev:start])
+            pieces.append("[redacted]" if any_deny else home_form(body[start:end]))
+            prev = end
+        pieces.append(body[prev:])
+        out.append("".join(pieces) + cr + term)
     return "".join(out)
 
 
@@ -508,27 +547,6 @@ def _merge_spans(spans):
             cur_start, cur_end, cur_deny = start, end, is_deny
     merged.append((cur_start, cur_end, cur_deny))
     return merged
-
-
-def _redact_line(body: str, deny) -> str:
-    """Redact a single line body (no terminator). Returns the redacted body."""
-    spans = []
-    for rx in deny:
-        for m in rx.finditer(body):
-            spans.append((m.start(), m.end(), True))
-    for start, end, hit in private_path_spans(body):
-        spans.append((start, end, False))
-    merged = _merge_spans(spans)
-    if not merged:
-        return body
-    pieces = []
-    prev = 0
-    for start, end, any_deny in merged:
-        pieces.append(body[prev:start])
-        pieces.append("[redacted]" if any_deny else home_form(body[start:end]))
-        prev = end
-    pieces.append(body[prev:])
-    return "".join(pieces)
 
 
 def private_path_spans(text: str):
