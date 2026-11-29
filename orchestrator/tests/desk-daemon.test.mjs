@@ -1040,7 +1040,7 @@ test("session-driven (driver=session): an APPROVED verdict is session-driven, no
   inHome(h, () => {
     appendEvent("m6a", evQ("t1/worker-r1", out, path.join(runDir, "ticket.json")));
     appendEvent("m6a", evDone("t1/worker-r1", out, "worker", { session: "ses_W1" }));
-    appendEvent("m6a", { key: "verdict:t1/worker-r1", kind: "verdict", run: "t1/worker-r1", at: at(), effective: "APPROVED", senior: false, findings, reviewed_sha: "abc1234" });
+    appendEvent("m6a", { key: "verdict:t1/worker-r1", kind: "verdict", run: "t1/worker-r1", at: at(), effective: "APPROVED", senior: false, findings, reviewed_sha: "abc1234", guardedCheck: "ok", guarded: null, guardedSigned: false });
   });
   const argvLog = path.join(h, "argv.log");
   const stub = path.join(h, "stub-oc-worker.mjs");

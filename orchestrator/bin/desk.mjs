@@ -77,7 +77,11 @@
 //   The round is derived: 1 + the acks whose action starts `ACTION resume-worker` for the same ticket.
 //   Every path it prints carries forward slashes (the stored ack line is the printed line).
 //   --by <h>: a stream held by the other harness prints `HELD <stream> <holder>` and exits 0, acking nothing.
-// verdict: runs verdict-gate's gate() on a findings file (paid), appends the `verdict:<run>` event, resolved-acks
+// verdict: runs verdict-gate's gate() on a findings file (paid), records the board round for the verdict
+//   (board.mjs round, once per reviewed sha; a refusal becomes `boardRound` on the event and step later
+//   escalates `board-round` instead of acting), stores the guarded-diff fields on the event (guarded /
+//   guardedCheck / guardedSigned — a guarded diff without a senior/human signoff escalates `senior`, never
+//   merges), appends the `verdict:<run>` event, resolved-acks
 //   the critic's `run:<run>:done` (a reviewed run-done is handled: it leaves `unhandled`), and prints
 //   `KEY verdict:<run>` (not an EVENT line: the desk runs step on that key itself).
 // merge-check: the worktree is clean, HEAD = the verdict's reviewed_sha, base is an ancestor of HEAD (ff possible)
@@ -95,7 +99,8 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { appendAck, appendEvent, atomicWrite, listStreams, migrate, noteStream, orchRoot, readAckLines, readEvents, readStream, streamsDir, unhandled } from "./handoff.mjs";
 import { gate } from "./verdict-gate.mjs";
-import { checkScope } from "./scope-check.mjs";
+import { checkScope, diffFrom, matchAny } from "./scope-check.mjs";
+import { workerOutcome } from "./outcome.mjs";
 import { openEscalations, orphanLedgerKey, parentSession, resolvePeerSession, streamOrphaned, ticketResolved } from "./orphan.mjs";
 export { streamOrphaned } from "./orphan.mjs";
 import { killPid, processStart, isZombie, sameStart } from "./proc-tree.mjs";
@@ -933,9 +938,16 @@ export function sweepOrphans() {
   return paged;
 }
 
-const sub = (args) => {
+// ORCH_BOARD_BIN: the board.mjs the desk records critic verdicts through. Tests point it at a stub
+// that records its argv.
+const BOARD_BIN = process.env.ORCH_BOARD_BIN || path.join(REPO_ROOT, "bin", "board.mjs");
+
+// Every child process the desk or a test starts carries a timeout, so a stuck repo cannot hang the desk.
+const SUB_TIMEOUT_MS = 120000;
+
+const sub = (args, timeoutMs = SUB_TIMEOUT_MS, bin = SELF_BIN) => {
   try {
-    const r = spawnSync(process.execPath, [SELF_BIN, ...args], { encoding: "utf8" });
+    const r = spawnSync(process.execPath, [bin, ...args], { encoding: "utf8", timeout: timeoutMs });
     return { status: r.status, out: String(r.stdout ?? ""), err: String(r.stderr ?? "") };
   } catch (e) {
     return { status: 2, out: "", err: e.message };
@@ -1045,6 +1057,139 @@ function boardTicketFor(ticket) {
     return b && typeof b === "object" && !Array.isArray(b) ? b : null;
   } catch {
     return null;
+  }
+}
+
+// The guarded-diff check for an APPROVED verdict: does the reviewed sha touch the adapter's guarded_paths
+// or egm_paths without a live senior/human signoff at that sha? Pure file reads plus one git diff (callers:
+// cmdVerdict and doMerge — never decideStep, which stays pure). Never throws. Fail closed: an empty or absent
+// ticket.repo, an unreadable adapter, no base_sha, or a git failure reads as `guardedCheck: "unavailable"`,
+// and decideStep escalates senior on anything but "ok".
+export function guardedDiff(ticket, boardTicket, sha) {
+  const fail = (guardedSigned = false) => ({ guarded: null, guardedCheck: "unavailable", guardedSigned });
+  try {
+    const repo = ticket && typeof ticket.repo === "string" && ticket.repo ? ticket.repo : null;
+    const baseSha = boardTicket && typeof boardTicket.base_sha === "string" && boardTicket.base_sha ? boardTicket.base_sha : null;
+    if (!repo || !baseSha || !sha) return fail();
+    let adapter;
+    try {
+      adapter = JSON.parse(fs.readFileSync(path.join(repo, ".opencode", "board", "adapter.json"), "utf8"));
+    } catch {
+      return fail();
+    }
+    if (!adapter || typeof adapter !== "object" || Array.isArray(adapter)) return fail();
+    const patterns = [
+      ...(Array.isArray(adapter.guarded_paths) ? adapter.guarded_paths : []),
+      ...(Array.isArray(adapter.egm_paths) ? adapter.egm_paths : []),
+    ];
+    const signed = Array.isArray(boardTicket.signoffs) && boardTicket.signoffs.some(
+      (s) => s && (s.by === "senior" || s.by === "human") && s.invalidated_by == null && s.reviewed_sha === sha,
+    );
+    let from;
+    try {
+      from = diffFrom(ticket.worktree, baseSha, sha, typeof adapter.base === "string" && adapter.base ? adapter.base : undefined);
+    } catch {
+      return fail(signed);
+    }
+    let paths;
+    try {
+      // --no-renames -z like the scope fence (scope-check.mjs checkScope): with rename detection on, a commit
+      // that renames a guarded file out of its guarded path would list only the destination and read clean.
+      // Both the old and the new path count, so the guard sees the guarded path the diff left.
+      paths = git(ticket.worktree, ["diff", "--no-renames", "--name-only", "-z", `${from}..${sha}`])
+        .split("\0")
+        .filter(Boolean);
+    } catch {
+      return fail(signed);
+    }
+    return { guarded: paths.find((p) => matchAny(p, patterns)) ?? null, guardedCheck: "ok", guardedSigned: signed };
+  } catch {
+    return fail();
+  }
+}
+
+// Record this critic verdict as a board round (cmdVerdict and verdictFlow call this before deciding the next
+// action, so the senior rule sees the new count). Returns null on success or when there is no board ticket to
+// record to, else the refusal reason for an `ESCALATE board-round <reason>` decision. Never throws. Never
+// retries a refused round: a refusal is returned, and the caller stores it on the verdict event so step
+// escalates instead of acting. Under DAEMON_DRY, logs `board-round <slug> <sha>` and runs nothing.
+export function recordBoardRound({ ticket, slug, boardTicket, workerReceipt, findings, criticReceipt, reviewedSha, owner }) {
+  try {
+    if (!boardTicket) return null; // no board ticket names this run: nothing to record
+    if (boardRounds(ticket, slug)?.has(reviewedSha)) return null; // already a counted round: a second sight records nothing
+    if (!owner) return "no-owner";
+    if (!workerReceipt || !fs.existsSync(workerReceipt)) return `worker-receipt-missing ${workerReceipt ?? "(unknown)"}`;
+    if (!criticReceipt || !fs.existsSync(criticReceipt)) return `critic-receipt-missing ${criticReceipt ?? "(unknown)"}`;
+    if (DAEMON_DRY()) {
+      console.error(`board-round ${slug} ${reviewedSha}`);
+      return null;
+    }
+    const r = sub(
+      ["round", slug, "--owner", owner, "--worker-receipt", workerReceipt, "--findings", findings,
+        "--reviewed-sha", reviewedSha, "--critic-receipt", criticReceipt, "--repo", ticket.repo],
+      SUB_TIMEOUT_MS,
+      BOARD_BIN,
+    );
+    if (r.status !== 0) {
+      return String(r.err || r.out || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean)[0] ?? `exit ${r.status}`;
+    }
+    // A round at the cap blocks the ticket but still exits 0 (board.mjs DROP): read the stage back.
+    const after = boardTicketFor(ticket);
+    if (after && after.stage === "blocked") {
+      const reason = after.blocked && typeof after.blocked.reason === "string" ? after.blocked.reason : "blocked";
+      const note = after.blocked && typeof after.blocked.note === "string" ? after.blocked.note : "";
+      return `${reason}: ${note}`.trim();
+    }
+    return null;
+  } catch (e) {
+    return String(e?.message ?? e ?? "board-round failed");
+  }
+}
+
+// Resolve the linked worker run for a critic verdict and record the board round for it. A session verdict
+// keys on the worker run; a daemon verdict keys on the critic run, whose ACTION critic ack names the worker
+// run it reviewed (criticReviewedRun). Returns null when the round was recorded — or when there is nothing to
+// record (the critic ran outside the step flow so no worker receipt names it; the worker outcome is not done,
+// so no counted round) — and a refusal reason otherwise. Never throws.
+function recordVerdictRound({ stream, events, ticket, slug, boardTicket, run, findings, reviewedSha }) {
+  try {
+    let lines = [];
+    try {
+      lines = readAckLines(stream);
+    } catch {
+      lines = [];
+    }
+    let wrun = run;
+    const rdone = events.get(`run:${run}:done`);
+    if (!rdone || !isWorkerAgent(rdone.agent)) {
+      const linked = criticReviewedRun(lines, events, slug, path.resolve(findings));
+      if (!linked) return null; // unlinked critic: step already handles review-unlinked for CHANGES_REQUESTED
+      wrun = linked;
+    }
+    const wdone = events.get(`run:${wrun}:done`);
+    const wout = wdone && typeof wdone.out === "string" && wdone.out ? wdone.out : null;
+    if (!wout) return `worker-receipt-missing run:${wrun}:done`;
+    const workerReceipt = `${wout}.receipt.json`;
+    let wrec = null;
+    try {
+      wrec = JSON.parse(fs.readFileSync(workerReceipt, "utf8"));
+    } catch {
+      return `worker-receipt-missing ${workerReceipt}`;
+    }
+    if (workerOutcome(wrec) !== "done") return null; // a non-done worker outcome records no counted round
+    const owner = boardTicket.assignment && typeof boardTicket.assignment.owner === "string" ? boardTicket.assignment.owner : null;
+    return recordBoardRound({
+      ticket,
+      slug,
+      boardTicket,
+      workerReceipt,
+      findings: path.resolve(findings),
+      criticReceipt: `${findings}.receipt.json`,
+      reviewedSha,
+      owner,
+    });
+  } catch (e) {
+    return String(e?.message ?? e ?? "board-round failed");
   }
 }
 
@@ -1376,6 +1521,8 @@ export function decideStep(stream, key, events, lines) {
   }
   if (ev.kind === "run-dead") return { action: `ESCALATE run-dead ${out}`, ticket: slug };
   if (ev.kind === "verdict") {
+    // A refused board round stops the desk: it takes no further action on the event (no resume, no merge).
+    if (typeof ev.boardRound === "string" && ev.boardRound) return { action: `ESCALATE board-round ${ev.boardRound}`, ticket: slug };
     const session = done?.session ?? null;
     // The round that was actually reviewed: floor the resume-ack round at the findings file's own N so a
     // verdict recorded outside the step flow (findings-r2.md for worker-r2) still counts its round.
@@ -1427,6 +1574,12 @@ export function decideStep(stream, key, events, lines) {
       return { action: `ESCALATE owner-signoff ${findings} (free review: ${ev.reviewed_sha ?? "unknown"})`, ticket: slug };
     }
     if (ev.effective === "APPROVED") {
+      // Guarded diff: a review that touches guarded_paths/egm_paths without a live senior or human signoff at
+      // the reviewed sha never merges. The fields ride on the verdict event (cmdVerdict computed them, so this
+      // stays pure); anything but an "ok" check fails closed to senior. A senior/human signoff at the sha —
+      // recorded by `board signoff --by senior|human` — lets it merge.
+      if (ev.guardedCheck !== "ok") return { action: `ESCALATE senior ${findings} (guarded-check unavailable)`, ticket: slug };
+      if (ev.guarded && !ev.guardedSigned) return { action: `ESCALATE senior ${findings} (guarded: ${ev.guarded})`, ticket: slug };
       // Senior trigger: counted rounds this approval makes (> 2), from the board ticket when readable.
       // The board round for this verdict may or may not be recorded yet when the desk sees the verdict event;
       // `has()` covers both orders (adds 1 only when the sha isn't already a counted round). Without a board,
@@ -1740,13 +1893,14 @@ function cmdVerdict(opts) {
   const result = gate(text, { free });
   const senior = /^\s*SENIOR_REVIEW:\s*needed\b/m.test(text);
 
-  // A verdict for this run may already exist (first-write-wins per key, unchanged semantics). Only an INVALID
-  // verdict can be superseded, and only on the same sha — a corrected findings file replaces it under a new
-  // verdict:<run>@<n> key that carries `replaces: <previous key>`.
+  // A verdict for this run may already exist (first-write-wins per key, unchanged semantics). A second sight
+  // of a recorded verdict makes no second board-round call: the early return below runs before any spawn.
+  // Only an INVALID verdict can be superseded, and only on the same sha — a corrected findings file replaces
+  // it under a new verdict:<run>@<n> key that carries `replaces: <previous key>`.
   const existing = latestVerdict(events, run);
   if (existing) {
     if (existing.effective !== "INVALID") {
-      // Already reviewed with a usable verdict: never replace, no write.
+      // Already reviewed with a usable verdict: never replace, no write, no board round.
       console.log(`KEY ${existing.key}`);
       return 0;
     }
@@ -1755,10 +1909,35 @@ function cmdVerdict(opts) {
       console.error(`desk: cannot supersede INVALID verdict ${existing.key} for ${run}: reviewed_sha ${existing.reviewed_sha} !== HEAD ${sha}`);
       return 2;
     }
+  }
+
+  // The board round for this verdict and the guarded-diff fields ride on the verdict event, so the step that
+  // follows decides on the new round count and the guarded state (decideStep stays pure: no git, no spawn).
+  // An INVALID verdict records no round — the board refuses INVALID paperwork without counting it.
+  const slug = typeof ticket?.ticket === "string" ? ticket.ticket : "";
+  const boardT = boardTicketFor(ticket);
+  const guarded = guardedDiff(ticket, boardT, sha);
+  let boardRound = null;
+  if (result.effective !== "INVALID" && boardT && !boardRounds(ticket, slug)?.has(sha)) {
+    boardRound = recordVerdictRound({ stream, events, ticket, slug, boardTicket: boardT, run, findings, reviewedSha: sha });
+  }
+  const verdictFields = {
+    run,
+    effective: result.effective,
+    senior,
+    findings: path.resolve(findings),
+    reviewed_sha: sha,
+    guarded: guarded.guarded,
+    guardedCheck: guarded.guardedCheck,
+    guardedSigned: guarded.guardedSigned,
+    ...(boardRound ? { boardRound } : {}),
+  };
+
+  if (existing) {
     const existingN = existing.key === `verdict:${run}` ? 1 : (Number(/@(\d+)$/.exec(existing.key)?.[1]) ?? 1);
     const newKey = `verdict:${run}@${existingN + 1}`;
     try {
-      appendEvent(stream, { key: newKey, kind: "verdict", run, effective: result.effective, senior, findings: path.resolve(findings), reviewed_sha: sha, replaces: existing.key });
+      appendEvent(stream, { key: newKey, kind: "verdict", ...verdictFields, replaces: existing.key });
       appendAck(stream, existing.key, `superseded by ${newKey}`, { resolved: true, ticket: ticket?.ticket });
     } catch (e) {
       console.error(`desk: cannot append superseding verdict for ${run}: ${e.message}`);
@@ -1770,7 +1949,7 @@ function cmdVerdict(opts) {
 
   // No verdict yet: first write wins (appendEvent returns false on a duplicate key).
   try {
-    appendEvent(stream, { key: `verdict:${run}`, kind: "verdict", run, effective: result.effective, senior, findings: path.resolve(findings), reviewed_sha: sha });
+    appendEvent(stream, { key: `verdict:${run}`, kind: "verdict", ...verdictFields });
   } catch (e) {
     console.error(`desk: cannot append verdict for ${run}: ${e.message}`);
     return 2;
@@ -2024,8 +2203,10 @@ export function wakeHolder(stream, key, decision, result) {
     reason = `${result.line} by the desk — nothing left to do`; // doMerge's own words: `merged <sha>`
   } else if (decision.startsWith("ESCALATE merge")) {
     // `ESCALATE merge <ticket.json> <sha>`: the sha is the reviewed head, and it is what a merge acts on.
+    // The text states what actually ran: waiting for you on the dry/session-driven path (the desk has not
+    // merged it there), while a merge the daemon made itself reports through the `merged` branch above.
     const sha = decision.trim().split(/\s+/).pop() ?? "";
-    reason = `${run} is approved and ready to merge${/^[0-9a-f]{7,64}$/.test(sha) ? ` at ${sha.slice(0, 12)}` : ""} — the desk has not merged it`;
+    reason = `${run} is approved and ready to merge${/^[0-9a-f]{7,64}$/.test(sha) ? ` at ${sha.slice(0, 12)}` : ""} — waiting for you`;
   } else {
     reason = decision.replace(/^ESCALATE /, ""); // senior <findings> | owner-signoff <findings> (free review: …)
   }
@@ -2033,6 +2214,45 @@ export function wakeHolder(stream, key, decision, result) {
   // Held streams only: with no held_session this returns without a word, and it is the one page the
   // Mandate left alone (the desktop fallback stays dpage's, on the paths dpage owns).
   notifyHeldSession(stream, key, reason);
+}
+
+// Rehearsal line for the board round a live verdictFlow would record (see recordBoardRound): the slug and
+// sha the round would carry — or nothing when the live path would record nothing: no board ticket names the
+// run, the sha is already a counted round, the findings gate INVALID (cmdVerdict refuses INVALID paperwork),
+// or the critic run cannot be linked to a worker run (recordVerdictRound skips unlinked critics). Read-only,
+// never throws, so a rehearsal cannot consume a key a live run acts on.
+function dryBoardRoundLog(stream, events, run, text) {
+  try {
+    if (typeof text !== "string" || gate(text).effective === "INVALID") return;
+    // The ticket rides on the queued event (ticketOrProblem derives it the same way); run-done events do
+    // not reliably carry it.
+    const q = events.get(`run:${run}:queued`) ?? events.get(`run:${run}:done`) ?? {};
+    const t = q && typeof q.ticket === "string" && q.ticket ? readTicket(q.ticket) : null;
+    const slug = t && typeof t.ticket === "string" && t.ticket ? t.ticket : null;
+    if (!slug || !t || typeof t.worktree !== "string" || !t.worktree) return;
+    if (!boardTicketFor(t)) return;
+    const rdone = events.get(`run:${run}:done`);
+    if (!rdone || !isWorkerAgent(rdone.agent)) {
+      let lines = [];
+      try {
+        lines = readAckLines(stream);
+      } catch {
+        return;
+      }
+      const out = typeof rdone?.out === "string" ? rdone.out : "";
+      if (!criticReviewedRun(lines, events, slug, out && path.resolve(out))) return;
+    }
+    let sha = null;
+    try {
+      sha = execFileSync("git", ["-C", t.worktree, "rev-parse", "HEAD"], { encoding: "utf8", timeout: GIT_TIMEOUT_MS }).trim();
+    } catch {
+      return;
+    }
+    if (!sha || boardRounds(t, slug)?.has(sha)) return;
+    console.error(`board-round ${slug} ${sha}`);
+  } catch {
+    // rehearsal only: never fail the verdict on a logging problem
+  }
 }
 
 // A critic run-done with findings becomes a verdict event; a failed critic is retried once, then paged.
@@ -2053,7 +2273,10 @@ async function verdictFlow(stream, key, state) {
     text = fs.readFileSync(findings, "utf8");
   } catch {}
   if (typeof text === "string" && /^VERDICT:/m.test(text)) {
-    if (DAEMON_DRY()) return { stream, key, line: `verdict ${run}`, outcome: "verdict" };
+    if (DAEMON_DRY()) {
+      dryBoardRoundLog(stream, events, run, text); // rehearsal: log the round a live run would record, run nothing
+      return { stream, key, line: `verdict ${run}`, outcome: "verdict" };
+    }
     const r = sub(["verdict", stream, run, "--findings", findings]);
     if (r.status !== 0) {
       dpage(stream, key, `verdict-failed ${r.err.trim().split(/\r?\n/)[0] ?? findings}`);
@@ -2268,12 +2491,22 @@ async function doResume(stream, key, events, cmd) {
 function doMerge(stream, key, ticketPath, sha) {
   const run = runOfKey(key);
   if (DAEMON_DRY()) return { stream, key, line: `merge ${run}`, outcome: "merge" };
+  const ticket = readTicket(ticketPath);
+  // Second guard (the step-time check is the first): a diff touching guarded_paths/egm_paths without a live
+  // senior or human signoff at the sha is never merged — page `merge-guarded <path>` instead. Only ff tickets
+  // are checked: train tickets still page `merge-train` below, unchanged.
+  if (ticket && ticket.merge === "ff") {
+    const g = guardedDiff(ticket, boardTicketFor(ticket), sha);
+    if (g.guardedCheck !== "ok" || (g.guarded && !g.guardedSigned)) {
+      dpage(stream, key, `merge-guarded ${g.guarded ?? "check-unavailable"} ${run}`);
+      return { stream, key, line: "", outcome: "paged" };
+    }
+  }
   const mc = sub(["merge-check", stream, run]);
   if (mc.status !== 0) {
     dpage(stream, key, `merge-check ${(mc.out.split(/\r?\n/).filter(Boolean)[0] ?? "FAIL").trim()} ${run}`);
     return { stream, key, line: "", outcome: "paged" };
   }
-  const ticket = readTicket(ticketPath);
   if (!ticket || ticket.merge !== "ff" || !isDeskRepo(ticket.repo)) {
     dpage(stream, key, `merge-train ${ticket?.branch ?? ticketPath} (${ticket?.repo ?? "unknown repo"})`);
     return { stream, key, line: "", outcome: "paged" };
