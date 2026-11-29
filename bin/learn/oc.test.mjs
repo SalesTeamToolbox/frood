@@ -38,8 +38,6 @@ function sessionMessageSql(sessionId, rows) {
   return `INSERT INTO session_message(session_id, type, data, seq, time_created, time_updated) VALUES ${ins};`;
 }
 
-// NOTE: readOpenCodeSession caches opencode.db availability on first call, so the
-// first readOpenCodeSession test in this file uses a HOME that HAS the db.
 test("readOpenCodeSession reads a session and its messages from a fixture db", () => {
   const home = makeTmpHome();
   try {

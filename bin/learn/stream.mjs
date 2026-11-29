@@ -40,15 +40,15 @@ export function readStreamHandoffs(streamName) {
 // kind comes from the line's key/kind/event fields: claim, release, child,
 // run_start (key ends ":queued"), run_done (kind "run-done"), run_dead.
 // Unmapped kinds are skipped. `data` carries only run_done outcome/exit/agent.
-export function* events({ since = null, until = null } = {}) {
+export function* events({ since = null, until = null, orch = orchRoot() } = {}) {
   const sinceMs = msBound(since);
   const untilMs = msBound(until);
   let files;
-  try { files = fs.readdirSync(streamsDir()).filter((f) => f.endsWith(".events.jsonl")); } catch { return; }
+  try { files = fs.readdirSync(path.join(orch, "streams")).filter((f) => f.endsWith(".events.jsonl")); } catch { return; }
   files.sort();
   for (const file of files) {
     const stream = file.slice(0, -".events.jsonl".length);
-    const p = path.join(streamsDir(), file);
+    const p = path.join(orch, "streams", file);
     let content;
     try { content = fs.readFileSync(p, "utf8"); } catch { continue; }
     let lineNo = 0;

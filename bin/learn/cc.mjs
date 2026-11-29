@@ -6,7 +6,6 @@
 
 import fs from "fs";
 import path from "path";
-import os from "os";
 import { isoToMs, msBound } from "./util.mjs";
 
 // Valid child roles, mirrored from handoff.mjs so the two stay in sync.

@@ -63,8 +63,8 @@ test("receipts events() yields run_done rows from receipts", () => {
     ]);
     // r1: no harness anywhere -> harness null, ticket from key prefix "fx".
     fs.writeFileSync(`${out1}.receipt.json`, JSON.stringify({ agent: "worker", model: "m", exit: 0, verdict: "APPROVED", seconds: 42 }), "utf8");
-    // r2: receipt carries harness "cc-worker" -> used; ticket "gw-t4" but stream stays "fx".
-    fs.writeFileSync(`${out2}.receipt.json`, JSON.stringify({ agent: "critic", model: "m2", exit: 1, verdict: "CHANGES_REQUESTED", seconds: 9, harness: "cc-worker" }), "utf8");
+    // r2: receipt carries harness "claude" -> remapped to "claude-code"; ticket "gw-t4" but stream stays "fx".
+    fs.writeFileSync(`${out2}.receipt.json`, JSON.stringify({ agent: "critic", model: "m2", exit: 1, verdict: "CHANGES_REQUESTED", seconds: 9, harness: "claude" }), "utf8");
     const rows = withEnv("HOME", home, () => Array.from(events()));
     assert.equal(rows.length, 2);
     assert.equal(rows[0].kind, "run_done");
@@ -74,7 +74,7 @@ test("receipts events() yields run_done rows from receipts", () => {
     assert.equal(rows[0].session, "ses_1");
     assert.deepEqual(rows[0].data, { agent: "worker", model: "m", exit: 0, verdict: "APPROVED", seconds: 42, ticket: "fx" });
     assert.equal(rows[0].ref.file, `${out1}.receipt.json`);
-    assert.equal(rows[1].harness, "cc-worker"); // receipt.harness wins
+    assert.equal(rows[1].harness, "claude-code"); // receipt.harness wins ("claude" remapped to "claude-code")
     assert.equal(rows[1].stream, "fx"); // file stem, key prefix "gw-t4" only goes to data.ticket
     assert.equal(rows[1].session, "ses_2");
     assert.deepEqual(rows[1].data, { agent: "critic", model: "m2", exit: 1, verdict: "CHANGES_REQUESTED", seconds: 9, ticket: "gw-t4" });

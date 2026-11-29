@@ -11,23 +11,23 @@ import { dbQuery } from "./sqlite.mjs";
 import { opencodeDb } from "./paths.mjs";
 import { isoToMs, msBound } from "./util.mjs";
 
-// Existence of opencode.db is checked once per run (the check ran on every
-// OpenCode child before, printing "not found" once per child). The db itself is
-// never copied: it is shared by every OpenCode session and would leak other
+// Existence of opencode.db is checked once per resolved path per run (keyed by
+// path so re-pointing HOME between calls re-checks the right db). The db itself
+// is never copied: it is shared by every OpenCode session and would leak other
 // sessions' transcripts.
-let openCodeDbChecked = null;
-function openCodeDbAvailable() {
-  if (openCodeDbChecked === null) {
-    openCodeDbChecked = fs.existsSync(opencodeDb());
-    if (!openCodeDbChecked) console.error(`OpenCode database not found at ${opencodeDb()}`);
+const openCodeDbChecked = new Map();
+function openCodeDbAvailable(dbPath) {
+  if (!openCodeDbChecked.has(dbPath)) {
+    const available = fs.existsSync(dbPath);
+    openCodeDbChecked.set(dbPath, available);
+    if (!available) console.error(`OpenCode database not found at ${dbPath}`);
   }
-  return openCodeDbChecked;
+  return openCodeDbChecked.get(dbPath);
 }
 
 export function readOpenCodeSession(sessionId) {
-  if (!openCodeDbAvailable()) return null;
-
   const dbPath = opencodeDb();
+  if (!openCodeDbAvailable(dbPath)) return null;
 
   // Get session info - use JSON output mode
   const sessionQuery = `
@@ -153,7 +153,7 @@ FROM (
   try {
     let sql = `SELECT json_group_array(json_object('message_id', message_id, 'session_id', session_id, 'ordinal', ordinal, 'type', type, 'name', name, 'time_created', time_created, 'time_updated', time_updated, 'directory', directory))
 FROM (
-  SELECT p.message_id AS message_id, p.session_id AS session_id, p.ordinal AS ordinal, p.type AS type, json_extract(p.data, '$.name') AS name, p.time_created AS time_created, p.time_updated AS time_updated, v.directory AS directory
+  SELECT p.message_id AS message_id, p.session_id AS session_id, p.ordinal AS ordinal, p.type AS type, CASE WHEN json_valid(p.data) THEN json_extract(p.data,'$.name') END AS name, p.time_created AS time_created, p.time_updated AS time_updated, v.directory AS directory
   FROM session_part p JOIN session_v2 v ON v.id = p.session_id`;
     const conds = ["p.type = 'tool'"];
     if (sinceMs != null) conds.push(`p.time_updated >= ${sinceMs}`);

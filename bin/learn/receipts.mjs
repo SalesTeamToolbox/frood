@@ -34,17 +34,17 @@ export function readWorkerReceipts(streamName) {
 //    data:{agent, model, exit, verdict, seconds, ticket}, ref:{file}}
 // `stream` is the events-file stem (the stream), `data.ticket` carries the
 // run-key ticket slug. `data` never carries message text.
-// harness = receipt.harness || event.harness, else null ("claude" is not remapped
-// here — peer.mail does its own mapping).
-export function* events({ since = null, until = null } = {}) {
+// harness = receipt.harness || e.harness, else null; "claude" and "cc-worker"
+// are remapped to "claude-code" per the M1b harness ruling.
+export function* events({ since = null, until = null, orch = orchRoot() } = {}) {
   const sinceMs = msBound(since);
   const untilMs = msBound(until);
   let files;
-  try { files = fs.readdirSync(streamsDir()).filter((f) => f.endsWith(".events.jsonl")); } catch { return; }
+  try { files = fs.readdirSync(path.join(orch, "streams")).filter((f) => f.endsWith(".events.jsonl")); } catch { return; }
   files.sort();
   for (const file of files) {
     const stream = file.slice(0, -".events.jsonl".length);
-    const p = path.join(streamsDir(), file);
+    const p = path.join(orch, "streams", file);
     let content;
     try { content = fs.readFileSync(p, "utf8"); } catch { continue; }
     for (const line of content.split("\n")) {
@@ -64,7 +64,8 @@ export function* events({ since = null, until = null } = {}) {
       try { receipt = JSON.parse(fs.readFileSync(receiptPath, "utf8")); } catch { continue; }
       if (!receipt || typeof receipt !== "object") continue;
       const ticket = keyStream(String(e.key || "")) || null;
-      const harness = receipt.harness || e.harness || null;
+      let harness = receipt.harness || e.harness || null;
+      if (harness === "claude" || harness === "cc-worker") harness = "claude-code";
       yield {
         at,
         source: "receipt",

@@ -95,3 +95,27 @@ test("desk events() window filter", () => {
     assert.deepEqual(mid.map((r) => r.data.key), ["k2"]);
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test("desk events() binds orchRoot at call time, not at first next()", () => {
+  const a = makeTmpHome();
+  const b = makeTmpHome();
+  try {
+    // Fixture escalation under a's desk-daemon dir only.
+    writeDesk(a, "escalations.jsonl", [
+      JSON.stringify({ at: "2026-01-01T00:01:00Z", stream: "fx", key: "from-a", reason: "ESCALATE x" }),
+    ].join("\n") + "\n");
+    writeDesk(b, "escalations.jsonl", [
+      JSON.stringify({ at: "2026-01-01T00:02:00Z", stream: "fx", key: "from-b", reason: "ESCALATE y" }),
+    ].join("\n") + "\n");
+    // Call events() while HOME == a (binds orch to a), then switch HOME to b,
+    // then iterate: must still read a's escalation.
+    let iter;
+    withEnv("HOME", a, () => { iter = events(); });
+    const rows = withEnv("HOME", b, () => Array.from(iter));
+    assert.deepEqual(rows.map((r) => r.data.key), ["from-a"]);
+    assert.equal(rows[0].source, "desk");
+  } finally {
+    rmSync(a, { recursive: true, force: true });
+    rmSync(b, { recursive: true, force: true });
+  }
+});
