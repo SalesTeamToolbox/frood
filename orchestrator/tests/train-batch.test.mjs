@@ -253,6 +253,7 @@ test("three green tickets: one gate run, three ordered merges, three shipped, on
     assert.equal(runCount(receipts[0]), 1, "exactly one run");
     const body = fs.readFileSync(receipts[0], "utf8");
     assert.ok(body.includes("[pytest tests/test_atlas.py] exit=0"), "atlas step ran green");
+    assert.ok(body.includes("atlas: ran"), "receipt reports atlas ran");
   } finally {
     cleanupDirs(root, ctx.home, ctx.reports, ctx.lock, ctx.stub, path.dirname(ctx.count), bare);
   }
@@ -343,14 +344,20 @@ test("one ready ticket: one run, one merge, shipped, pushed", () => {
     commitBase(root);
     const sha = branchTip(root, "br-only", { "only.txt": "only\n" });
     writeTicket(root, "t-only", sha, "2026-11-25T00:00:00Z");
-    const r = batch(ctx.env, root, []);
+    const r = batch(ctx.env, root, ["--json"]);
     assert.equal(r.status, 0, `exit 0, got ${r.status}: ${r.stdout}\n${r.stderr}`);
+    const onlySummary = JSON.parse(r.stdout);
+    assert.equal(onlySummary.atlas, "skipped", "--json carries atlas: skipped");
+    assert.equal(onlySummary.runs.length, 1);
+    assert.equal(onlySummary.runs[0].atlas, "skipped", "per-run --json carries atlas: skipped");
     assert.equal(stageOf(root, "t-only"), "shipped");
     assert.equal(originSha(bare), headSha(root), "pushed to the bare origin");
     assert.equal(gateRuns(ctx), 1, "one gate run");
     const receipts = batchReceipts(ctx.reports);
     assert.equal(receipts.length, 1);
     assert.equal(runCount(receipts[0]), 1, "exactly one run");
+    const onlyBody = fs.readFileSync(receipts[0], "utf8");
+    assert.ok(onlyBody.includes("atlas: skipped"), "receipt reports atlas skipped when absent");
     const merges = git(root, ["log", "--format=%s", "--grep", "Merge t-only:", "main"]).stdout.trim();
     assert.ok(merges.length > 0, "one merge commit on main");
   } finally {
@@ -719,6 +726,66 @@ test("failed sha skipped next run; --retry-failed retries; new sha auto-retries"
     assert.ok(r4.stdout.includes("FAILED t-flaky"), `FAILED on new sha: ${r4.stdout}`);
     assert.ok(!r4.stdout.includes("SKIP"), `not skipped: ${r4.stdout}`);
     assert.equal(stageOf(root, "t-flaky"), "ready", "still ready throughout");
+  } finally {
+    cleanupDirs(root, ctx.home, ctx.reports, ctx.lock, ctx.stub, path.dirname(ctx.count));
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Finding r5-3a: an inherited FROOD_SUITE_LOCK_HELD=1 skips acquire AND release.
+// The batch lands green, says so on stderr, and never touches the lock dir.
+// ---------------------------------------------------------------------------
+
+test("inherited suite lock: skipped, green run, lock dir untouched", () => {
+  const root = makeRepo();
+  const ctx = makeEnv({ FROOD_SUITE_LOCK_HELD: "1" });
+  try {
+    commitBase(root);
+    const sha = branchTip(root, "br-held", { "held.txt": "h\n" });
+    writeTicket(root, "t-held", sha, "2026-11-25T00:00:00Z");
+    const r = batch(ctx.env, root, ["--no-push"]);
+    assert.equal(r.status, 0, `exit 0, got ${r.status}: ${r.stdout}\n${r.stderr}`);
+    assert.ok(r.stderr.includes("skipping acquire and release"), `says it skipped: ${r.stderr}`);
+    assert.equal(stageOf(root, "t-held"), "shipped");
+    assert.ok(!fs.existsSync(path.join(ctx.lock, "history.jsonl")), "no lock action taken");
+    assert.deepEqual(trainsEntries(root), [], "batch marker removed");
+    assert.equal(worktreeCount(root), 1, "no scratch worktree left");
+  } finally {
+    cleanupDirs(root, ctx.home, ctx.reports, ctx.lock, ctx.stub, path.dirname(ctx.count));
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Finding r5-3b: a failed suite_lock_acquire runs no tests — batch red with gate
+// `suite-lock`, exit 1, nothing shipped, no failed.json, per-ticket receipts absent.
+// SUITE_LOCK_ROOT as an existing file makes acquire fail fast with rc 2.
+// ---------------------------------------------------------------------------
+
+test("suite lock unavailable: no tests run, red with gate suite-lock, exit 1", () => {
+  const root = makeRepo();
+  const ctx = makeEnv();
+  try {
+    commitBase(root);
+    const sha = branchTip(root, "br-nolock", { "nolock.txt": "n\n" });
+    writeTicket(root, "t-nolock", sha, "2026-11-25T00:00:00Z");
+    const lockFile = path.join(ctx.lock, "not-a-dir");
+    fs.writeFileSync(lockFile, "x\n");
+    ctx.env.SUITE_LOCK_ROOT = lockFile;
+    const before = headSha(root);
+    const r = batch(ctx.env, root, ["--no-push"]);
+    assert.equal(r.status, 1, `exit 1, got ${r.status}: ${r.stdout}\n${r.stderr}`);
+    assert.ok(r.stdout.includes("train-batch: suite lock unavailable"), `human line: ${r.stdout}`);
+    assert.equal(gateRuns(ctx), 0, "no gate ran");
+    assert.equal(stageOf(root, "t-nolock"), "ready", "nothing shipped");
+    assert.equal(headSha(root), before, "main untouched");
+    assert.ok(!fs.existsSync(path.join(ctx.reports, "t-nolock", "receipt.md")), "ticket train.sh never ran");
+    assert.ok(!fs.existsSync(path.join(ctx.reports, "train-batch", "failed.json")), "no failed.json entry");
+    const receipts = batchReceipts(ctx.reports);
+    assert.equal(receipts.length, 1, "one batch receipt");
+    const body = fs.readFileSync(receipts[0], "utf8");
+    assert.ok(body.includes("[suite-lock] exit=2"), `suite-lock step recorded: ${body}`);
+    assert.deepEqual(trainsEntries(root), [], "batch marker removed");
+    assert.equal(worktreeCount(root), 1, "no scratch worktree left");
   } finally {
     cleanupDirs(root, ctx.home, ctx.reports, ctx.lock, ctx.stub, path.dirname(ctx.count));
   }

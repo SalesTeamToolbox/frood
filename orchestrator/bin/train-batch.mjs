@@ -395,13 +395,37 @@ function buildPhaseScript({ scratchDir, gates, runAtlas, ticketIds, logDir, labe
     `LOGDIR=${shq(logDir)}`,
     `TBS=${tbs}`,
     `mkdir -p "$LOGDIR"`,
-    `if [ -f "$LIB" ]; then . "$LIB"; else echo ${shq(`${PROG}: WARN: suite-lock.sh not found — running the test gate without the box-wide lock`)} >&2; fi`,
-    `if command -v suite_lock_acquire >/dev/null 2>&1; then suite_lock_acquire ${shq(`${PROG} ${label} (${scratchDir})`)}; fi`,
+    // Take the box-wide suite lock ONCE for the whole phase, mirroring ops/train.sh and the
+    // Makefile test target: an inherited FROOD_SUITE_LOCK_HELD=1 means the caller holds the
+    // lock, so skip acquire AND release entirely (releasing would drop the caller's lock).
+    // A failed acquire -- or no lock library at all -- fails the phase with a `suite-lock`
+    // step instead of running the suite unlocked: never run unlocked.
+    `tb_acquired=0`,
+    `if [ "\${FROOD_SUITE_LOCK_HELD:-0}" = "1" ]; then echo ${shq(`${PROG}: caller holds the suite lock (FROOD_SUITE_LOCK_HELD=1) — skipping acquire and release`)} >&2;`,
+    `else`,
+    `  if [ -f "$LIB" ]; then . "$LIB"; else echo ${shq(`${PROG}: WARN: suite-lock.sh not found`)} >&2; fi`,
+    `  if command -v suite_lock_acquire >/dev/null 2>&1; then`,
+    `    if suite_lock_acquire ${shq(`${PROG} ${label} (${scratchDir})`)}; then`,
+    `      tb_acquired=1`,
+    `      export FROOD_SUITE_LOCK_HELD=1`,
+    `    else`,
+    `      rc=$?`,
+    `      echo "@@STEP_BEGIN suite-lock"`,
+    `      echo "@@STEP_END suite-lock $rc 0"`,
+    `      exit 0`,
+    `    fi`,
+    `  else`,
+    `    echo "@@STEP_BEGIN suite-lock"`,
+    `    echo "@@STEP_END suite-lock 2 0"`,
+    `    exit 0`,
+    `  fi`,
+    `fi`,
     "export FROOD_SUITE_LOCK_HELD=1",
     // A signal kills the whole process group (node sends it to the group). Release the suite lock
-    // first so no other suite waits out the stale window, then exit with the usual codes.
-    "trap 'if command -v suite_lock_release >/dev/null 2>&1; then suite_lock_release; fi; exit 143' TERM",
-    "trap 'if command -v suite_lock_release >/dev/null 2>&1; then suite_lock_release; fi; exit 130' INT",
+    // first — but only when this run acquired it — so no other suite waits out the stale window,
+    // then exit with the usual codes. Never release a caller-held lock.
+    "trap 'if [ \"${tb_acquired:-0}\" = \"1\" ] && command -v suite_lock_release >/dev/null 2>&1; then suite_lock_release; fi; exit 143' TERM",
+    "trap 'if [ \"${tb_acquired:-0}\" = \"1\" ] && command -v suite_lock_release >/dev/null 2>&1; then suite_lock_release; fi; exit 130' INT",
     "run_step() {",
     '  _label="$1"; _log="$2"; shift 2',
     '  _start=$(date +%s)',
@@ -442,14 +466,15 @@ function buildPhaseScript({ scratchDir, gates, runAtlas, ticketIds, logDir, labe
   for (const id of ticketIds) {
     addStep("train", `train.sh ${id}`, ["bash", path.join(scratchDir, "ops", "train.sh"), id], false);
   }
-  // Release the lock exactly like ops/train.sh does (its release guards internally when the
-  // library was never loaded or the acquire was skipped).
-  lines.push('if command -v suite_lock_release >/dev/null 2>&1; then suite_lock_release; fi');
+  // Release the lock only when this run acquired it (never a caller-held one); the release
+  // guards internally when the library was never loaded.
+  lines.push('if [ "${tb_acquired:-0}" = "1" ] && command -v suite_lock_release >/dev/null 2>&1; then suite_lock_release; fi');
   return { script: lines.join("\n") + "\n", count: n };
 }
 
 // Run one locked test phase over the given scratch tree. Returns
-// {records: [{label, exit, seconds}], failed: <first failed record or null>, logDir}.
+// {records: [{label, exit, seconds, log}], failed: <first failed record or null>, logDir,
+//  atlas: "ran" | "skipped"}.
 async function runPhase({ scratchDir, gates, ticketIds, logDir, label }) {
   const runAtlas = fs.existsSync(path.join(scratchDir, "tests", "test_atlas.py"));
   const { script, count } = buildPhaseScript({ scratchDir, gates, runAtlas, ticketIds, logDir, label });
@@ -493,7 +518,7 @@ async function runPhase({ scratchDir, gates, ticketIds, logDir, label }) {
         records.forEach((r, i) => { r.log = byN.get(i + 1) || null; });
       } catch {}
       const failed = records.find((r) => r.exit !== 0) || null;
-      resolve({ records, failed, logDir });
+      resolve({ records, failed, logDir, atlas: runAtlas ? "ran" : "skipped" });
     });
   });
 }
@@ -709,6 +734,11 @@ async function main() {
   };
   let exitCode = 0;
 
+  // The batch receipt dir is fixed before any finish() so every exit path — including an
+  // all-dropped pre-merge verify — writes the one receipt step 8 requires.
+  const batchLogDir = path.join(reportsRoot(), "train-batch", `${new Date().toISOString().replace(/[:.]/g, "-")}-${process.pid}`);
+  summary.receipt = path.join(batchLogDir, "receipt.md");
+
   // Verify every selected ticket BEFORE merging: a refusal drops it here, so the tested
   // tree is exactly the landable tree. (Selection and this check read the same board, so a
   // refusal here means the signoff vanished between the two reads; the landing-time verify
@@ -763,9 +793,6 @@ async function main() {
     }
   }
 
-  const batchLogDir = path.join(reportsRoot(), "train-batch", `${new Date().toISOString().replace(/[:.]/g, "-")}-${process.pid}`);
-  summary.receipt = path.join(batchLogDir, "receipt.md");
-
   if (merged.length === 0) {
     // Every ticket conflicted: nothing to test, nothing to land.
     summary.status = "conflict";
@@ -783,7 +810,8 @@ async function main() {
       summary.receipt = null;
       finish(1);
     }
-    noteRun(merged, phase.records, phase.failed ? 1 : 0);
+    noteRun(merged, phase.records, phase.failed ? 1 : 0, { atlas: phase.atlas });
+    summary.atlas = phase.atlas;
 
     if (!phase.failed) {
       // TEST HOOK ONLY: simulate main moving during the run (pass bar 5).
@@ -798,7 +826,8 @@ async function main() {
           say(`LANDED ${t.id}`);
           summary.tickets.landed.push(t.id);
         }
-        const drops = summary.tickets.conflict.length + summary.tickets.busy.length;
+        const drops = summary.tickets.conflict.length + summary.tickets.busy.length
+          + summary.tickets.unverified.length;
         summary.status = drops > 0 ? "partial" : "landed";
         if (drops > 0) exitCode = 1;
       } catch (e) {
@@ -812,6 +841,14 @@ async function main() {
         exitCode = e.code || 1;
         finish(exitCode);
       }
+    } else if (phase.failed && phase.failed.label === "suite-lock") {
+      // The box-wide lock could not be taken: no tests ran. Serial singles would fail the
+      // same way, so skip them; nothing is recorded in failed.json (a lock failure is
+      // transient — the next run retries automatically). Exit 1, never unlocked.
+      say(`train-batch: suite lock unavailable`);
+      summary.status = "failed";
+      receiptEvents.push(`batch red at suite-lock; no tests run`);
+      exitCode = 1;
     } else {
       // Red: serial fallback (resolution A). Each ticket runs alone from the then-current
       // main, oldest first; a green one lands before the next runs. train.sh exit 4 is BUSY
@@ -849,7 +886,7 @@ async function main() {
           }
           const singleLogDir = path.join(batchLogDir, `serial-${t.id}`);
           const single = await runPhase({ scratchDir: singleScratch, gates, ticketIds: [t.id], logDir: singleLogDir, label: t.id });
-          noteRun([t], single.records, single.failed ? 1 : 0);
+          noteRun([t], single.records, single.failed ? 1 : 0, { atlas: single.atlas });
           // The serial scratch served its run: remove it before landing (landTickets reads
           // and merges by sha, so the tree is no longer needed).
           const singleHead = runGit(singleScratch, ["rev-parse", "HEAD"]).stdout.trim();
@@ -865,10 +902,14 @@ async function main() {
               }
             } catch (e) {
               say(`train-batch: ${e.message}`);
-              exitCode = 1;
+              // Carry the landing failure's code: a shipped refusal, dirty overlap or main
+              // move exits 5, as on the green path (header, Mandate step 9, EGM C). An
+              // unverified single only skips that ticket, so the run stays exit 1.
+              exitCode = e.code || 1;
               if (e.code === 5 && e.unverified) {
                 for (const id of e.unverified) summary.tickets.unverified.push(id);
                 receiptEvents.push(`serial ${t.id}: unverified at landing, skipped`);
+                exitCode = 1;
                 continue;
               }
               if (e.code === 5 && /shipped refused/.test(e.message)) {
@@ -895,6 +936,15 @@ async function main() {
               summary.tickets.busy.push(t.id);
               receiptEvents.push(`dropped BUSY ${t.id}`);
               exitCode = 1;
+            } else if (gate === "suite-lock") {
+              // The box-wide lock could not be taken: no tests ran for this ticket. Nothing
+              // is recorded in failed.json (transient — the next run retries automatically),
+              // and further singles would fail identically, so stop the fallback here.
+              say(`FAILED ${t.id} ${gate} ${receipt}`);
+              summary.tickets.failed.push({ id: t.id, gate, receipt });
+              receiptEvents.push(`FAILED ${t.id} at ${gate}`);
+              exitCode = 1;
+              break;
             } else {
               say(`FAILED ${t.id} ${gate} ${receipt}`);
               summary.tickets.failed.push({ id: t.id, gate, receipt });
@@ -913,6 +963,7 @@ async function main() {
       if (summary.status === "bisect") {
         summary.status = summary.tickets.landed.length > 0 && summary.tickets.failed.length === 0
           && summary.tickets.busy.length === 0 && summary.tickets.conflict.length === 0
+          && summary.tickets.unverified.length === 0
           ? "landed"
           : summary.tickets.landed.length > 0 ? "partial" : "failed";
       }
@@ -974,7 +1025,7 @@ function writeReceipt(summary) {
     `## runs`,
   ];
   summary.runs.forEach((r, i) => {
-    lines.push(`run ${i + 1}: tickets ${r.tickets.join(", ") || "(none)"} exit ${r.exit}`);
+    lines.push(`run ${i + 1}: tickets ${r.tickets.join(", ") || "(none)"} exit ${r.exit}${r.atlas ? ` atlas: ${r.atlas}` : ""}`);
     for (const s of r.steps) lines.push(`  [${s.label}] exit=${s.exit} seconds=${s.seconds}`);
   });
   lines.push(``, `## push`, summary.push || "(none)", ``);
