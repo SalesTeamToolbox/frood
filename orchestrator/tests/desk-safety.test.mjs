@@ -520,6 +520,81 @@ test("doMerge refuses a guarded unsigned diff with merge-guarded; main is unchan
   }
 });
 
+// ---------------------------------------------------------------- finding 1: renames do not hide guarded paths
+
+test("guarded file renamed out of its guarded path still escalates senior", () => {
+  const h = home();
+  const stream = "s1";
+  mkStream(h, stream);
+  const repo = gitRepo();
+  const wt = repo.dir;
+  // ops/x.sh is IN the base (committed on main), then leaves by rename on feat: with rename detection the
+  // diff would name only lib/x.sh and read clean; --no-renames lists the old path too, so the guard fires.
+  fs.mkdirSync(path.join(wt, "ops"), { recursive: true });
+  repo.g("checkout", "-q", "main");
+  fs.writeFileSync(path.join(wt, "ops", "x.sh"), "#!/bin/sh\nexit 0\n");
+  repo.g("add", "ops/x.sh");
+  repo.g("commit", "-m", "guarded file on main");
+  const newBase = repo.g("rev-parse", "HEAD");
+  repo.g("checkout", "-q", "feat");
+  repo.g("merge", "-q", "main");
+  fs.mkdirSync(path.join(wt, "lib"), { recursive: true });
+  repo.g("mv", "ops/x.sh", "lib/x.sh");
+  repo.g("commit", "-m", "rename the guarded file away");
+  const head = repo.head();
+  const board = boardRoot({ slug: "t9", baseSha: newBase, guarded: ["ops/**"] });
+  const { runDir } = deskTicket(h, stream, "t9", { worktree: wt, repo: board });
+  const { run, findings } = reviewedRun(h, stream, "t9", runDir);
+  const { stub } = boardStub(runDir);
+  const v = cliLines(h, ["verdict", stream, run, "--findings", findings], { ORCH_BOARD_BIN: stub });
+  assert.equal(v.status, 0, v.stderr);
+  const ev = eventsOf(h, stream).find((e) => e.key === `verdict:${run}`);
+  assert.equal(ev.guarded, "ops/x.sh", "the rename's old path still matches guarded_paths");
+  assert.equal(ev.guardedCheck, "ok");
+  const step = cliLines(h, ["step", stream, `verdict:${run}`]);
+  assert.equal(step.lines[0], `ESCALATE senior ${findings} (guarded: ops/x.sh)`);
+});
+
+// ---------------------------------------------------------------- finding 3: a clean guard reaches the merge chain
+
+test("doMerge lets a guarded-clean ff diff past the guard to the merge chain", async () => {
+  const saved = { ORCH_DAEMON_DRY_RUN: process.env.ORCH_DAEMON_DRY_RUN, ORCH_NO_NOTIFY: process.env.ORCH_NO_NOTIFY };
+  delete process.env.ORCH_DAEMON_DRY_RUN;
+  process.env.ORCH_NO_NOTIFY = "1";
+  try {
+    const h = home();
+    const stream = "s1";
+    mkStream(h, stream);
+    const repo = gitRepo();
+    const wt = repo.dir;
+    fs.appendFileSync(path.join(wt, "a.txt"), "more\n");
+    repo.g("add", "a.txt");
+    repo.g("commit", "-m", "non-guarded work");
+    const head = repo.head();
+    const board = boardRoot({ slug: "t9", baseSha: repo.base, guarded: ["ops/**"] });
+    const { runDir, ticketPath } = deskTicket(h, stream, "t9", { worktree: wt, repo: board, base: "main" });
+    const out = path.join(runDir, "worker-r1.md");
+    fs.writeFileSync(out, "done\n");
+    const findings = path.join(runDir, "findings-r1.md");
+    fs.writeFileSync(findings, FINDINGS);
+    inHome(h, undefined, () => {
+      appendEvent(stream, evQ("t9/worker-r1", out, ticketPath));
+      appendEvent(stream, evD("t9/worker-r1", out));
+      appendEvent(stream, { key: "verdict:t9/worker-r1", kind: "verdict", run: "t9/worker-r1", effective: "APPROVED", senior: false, findings, reviewed_sha: head, guardedCheck: "ok", guarded: null, guardedSigned: false });
+    });
+    const r = await inHome(h, undefined, () => handleEvent(stream, "verdict:t9/worker-r1", undefined));
+    assert.equal(r.outcome, "paged", JSON.stringify(r));
+    const esc = fs.readFileSync(path.join(h, ".config", "orchestrator", "desk-daemon", "escalations.jsonl"), "utf8");
+    assert.match(esc, /merge-train/, "the clean diff passes the guard and reaches the merge chain");
+    assert.doesNotMatch(esc, /merge-guarded/, "a clean diff never pages merge-guarded");
+  } finally {
+    for (const k of ["ORCH_DAEMON_DRY_RUN", "ORCH_NO_NOTIFY"]) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  }
+});
+
 // ---------------------------------------------------------------- pass bar 6: the wake text states what ran
 
 test("wakeHolder: merged says the sha; a pending merge waits for you, never has-not-merged", () => {
@@ -578,4 +653,100 @@ test("sessionDriven stays false for a desk-recorded receipt-source round, true f
   fs.writeFileSync(path.join(board, ".opencode", "board", "tickets", "t9.json"), JSON.stringify(t));
   const native = inHome(h, undefined, () => sessionDriven(stream, ticketPath));
   assert.equal(native.driven, true, "a native-critic round stays session-driven");
+});
+
+// ---------------------------------------------------------------- finding 4: dry runs log the round, spawn nothing
+
+test("dry verdict logs board-round and spawns no board round", () => {
+  const h = home();
+  const stream = "s1";
+  mkStream(h, stream);
+  const repo = gitRepo();
+  const slug = "t9";
+  const board = boardRoot({ slug, baseSha: repo.base });
+  const { runDir } = deskTicket(h, stream, slug, { worktree: repo.dir, repo: board });
+  const { run, findings } = reviewedRun(h, stream, slug, runDir);
+  const { stub, calls } = boardStub(runDir);
+  const env = { ORCH_BOARD_BIN: stub, ORCH_BOARD_STUB_LOG: path.join(runDir, "board-stub.log"), ORCH_DAEMON_DRY_RUN: "1" };
+  const v = cliLines(h, ["verdict", stream, run, "--findings", findings], env);
+  assert.equal(v.status, 0, v.stderr);
+  assert.deepEqual(v.lines, [`KEY verdict:${run}`]);
+  assert.equal(calls().length, 0, "a rehearsal spawns no board round");
+  assert.match(v.stderr, new RegExp(`board-round ${slug} ${repo.head()}`), "the rehearsal logs the round it would record");
+  const ev = eventsOf(h, stream).find((e) => e.key === `verdict:${run}`);
+  assert.equal(ev.boardRound, undefined, "nothing refused, nothing stored");
+  assert.equal(ev.guardedCheck, "ok");
+});
+
+test("dry verdictFlow logs only a recordable linked verdict", async () => {
+  const saved = { ORCH_DAEMON_DRY_RUN: process.env.ORCH_DAEMON_DRY_RUN, ORCH_NO_NOTIFY: process.env.ORCH_NO_NOTIFY };
+  Object.assign(process.env, { ORCH_DAEMON_DRY_RUN: "1", ORCH_NO_NOTIFY: "1" });
+  const realErr = console.error;
+  const logged = [];
+  console.error = (m, ...rest) => {
+    logged.push(String(m));
+  };
+  // A linked critic verdict with valid findings, an INVALID one, and an unlinked one, on separate homes.
+  const linked = ({ findingsText }) => {
+    const h = home();
+    const stream = "s1";
+    mkStream(h, stream);
+    const repo = gitRepo();
+    const slug = "t9";
+    const board = boardRoot({ slug, baseSha: repo.base });
+    const { runDir, ticketPath } = deskTicket(h, stream, slug, { worktree: repo.dir, repo: board });
+    const out = path.join(runDir, "worker-r1.md");
+    fs.writeFileSync(out, "done\n");
+    const findings = path.join(runDir, "findings-r1.md");
+    fs.writeFileSync(findings, findingsText);
+    inHome(h, undefined, () => {
+      appendEvent(stream, evQ("t9/worker-r1", out, ticketPath));
+      appendEvent(stream, evD("t9/worker-r1", out));
+      appendAck(stream, "run:t9/worker-r1:done", `ACTION critic ${ticketPath} ${out} ${findings} 1`, { ticket: slug });
+      appendEvent(stream, evQ("t9/findings-r1", findings, ticketPath, "critic"));
+      appendEvent(stream, { key: "run:t9/findings-r1:done", kind: "run-done", run: "t9/findings-r1", out: findings, agent: "critic", exit: 0, outcome: "done", session: "ses_2", at: new Date().toISOString() });
+    });
+    return { h, stream, sha: repo.head() };
+  };
+  try {
+    const ok = linked({ findingsText: FINDINGS });
+    logged.length = 0;
+    const r = await inHome(ok.h, undefined, () => handleEvent(ok.stream, "run:t9/findings-r1:done", undefined));
+    assert.equal(r.outcome, "verdict", JSON.stringify(r));
+    assert.deepEqual(logged, [`board-round t9 ${ok.sha}`], "the recordable verdict rehearses its round");
+
+    const invalid = linked({ findingsText: "VERDICT: APPROVED\nTESTS: x\n" });
+    logged.length = 0;
+    const ri = await inHome(invalid.h, undefined, () => handleEvent(invalid.stream, "run:t9/findings-r1:done", undefined));
+    assert.equal(ri.outcome, "verdict", JSON.stringify(ri));
+    assert.deepEqual(logged, [], "an INVALID findings file rehearses no round");
+
+    // Unlinked: the same valid findings, but no ACTION critic ack names the worker run.
+    const lone = (() => {
+      const h = home();
+      const stream = "s1";
+      mkStream(h, stream);
+      const repo = gitRepo();
+      const slug = "t9";
+      const board = boardRoot({ slug, baseSha: repo.base });
+      const { runDir, ticketPath } = deskTicket(h, stream, slug, { worktree: repo.dir, repo: board });
+      const findings = path.join(runDir, "findings-r1.md");
+      fs.writeFileSync(findings, FINDINGS);
+      inHome(h, undefined, () => {
+        appendEvent(stream, evQ("t9/findings-r1", findings, ticketPath, "critic"));
+        appendEvent(stream, { key: "run:t9/findings-r1:done", kind: "run-done", run: "t9/findings-r1", out: findings, agent: "critic", exit: 0, outcome: "done", session: "ses_2", at: new Date().toISOString() });
+      });
+      return { h, stream };
+    })();
+    logged.length = 0;
+    const ru = await inHome(lone.h, undefined, () => handleEvent(lone.stream, "run:t9/findings-r1:done", undefined));
+    assert.equal(ru.outcome, "verdict", JSON.stringify(ru));
+    assert.deepEqual(logged, [], "an unlinked critic rehearses no round");
+  } finally {
+    console.error = realErr;
+    for (const k of ["ORCH_DAEMON_DRY_RUN", "ORCH_NO_NOTIFY"]) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  }
 });

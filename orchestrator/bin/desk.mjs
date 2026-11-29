@@ -1093,7 +1093,12 @@ export function guardedDiff(ticket, boardTicket, sha) {
     }
     let paths;
     try {
-      paths = git(ticket.worktree, ["diff", "--name-only", `${from}..${sha}`]).split("\n").map((l) => l.trim()).filter(Boolean);
+      // --no-renames -z like the scope fence (scope-check.mjs checkScope): with rename detection on, a commit
+      // that renames a guarded file out of its guarded path would list only the destination and read clean.
+      // Both the old and the new path count, so the guard sees the guarded path the diff left.
+      paths = git(ticket.worktree, ["diff", "--no-renames", "--name-only", "-z", `${from}..${sha}`])
+        .split("\0")
+        .filter(Boolean);
     } catch {
       return fail(signed);
     }
@@ -2212,15 +2217,31 @@ export function wakeHolder(stream, key, decision, result) {
 }
 
 // Rehearsal line for the board round a live verdictFlow would record (see recordBoardRound): the slug and
-// sha the round would carry — or nothing when no board ticket names the run or the sha is already a counted
-// round. Read-only (one git rev-parse), never throws, so a rehearsal cannot consume a key a live run acts on.
-function dryBoardRoundLog(events, run) {
+// sha the round would carry — or nothing when the live path would record nothing: no board ticket names the
+// run, the sha is already a counted round, the findings gate INVALID (cmdVerdict refuses INVALID paperwork),
+// or the critic run cannot be linked to a worker run (recordVerdictRound skips unlinked critics). Read-only,
+// never throws, so a rehearsal cannot consume a key a live run acts on.
+function dryBoardRoundLog(stream, events, run, text) {
   try {
-    const q = events.get(`run:${run}:done`) ?? events.get(`run:${run}:queued`) ?? {};
+    if (typeof text !== "string" || gate(text).effective === "INVALID") return;
+    // The ticket rides on the queued event (ticketOrProblem derives it the same way); run-done events do
+    // not reliably carry it.
+    const q = events.get(`run:${run}:queued`) ?? events.get(`run:${run}:done`) ?? {};
     const t = q && typeof q.ticket === "string" && q.ticket ? readTicket(q.ticket) : null;
     const slug = t && typeof t.ticket === "string" && t.ticket ? t.ticket : null;
     if (!slug || !t || typeof t.worktree !== "string" || !t.worktree) return;
     if (!boardTicketFor(t)) return;
+    const rdone = events.get(`run:${run}:done`);
+    if (!rdone || !isWorkerAgent(rdone.agent)) {
+      let lines = [];
+      try {
+        lines = readAckLines(stream);
+      } catch {
+        return;
+      }
+      const out = typeof rdone?.out === "string" ? rdone.out : "";
+      if (!criticReviewedRun(lines, events, slug, out && path.resolve(out))) return;
+    }
     let sha = null;
     try {
       sha = execFileSync("git", ["-C", t.worktree, "rev-parse", "HEAD"], { encoding: "utf8", timeout: GIT_TIMEOUT_MS }).trim();
@@ -2253,7 +2274,7 @@ async function verdictFlow(stream, key, state) {
   } catch {}
   if (typeof text === "string" && /^VERDICT:/m.test(text)) {
     if (DAEMON_DRY()) {
-      dryBoardRoundLog(events, run); // rehearsal: log the round a live run would record, run nothing
+      dryBoardRoundLog(stream, events, run, text); // rehearsal: log the round a live run would record, run nothing
       return { stream, key, line: `verdict ${run}`, outcome: "verdict" };
     }
     const r = sub(["verdict", stream, run, "--findings", findings]);
