@@ -1000,20 +1000,18 @@ function progressFormat(elapsedMs, body) {
   return line.length > PROGRESS_MAX ? line.slice(0, PROGRESS_MAX - 1) + "…" : line;
 }
 
-// First renderable input of a tool call: a command, path or pattern — never the tool's output.
+// First renderable input of a tool call: a command, path or pattern — never the tool's output,
+// and never a raw input dump: inputs can hold file contents or a subagent prompt, so without a
+// recognised field the line shows the tool name alone.
 function toolInputSummary(input) {
   if (input == null) return "";
   if (typeof input === "string") return input;
   if (typeof input !== "object") return String(input);
-  for (const k of ["command", "cmd", "path", "file", "filePath", "pattern", "query", "url"]) {
+  for (const k of ["command", "cmd", "path", "file_path", "file", "filePath", "pattern", "query", "url"]) {
     const v = input[k];
     if (typeof v === "string" && v.trim()) return v;
   }
-  try {
-    return JSON.stringify(input);
-  } catch {
-    return "";
-  }
+  return "";
 }
 
 export function progressLine(event, { elapsedMs = 0, agentKind = "opencode" } = {}) {

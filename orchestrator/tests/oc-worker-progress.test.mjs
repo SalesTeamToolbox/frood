@@ -99,6 +99,30 @@ test("progressLine: claude assistant tool_use and text shapes", () => {
   assert.equal(progressLine({ type: "result", result: "RESULT: DONE" }, { elapsedMs: 0, agentKind: "claude" }), null);
 });
 
+test("progressLine: unrecognised tool input shows the tool name alone, never a dump", () => {
+  const write = progressLine(
+    { type: "assistant", message: { content: [{ type: "tool_use", name: "Write", input: { file_path: "/tmp/key.pem", content: "super-secret-file-body-abcdef" } }] } },
+    { elapsedMs: 60000, agentKind: "claude" },
+  );
+  assert.equal(write, "[1m] tool Write: /tmp/key.pem");
+  const task = progressLine(
+    { type: "assistant", message: { content: [{ type: "tool_use", name: "Task", input: { description: "scan", prompt: "You are a scout. Read /x and report the ticket plan verbatim." } }] } },
+    { elapsedMs: 60000, agentKind: "claude" },
+  );
+  assert.equal(task, "[1m] tool Task");
+  const read = progressLine(
+    { type: "assistant", message: { content: [{ type: "tool_use", name: "Read", input: { file_path: "/x/a.js" } }] } },
+    { elapsedMs: 0, agentKind: "claude" },
+  );
+  assert.equal(read, "[0m] tool Read: /x/a.js");
+  const edit = progressLine(
+    { type: "tool_use", part: { tool: "edit", state: { input: { path: "a.js", oldString: "x", newString: "SECRET-BODY" } } } },
+    { elapsedMs: 0, agentKind: "opencode" },
+  );
+  assert.ok(edit.includes("a.js"), edit);
+  assert.ok(!edit.includes("SECRET-BODY"), edit);
+});
+
 test("progressLine: truncates the whole line to 120 chars with …", () => {
   const line = progressLine(
     { type: "text", part: { text: "x".repeat(500) } },
@@ -206,9 +230,12 @@ test("launch lines: no pipe after oc-worker.mjs; one launch shape", () => {
     const text = fs.readFileSync(f, "utf8");
     for (const line of text.split("\n")) {
       if (!line.includes("oc-worker")) continue;
-      // A shell pipe after the command (space-pipe or pipe-space); `worker|worker-strong`
-      // alternations have neither and are allowed.
-      assert.ok(!/oc-worker(\.mjs)?\b[^\n]*(\s\||\|\s)/.test(line), `${path.basename(f)}: pipe after oc-worker: ${line.trim().slice(0, 120)}`);
+      const rest = line.slice(line.indexOf("oc-worker"));
+      // A shell pipe or redirect after the command (`| tail`, `2>&1 |`, `2>&1|tail -5`).
+      // No-space `word|word` alternations (`worker|worker-strong`) are the one allowed `|`.
+      assert.ok(!/2>&1/.test(rest), `${path.basename(f)}: redirect after oc-worker: ${line.trim().slice(0, 120)}`);
+      const stripped = rest.replace(/[A-Za-z0-9_-]+\|[A-Za-z0-9_-]+/g, "");
+      assert.ok(!stripped.includes("|"), `${path.basename(f)}: pipe after oc-worker: ${line.trim().slice(0, 120)}`);
     }
   }
   const orch = fs.readFileSync(path.join(HERE, "..", "commands", "frood-orchestrator.md"), "utf8");
