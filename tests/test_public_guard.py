@@ -66,6 +66,7 @@ class Env:
             GIT_COMMITTER_EMAIL="t@example.com",
             PATH=f"{self.stub}:{os.environ['PATH']}",
             PUBLIC_GUARD_FORCE_PUBLIC="1",
+            PUBLIC_GUARD_TEST_NO_SYSTEM="1",
         )
         self.guard_dir = self.home / ".config" / "public-guard"
         # Run a copy of ops/public-guard whose SYSTEM_DIR does not exist, so these user-mode tests keep
@@ -361,6 +362,9 @@ def inproc(env, monkeypatch):
     for k in list(os.environ):
         if k.startswith("PUBLIC_GUARD_"):
             monkeypatch.delenv(k)
+    # Re-set the test-only no-system switch (deleted above): it forces system_mode()
+    # to False under pytest so the suite never touches the real system config dir.
+    monkeypatch.setenv("PUBLIC_GUARD_TEST_NO_SYSTEM", "1")
     monkeypatch.setattr(g, "UNTRUSTED_PREFIXES", ())
     # user mode even when this machine has the real system install (the sysmode fixture re-points it)
     nosys = env.home.parent / "no-system-install"
@@ -1074,6 +1078,9 @@ def test_real_usr_bin_binaries_pass_the_real_policy(env):
 
 @pytest.fixture
 def sysmode(env, inproc, monkeypatch):
+    # Clear the test-only no-system switch: this fixture deliberately exercises
+    # real system mode against a fake SYSTEM_DIR.
+    monkeypatch.delenv("PUBLIC_GUARD_TEST_NO_SYSTEM", raising=False)
     sysdir = env.home.parent / "etc-public-guard"
     sysdir.mkdir()
     sysdir.chmod(0o755)
@@ -1130,6 +1137,9 @@ def test_user_mode_warns_on_every_run_and_system_mode_does_not(env, inproc, monk
     sysdir = env.home.parent / "sysd"
     sysdir.mkdir()
     sysdir.chmod(0o755)
+    # This part exercises real system mode against a fake SYSTEM_DIR: clear the
+    # test-only no-system switch so system_mode() is not forced to user mode.
+    monkeypatch.delenv("PUBLIC_GUARD_TEST_NO_SYSTEM", raising=False)
     monkeypatch.setattr(inproc, "SYSTEM_DIR", str(sysdir))
     assert inproc.main(["pre-push", "origin", "/srv/local.git"]) == 0
     assert "USER mode" not in capsys.readouterr().err
@@ -1405,6 +1415,79 @@ def test_redact_system_mode_untrusted_denylist_exits_2(sysmode, monkeypatch, cap
     assert out.out == ""
     assert out.err.strip()
     assert DENY_EMAIL not in out.out + out.err
+
+
+def test_redact_anchored_re_entry_redacts_every_line(inproc):
+    # Scanner.text is fed one line at a time: an anchored re: entry must match per
+    # line, not just at the very start of the whole stream.
+    g = inproc
+    deny = [g.re.compile(r"^SECRET=.*")]
+    text = "keep\nSECRET=leak me\nkeep2\nSECRET=also\n"
+    assert g.redact_text(text, deny) == "keep\n[redacted]\nkeep2\n[redacted]\n"
+
+
+def test_redact_merges_overlapping_spans_no_tail_leak(env):
+    # An earlier entry must not partially rewrite a later entry's match and leak its tail.
+    # File order: literal first, then the overlapping re: entry.
+    env.write_denylist("zed", "re:\\w+@zedmail\\.test")
+    res = run_redact(env, "zed@zedmail.test\n")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == "[redacted]\n"
+    for needle in ("zed", "zedmail", "@zedmail.test"):
+        assert needle not in res.stdout, (needle, res.stdout)
+
+
+def test_redact_merges_overlapping_spans_reverse_order(env):
+    env.write_denylist("re:\\w+@zedmail\\.test", "zed")
+    res = run_redact(env, "zed@zedmail.test\n")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == "[redacted]\n"
+    for needle in ("zed", "zedmail", "@zedmail.test"):
+        assert needle not in res.stdout, (needle, res.stdout)
+
+
+def test_redact_merges_adjacent_hits(env):
+    env.write_denylist("re:a", "re:b")
+    res = run_redact(env, "ab\n")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == "[redacted]\n"
+
+
+def test_redact_prefix_entry_over_home_path_does_not_leak_user(env):
+    # Denylist entry covering a home-path prefix must not leave the username behind.
+    env.write_denylist("/home/")
+    # Assembled at runtime: no contiguous private-path pattern in committed source.
+    hit = "p=" + "/home/" + "zed42" + "/projects/x\n"
+    res = run_redact(env, hit)
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == "p=[redacted]projects/x\n"
+    assert "zed42" not in res.stdout
+
+
+def test_redact_conf_dir_stays_under_fake_home(inproc, monkeypatch):
+    # With the test-only no-system switch on, conf_dir() stays under the fake HOME
+    # even when a real /etc/public-guard exists (system mode would otherwise win).
+    # Existence is checked with os.path.isdir only; nothing under it is read.
+    g = inproc
+    monkeypatch.setenv("PUBLIC_GUARD_TEST_NO_SYSTEM", "1")
+    fake_home_conf = os.path.join(os.path.expanduser("~"), ".config", "public-guard")
+    if os.path.isdir("/etc/public-guard"):
+        monkeypatch.setattr(g, "SYSTEM_DIR", "/etc/public-guard")
+        monkeypatch.setattr(g, "PRIVATE_REMOTES_FILE", "/etc/public-guard/private-remotes.txt")
+    assert g.conf_dir() == fake_home_conf
+
+
+def test_redact_no_system_switch_ignored_when_installed(inproc, monkeypatch, tmp_path):
+    # When the running guard.py copy looks installed/trusted (owned by the default
+    # trusted uid), the no-system switch is ignored and real system mode applies.
+    g = inproc
+    monkeypatch.setenv("PUBLIC_GUARD_TEST_NO_SYSTEM", "1")
+    monkeypatch.setattr(g, "_TRUSTED_UID_DEFAULT", os.getuid())
+    sysdir = tmp_path / "sys"
+    sysdir.mkdir()
+    monkeypatch.setattr(g, "SYSTEM_DIR", str(sysdir))
+    monkeypatch.setattr(g, "PRIVATE_REMOTES_FILE", str(sysdir / "private-remotes.txt"))
+    assert g.system_mode() is True
 
 
 class _Stdin:

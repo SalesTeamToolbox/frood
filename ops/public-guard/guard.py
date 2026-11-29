@@ -40,6 +40,16 @@ PRIVATE_REMOTES_FILE = SYSTEM_DIR + "/private-remotes.txt"
 # any parent directory up to TRUST_ROOT may be group- or world-writable.
 TRUSTED_UID = 0
 TRUST_ROOT = "/"
+# Test-only escape hatch: when pytest is running (PYTEST_CURRENT_TEST set), the env
+# var PUBLIC_GUARD_TEST_NO_SYSTEM=1 forces system_mode() to False so the suite never
+# reads the real system config dir. A real hook run never sees PYTEST_CURRENT_TEST, and
+# even if every variable were forged the installed system copy is immune: system_mode()
+# ignores the switch when its own file is owned by uid 0 (TRUSTED_UID) or lies under
+# /etc/public-guard (SYSTEM_DIR). The defaults below are captured at import so test
+# monkeypatching of TRUSTED_UID/SYSTEM_DIR cannot accidentally make a test copy immune.
+_TEST_NO_SYSTEM = "PYTEST_CURRENT_TEST" in os.environ
+_SYSTEM_DIR_DEFAULT = SYSTEM_DIR
+_TRUSTED_UID_DEFAULT = TRUSTED_UID
 CACHE_TTL = 24 * 3600
 POLICY_FILES = (".public-guard-allow", ".gitleaks.toml")
 MAX_SHOWN = 50
@@ -103,6 +113,25 @@ def untrusted_reason(path: str):
 
 
 def system_mode() -> bool:
+    # Test-only escape hatch: force non-system mode so the suite never reads the real
+    # system config dir. Honoured only under pytest (_TEST_NO_SYSTEM) with the env var
+    # set, and never for an installed/trusted guard.py copy (its own file owned by
+    # TRUSTED_UID or under SYSTEM_DIR), so a real hook run can never be downgraded just
+    # by setting environment variables.
+    if _TEST_NO_SYSTEM and os.environ.get("PUBLIC_GUARD_TEST_NO_SYSTEM") == "1":
+        guard_file = os.path.realpath(__file__)
+        trusted = False
+        try:
+            st = os.stat(guard_file)
+            if st.st_uid == _TRUSTED_UID_DEFAULT:
+                trusted = True
+            sys_root = os.path.realpath(_SYSTEM_DIR_DEFAULT)
+            if guard_file == sys_root or guard_file.startswith(sys_root + os.sep):
+                trusted = True
+        except OSError:
+            pass
+        if not trusted:
+            return False
     try:
         st = os.stat(SYSTEM_DIR)
     except OSError:
@@ -437,12 +466,78 @@ def home_form(hit: str) -> str:
 
 
 def redact_text(text: str, deny) -> str:
-    """Redact every denylist match (scan semantics) and every private path in `text`."""
+    """Redact every denylist match (scan semantics) and every private path in `text`.
+
+    Processes line by line, mirroring Scanner.text which is fed one line at a time, so
+    anchored re: entries (^ / $ / \\A / \\Z) match per line. All entry spans are collected
+    against the original line and merged, so an earlier entry cannot partially rewrite a
+    later entry's match and leak its tail.
+    """
+    parts = text.splitlines(keepends=True)
+    out = []
+    for part in parts:
+        if part.endswith("\r\n"):
+            body, term = part[:-2], "\r\n"
+        elif part.endswith("\n"):
+            body, term = part[:-1], "\n"
+        elif part.endswith("\r"):
+            body, term = part[:-1], "\r"
+        else:
+            body, term = part, ""
+        out.append(_redact_line(body, deny) + term)
+    return "".join(out)
+
+
+def _merge_spans(spans):
+    """Merge overlapping or adjacent spans.
+
+    Each span is (start, end, is_denylist). Returns [(start, end, any_denylist)].
+    """
+    if not spans:
+        return []
+    spans = sorted(spans, key=lambda s: (s[0], s[1]))
+    merged = []
+    cur_start, cur_end, cur_deny = spans[0]
+    for start, end, is_deny in spans[1:]:
+        if start <= cur_end:  # overlapping or adjacent
+            if end > cur_end:
+                cur_end = end
+            cur_deny = cur_deny or is_deny
+        else:
+            merged.append((cur_start, cur_end, cur_deny))
+            cur_start, cur_end, cur_deny = start, end, is_deny
+    merged.append((cur_start, cur_end, cur_deny))
+    return merged
+
+
+def _redact_line(body: str, deny) -> str:
+    """Redact a single line body (no terminator). Returns the redacted body."""
+    spans = []
     for rx in deny:
-        text = rx.sub("[redacted]", text)
-    for hit in private_path_hits(text):
-        text = text.replace(hit, home_form(hit))
-    return text
+        for m in rx.finditer(body):
+            spans.append((m.start(), m.end(), True))
+    for start, end, hit in private_path_spans(body):
+        spans.append((start, end, False))
+    merged = _merge_spans(spans)
+    if not merged:
+        return body
+    pieces = []
+    prev = 0
+    for start, end, any_deny in merged:
+        pieces.append(body[prev:start])
+        pieces.append("[redacted]" if any_deny else home_form(body[start:end]))
+        prev = end
+    pieces.append(body[prev:])
+    return "".join(pieces)
+
+
+def private_path_spans(text: str):
+    """Yield (start, end, text) for every non-placeholder PRIVATE_PATH_RES hit."""
+    for rx in PRIVATE_PATH_RES:
+        for m in rx.finditer(text):
+            if m.group(1).lower() in PLACEHOLDER_NAMES:
+                continue
+            yield (m.start(), m.end(), m.group(0))
 
 
 def forbidden_match(path: str):
