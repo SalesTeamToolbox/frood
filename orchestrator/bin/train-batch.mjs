@@ -482,6 +482,16 @@ async function runPhase({ scratchDir, gates, ticketIds, logDir, label }) {
       if (code !== 0 && records.length < count) {
         records.push({ label: "__phase__", exit: code === null ? 1 : code, seconds: 0, signal: signal || null });
       }
+      // Attach each step's log file (run-<n>-*.log, in step order) so a FAILED line can name
+      // the exact log even when the ticket's own train.sh never ran in that run.
+      try {
+        const byN = new Map();
+        for (const e of fs.readdirSync(logDir)) {
+          const m = /^run-(\d+)-.+\.log$/.exec(e);
+          if (m) byN.set(Number(m[1]), path.join(logDir, e));
+        }
+        records.forEach((r, i) => { r.log = byN.get(i + 1) || null; });
+      } catch {}
       const failed = records.find((r) => r.exit !== 0) || null;
       resolve({ records, failed, logDir });
     });
@@ -506,12 +516,13 @@ function autoPushEnabled() {
   return (r.stdout || "").trim() !== "false";
 }
 
-// Land tickets that tested green: verify each BEFORE the ff-merge (a refusal drops the ticket),
-// re-read main HEAD (a move refuses with exit 5), refuse on a dirty overlap (exit 5), ff-merge,
-// then ship each ticket. Returns {landed: [{id, sha}], unverified: [id]} or throws
-// {code, message} for exit 5. `--sha` is always the ticket's signed reviewed_sha, never a merge
-// commit. Re-running after a shipped refusal is safe and idempotent: merging an already-merged
-// sha is a no-op.
+// Land tickets that tested green: verify EVERY ticket before the ff-merge — a single refusal
+// lands nothing (exit 5, main unchanged, re-run safe), because the ff-merge would otherwise land
+// the refused ticket's merge commit and file changes along with the rest. Then re-read main HEAD
+// (a move refuses with exit 5), refuse on a dirty overlap (exit 5), ff-merge, then ship each
+// ticket. Returns {landed: [{id, sha}]} or throws {code, message, unverified?} for exit 5.
+// `--sha` is always the ticket's signed reviewed_sha, never a merge commit. Re-running after a
+// refusal is safe and idempotent: merging an already-merged sha is a no-op.
 function landTickets(mainRepo, baseHead, scratchHead, tickets, say) {
   const now = runGit(mainRepo, ["rev-parse", "HEAD"]);
   if (now.status !== 0) throw { code: 5, message: "cannot resolve main HEAD" };
@@ -531,30 +542,30 @@ function landTickets(mainRepo, baseHead, scratchHead, tickets, say) {
     if (p && incoming.has(p)) dirty.push(p);
   }
   if (dirty.length > 0) throw { code: 5, message: `dirty overlap: ${dirty.join(", ")}` };
-  const landing = [];
   const unverified = [];
   for (const t of tickets) {
     const v = boardCall(mainRepo, "verify", t.id, t.sha);
     if (v.status !== 0) {
       unverified.push(t.id);
       say(`UNVERIFIED ${t.id}`);
-    } else {
-      landing.push(t);
     }
   }
-  if (landing.length === 0) throw { code: 1, message: "nothing verified to land" };
+  // Never ff-merge a history containing a refused ticket: land nothing, exit 5, re-run.
+  if (unverified.length > 0) {
+    throw { code: 5, message: `unverified at landing: ${unverified.join(", ")}`, unverified };
+  }
   const ff = runGit(mainRepo, ["merge", "--ff-only", scratchHead]);
   if (ff.status !== 0) {
     throw { code: 5, message: `ff-merge refused: ${(ff.stderr || ff.stdout || "").trim()}` };
   }
   const refused = [];
-  for (const t of landing) {
+  for (const t of tickets) {
     const s = boardCall(mainRepo, "shipped", t.id, t.sha);
     if (s.status !== 0) refused.push(t.id);
     else say(`SHIPPED ${t.id}`);
   }
   if (refused.length > 0) throw { code: 5, message: `shipped refused: ${refused.join(", ")}` };
-  return { landed: landing, unverified };
+  return { landed: tickets };
 }
 
 function parseArgs(argv) {
@@ -696,6 +707,28 @@ async function main() {
       ...extra,
     });
   };
+  let exitCode = 0;
+
+  // Verify every selected ticket BEFORE merging: a refusal drops it here, so the tested
+  // tree is exactly the landable tree. (Selection and this check read the same board, so a
+  // refusal here means the signoff vanished between the two reads; the landing-time verify
+  // in landTickets covers invalidations during the test phase.)
+  selected = selected.filter((t) => {
+    const v = boardCall(repo, "verify", t.id, t.sha);
+    if (v.status !== 0) {
+      say(`UNVERIFIED ${t.id}`);
+      summary.tickets.unverified.push(t.id);
+      receiptEvents.push(`dropped UNVERIFIED ${t.id} (pre-merge)`);
+      exitCode = 1;
+      return false;
+    }
+    return true;
+  });
+  if (selected.length === 0) {
+    say("train-batch: nothing verified to land");
+    summary.status = "unverified";
+    finish(1);
+  }
 
   // Scratch tree at the batch base; merge each ticket oldest-first. A conflict drops the
   // ticket (it stays `ready`; its own session rebases) and the batch continues without it.
@@ -710,7 +743,6 @@ async function main() {
     finish(1);
   }
   const merged = [];
-  let exitCode = 0;
   for (const t of selected) {
     let m;
     try {
@@ -761,18 +793,22 @@ async function main() {
       // Green: land everything, then one push.
       const scratchHead = runGit(scratchDir, ["rev-parse", "HEAD"]).stdout.trim();
       try {
-        const { landed, unverified } = landTickets(repo, baseHead, scratchHead, merged, say);
+        const { landed } = landTickets(repo, baseHead, scratchHead, merged, say);
         for (const t of landed) {
           say(`LANDED ${t.id}`);
           summary.tickets.landed.push(t.id);
         }
-        for (const id of unverified) summary.tickets.unverified.push(id);
         const drops = summary.tickets.conflict.length + summary.tickets.busy.length;
-        summary.status = unverified.length > 0 || drops > 0 ? "partial" : "landed";
-        if (unverified.length > 0 || drops > 0) exitCode = 1;
+        summary.status = drops > 0 ? "partial" : "landed";
+        if (drops > 0) exitCode = 1;
       } catch (e) {
         say(`train-batch: ${e.message}`);
-        summary.status = e.code === 5 && /shipped refused/.test(e.message) ? "shipped-refused" : e.code === 5 ? "refused" : "error";
+        if (e.code === 5 && e.unverified) {
+          for (const id of e.unverified) summary.tickets.unverified.push(id);
+          summary.status = "unverified";
+        } else {
+          summary.status = e.code === 5 && /shipped refused/.test(e.message) ? "shipped-refused" : e.code === 5 ? "refused" : "error";
+        }
         exitCode = e.code || 1;
         finish(exitCode);
       }
@@ -822,16 +858,19 @@ async function main() {
           try { runGit(repo, ["worktree", "prune"]); } catch {}
           if (!single.failed) {
             try {
-              const { landed, unverified } = landTickets(repo, singleBase, singleHead, [t], say);
+              const { landed } = landTickets(repo, singleBase, singleHead, [t], say);
               for (const lt of landed) {
                 say(`LANDED ${lt.id}`);
                 summary.tickets.landed.push(lt.id);
               }
-              for (const id of unverified) summary.tickets.unverified.push(id);
-              exitCode = exitCode || (unverified.length > 0 ? 1 : 0);
             } catch (e) {
               say(`train-batch: ${e.message}`);
               exitCode = 1;
+              if (e.code === 5 && e.unverified) {
+                for (const id of e.unverified) summary.tickets.unverified.push(id);
+                receiptEvents.push(`serial ${t.id}: unverified at landing, skipped`);
+                continue;
+              }
               if (e.code === 5 && /shipped refused/.test(e.message)) {
                 summary.status = "shipped-refused";
                 break;
@@ -844,17 +883,21 @@ async function main() {
             }
           } else {
             const gate = single.failed.label;
-            // The receipt is the ticket's own train.sh receipt (written by its serial run,
-            // or by the batch run that just failed on it).
+            // The receipt is the ticket's own train.sh receipt when its train.sh ran; for an
+            // adapter gate or atlas failure the ticket's train.sh never ran in that run, so
+            // name the failing step's log under the run dir (falling back to the batch receipt).
             const ticketReceipt = path.join(reportsRoot(), t.id, "receipt.md");
+            const receipt = /^train\.sh /.test(gate)
+              ? ticketReceipt
+              : (single.failed.log || summary.receipt);
             if (/^train\.sh /.test(gate) && single.failed.exit === 4) {
               say(`BUSY ${t.id}`);
               summary.tickets.busy.push(t.id);
               receiptEvents.push(`dropped BUSY ${t.id}`);
               exitCode = 1;
             } else {
-              say(`FAILED ${t.id} ${gate} ${ticketReceipt}`);
-              summary.tickets.failed.push({ id: t.id, gate, receipt: ticketReceipt });
+              say(`FAILED ${t.id} ${gate} ${receipt}`);
+              summary.tickets.failed.push({ id: t.id, gate, receipt });
               failedMap[t.id] = t.sha;
               receiptEvents.push(`FAILED ${t.id} at ${gate}`);
             }

@@ -644,6 +644,49 @@ test("push to a rejecting origin: exit 6, tickets stay shipped", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Critic round 3 (major): a signoff invalidated mid-run must land nothing. A gate script
+// invalidates t-vb's signoff during the test phase; the landing-time verify refuses it,
+// so the batch lands nothing (exit 5) — neither the refused ticket nor the good one —
+// and both stay `ready`.
+// ---------------------------------------------------------------------------
+
+test("signoff invalidated mid-run: exit 5, nothing landed, both stay ready", () => {
+  const root = makeRepo();
+  const ctx = makeEnv({ TB_MAIN: root });
+  try {
+    const invalidate = path.join(ctx.stub, "invalidate.cjs");
+    ctx.env.TB_INVALIDATE = invalidate;
+    fs.writeFileSync(invalidate, `const fs = require("fs"), path = require("path");
+const p = path.join(process.env.TB_MAIN, ".opencode", "board", "tickets", "t-vb.json");
+const t = JSON.parse(fs.readFileSync(p, "utf8"));
+t.signoffs[t.signoffs.length - 1].invalidated_by = "test-invalidation";
+t.updated = new Date().toISOString();
+fs.writeFileSync(p, JSON.stringify(t));
+`);
+    commitBase(root, { gatesExtra: [["sh", "-c", 'node "$TB_INVALIDATE"']] });
+    const shaA = branchTip(root, "br-va", { "va.txt": "a\n" });
+    const shaB = branchTip(root, "br-vb", { "vb.txt": "b\n" });
+    writeTicket(root, "t-va", shaA, "2026-11-25T00:00:00Z");
+    writeTicket(root, "t-vb", shaB, "2026-11-26T00:00:00Z");
+    const before = headSha(root);
+    const r = batch(ctx.env, root, ["--no-push"]);
+    assert.equal(r.status, 5, `exit 5, got ${r.status}: ${r.stdout}\n${r.stderr}`);
+    assert.ok(r.stdout.includes("UNVERIFIED t-vb"), `UNVERIFIED named: ${r.stdout}`);
+    assert.ok(/unverified at landing/.test(r.stdout + r.stderr), `names the refusal: ${r.stdout}`);
+    assert.ok(!r.stdout.includes("SHIPPED"), `nothing shipped: ${r.stdout}`);
+    assert.ok(!r.stdout.includes("LANDED"), `nothing landed: ${r.stdout}`);
+    assert.equal(headSha(root), before, "main has no merges");
+    assert.equal(stageOf(root, "t-va"), "ready", "good ticket stays ready");
+    assert.equal(stageOf(root, "t-vb"), "ready", "refused ticket stays ready");
+    assert.deepEqual(trainsEntries(root), [], "batch marker removed");
+    assert.equal(worktreeCount(root), 1, "no scratch worktree left");
+  } finally {
+    cleanupDirs(root, ctx.home, ctx.reports, ctx.lock, ctx.stub, path.dirname(ctx.count));
+  }
+});
+
+
+// ---------------------------------------------------------------------------
 // EGM B: a failed sha is skipped on the next run; --retry-failed retries it;
 // a new signoff (new sha) is retried automatically.
 // ---------------------------------------------------------------------------
