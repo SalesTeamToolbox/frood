@@ -7,7 +7,7 @@
 import fs from "fs";
 import path from "path";
 import os from "os";
-import { isoToMs } from "./util.mjs";
+import { isoToMs, msBound } from "./util.mjs";
 
 // Valid child roles, mirrored from handoff.mjs so the two stay in sync.
 export const CHILD_ROLES = ["worker", "critic", "scout", "senior", "nested", "orchestrator"];
@@ -437,6 +437,8 @@ function ccIsDenial(text, isError) {
 // resolves it from the first valid later line (else the file mtime). Never
 // throws; a missing projectsDir yields nothing.
 export function* events({ projectsDir = claudeProjectsDir(), since = null, until = null } = {}) {
+  const sinceMs = msBound(since);
+  const untilMs = msBound(until);
   if (!projectsDir) return;
   if (!fs.existsSync(projectsDir)) return;
 
@@ -476,7 +478,7 @@ export function* events({ projectsDir = claudeProjectsDir(), since = null, until
     // Skip a file whose mtime < since.
     let stat;
     try { stat = fs.statSync(file); } catch { continue; }
-    if (since != null && stat.mtimeMs < since) continue;
+    if (sinceMs != null && stat.mtimeMs < sinceMs) continue;
 
     let content;
     try { content = fs.readFileSync(file, "utf8"); } catch { continue; }
@@ -493,8 +495,8 @@ export function* events({ projectsDir = claudeProjectsDir(), since = null, until
     // [since, until].
     const titleRow = (v, lineNo, atMs, rowSession, rowCwd) => {
       const at = new Date(atMs).toISOString();
-      if (since != null && atMs < since) return null;
-      if (until != null && atMs > until) return null;
+      if (sinceMs != null && atMs < sinceMs) return null;
+      if (untilMs != null && atMs > untilMs) return null;
       return {
         at,
         source: "cc",
@@ -569,8 +571,8 @@ export function* events({ projectsDir = claudeProjectsDir(), since = null, until
       const at = new Date(atMs).toISOString();
 
       // Drop rows with `at` outside [since, until] when given.
-      if (since != null && atMs < since) continue;
-      if (until != null && atMs > until) continue;
+      if (sinceMs != null && atMs < sinceMs) continue;
+      if (untilMs != null && atMs > untilMs) continue;
 
       if (type === "assistant" && msg) {
         const items = Array.isArray(msg.content) ? msg.content : [];

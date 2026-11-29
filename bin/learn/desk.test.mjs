@@ -50,25 +50,37 @@ test("desk readers (moved bodies)", () => {
 test("desk events() maps escalation/resolve, filters window, skips bad lines", () => {
   const home = makeTmpHome();
   try {
-    const p = writeDesk(home, "escalations.jsonl", [
+    const esc = writeDesk(home, "escalations.jsonl", [
       "{bad",
       JSON.stringify({ at: "2026-01-01T00:01:00Z", stream: "fx", key: "k1", reason: "ESCALATE worker-timeout /x/a.md" }),
-      JSON.stringify({ at: "2026-01-01T00:02:00Z", stream: "fx", key: "k2", reason: "RESOLVED k1 fixed it" }),
       JSON.stringify({ at: "2026-01-01T00:03:00Z", stream: "fx", key: "k3", reason: "verdict-failed /x/b.md" }),
       JSON.stringify({ at: "not-a-date", stream: "fx", key: "k4", reason: "ESCALATE z" }),
     ].join("\n") + "\n");
-    const before = fs.statSync(p).mtimeMs;
+    // Resolutions come from streams/<stem>.acks.jsonl lines with resolved: true.
+    const streamsDir = path.join(home, ".config", "orchestrator", "streams");
+    fs.mkdirSync(streamsDir, { recursive: true });
+    const acks = path.join(streamsDir, "fx.acks.jsonl");
+    fs.writeFileSync(acks, [
+      JSON.stringify({ at: "2026-01-01T00:02:00Z", key: "k2", action: "", resolved: true }),
+      "{bad",
+    ].join("\n") + "\n");
+    const beforeEsc = fs.statSync(esc).mtimeMs;
+    const beforeAcks = fs.statSync(acks).mtimeMs;
     const rows = withEnv("HOME", home, () => Array.from(events()));
-    assert.deepEqual(rows.map((r) => [r.kind, r.ref.line]), [["escalation", 2], ["resolve", 3], ["escalation", 4]]);
+    // escalations first (file order), then acks files (sorted): k1, k3, then resolve k2.
+    assert.deepEqual(rows.map((r) => [r.kind, r.data.key]), [["escalation", "k1"], ["escalation", "k3"], ["resolve", "k2"]]);
     assert.equal(rows[0].source, "desk");
     assert.equal(rows[0].harness, "desk");
     assert.equal(rows[0].stream, "fx");
     assert.deepEqual(rows[0].data, { key: "k1" });
     assert.equal(rows[0].session, null);
     assert.equal(rows[0].repo, null);
-    assert.equal(rows[1].at, "2026-01-01T00:02:00.000Z");
-    // read-only: fixture mtime untouched
-    assert.equal(fs.statSync(p).mtimeMs, before);
+    assert.equal(rows[2].kind, "resolve");
+    assert.equal(rows[2].stream, "fx");
+    assert.equal(rows[2].at, "2026-01-01T00:02:00.000Z");
+    // read-only: fixture mtimes untouched
+    assert.equal(fs.statSync(esc).mtimeMs, beforeEsc);
+    assert.equal(fs.statSync(acks).mtimeMs, beforeAcks);
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 

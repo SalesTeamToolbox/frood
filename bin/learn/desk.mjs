@@ -13,6 +13,10 @@ function deskDaemonDir() {
   return path.join(orchRoot(), "desk-daemon");
 }
 
+function streamsDir() {
+  return path.join(orchRoot(), "streams");
+}
+
 export function readDeskDaemonLogs() {
   const logPath = path.join(deskDaemonDir(), "daemon.log");
   if (!fs.existsSync(logPath)) return [];
@@ -29,42 +33,77 @@ export function readStreamEscalations(streamName) {
     .filter((e) => e && e.stream === streamName);
 }
 
-// Time-window sweep over the desk escalations log. Yields Event rows per the
-// plan schema:
+// Time-window sweep over the desk daemon log and per-stream acks.
+// Yields Event rows per the plan schema:
 //   {at, source:"desk", session, harness:"desk", repo:null, stream, kind, data, ref:{file, line}}
-// kind is "escalation", or "resolve" when the reason names a resolution.
-// `data` never carries message text (privacy).
+// kind is "escalation" (from desk-daemon/escalations.jsonl) or "resolve" (from
+// streams/<stem>.acks.jsonl lines with resolved: true). `data` never carries
+// message text (privacy).
 export function* events({ since = null, until = null } = {}) {
   const sinceMs = msBound(since);
   const untilMs = msBound(until);
-  const p = path.join(deskDaemonDir(), "escalations.jsonl");
-  if (process.env.DEBUG_DESK) console.error("DESK DEBUG p=", p, "exists=", fs.existsSync(p), "HOME=", process.env.HOME);
-  let content;
-  try { content = fs.readFileSync(p, "utf8"); } catch { return; }
-  let lineNo = 0;
-  for (const line of content.split("\n")) {
-    lineNo += 1;
-    if (!line.trim()) continue;
-    let e;
-    try { e = JSON.parse(line); } catch { continue; }
-    if (!e || typeof e !== "object") continue;
-    const atMs = isoToMs(e.at);
-    if (!atMs) continue;
-    const at = new Date(atMs).toISOString();
-    if (sinceMs != null && atMs < sinceMs) continue;
-    if (untilMs != null && atMs > untilMs) continue;
-    const reason = String(e.reason || "");
-    const kind = /^resolved?\b/i.test(reason) ? "resolve" : "escalation";
-    yield {
-      at,
-      source: "desk",
-      session: e.session || null,
-      harness: "desk",
-      repo: null,
-      stream: e.stream || null,
-      kind,
-      data: { key: e.key || null },
-      ref: { file: p, line: lineNo },
-    };
+  // Escalations: one row per line in desk-daemon/escalations.jsonl.
+  const escalations = path.join(deskDaemonDir(), "escalations.jsonl");
+  try {
+    const content = fs.readFileSync(escalations, "utf8");
+    let lineNo = 0;
+    for (const line of content.split("\n")) {
+      lineNo += 1;
+      if (!line.trim()) continue;
+      let e;
+      try { e = JSON.parse(line); } catch { continue; }
+      if (!e || typeof e !== "object") continue;
+      const atMs = isoToMs(e.at);
+      if (!atMs) continue;
+      const at = new Date(atMs).toISOString();
+      if (sinceMs != null && atMs < sinceMs) continue;
+      if (untilMs != null && atMs > untilMs) continue;
+      yield {
+        at,
+        source: "desk",
+        session: e.session || null,
+        harness: "desk",
+        repo: null,
+        stream: e.stream || null,
+        kind: "escalation",
+        data: { key: e.key || null },
+        ref: { file: escalations, line: lineNo },
+      };
+    }
+  } catch {}
+
+  // Resolutions: one row per line in streams/<stem>.acks.jsonl with resolved: true.
+  let ackFiles;
+  try { ackFiles = fs.readdirSync(streamsDir()).filter((f) => f.endsWith(".acks.jsonl")); } catch { return; }
+  ackFiles.sort();
+  for (const file of ackFiles) {
+    const stream = file.slice(0, -".acks.jsonl".length);
+    const p = path.join(streamsDir(), file);
+    let content;
+    try { content = fs.readFileSync(p, "utf8"); } catch { continue; }
+    let lineNo = 0;
+    for (const line of content.split("\n")) {
+      lineNo += 1;
+      if (!line.trim()) continue;
+      let e;
+      try { e = JSON.parse(line); } catch { continue; }
+      if (!e || typeof e !== "object" || e.resolved !== true) continue;
+      const atMs = isoToMs(e.at);
+      if (!atMs) continue;
+      const at = new Date(atMs).toISOString();
+      if (sinceMs != null && atMs < sinceMs) continue;
+      if (untilMs != null && atMs > untilMs) continue;
+      yield {
+        at,
+        source: "desk",
+        session: e.session || null,
+        harness: "desk",
+        repo: null,
+        stream,
+        kind: "resolve",
+        data: { key: e.key || null },
+        ref: { file: p, line: lineNo },
+      };
+    }
   }
 }

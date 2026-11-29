@@ -100,8 +100,11 @@ const PEER_TOOL_SUFFIXES = ["peer_send", "peer_inbox", "peer_ack"];
 // `data` never carries message text or tool inputs (privacy).
 // Bounds `time_created`/`time_updated` on the session_message_time_created_idx
 // index with LIMIT 200000; never throws; a missing db yields nothing.
-export function* events({ since = null, until = null } = {}) {
-  const dbPath = opencodeDb();
+// dbPath is a parameter default so it is resolved when events() is CALLED, not on the
+// first next(): a caller that iterates later (after restoring HOME) must not open a
+// different db (2026-11-29: a test iterated after HOME was restored and read the real
+// 400 MB opencode.db, OOM-killing the box).
+export function* events({ since = null, until = null, dbPath = opencodeDb() } = {}) {
   const sinceMs = msBound(since);
   const untilMs = msBound(until);
 
@@ -114,13 +117,15 @@ export function* events({ since = null, until = null } = {}) {
   // session_message rows (bounded on time_created) joined to session_v2 for the
   // session's directory -> repo. user messages -> prompt rows.
   try {
-    let sql = `SELECT json_group_array(json_object('id', m.id, 'session_id', m.session_id, 'type', m.type, 'data', m.data, 'time_created', m.time_created, 'directory', v.directory))
-FROM session_message m JOIN session_v2 v ON v.id = m.session_id`;
+    let sql = `SELECT json_group_array(json_object('id', id, 'session_id', session_id, 'type', type, 'time_created', time_created, 'directory', directory))
+FROM (
+  SELECT m.id AS id, m.session_id AS session_id, m.type AS type, m.time_created AS time_created, v.directory AS directory
+  FROM session_message m JOIN session_v2 v ON v.id = m.session_id`;
     const conds = [];
     if (sinceMs != null) conds.push(`m.time_created >= ${sinceMs}`);
     if (untilMs != null) conds.push(`m.time_created <= ${untilMs}`);
     if (conds.length) sql += " WHERE " + conds.join(" AND ");
-    sql += " ORDER BY m.time_created LIMIT 200000";
+    sql += " ORDER BY m.time_created LIMIT 200000)";
     const rows = dbQuery(dbPath, sql);
     if (rows) {
       for (const row of rows) {
@@ -146,21 +151,23 @@ FROM session_message m JOIN session_v2 v ON v.id = m.session_id`;
   // tool_call rows, or peer_send/peer_inbox/peer_ack when the tool name ends
   // with those.
   try {
-    let sql = `SELECT json_group_array(json_object('message_id', p.message_id, 'session_id', p.session_id, 'ordinal', p.ordinal, 'type', p.type, 'data', p.data, 'time_created', p.time_created, 'time_updated', p.time_updated, 'directory', v.directory))
-FROM session_part p JOIN session_v2 v ON v.id = p.session_id`;
+    let sql = `SELECT json_group_array(json_object('message_id', message_id, 'session_id', session_id, 'ordinal', ordinal, 'type', type, 'name', name, 'time_created', time_created, 'time_updated', time_updated, 'directory', directory))
+FROM (
+  SELECT p.message_id AS message_id, p.session_id AS session_id, p.ordinal AS ordinal, p.type AS type, json_extract(p.data, '$.name') AS name, p.time_created AS time_created, p.time_updated AS time_updated, v.directory AS directory
+  FROM session_part p JOIN session_v2 v ON v.id = p.session_id`;
     const conds = ["p.type = 'tool'"];
     if (sinceMs != null) conds.push(`p.time_updated >= ${sinceMs}`);
     if (untilMs != null) conds.push(`p.time_updated <= ${untilMs}`);
-    sql += " WHERE " + conds.join(" AND ");
-    sql += " ORDER BY p.time_updated LIMIT 200000";
+    if (conds.length) sql += " WHERE " + conds.join(" AND ");
+    sql += " ORDER BY p.time_updated LIMIT 200000)";
     const rows = dbQuery(dbPath, sql);
     if (rows) {
       for (const row of rows) {
         const atMs = Number(row.time_updated);
         if (!inWindow(atMs)) continue;
-        let data = null;
-        try { data = JSON.parse(row.data); } catch {}
-        const name = data && typeof data === "object" && typeof data.name === "string" ? data.name : null;
+        // Only the tool name is selected (json_extract), never the part's data blob:
+        // a wide window over the real db would otherwise pull gigabytes.
+        const name = typeof row.name === "string" ? row.name : null;
         let kind = "tool_call";
         for (const suffix of PEER_TOOL_SUFFIXES) {
           if (name && name.endsWith(suffix)) { kind = suffix; break; }

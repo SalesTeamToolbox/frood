@@ -129,6 +129,39 @@ test("oc events() emits prompt and tool_call rows with refs", () => {
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
+test("oc events() emits every kind: prompt, tool_call, peer_send, peer_inbox, peer_ack", () => {
+  const home = makeTmpHome();
+  try {
+    const partData = (name) => JSON.stringify({ type: "tool", id: "call-" + name, name, state: { status: "completed" } });
+    writeOcDb(home, [
+      "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, title TEXT, time_created INTEGER, time_updated INTEGER, directory TEXT);",
+      "CREATE TABLE session_message (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, type TEXT, data TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER);",
+      "CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, call_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT, PRIMARY KEY(message_id, ordinal));",
+      "INSERT INTO session_v2 VALUES ('ses_5','t',1700000000000,1700000300000,'/synth/repo');",
+      sessionMessageSql("ses_5", [["m1", "user", { text: "prompt text" }, 1700000100000]]),
+      `INSERT INTO session_part(message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) VALUES('m1','ses_5',1,'tool','c1',1700000100000,1700000150000,'${partData("Write")}');`,
+      `INSERT INTO session_part(message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) VALUES('m1','ses_5',2,'tool','c2',1700000110000,1700000160000,'${partData("peer_inbox")}');`,
+      `INSERT INTO session_part(message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) VALUES('m1','ses_5',3,'tool','c3',1700000120000,1700000170000,'${partData("peer_ack")}');`,
+    ]);
+    const rows = withEnv("HOME", home, () => Array.from(events()));
+    assert.equal(rows.length, 4);
+    assert.deepEqual(rows.map((r) => r.kind), ["prompt", "tool_call", "peer_inbox", "peer_ack"]);
+    assert.deepEqual(rows[1].data, { name: "Write" });
+    assert.deepEqual(rows[2].data, { name: "peer_inbox" });
+    assert.deepEqual(rows[3].data, { name: "peer_ack" });
+    assert.equal(rows[0].ref.table, "session_message");
+    assert.equal(rows[1].ref.table, "session_part");
+    assert.equal(rows[2].ref.table, "session_part");
+    assert.equal(rows[3].ref.table, "session_part");
+    for (const r of rows) {
+      assert.equal(r.source, "oc");
+      assert.equal(r.harness, "opencode");
+      assert.equal(r.session, "ses_5");
+      assert.equal(r.ref.db, path.join(home, ".local", "share", "opencode", "opencode.db"));
+    }
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
 test("oc events() window filter and missing source", () => {
   const home = makeTmpHome();
   try {
@@ -148,7 +181,7 @@ test("oc events() window filter and missing source", () => {
     assert.equal(fs.statSync(path.join(home, ".local", "share", "opencode")).mtimeMs, before);
     // missing source dir -> nothing, no throw
     const gone = makeTmpHome();
-    try { assert.deepEqual(Array.from(withEnv("HOME", gone, () => events())), []); }
+    try { assert.deepEqual(withEnv("HOME", gone, () => Array.from(events())), []); }
     finally { rmSync(gone, { recursive: true, force: true }); }
   } finally { rmSync(home, { recursive: true, force: true }); }
 });

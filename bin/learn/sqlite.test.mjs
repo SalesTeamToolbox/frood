@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { dbQuery } from "./sqlite.mjs";
+import { dbQuery, dbQueryArgs } from "./sqlite.mjs";
 
 function makeTmpHome() {
   return mkdtempSync(path.join(tmpdir(), "learn-sqlite-test-"));
@@ -43,20 +43,39 @@ test("dbQuery returns null for bad sql", () => {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("dbQuery passes -readonly and mode=ro with a 30 s timeout (argv inspected in source)", () => {
-  const src = fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), "sqlite.mjs"), "utf8");
-  assert.ok(/spawnSync\(\s*"sqlite3"\s*,\s*\["-readonly"/.test(src), "spawnSync argv must start with sqlite3, -readonly");
-  assert.ok(/"-cmd",\s*".timeout 5000"/.test(src), "argv must include -cmd .timeout 5000");
-  assert.ok(/\?mode=ro/.test(src), "db URI must carry mode=ro");
-  assert.ok(!/immutable=1/.test(src), "never immutable=1");
-  // The options object carries the 30 s timeout and utf8 encoding.
-  assert.ok(/{[^}]*timeout:\s*30000[^}]*}/.test(src) || /timeout:\s*30000/.test(src), "spawnSync timeout must be 30000");
+// Inspect the real spawned argv (stub spawnSync) to prove -readonly, mode=ro,
+// maxBuffer 256 MiB, 30 s timeout, and never immutable=1.
+test("dbQuery spawns sqlite3 with -readonly, mode=ro URI, maxBuffer 256 MiB, 30 s timeout (argv inspected)", () => {
+  const [cmd, argv, opts] = dbQueryArgs("/synth/dir #1?/t.db", "SELECT 1");
+  assert.equal(cmd, "sqlite3");
+  assert.equal(argv[0], "-readonly");
+  assert.deepEqual(argv.slice(1, 3), ["-cmd", ".timeout 5000"]);
+  assert.equal(argv[3], "file:/synth/dir %231%3F/t.db?mode=ro", "mode=ro URI with ? and # encoded");
+  assert.equal(argv[4], "SELECT 1");
+  assert.ok(!argv.some((a) => a.includes("immutable")), "no immutable=1");
+  assert.deepEqual(opts, { encoding: "utf8", timeout: 30000, maxBuffer: 256 * 1024 * 1024 });
 });
 
-test("dbQuery returns null when sqlite3 exits non-zero (bad sql on a real db)", () => {
+// A write through the read-only spawn fails (null) and leaves the db unchanged.
+test("dbQuery cannot write: an INSERT returns null and the row count is unchanged", () => {
   const dir = makeTmpHome();
   try {
-    const db = writeSqliteDb(dir, "t.db", "CREATE TABLE t(x INTEGER);");
-    assert.equal(dbQuery(db, "SELECT * FROM no_such_table"), null);
+    const db = writeSqliteDb(dir, "t.db", "CREATE TABLE t(x INTEGER); INSERT INTO t VALUES (1);");
+    assert.equal(dbQuery(db, "INSERT INTO t VALUES (2); SELECT json_group_array(x) FROM t"), null);
+    assert.deepEqual(dbQuery(db, "SELECT json_group_array(json_object('x', x)) FROM t"), [{ x: 1 }]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// A result far above Node's 1 MiB default must still come back (maxBuffer 256 MiB).
+test("dbQuery returns rows when the aggregate exceeds 1 MiB (maxBuffer not capped)", () => {
+  const dir = makeTmpHome();
+  try {
+    // Build a wide result: ~2000 rows each with ~1 KB of data => ~2 MiB aggregate.
+    const rowsSql = Array.from({ length: 2000 }, (_, i) => `('r${i}','${"x".repeat(900)}')`).join(",");
+    const db = writeSqliteDb(dir, "t.db", `CREATE TABLE t(id TEXT, data TEXT); INSERT INTO t(id, data) VALUES ${rowsSql};`);
+    const rows = dbQuery(db, "SELECT json_group_array(json_object('id', id, 'data', data)) FROM t");
+    assert.equal(rows.length, 2000);
+    assert.equal(rows[0].id, "r0");
+    assert.equal(rows[1999].id, "r1999");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

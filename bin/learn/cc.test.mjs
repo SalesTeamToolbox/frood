@@ -487,6 +487,35 @@ test("events() since/until filter applies to a custom-title row's resolved at", 
   rmSync(home, { recursive: true, force: true });
 });
 
+test("events() since/until accept ISO string bounds (normalised via msBound)", () => {
+  const home = makeTmpHome();
+  const projectsDir = path.join(home, ".claude", "projects");
+  const projDir = path.join(projectsDir, "repo");
+  fs.mkdirSync(projDir, { recursive: true });
+  const file = path.join(projDir, "sess-1.jsonl");
+  fs.writeFileSync(
+    file,
+    [
+      ccLine("2026-01-01T00:01:00Z", "user", "sess-1", null, "/r", { content: [{ type: "text", text: "early" }] }),
+      ccLine("2026-01-01T00:02:00Z", "user", "sess-1", null, "/r", { content: [{ type: "text", text: "mid" }] }),
+      ccLine("2026-01-01T00:03:00Z", "user", "sess-1", null, "/r", { content: [{ type: "text", text: "late" }] }),
+    ].join("\n") + "\n",
+    "utf8",
+  );
+  // ISO string bounds must filter the same as epoch-ms bounds.
+  const isoRows = withEnv("HOME", home, () =>
+    Array.from(events({ since: "2026-01-01T00:01:30Z", until: "2026-01-01T00:02:30Z" })),
+  );
+  assert.deepEqual(isoRows.map((r) => r.kind), ["prompt"]);
+  assert.equal(isoRows.length, 1);
+  assert.equal(isoRows[0].at, "2026-01-01T00:02:00.000Z");
+  const msRows = withEnv("HOME", home, () =>
+    Array.from(events({ since: new Date("2026-01-01T00:01:30Z").getTime(), until: new Date("2026-01-01T00:02:30Z").getTime() })),
+  );
+  assert.deepEqual(msRows.map((r) => r.at), isoRows.map((r) => r.at));
+  rmSync(home, { recursive: true, force: true });
+});
+
 test("events() prompt from a plain-string user content (mirrors contentItems)", () => {
   const home = makeTmpHome();
   const projectsDir = path.join(home, ".claude", "projects");

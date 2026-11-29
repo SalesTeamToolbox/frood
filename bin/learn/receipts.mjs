@@ -30,9 +30,12 @@ export function readWorkerReceipts(streamName) {
 
 // Time-window sweep over run-done stream events. For each run-done event whose
 // `<out>.receipt.json` exists, one run_done row:
-//   {at, source:"receipt", session, harness:"opencode", repo:null, stream, kind:"run_done",
-//    data:{agent, model, exit, verdict, seconds}, ref:{file}}
-// ref.file is the receipt file path. `data` never carries message text.
+//   {at, source:"receipt", session, harness, repo:null, stream, kind:"run_done",
+//    data:{agent, model, exit, verdict, seconds, ticket}, ref:{file}}
+// `stream` is the events-file stem (the stream), `data.ticket` carries the
+// run-key ticket slug. `data` never carries message text.
+// harness = receipt.harness || event.harness, else null ("claude" is not remapped
+// here — peer.mail does its own mapping).
 export function* events({ since = null, until = null } = {}) {
   const sinceMs = msBound(since);
   const untilMs = msBound(until);
@@ -57,19 +60,18 @@ export function* events({ since = null, until = null } = {}) {
       const out = e.out;
       if (!out || typeof out !== "string") continue;
       const receiptPath = `${out}.receipt.json`;
-      if (process.env.DEBUG_RECEIPTS) console.error("RECEIPTS DEBUG run-done out=", out, "receiptPath=", receiptPath, "exists=", fs.existsSync(receiptPath));
       let receipt;
       try { receipt = JSON.parse(fs.readFileSync(receiptPath, "utf8")); } catch { continue; }
       if (!receipt || typeof receipt !== "object") continue;
-      let m = keyStream(String(e.key || ""));
-      if (!m) m = stream;
+      const ticket = keyStream(String(e.key || "")) || null;
+      const harness = receipt.harness || e.harness || null;
       yield {
         at,
         source: "receipt",
         session: e.session || null,
-        harness: "opencode",
+        harness,
         repo: null,
-        stream: m,
+        stream,
         kind: "run_done",
         data: {
           agent: receipt.agent,
@@ -77,6 +79,7 @@ export function* events({ since = null, until = null } = {}) {
           exit: receipt.exit,
           verdict: receipt.verdict,
           seconds: receipt.seconds,
+          ticket,
         },
         ref: { file: receiptPath },
       };
