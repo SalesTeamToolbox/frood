@@ -521,6 +521,68 @@ test("SIGTERM mid-run: exit 143, marker and scratch gone", async () => {
   }
 }, { timeout: 120000 });
 
+// Senior r7 BLOCKER: GNU `timeout` leads a new process group for the gate suite, so a
+// group kill aimed at the phase script's group used to miss it — the suite kept running
+// unlocked while cleanup removed the scratch tree under it. The gate script records its
+// own pid and sleeps; SIGTERM goes to train-batch only, after the pid file exists.
+// Assert the gate pid itself is dead (ESRCH), the lock is released, and nothing remains.
+test("SIGTERM kills the gate suite too: exit 143, gate dead, lock released, tree clean", async () => {
+  const root = makeRepo();
+  const ctx = makeEnv();
+  const pidFile = path.join(ctx.stub, "gate.pid");
+  ctx.env.TB_PIDFILE = pidFile;
+  try {
+    commitBase(root, { gatesExtra: [["sh", "-c", 'echo $$ > "$TB_PIDFILE"; sleep 30']] });
+    const sha = branchTip(root, "br-kill", { "kill.txt": "k\n" });
+    writeTicket(root, "t-kill", sha, "2026-11-25T00:00:00Z");
+    const child = spawn(process.execPath, [BIN, "--repo", root, "--no-push"], {
+      encoding: "utf8", env: ctx.env,
+    });
+    const done = new Promise((resolve, reject) => {
+      child.on("error", reject);
+      child.on("exit", (code, signal) => resolve({ code, signal }));
+    });
+    // Wait for the gate to record its pid (up to 60 s), then SIGTERM train-batch only.
+    let gatePid = null;
+    const deadline = Date.now() + 60000;
+    while (Date.now() < deadline) {
+      if (child.exitCode !== null) break;
+      try {
+        const text = fs.readFileSync(pidFile, "utf8").trim();
+        if (/^\d+$/.test(text)) { gatePid = Number(text); break; }
+      } catch {}
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    assert.ok(gatePid, "gate recorded its pid before SIGTERM");
+    child.kill("SIGTERM");
+    const end = await Promise.race([
+      done,
+      new Promise((_, rej) => setTimeout(() => { try { child.kill("SIGKILL"); } catch {} rej(new Error("train-batch did not exit in 120 s")); }, 120000)),
+    ]);
+    assert.equal(end.code, 143, `exit 143, got ${end.code} signal ${end.signal}`);
+    // The gate pid is dead (ESRCH), polled up to 15 s.
+    const deadBy = Date.now() + 15000;
+    let dead = false;
+    while (Date.now() < deadBy) {
+      try { process.kill(gatePid, 0); } catch (e) { if (e.code === "ESRCH") { dead = true; break; } }
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    assert.ok(dead, `gate pid ${gatePid} still alive 15 s after SIGTERM`);
+    assert.ok(!fs.existsSync(path.join(ctx.lock, "held")), "suite lock released");
+    assert.deepEqual(trainsEntries(root), [], "batch marker removed");
+    assert.equal(worktreeCount(root), 1, "scratch worktree removed");
+    assert.deepEqual(scratchDirs(ctx.home), [], "no scratch dirs left");
+    assert.equal(stageOf(root, "t-kill"), "ready", "ticket untouched");
+  } finally {
+    // Belt and suspenders: never leave the gate behind if an assertion fired first.
+    try {
+      const text = fs.readFileSync(pidFile, "utf8").trim();
+      if (/^\d+$/.test(text)) { try { process.kill(Number(text), "SIGKILL"); } catch {} }
+    } catch {}
+    cleanupDirs(root, ctx.home, ctx.reports, ctx.lock, ctx.stub, path.dirname(ctx.count));
+  }
+}, { timeout: 180000 });
+
 // ---------------------------------------------------------------------------
 // pass bar 7: --dry-run lists tickets/shas in order and creates nothing;
 // --no-push lands but does not push.

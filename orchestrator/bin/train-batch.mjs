@@ -278,27 +278,51 @@ function handleSignal(exitCode) {
   return () => {
     if (state.exiting) return;
     state.exiting = true;
-    if (state.testChild) {
-      try { process.kill(-state.testChild.pid, "SIGTERM"); } catch {}
-      // Give the lock-holding bash child up to KILL_GRACE_MS to die (its traps release the
-      // suite lock), then SIGKILL the whole group. Synchronous wait: poll kill(-pid, 0).
-      const deadline = Date.now() + KILL_GRACE_MS;
-      for (;;) {
-        try { process.kill(-state.testChild.pid, 0); } catch { break; }
-        if (Date.now() >= deadline) {
-          try { process.kill(-state.testChild.pid, "SIGKILL"); } catch {}
-          break;
-        }
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
-      }
-      state.testChild = null;
+    // Nudge the whole bash group; the phase script's own traps kill the running step's OWN
+    // group first (a GNU `timeout` gate suite leads a new group), release the lock, and exit.
+    const child = state.testChild;
+    state.testChild = null;
+    if (child) {
+      try { process.kill(-child.pid, "SIGTERM"); } catch {}
     }
-    cleanup();
-    process.exit(exitCode);
+    // Remove the scratch tree only after the bash child has actually exited — its traps
+    // need the tree alive while they kill the step group. Never poll kill(-pid, 0): a
+    // zombie keeps answering it, so every signal exit would wait the full grace.
+    waitForChildExit(child, KILL_GRACE_MS).then((exited) => {
+      if (!exited && child) {
+        try { process.kill(-child.pid, "SIGKILL"); } catch {}
+        return waitForChildExit(child, 2000);
+      }
+    }).then(() => {
+      cleanup();
+      process.exit(exitCode);
+    }).catch(() => {
+      try { cleanup(); } catch {}
+      process.exit(exitCode);
+    });
   };
+}
+
+// Resolves true once node has reaped the child (already exited, or within ms). A zombie
+// counts as exited as soon as its 'exit' event fires, so this never spins the grace out.
+function waitForChildExit(child, ms) {
+  if (!child) return Promise.resolve(true);
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const t = setTimeout(() => {
+      child.off("exit", onExit);
+      resolve(false);
+    }, ms);
+    const onExit = () => {
+      clearTimeout(t);
+      resolve(true);
+    };
+    child.once("exit", onExit);
+  });
 }
 process.on("SIGINT", handleSignal(130));
 process.on("SIGTERM", handleSignal(143));
+process.on("SIGHUP", handleSignal(129));
 
 // Hold the batch marker `.opencode/board/trains/batch-<pid>.json` (same format and atomic
 // create as ops/train.sh's marker: temp file + hard link, never an overwriting move).
@@ -421,29 +445,52 @@ function buildPhaseScript({ scratchDir, gates, runAtlas, ticketIds, logDir, labe
     `  fi`,
     `fi`,
     "export FROOD_SUITE_LOCK_HELD=1",
-    // A signal kills the whole process group (node sends it to the group). Release the suite lock
-    // first — but only when this run acquired it — so no other suite waits out the stale window,
-    // then exit with the usual codes. Never release a caller-held lock.
-    "trap 'if [ \"${tb_acquired:-0}\" = \"1\" ] && command -v suite_lock_release >/dev/null 2>&1; then suite_lock_release; fi; exit 143' TERM",
-    "trap 'if [ \"${tb_acquired:-0}\" = \"1\" ] && command -v suite_lock_release >/dev/null 2>&1; then suite_lock_release; fi; exit 130' INT",
+    // GNU `timeout` leads a new process group for the gate suite, so a group kill aimed at
+    // this script's group misses it. The traps below kill the running step's OWN group first
+    // (TERM, up to 2 s, then KILL), mirroring ops/train.sh kill_child_release_exit, and only
+    // then release the lock. `tb_step_pid` is empty between steps.
+    "tb_step_pid=\"\"",
+    "kill_step() {",
+    '  if [ -n "${tb_step_pid:-}" ] && kill -0 "$tb_step_pid" 2>/dev/null; then',
+    '    kill -TERM -- "-$tb_step_pid" 2>/dev/null || kill -TERM "$tb_step_pid" 2>/dev/null || true',
+    '    _i=0',
+    '    while kill -0 "$tb_step_pid" 2>/dev/null && [ "$_i" -lt 2 ]; do sleep 1; _i=$((_i+1)); done',
+    '    if kill -0 "$tb_step_pid" 2>/dev/null; then',
+    '      kill -KILL -- "-$tb_step_pid" 2>/dev/null || kill -KILL "$tb_step_pid" 2>/dev/null || true',
+    '    fi',
+    '    wait "$tb_step_pid" 2>/dev/null || true',
+    "  fi",
+    '  tb_step_pid=""',
+    "}",
+    "kill_step_release_exit() {",
+    '  _code="$1"; kill_step',
+    '  if [ "${tb_acquired:-0}" = "1" ] && command -v suite_lock_release >/dev/null 2>&1; then suite_lock_release; fi',
+    '  exit "$_code"',
+    "}",
+    "trap 'kill_step_release_exit 143' TERM",
+    "trap 'kill_step_release_exit 130' INT",
+    "trap 'kill_step_release_exit 129' HUP",
     "run_step() {",
     '  _label="$1"; _log="$2"; shift 2',
     '  _start=$(date +%s)',
     '  timeout -s TERM -k 60 "$TBS" "$@" >"$_log" 2>&1 &',
-    "  _pid=$!",
-    '  wait "$_pid"; _rc=$?',
+    "  tb_step_pid=$!",
+    '  wait "$tb_step_pid"; _rc=$?',
+    '  tb_step_pid=""',
     '  _end=$(date +%s)',
     '  echo "@@STEP_BEGIN $_label"',
     '  echo "@@STEP_END $_label $_rc $((_end - _start))"',
     "}",
     // Per-ticket train.sh runs keep train.sh's own timeouts (no TBS wrapper); the step is still
-    // backgrounded so a group signal reaches it.
+    // backgrounded so a group signal reaches it. train.sh has its own TERM/INT/HUP traps, so
+    // the group kill above plus its own teardown both apply.
     "run_step_notimeout() {",
     '  _label="$1"; _log="$2"; shift 2',
     '  _start=$(date +%s)',
     '  "$@" >"$_log" 2>&1 &',
-    "  _pid=$!",
-    '  wait "$_pid"; _rc=$?',
+    "  tb_step_pid=$!",
+    '  wait "$tb_step_pid"; _rc=$?',
+    '  tb_step_pid=""',
     '  _end=$(date +%s)',
     '  echo "@@STEP_BEGIN $_label"',
     '  echo "@@STEP_END $_label $_rc $((_end - _start))"',
@@ -548,10 +595,14 @@ function autoPushEnabled() {
 // ticket. Returns {landed: [{id, sha}]} or throws {code, message, unverified?} for exit 5.
 // `--sha` is always the ticket's signed reviewed_sha, never a merge commit. Re-running after a
 // refusal is safe and idempotent: merging an already-merged sha is a no-op.
-function landTickets(mainRepo, baseHead, scratchHead, tickets, say) {
+function landTickets(mainRepo, base, baseHead, scratchHead, tickets, say) {
   const now = runGit(mainRepo, ["rev-parse", "HEAD"]);
   if (now.status !== 0) throw { code: 5, message: "cannot resolve main HEAD" };
   if (now.stdout.trim() !== baseHead) throw { code: 5, message: "main moved" };
+  const br = runGit(mainRepo, ["symbolic-ref", "--short", "HEAD"]);
+  if (br.status !== 0 || br.stdout.trim() !== base) {
+    throw { code: 5, message: `main is on ${br.status === 0 ? br.stdout.trim() : "(detached)"}, not ${base}` };
+  }
   // Resolution E: ff-only refuses only when the incoming commits touch a locally modified
   // tracked path (or would overwrite an untracked one). Unrelated dirty files carry over.
   const range = runGit(mainRepo, ["diff", "--name-only", baseHead, scratchHead]);
@@ -691,6 +742,9 @@ async function main() {
     push: null,
   };
   const finish = (code) => {
+    // A signal handler owns the exit once it runs: it waits for the bash child, cleans up,
+    // then exits with the signal code. Never race it with a second exit.
+    if (state.exiting) return;
     writeReceipt(summary);
     if (o.json) console.log(JSON.stringify(summary));
     cleanup();
@@ -827,6 +881,8 @@ async function main() {
       summary.receipt = null;
       finish(1);
     }
+    // A signal during the phase resolves the run above; the handler owns the exit from here.
+    if (state.exiting) return;
     noteRun(merged, phase.records, phase.failed ? 1 : 0, { atlas: phase.atlas });
     summary.atlas = phase.atlas;
 
@@ -838,7 +894,7 @@ async function main() {
       // Green: land everything, then one push.
       const scratchHead = runGit(scratchDir, ["rev-parse", "HEAD"]).stdout.trim();
       try {
-        const { landed } = landTickets(repo, baseHead, scratchHead, merged, say);
+        const { landed } = landTickets(repo, base, baseHead, scratchHead, merged, say);
         for (const t of landed) {
           say(`LANDED ${t.id}`);
           summary.tickets.landed.push(t.id);
@@ -904,6 +960,9 @@ async function main() {
           }
           const singleLogDir = path.join(batchLogDir, `serial-${t.id}`);
           const single = await runPhase({ scratchDir: singleScratch, gates, ticketIds: [t.id], logDir: singleLogDir, label: t.id });
+          // A signal during the phase resolves the run above; the handler owns the exit.
+          // The serial scratch is removed by the handler's cleanup, not here.
+          if (state.exiting) return;
           noteRun([t], single.records, single.failed ? 1 : 0, { atlas: single.atlas });
           // The serial scratch served its run: remove it before landing (landTickets reads
           // and merges by sha, so the tree is no longer needed).
@@ -913,7 +972,7 @@ async function main() {
           try { runGit(repo, ["worktree", "prune"]); } catch {}
           if (!single.failed) {
             try {
-              const { landed } = landTickets(repo, singleBase, singleHead, [t], say);
+              const { landed } = landTickets(repo, base, singleBase, singleHead, [t], say);
               for (const lt of landed) {
                 say(`LANDED ${lt.id}`);
                 summary.tickets.landed.push(lt.id);
