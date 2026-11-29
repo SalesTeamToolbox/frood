@@ -4,6 +4,9 @@
 #
 # Usage: train.sh <ticket>
 #
+# With 2+ ready tickets the dispatcher batches them instead: see
+# orchestrator/bin/train-batch.mjs (one scratch merge, one locked run, per-ticket verify+shipped).
+#
 # Runs the per-ticket gate (lint + the pinned tests for the ticket),
 # writes <report>/receipt.md, and prints the local-HEAD sha read back from
 # `git rev-parse HEAD`. There is no deploy target — Frood public has no prod;

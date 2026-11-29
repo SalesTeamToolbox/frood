@@ -639,6 +639,12 @@ handler: ops/train.sh
 decides: which tests the train runs for a ticket (python convention → board ticket blast_radius test → Mandate tests: line) or refuses it with exit 1; venv-first rule — pytest and ruff run from the checkout's .venv/bin/ when executable, else python3 / ruff on PATH; PATH is never changed; test gate under the box-wide suite lock; receipt suite_lock / suite_lock_wait_s
 trap: the train holds a marker `.opencode/board/trains/<ticket>.json` (pid + /proc starttime, written via temp + ln, a live same-ticket marker refuses with exit 4) from before lint until every exit (EXIT/TERM/INT/HUP remove only its own marker); a stale pid, a reused pid, or junk never counts — `dispatch.mjs cap --kind train` ignores (never deletes) it
 
+### train-batch (batched train)
+handler: orchestrator/bin/train-batch.mjs
+decides: which ready tickets land together — every `ready` ticket (or --ticket ids), oldest `created` first, each merged by signed-off sha into one scratch tree at the base HEAD, one locked run (adapter gates + tests/test_atlas.py + each ticket's ops/train.sh), verify-before-ff-land then shipped per ticket, one push; a red batch falls back to serial singles, a conflict drops the ticket, a red ticket stays `ready` with its sha in train-batch/failed.json
+sibling traps: ops/train.sh step 2 (pinned tests), orchestrator parallel dispatch
+trap: lands only when main did not move during the run; a conflict drops the ticket (it stays `ready`); the batch marker `.opencode/board/trains/batch-<pid>.json` counts as a running train so single departures refuse while it is held
+
 ## Workstation (Linux)
 
 ### workstation priority guard
