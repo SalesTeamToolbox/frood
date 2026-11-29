@@ -334,18 +334,26 @@ class TestMarkerWorktree:
         repo = make_fixture(
             tmp_path,
             ticket,
-            tracked_files={"tests/test_marker-ticket.py": PASS_PY},
+            tracked_files={"tests/test_marker-ticket.py": SLOW_PASS_PY},
             copy_lock_lib=True,
         )
         wt = tmp_path / "wt"
         _git(repo, "worktree", "add", "--detach", str(wt), "HEAD")
         try:
-            res = run_train(wt, ticket, bin_dir, reports_root)
-            assert res.returncode == 0, res.stderr
-            # The marker lands under the MAIN checkout, never the worktree,
-            # and is removed on exit.
-            assert not marker_path(repo, ticket).exists()
-            assert not marker_path(wt, ticket).exists()
+            main_marker = marker_path(repo, ticket)
+            wt_marker = marker_path(wt, ticket)
+            proc = popen_train(wt, ticket, bin_dir, reports_root)
+            try:
+                assert wait_for(main_marker), "marker never landed under the MAIN checkout"
+                assert not wt_marker.exists(), "marker must not be written into the worktree"
+                rc = proc.wait(timeout=60)
+                _, err = proc.communicate(timeout=10)
+                assert rc == 0, err
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=30)
+            assert not main_marker.exists(), "marker left behind after exit 0"
         finally:
             _git(repo, "worktree", "remove", "--force", str(wt))
 

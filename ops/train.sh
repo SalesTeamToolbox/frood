@@ -152,12 +152,19 @@ proc_starttime() {
 marker_pid_live() {
   local pid="$1" want="$2" err cur
   case "$pid" in ''|*[!0-9]*) return 1 ;; esac
-  if err="$(kill -0 "$pid" 2>&1)"; then
+  # LC_ALL=C: the kill builtin's message is localised, so force English
+  # before matching EPERM below.
+  if err="$(LC_ALL=C kill -0 "$pid" 2>&1)"; then
     :
   else
     case "$err" in
-      *"Operation not permitted"*) ;; # EPERM: exists, not ours -> alive
-      *) return 1 ;;                   # ESRCH and the rest -> stale
+      *"Operation not permitted"* | *"operation not permitted"*) ;; # EPERM: exists, not ours -> alive
+      *)
+        # A localised EPERM looks like any other failure: when /proc/<pid>
+        # still exists the process is alive (identity is checked below by
+        # starttime). A truly dead pid has no /proc entry.
+        [ -r "/proc/$pid/stat" ] || return 1
+        ;;
     esac
   fi
   if [ -n "$want" ]; then
@@ -231,13 +238,17 @@ acquire_train_marker() {
     ids="$(read_marker_ids "$train_marker")"
     epid="$(printf '%s' "$ids" | sed -n '1p')"
     estart="$(printf '%s' "$ids" | sed -n '2p')"
-    if [ -z "$epid" ]; then
-      rm -f "$train_marker" # junk or vanished marker: stale, replace it
-      continue
-    fi
-    if marker_pid_live "$epid" "$estart"; then
+    if [ -n "$epid" ] && marker_pid_live "$epid" "$estart"; then
       echo "train: $ticket already running (pid $epid)" >&2
       exit 4
+    fi
+    # Stale (junk, or vanished) marker: another run died holding it. Remove
+    # it only if it is still the file just inspected — a concurrent
+    # same-ticket run may have replaced it meanwhile, in which case loop
+    # around and re-evaluate instead of deleting its marker (the next pass
+    # then sees it live and exits 4, or claims the freed slot).
+    if [ "$(read_marker_ids "$train_marker")" != "$ids" ]; then
+      continue
     fi
     rm -f "$train_marker" # stale marker: another run died holding it
   done
