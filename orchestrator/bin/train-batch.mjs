@@ -583,13 +583,30 @@ function landTickets(mainRepo, baseHead, scratchHead, tickets, say) {
   if (ff.status !== 0) {
     throw { code: 5, message: `ff-merge refused: ${(ff.stderr || ff.stdout || "").trim()}` };
   }
+  // TEST HOOK ONLY: simulate a concurrent dispatcher grabbing a ticket between the
+  // ff-merge and the shipped loop (the board then refuses shipped for it, while the
+  // earlier tickets in the loop already shipped).
+  if (process.env.TRAIN_BATCH_TEST_BREAK_SHIPPED) {
+    const p = path.join(mainRepo, ".opencode", "board", "tickets", `${process.env.TRAIN_BATCH_TEST_BREAK_SHIPPED}.json`);
+    try {
+      const tb = JSON.parse(fs.readFileSync(p, "utf8"));
+      tb.stage = "working";
+      tb.updated = new Date().toISOString();
+      fs.writeFileSync(p, JSON.stringify(tb));
+    } catch {}
+  }
   const refused = [];
+  const shippedIds = [];
   for (const t of tickets) {
     const s = boardCall(mainRepo, "shipped", t.id, t.sha);
     if (s.status !== 0) refused.push(t.id);
-    else say(`SHIPPED ${t.id}`);
+    else { shippedIds.push(t.id); say(`SHIPPED ${t.id}`); }
   }
-  if (refused.length > 0) throw { code: 5, message: `shipped refused: ${refused.join(", ")}` };
+  // The board is truth: tickets that already shipped stay shipped — report their ids with
+  // the throw so the receipt/`--json` do not under-report them.
+  if (refused.length > 0) {
+    throw { code: 5, message: `shipped refused: ${refused.join(", ")}`, refused, shipped: shippedIds };
+  }
   return { landed: tickets };
 }
 
@@ -832,6 +849,7 @@ async function main() {
         if (drops > 0) exitCode = 1;
       } catch (e) {
         say(`train-batch: ${e.message}`);
+        if (e.shipped) for (const id of e.shipped) summary.tickets.landed.push(id);
         if (e.code === 5 && e.unverified) {
           for (const id of e.unverified) summary.tickets.unverified.push(id);
           summary.status = "unverified";
@@ -904,7 +922,10 @@ async function main() {
               say(`train-batch: ${e.message}`);
               // Carry the landing failure's code: a shipped refusal, dirty overlap or main
               // move exits 5, as on the green path (header, Mandate step 9, EGM C). An
-              // unverified single only skips that ticket, so the run stays exit 1.
+              // unverified single only skips that ticket, so the run stays exit 1. The
+              // board is truth for already-shipped tickets: record them before anything
+              // else so the receipt/`--json` do not under-report them.
+              if (e.shipped) for (const id of e.shipped) summary.tickets.landed.push(id);
               exitCode = e.code || 1;
               if (e.code === 5 && e.unverified) {
                 for (const id of e.unverified) summary.tickets.unverified.push(id);
@@ -919,6 +940,12 @@ async function main() {
               if (e.code === 5 && /main moved/.test(e.message)) {
                 receiptEvents.push(`serial ${t.id}: main moved, skipped`);
                 continue;
+              }
+              if (e.code === 5) {
+                // Dirty overlap or a refused ff-merge stops the fallback: nothing more can
+                // land on this main without a fresh batch.
+                receiptEvents.push(`serial ${t.id}: ${e.message}, stopped`);
+                if (summary.status === "bisect") summary.status = "refused";
               }
               break;
             }

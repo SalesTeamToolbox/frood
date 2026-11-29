@@ -171,15 +171,20 @@ function makeEnv(extra = {}) {
   const lock = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "tb-lock-")));
   const stub = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "tb-stub-")));
   const count = path.join(fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "tb-count-"))), "count");
-  return {
-    env: {
-      ...process.env, HOME: home, ORCH_HOME: home, SUITE_LOCK_ROOT: lock,
-      FROOD_REPORTS_ROOT: reports, TB_STUB_DIR: stub, TB_COUNT: count,
-      TRAIN_BATCH_TIMEOUT_S: "60",
-      ...extra,
-    },
-    home, reports, lock, stub, count,
-  };
+  // Never inherit the caller's lock posture: an inherited FROOD_SUITE_LOCK_HELD=1 (a train
+  // running this file as a ticket's pinned test exports it) would send every batch down the
+  // caller-holds-the-lock skip path, and an inherited SUITE_LOCK=0 would run suites unlocked.
+  // Only the "inherited suite lock" test opts back in via `extra`.
+  const env = { ...process.env };
+  delete env.FROOD_SUITE_LOCK_HELD;
+  delete env.SUITE_LOCK;
+  Object.assign(env, {
+    HOME: home, ORCH_HOME: home, SUITE_LOCK_ROOT: lock,
+    FROOD_REPORTS_ROOT: reports, TB_STUB_DIR: stub, TB_COUNT: count,
+    TRAIN_BATCH_TIMEOUT_S: "60",
+    ...extra,
+  });
+  return { env, home, reports, lock, stub, count };
 }
 
 function cleanupDirs(...dirs) {
@@ -784,6 +789,79 @@ test("suite lock unavailable: no tests run, red with gate suite-lock, exit 1", (
     assert.equal(receipts.length, 1, "one batch receipt");
     const body = fs.readFileSync(receipts[0], "utf8");
     assert.ok(body.includes("[suite-lock] exit=2"), `suite-lock step recorded: ${body}`);
+    assert.deepEqual(trainsEntries(root), [], "batch marker removed");
+    assert.equal(worktreeCount(root), 1, "no scratch worktree left");
+  } finally {
+    cleanupDirs(root, ctx.home, ctx.reports, ctx.lock, ctx.stub, path.dirname(ctx.count));
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Finding r6-2: a dirty overlap in a serial single stops the fallback with exit 5.
+// t-ovr is red so the batch falls back to serial; the gate dirties main's
+// overlap.txt (a file t-ov's merge adds) on its 2nd invocation — the t-ov single's
+// run — so t-ov's landing refuses with exit 5, nothing lands, both stay `ready`.
+// ---------------------------------------------------------------------------
+
+test("serial dirty overlap: exit 5, nothing landed, both stay ready", () => {
+  const root = makeRepo();
+  const ctx = makeEnv({ TB_MAIN: root });
+  try {
+    commitBase(root, { gatesExtra: [["sh", "-c", 'n=$(wc -l < "$TB_COUNT"); if [ "$n" = "2" ]; then echo dirty > "$TB_MAIN/overlap.txt"; fi']] });
+    const shaO = branchTip(root, "br-ov", { "overlap.txt": "ticket\n", "ov.txt": "o\n" });
+    const shaR = branchTip(root, "br-ovr", { "ovr.txt": "r\n" });
+    writeTicket(root, "t-ov", shaO, "2026-11-25T00:00:00Z");
+    writeTicket(root, "t-ovr", shaR, "2026-11-26T00:00:00Z");
+    stubFail(ctx, "t-ovr");
+    const before = headSha(root);
+    const r = batch(ctx.env, root, ["--no-push"]);
+    assert.equal(r.status, 5, `exit 5, got ${r.status}: ${r.stdout}\n${r.stderr}`);
+    assert.ok(/dirty overlap/.test(r.stdout + r.stderr), `names the overlap: ${r.stdout}`);
+    assert.ok(!r.stdout.includes("SHIPPED"), `nothing shipped: ${r.stdout}`);
+    assert.equal(headSha(root), before, "main has no merges");
+    assert.equal(stageOf(root, "t-ov"), "ready", "t-ov stays ready");
+    assert.equal(stageOf(root, "t-ovr"), "ready", "t-ovr stays ready");
+    assert.equal(gateRuns(ctx), 2, "batch run plus one serial single");
+    const receipts = batchReceipts(ctx.reports);
+    assert.equal(receipts.length, 1, "one batch receipt");
+    assert.ok(fs.readFileSync(receipts[0], "utf8").includes("status: refused"), "receipt refused");
+    assert.deepEqual(trainsEntries(root), [], "batch marker removed");
+    assert.equal(worktreeCount(root), 1, "no scratch worktree left");
+  } finally {
+    cleanupDirs(root, ctx.home, ctx.reports, ctx.lock, ctx.stub, path.dirname(ctx.count));
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Finding r6-3: a `shipped` refusal after earlier tickets shipped still reports
+// them as landed. t-sb is grabbed (stage working) between the ff-merge and the
+// shipped loop, so t-sa ships, t-sb is refused, exit 5 — and the receipt/`--json`
+// say `landed: t-sa`, matching the board.
+// ---------------------------------------------------------------------------
+
+test("shipped refused mid-loop: exit 5, earlier ticket reported landed", () => {
+  const root = makeRepo();
+  const ctx = makeEnv({ TRAIN_BATCH_TEST_BREAK_SHIPPED: "t-sb" });
+  try {
+    commitBase(root);
+    const shaA = branchTip(root, "br-sa", { "sa.txt": "a\n" });
+    const shaB = branchTip(root, "br-sb", { "sb.txt": "b\n" });
+    writeTicket(root, "t-sa", shaA, "2026-11-25T00:00:00Z");
+    writeTicket(root, "t-sb", shaB, "2026-11-26T00:00:00Z");
+    const r = batch(ctx.env, root, ["--no-push", "--json"]);
+    assert.equal(r.status, 5, `exit 5, got ${r.status}: ${r.stdout}\n${r.stderr}`);
+    const summary = JSON.parse(r.stdout);
+    assert.deepEqual(summary.tickets.landed, ["t-sa"], "landed matches the board");
+    assert.equal(summary.status, "shipped-refused");
+    assert.ok(r.stderr.includes("SHIPPED t-sa"), `t-sa shipped: ${r.stderr}`);
+    assert.ok(/shipped refused: t-sb/.test(r.stderr), `refusal named: ${r.stderr}`);
+    assert.equal(stageOf(root, "t-sa"), "shipped", "board says t-sa shipped");
+    assert.equal(stageOf(root, "t-sb"), "working", "t-sb left to its session");
+    const merges = mainSubjects(root).filter((s) => s.startsWith("Merge "));
+    assert.deepEqual(merges, ["Merge t-sb: ticket t-sb", "Merge t-sa: ticket t-sa"], "commits already on main");
+    const receipts = batchReceipts(ctx.reports);
+    assert.equal(receipts.length, 1, "one batch receipt");
+    assert.ok(fs.readFileSync(receipts[0], "utf8").includes("landed: t-sa"), "receipt reports t-sa landed");
     assert.deepEqual(trainsEntries(root), [], "batch marker removed");
     assert.equal(worktreeCount(root), 1, "no scratch worktree left");
   } finally {
