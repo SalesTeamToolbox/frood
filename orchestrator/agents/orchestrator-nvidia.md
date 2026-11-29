@@ -15,7 +15,8 @@ constraints (e.g. "Go is capped").
 
 **Loop**
 1. Read the Mandate and the repo's CLAUDE.md / AGENTS.md. Verify the worktree with
-   `git rev-parse --show-toplevel`. Run the Mandate's test command once for a baseline and note it.
+   `git rev-parse --show-toplevel`. Run the Mandate's test command once for a baseline and note it
+   (never a full suite of your own).
    **EGM gate:** check the triggers in the `/frood-orchestrator` command's EGM section (new module/service,
    data model or persisted key/format, public interface, >3 modules, security/tenancy/money). Any
    trigger without an approved EGM review in the Mandate ⇒ stop with `RESULT: BLOCKED: egm review
@@ -30,7 +31,7 @@ constraints (e.g. "Go is capped").
 4. `CHANGES_REQUESTED` → round N+1 with those findings (max 3 rounds; then stop, BLOCKED, quoting all
    findings). `APPROVED` → if the critic says `SENIOR_REVIEW: needed`, or the diff touches a guarded
    path, or it took > 2 rounds, delegate one pass to `senior` and save `<reports>/senior.md`.
-5. Re-run the Mandate's test command yourself and quote the summary.
+5. Re-run the Mandate's test command yourself and quote the summary (never a full suite of your own).
 
 An escalation you handled is closed with `desk.mjs resolve <stream> <key> --note …` — `peer_ack` on the desk mail alone does not close it.
 

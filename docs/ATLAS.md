@@ -632,7 +632,12 @@ sibling traps: oc-worker load-based slots
 
 ### box-wide suite lock
 handler: orchestrator/ops/workstation/suite-lock.sh suite_lock_acquire / suite_lock_release
-decides: one pinned full suite at a time across every repo sharing one box-wide SUITE_LOCK_ROOT queue (arrival-order, heartbeat, two-read stale break, token-checked release); `suite_lock_acquire` fails fast (return 2, ERROR line) when the lock root cannot be placed (unset SUITE_LOCK_ROOT/HOME and no passwd home, or an unwritable root); the Makefile test recipe traps TERM/INT to kill its pytest child and release the lock (exit 143/130); every acquire/release/break/skip is appended to $SUITE_LOCK_DIR/history.jsonl (rotated at 1 MiB to .1)
+decides: one pinned full suite at a time across every repo sharing one box-wide SUITE_LOCK_ROOT queue (arrival-order, heartbeat, two-read stale break, token-checked release); `suite_lock_acquire` fails fast (return 2, ERROR line) when the lock root cannot be placed (unset SUITE_LOCK_ROOT/HOME and no passwd home, or an unwritable root); the Makefile test recipe traps TERM/INT to kill its pytest child and release the lock (exit 143/130); every acquire/release/break/skip is appended to $SUITE_LOCK_DIR/history.jsonl (rotated at 1 MiB to .1); `make check` (ORCH_NODE=1) also runs the orchestrator node suite in the same lock when orchestrator/ differs from origin/main
+
+### which orchestrator tests a diff runs
+handler: orchestrator/bin/affected-tests.mjs (selector + --run); Makefile check (ORCH_NODE=1, the one full node run)
+decides: changed files vs merge-base(origin/main) -> tests that reference a changed bin module (transitively through importing bin modules), a changed test, or a changed path; FULL for package.json / no-window.mjs / unmapped helpers or ops files / >= 60% of test files / missing origin/main; review rounds run the selection, make check runs the full suite once
+sibling traps: box-wide suite lock
 
 ### Test-run temp dirs (run-tmp)
 handler: orchestrator/tests/support/run-tmp.mjs (preloaded by orchestrator/package.json `test`), tests/conftest.py `_sweep` / `_RUN_TMP`

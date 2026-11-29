@@ -32,3 +32,4 @@ whose FIRST word is the tag `unchanged` / `intended` / `UNREQUESTED`): `bin/verd
 senior file without it. Read the Mandate's guarded-path triggers first and spend your effort there; you are called
 rarely and on purpose, so look hard at money, auth, tenancy and schema effects the tests would not catch.
 Also include a `TOKEN SURFACE:` section, copied verbatim from the critic, or `- ok — <one line>` if none.
+   Run only the Mandate's test command, never a full suite of your own. If the diff changes a file whose tests the command does not run, name the missing test file as a finding.

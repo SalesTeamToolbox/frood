@@ -6,6 +6,8 @@ VENV := .venv
 PIP := $(VENV)/bin/pip
 PYTEST := $(VENV)/bin/python -m pytest
 RUFF := $(VENV)/bin/ruff
+ORCH_NODE ?= 0
+ORCH_NODE_CMD = cd orchestrator && timeout 1200 node --import ./bin/no-window.mjs --test --test-isolation=none "tests/**/*.test.mjs"
 
 help:  ## Show this help message
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | \
@@ -23,7 +25,14 @@ install-dev:  ## Install development dependencies (testing, linting, security)
 	@if [ -f $(VENV)/bin/pre-commit ]; then $(VENV)/bin/pre-commit install; fi
 
 test:  ## Run test suite (stop on first failure; waits for the box-wide suite lock)
-	@if [ "$${FROOD_SUITE_LOCK_HELD:-0}" = "1" ]; then exec $(PYTEST) tests/ -x -q; fi; \
+	@if [ "$${FROOD_SUITE_LOCK_HELD:-0}" = "1" ]; then $(PYTEST) tests/ -x -q || exit $$?; \
+	if [ "$(ORCH_NODE)" = "1" ]; then \
+	if git rev-parse --verify -q origin/main >/dev/null 2>&1 && git diff --quiet origin/main -- orchestrator/ >/dev/null 2>&1 && test -z "$$(git ls-files --others --exclude-standard -- orchestrator/)"; then \
+	echo "make check: orchestrator/ unchanged vs origin/main, node suite skipped"; \
+	else \
+	echo "make check: orchestrator/ changed vs origin/main, running the orchestrator node suite"; \
+	FROOD_SUITE_LOCK_HELD=1 sh -c '$(ORCH_NODE_CMD)'; \
+	fi; fi; exit $$?; fi; \
 	. "$(CURDIR)/orchestrator/ops/workstation/suite-lock.sh"; \
 	suite_lock_acquire "frood make test ($(CURDIR))" || exit 1; \
 	pid=; \
@@ -38,6 +47,14 @@ test:  ## Run test suite (stop on first failure; waits for the box-wide suite lo
 	trap cleanup_term TERM; trap cleanup_int INT; \
 	FROOD_SUITE_LOCK_HELD=1 $(PYTEST) tests/ -x -q & pid=$$!; \
 	wait $$pid; rc=$$?; \
+	if [ "$$rc" = "0" ] && [ "$(ORCH_NODE)" = "1" ]; then \
+	if git rev-parse --verify -q origin/main >/dev/null 2>&1 && git diff --quiet origin/main -- orchestrator/ >/dev/null 2>&1 && test -z "$$(git ls-files --others --exclude-standard -- orchestrator/)"; then \
+	echo "make check: orchestrator/ unchanged vs origin/main, node suite skipped"; \
+	else \
+	echo "make check: orchestrator/ changed vs origin/main, running the orchestrator node suite"; \
+	FROOD_SUITE_LOCK_HELD=1 sh -c '$(ORCH_NODE_CMD)' & pid=$$!; \
+	wait $$pid; rc=$$?; \
+	fi; fi; \
 	trap - TERM INT; \
 	suite_lock_release; exit $$rc
 
@@ -56,7 +73,7 @@ format:  ## Format code (ruff format + auto-fix)
 
 check:  ## Run all checks (lint + tests)
 	@$(MAKE) lint
-	@$(MAKE) test
+	@$(MAKE) test ORCH_NODE=1
 
 security:  ## Run security scanning (bandit + safety)
 	$(VENV)/bin/bandit -r . -x tests,.venv,venv -ll
