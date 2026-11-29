@@ -23,5 +23,11 @@ This delegates to the orchestrator's peer-mail tooling
 (`node orchestrator/bin/peer-mail` where available, otherwise the peer-mail
 MCP tools). Address sessions only by exact id from `peer_sessions`.
 
+Subject convention: a status-only message (FYI, progress, a bare "done,
+nothing needed") starts its subject with `notice:` — it is relayed to
+`notices.jsonl` and never wakes the recipient. Anything that asks the
+recipient to act uses a plain subject (no `notice:` prefix), so it exits 2
+and wakes them.
+
 Headless workers launched by `oc-worker` need no peer-mail: the orchestrator
 reads their report file directly.

@@ -118,6 +118,11 @@ The tab title is set by the `orchestrator-handoff.js` hook to `[<stream>] <repo>
      and never address the owner in prose.
    - An edit to the owner's harness config (`~/.claude/settings.json`, hooks, permissions) is done by the parent,
      even when the approval is relayed to you: report the exact change as `NEEDS OWNER`, do not make it.
+   - A nested session never ends a turn only to say it is still waiting. Put the wait inside ONE
+     background command whose until-loop exits on the next real state change (receipt, verdict,
+     gate result, train exit), and end the turn when there is something new for the parent: a
+     result, a NEEDS OWNER, a READY or a blocker. A turn that would report no change is not ended;
+     keep waiting.
    - The rule lifts only when the owner talks to this session directly; then answer them in place.
    <!-- /cc-only -->
 5. Run `node {{ORCH_REPO}}/bin/handoff.mjs consume --stream <name> [--session <id>] [--takeover]` once you have loaded the

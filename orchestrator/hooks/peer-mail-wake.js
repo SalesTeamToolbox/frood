@@ -9,8 +9,15 @@
  * Reads hook JSON from stdin; `session_id` is the peer-mail id of this session. Then polls the
  * mailbox (PEER_MAIL_DB override, default ~/.local/share/opencode-peer-mail/mailbox.db) every
  * PEER_WAKE_POLL_MS (default 15000 ms) for unread, unexpired messages addressed to this session
- * whose id is not yet announced. When one appears it prints them and exits 2 — Claude Code shows
- * an asyncRewake hook's output on exit code 2, which wakes the idle model.
+ * whose id is not yet announced.
+ *
+ * Notice relay: a message whose subject starts with `notice:` (case-insensitive, after optional
+ * whitespace) never wakes. It is still marked announced (no repeat) and appended as one JSON line
+ * `{at, id, from, subject}` to ${ORCH_HOME||~}/.config/orchestrator/notices.jsonl (the relay file;
+ * the dir is created, errors go to the log, never thrown). A poll whose fresh messages are all
+ * notices prints nothing and keeps polling. A poll with at least one non-notice exits 2 listing
+ * only the non-notice messages — Claude Code shows an asyncRewake hook's output on exit code 2,
+ * which wakes the idle model — plus a trailing `(+N notices in notices.jsonl)` line when N > 0.
  *
  * Single instance per session: state dir ${ORCH_HOME||~}/.config/orchestrator/peer-wake/ holds
  * <session>.pid and <session>.announced. A second instance SIGTERMs the first and takes over.
@@ -41,6 +48,27 @@ function announcedFile(session) { return path.join(stateDir(), `${session}.annou
 function logFile() { return path.join(stateDir(), "peer-wake.log"); }
 
 function now() { return Date.now(); }
+
+// A subject is a notice when it starts with `notice:` — case-insensitive, optional leading
+// whitespace. `desk: ESCALATE notice: …` is NOT a prefix match and still wakes.
+const NOTICE_PREFIX = /^\s*notice:/i;
+function isNotice(subject) { return NOTICE_PREFIX.test(subject ?? ""); }
+
+function noticesFile() {
+  return path.join(process.env.ORCH_HOME || os.homedir(), ".config", "orchestrator", "notices.jsonl");
+}
+
+// Append one JSON line per notice: {at, id, from, subject}. Errors go to the log, never thrown.
+function appendNotices(records) {
+  const file = noticesFile();
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(
+      file,
+      records.map((r) => JSON.stringify({ at: now(), id: r.id, from: r.from_title || "?", subject: r.subject })).join("\n") + "\n",
+    );
+  } catch (e) { logError(`notices: ${e.message}`); }
+}
 
 function unreadFor(session) {
   const file = dbPath();
@@ -124,15 +152,28 @@ function run(session) {
       const rows = unreadFor(session);
       const fresh = rows.filter((r) => !announced.includes(r.id));
       if (fresh.length) {
-        announced = announced.concat(fresh.map((r) => r.id)).slice(-200);
+        const notices = fresh.filter((r) => isNotice(r.subject));
+        const nonNotices = fresh.filter((r) => !isNotice(r.subject));
+        // Everything fresh is announced now: notices are relayed to notices.jsonl, never repeated.
+        // Bound announced by the mailbox's still-unread set: a read message leaves announced (it is
+        // no longer in `rows`, so unreadFor won't return it), while an id still in the mailbox
+        // stays announced and is never re-appended. A plain slice(-200) drops ids once >200 are
+        // unread, so they re-enter `fresh` on the next poll and get duplicated in notices.jsonl.
+        const stillUnread = new Set(rows.map((r) => r.id));
+        announced = announced.concat(fresh.map((r) => r.id)).filter((id) => stillUnread.has(id));
         writeAnnounced(session, announced);
-        emit([
-          `peer-mail: ${fresh.length} new message(s) for this session (${session}):`,
-          ...fresh.map((r) => `- ${r.id} from ${r.from_title || "?"}: ${r.subject}`),
-          `Read with peer_read { for_session_id: "${session}", id } (or the mailbox CLI), act on it, then peer_ack.`,
-        ]);
-        removeOwnPid(session);
-        process.exit(2);
+        if (notices.length) appendNotices(notices);
+        if (nonNotices.length) {
+          emit([
+            `peer-mail: ${nonNotices.length} new message(s) for this session (${session}):`,
+            ...nonNotices.map((r) => `- ${r.id} from ${r.from_title || "?"}: ${r.subject}`),
+            `Read with peer_read { for_session_id: "${session}", id } (or the mailbox CLI), act on it, then peer_ack.`,
+            ...(notices.length ? [`(+${notices.length} notices in notices.jsonl)`] : []),
+          ]);
+          removeOwnPid(session);
+          process.exit(2);
+        }
+        // All notices: nothing printed, no exit — keep polling.
       }
     } catch (e) { logError(`poll: ${e.message}`); }
     setTimeout(tick, POLL_MS);
