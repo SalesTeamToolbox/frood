@@ -125,9 +125,26 @@ const fwd = (p) => p.replace(/\\/g, "/"); // desk prints and stores forward slas
 // ticket.json lives in the run dir (= dirname(mandate)) and never changes once written (M7).
 // `closed: true` models a ticket whose worktree was removed after the merge (no `.git` entry: desk's closed-ticket
 // check is a file test); every other ticket's worktree gets a placeholder `.git` so it reads as open.
+// The fixture board repo carries an adapter (guarded_paths ["ops/**"]) and a board ticket with a base_sha.
+// The board ticket carries no `rounds` key on purpose: boardRounds() reads it as "no board", so every
+// counting rule keeps today's slot-based meaning and only the adapter/base_sha are present for the guarded path.
 function mkTicket(runDir, over = {}) {
   fs.mkdirSync(runDir, { recursive: true });
   const { closed, ...rest } = over;
+  const slug = typeof rest.ticket === "string" && rest.ticket ? rest.ticket : "t8";
+  let repo = rest.repo;
+  if (repo === undefined) {
+    repo = path.join(runDir, "board");
+    fs.mkdirSync(path.join(repo, ".opencode", "board", "tickets"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, ".opencode", "board", "adapter.json"),
+      JSON.stringify({ base: "main", guarded_paths: ["ops/**"], egm_paths: [] }, null, 2) + "\n",
+    );
+    fs.writeFileSync(
+      path.join(repo, ".opencode", "board", "tickets", `${slug}.json`),
+      JSON.stringify({ id: slug, stage: "working", base_sha: "0123456789abcdef0123456789abcdef01234567", assignment: { owner: "s1" }, signoffs: [] }, null, 2) + "\n",
+    );
+  }
   const t = {
     ticket: "t8",
     worktree: runDir,
@@ -137,7 +154,7 @@ function mkTicket(runDir, over = {}) {
     report: path.join(runDir, "report.md"),
     max_rounds: 3,
     senior_trigger: null,
-    repo: "",
+    repo,
     merge: "ff",
     ...rest,
   };
@@ -179,6 +196,12 @@ const evVerdict = (run, runDir, over = {}) => ({
   senior: false,
   findings: path.join(runDir, "findings-r1.md"),
   reviewed_sha: "abc",
+  // The guarded-diff fields the desk records on every real verdict (cmdVerdict). Fixtures carry the
+  // guarded-clean outcome so APPROVED steps keep reaching `ESCALATE merge`; tests for the guarded
+  // path override these per event.
+  guardedCheck: "ok",
+  guarded: null,
+  guardedSigned: false,
   ...over,
 });
 // A fresh home + stream + run dir + ticket.json, the fixture every step/verdict test starts from.
@@ -1629,13 +1652,15 @@ test("completion wake-up: stream A's live merge does not stall stream B's verdic
       appendEvent("stall-b", evVerdict("worker-r1", b.runDir, verdict));
     });
     const rb = await inHome(h, undefined, () => handleEvent("stall-b", "verdict:worker-r1", undefined));
-    // actOn ran: the fixture's worktree is not an ff ticket, so doMerge's merge-check pages — the escalation
+    // actOn ran: the fixture's worktree is not an ff ticket, so doMerge pages — the escalation
     // file names stall-b. A short-circuit would leave that file empty and return before doMerge.
+    // (The page is `merge-guarded check-unavailable` now: the fixture repo is not a git checkout, so the
+    // guarded re-check fails closed before merge-check runs.)
     const esc = fs.existsSync(path.join(h, ".config", "orchestrator", "desk-daemon", "escalations.jsonl"))
       ? fs.readFileSync(path.join(h, ".config", "orchestrator", "desk-daemon", "escalations.jsonl"), "utf8")
       : "";
     assert.match(esc, /stall-b/, `B's merge path ran (escalation recorded): ${JSON.stringify(rb)}`);
-    assert.match(esc, /merge-check|merge-train/, "it was the merge path, not the paged short-circuit");
+    assert.match(esc, /merge-check|merge-train|merge-guarded/, "it was the merge path, not the paged short-circuit");
   } finally {
     for (const k of ["ORCH_DAEMON_DRY_RUN", "ORCH_NO_NOTIFY"]) {
       if (saved[k] === undefined) delete process.env[k];
@@ -2358,23 +2383,39 @@ test("desk: superseding an INVALID verdict on the same sha writes verdict:<run>@
   const { h, name, runDir } = t8Stream("fix2-same");
   const repo = gitRepo();
   mkTicket(runDir, { worktree: repo.dir, base: "main" });
+  // The new world: a `verdict` records a board round and guarded fields. The fixture board ticket gets the
+  // repo's real main sha (so the guarded diff resolves), real receipts (so the round is not refused), and a
+  // board stub that succeeds (the subject here is verdict replacement, not the round itself).
+  const mainSha = repo.g("rev-parse", "main");
+  fs.writeFileSync(
+    path.join(runDir, "board", ".opencode", "board", "tickets", "t8.json"),
+    JSON.stringify({ id: "t8", stage: "working", base_sha: mainSha, assignment: { owner: "s1" }, signoffs: [] }, null, 2) + "\n",
+  );
   const head = repo.head;
   const bad = path.join(runDir, "bad.md");
   const good = path.join(runDir, "good.md");
   fs.writeFileSync(bad, "TESTS: npm test -> 200 pass\nno verdict line\n");
   fs.writeFileSync(good, `VERDICT: APPROVED\nTESTS: npm test -> 200 pass\nBLAST RADIUS:\n- bin/x.mjs:1 - unchanged\nTOKEN SURFACE:\n- ok — no token surface\nSENIOR_REVIEW: not-needed - small\n`);
+  fs.writeFileSync(
+    path.join(runDir, "worker-r1.md.receipt.json"),
+    JSON.stringify({ exit: 0, out: path.join(runDir, "worker-r1.md"), first_line: "RESULT: DONE", verdict: "RESULT: DONE" }),
+  );
+  fs.writeFileSync(good + ".receipt.json", JSON.stringify({ agent: "critic", model: "commandcode/claude-haiku-5-5", session: "ses_1", exit: 0 }));
+  const stub = path.join(runDir, "board-stub.mjs");
+  fs.writeFileSync(stub, "process.exit(0);\n");
+  const benv = { ORCH_BOARD_BIN: stub };
   inHome(h, undefined, () => {
     appendEvent(name, evQueued("worker-r1", runDir));
     appendEvent(name, evDone("worker-r1", runDir));
   });
-  const first = cliLines(h, ["verdict", name, "worker-r1", "--findings", bad]);
+  const first = cliLines(h, ["verdict", name, "worker-r1", "--findings", bad], benv);
   assert.equal(first.status, 0, first.stderr);
   assert.deepEqual(first.lines, [`KEY verdict:worker-r1`]);
   // the first verdict is INVALID
   const ev1 = eventsOf(h, name).find((e) => e.key === "verdict:worker-r1");
   assert.equal(ev1.effective, "INVALID");
   // corrected findings at the same HEAD -> verdict:worker-r1@2
-  const second = cliLines(h, ["verdict", name, "worker-r1", "--findings", good]);
+  const second = cliLines(h, ["verdict", name, "worker-r1", "--findings", good], benv);
   assert.equal(second.status, 0, second.stderr);
   assert.deepEqual(second.lines, [`KEY verdict:worker-r1@2`]);
   const ev2 = eventsOf(h, name).find((e) => e.key === "verdict:worker-r1@2");
@@ -2598,7 +2639,8 @@ test("desk scope fence: a desk ticket's own scope and base_sha are fenced withou
   fs.writeFileSync(path.join(runDir, "README.md"), "out of scope\n");
   g("add", "README.md");
   g("commit", "-m", "out of scope");
-  mkTicket(runDir, { worktree: runDir, base_sha: base, scope: ["bin/**"] });
+  // No board repo (repo: ""): this is the no-board fallback — the ticket's own scope/base_sha rule.
+  mkTicket(runDir, { worktree: runDir, base_sha: base, scope: ["bin/**"], repo: "" });
   await inHome(h, undefined, async () => {
     appendEvent(name, evQueued("worker-r1", runDir));
     appendEvent(name, evDone("worker-r1", runDir));
@@ -2625,7 +2667,8 @@ test("desk scope fence: a dry run writes no findings and appends no verdict", as
   fs.writeFileSync(path.join(runDir, "README.md"), "out of scope\n");
   g("add", "README.md");
   g("commit", "-m", "out of scope");
-  mkTicket(runDir, { worktree: runDir, base_sha: base, scope: ["bin/**"] });
+  // No board repo (repo: ""): the dry run fences from the ticket's own scope/base_sha.
+  mkTicket(runDir, { worktree: runDir, base_sha: base, scope: ["bin/**"], repo: "" });
   const findings = path.join(runDir, "findings-r1.md");
   process.env.ORCH_DAEMON_DRY_RUN = "1";
   try {

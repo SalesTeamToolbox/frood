@@ -14,7 +14,10 @@
 //                                     working; claim/reopen carry it over; `dispatch.mjs` and `desk.mjs status` read it)
 //   scope <id> --scope <a,b,...> --reason <text> --by <who> [--expect-epoch N]
 //                                     (amends a queued/working ticket's scope: create-time checks, senior-reason
-//                                      union, EGM-trigger rules; refused on any other stage)
+//                                      union, EGM-trigger rules, and re-parses the Mandate's blast radius;
+//                                      when the parsed list differs from the stored one it replaces it — create's blast-radius
+//                                      refusals (empty list; a changed-expectation bullet with no test) apply first, so nothing
+//                                      is written; refused on any other stage)
 //   release <id> --owner <s>   |   release <id> --force --by human --note <text>
 //   fail <id> --note <text>     |   unblock <id> --by human --note <text>
 //   close <id> --by human --sha <sha> --note <text>   (human-only: queued|working|ready|blocked → closed,
@@ -1110,6 +1113,10 @@ function cmdRound(ctx, id) {
     // B4: only a done round has findings. Refusing this keeps a blocked/timeout round from looking reviewed.
     throw new Usage("--findings is only accepted when the worker outcome is done");
   }
+  // The findings bytes the idempotent-round rule compares: same (reviewed_sha, findings sha256) as a counted
+  // round is the same review recorded twice. Computed here (cmdRound scope), not in the write callback, so the
+  // read happens once even though doneRoundCritic hashes the same file for the stored round.
+  const findingsSha = done ? sha256(path.resolve(need(o, "findings"))) : null;
 
   return write(ctx, id, o, "round", (t) => {
     assertFrom("round", t);
@@ -1133,6 +1140,13 @@ function cmdRound(ctx, id) {
           `findings gate INVALID — ${critic.reasons.join("; ")} — save the critic's reply verbatim to the findings file and re-run round; if the critic's own reply lacks the section, re-run the critic`,
         );
       }
+      // Idempotent re-record: the desk and the orchestrator may both record the same review (the desk's
+      // has(reviewed_sha) pre-check is the fast path; this is the authority). A counted round with the same
+      // reviewed_sha and the same findings sha256 is the same review recorded twice: succeed with no new
+      // round, no signoff invalidation and no cap check, printing the ticket unchanged. A new round for the
+      // same sha carries new findings (a new review), so it still counts.
+      const dup = t.rounds.find((r) => r.counted && r.reviewed_sha === reviewedArg && r.critic?.findings_sha256 === findingsSha);
+      if (dup) return;
       if (counted >= ROUND_CAP) {
         // A listed transition (working -> blocked), so this succeeds and prints the blocked ticket. The round is
         // not recorded: the 4th review is exactly the evidence the cap exists to stop.

@@ -861,6 +861,13 @@ function fixtureText(c, name, text) {
   fs.writeFileSync(dst, text);
   return dst;
 }
+// A distinct APPROVED findings file per round: the board's idempotent-round rule treats the same
+// (reviewed_sha, findings bytes) as one review recorded twice, so a test that means "another round"
+// hands each round its own findings. Only the TESTS line varies; the gate still reads APPROVED.
+function roundFindings(c, name, marker) {
+  const base = fs.readFileSync(path.join(FIX, "findings/approved.md"), "utf8");
+  return fixtureText(c, name, base.replace("TESTS:", `TESTS: ${marker}`));
+}
 // An input is either a fixture-relative path or an absolute one produced by fixtureJson/fixtureText.
 const input = (c, p) => (path.isAbsolute(p) ? p : fixture(c, p));
 function commitFile(c, rel, content, msg = `add ${rel}`) {
@@ -899,9 +906,13 @@ function workingTicket(c, id) {
   return r.ticket;
 }
 // A round with the usual reader defaults; pass null to omit an optional input (non-done outcomes).
+// findingsMarker hands the round its own findings bytes (see roundFindings): without it every round
+// reuses findings/approved.md, which the idempotent-round rule reads as one review recorded twice.
 function round(c, id, opts = {}) {
   const worker = opts.worker ?? "receipts/worker-done.json";
-  const findings = opts.findings === undefined ? "findings/approved.md" : opts.findings;
+  const findings = opts.findings === undefined
+    ? (opts.findingsMarker ? roundFindings(c, `findings-${id}-${opts.findingsMarker}.md`, opts.findingsMarker) : "findings/approved.md")
+    : opts.findings;
   const critic = opts.critic === undefined ? "receipts/critic-paid.json" : opts.critic;
   const reviewed = opts.reviewed === undefined ? head(c) : opts.reviewed;
   const args = ["round", id, "--owner", "s1", "--worker-receipt", input(c, worker)];
@@ -1033,20 +1044,20 @@ test("phase 2 case 8: an unresolvable critic model is free (fail closed), a reso
   workingTicket(c, "p2-model");
   const sha = landBlastFile(c);
 
-  const unknown = round(c, "p2-model", { critic: "receipts/critic-unknown.json", reviewed: sha });
+  const unknown = round(c, "p2-model", { critic: "receipts/critic-unknown.json", findingsMarker: "r1", reviewed: sha });
   assert.equal(unknown.status, 0, unknown.stderr);
   assert.equal(unknown.ticket.rounds[0].critic.free, true, "no agent file and (agent default): fail closed");
   assert.equal(unknown.ticket.rounds[0].critic.free_source, "unknown");
   assert.equal(unknown.ticket.rounds[0].critic.effective, "APPROVED_FREE");
 
   installAgent(c, "critic", "commandcode/claude-haiku-5-5");
-  const paid = round(c, "p2-model", { critic: "receipts/critic-unknown.json", reviewed: sha });
+  const paid = round(c, "p2-model", { critic: "receipts/critic-unknown.json", findingsMarker: "r2", reviewed: sha });
   assert.equal(paid.ticket.rounds[1].critic.model, "commandcode/claude-haiku-5-5", "(agent default) resolved via pool-health");
   assert.equal(paid.ticket.rounds[1].critic.free, false);
   assert.equal(paid.ticket.rounds[1].critic.effective, "APPROVED");
 
   installAgent(c, "critic", "opencode/mimo-v2.6-flash-free");
-  const free = round(c, "p2-model", { critic: "receipts/critic-unknown.json", reviewed: sha });
+  const free = round(c, "p2-model", { critic: "receipts/critic-unknown.json", findingsMarker: "r3", reviewed: sha });
   assert.equal(free.ticket.rounds[2].critic.free, true);
   assert.match(free.ticket.rounds[2].critic.free_source, /^model:/);
   assert.equal(free.ticket.rounds[2].critic.effective, "APPROVED_FREE");
@@ -1097,11 +1108,11 @@ test("phase 2 case 10: a later round invalidates every earlier signoff", () => {
   const c = mk();
   workingTicket(c, "p2-inval");
   const sha = landBlastFile(c);
-  round(c, "p2-inval", { reviewed: sha });
+  round(c, "p2-inval", { findingsMarker: "r1", reviewed: sha });
   signedCritic(c, "p2-inval");
   gatesOk(c, "p2-inval");
 
-  const second = round(c, "p2-inval", { reviewed: sha });
+  const second = round(c, "p2-inval", { findingsMarker: "r2", reviewed: sha });
   assert.equal(second.status, 0, second.stderr);
   assert.equal(second.ticket.rounds.length, 2);
   assert.equal(second.ticket.signoffs[0].invalidated_by, 2, "round 2 invalidates the round-1 signoff");
@@ -1116,7 +1127,7 @@ test("phase 2 case 11: the 4th counted round blocks rounds_exhausted and records
   workingTicket(c, "p2-cap");
   const sha = landBlastFile(c);
   for (let i = 1; i <= 3; i++) {
-    const r = round(c, "p2-cap", { reviewed: sha });
+    const r = round(c, "p2-cap", { findingsMarker: `r${i}`, reviewed: sha });
     assert.equal(r.status, 0, r.stderr);
     assert.equal(r.ticket.rounds.length, i);
     assert.equal(r.ticket.rounds[i - 1].counted, true);
@@ -1124,7 +1135,7 @@ test("phase 2 case 11: the 4th counted round blocks rounds_exhausted and records
   const before = JSON.parse(bytes(ticketFile(c, "p2-cap")));
   assert.equal(before.senior.required, true, "a third counted round requires senior review");
 
-  const fourth = round(c, "p2-cap", { reviewed: sha });
+  const fourth = round(c, "p2-cap", { findingsMarker: "r4", reviewed: sha });
   assert.equal(fourth.status, 0, fourth.stderr);
   assert.equal(fourth.ticket.stage, "blocked");
   assert.equal(fourth.ticket.blocked.reason, "rounds_exhausted");
@@ -1134,6 +1145,36 @@ test("phase 2 case 11: the 4th counted round blocks rounds_exhausted and records
   const after = round(c, "p2-cap", { worker: "receipts/worker-timeout.json", findings: null, critic: null, reviewed: null });
   assert.equal(after.status, 1, after.stderr);
   assert.match(after.stderr, /round needs stage working, ticket is blocked/);
+});
+
+test("round: re-recording the same review (same sha + findings) adds no round and never caps", () => {
+  const c = mk();
+  workingTicket(c, "p2-dup");
+  const sha = landBlastFile(c);
+  const first = round(c, "p2-dup", { findingsMarker: "only", reviewed: sha });
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(first.ticket.rounds.length, 1);
+  // The desk/orchestrator double-record: the same sha with the same findings bytes is the same review.
+  const again = round(c, "p2-dup", { findingsMarker: "only", reviewed: sha });
+  assert.equal(again.status, 0, again.stderr);
+  assert.equal(again.ticket.rounds.length, 1, "the re-record adds no round");
+  assert.equal(again.ticket.stage, "working");
+  assert.deepEqual(again.ticket.signoffs, [], "no signoff to invalidate, none recorded");
+
+  // At the cap a re-record still succeeds instead of blocking: the dup check runs before the cap check.
+  const c2 = mk();
+  workingTicket(c2, "p2-dup-cap");
+  const sha2 = landBlastFile(c2);
+  for (let i = 1; i <= 3; i++) assert.equal(round(c2, "p2-dup-cap", { findingsMarker: `r${i}`, reviewed: sha2 }).status, 0);
+  const retry = round(c2, "p2-dup-cap", { findingsMarker: "r3", reviewed: sha2 });
+  assert.equal(retry.status, 0, retry.stderr);
+  assert.equal(retry.ticket.rounds.length, 3, "the capped re-record adds no round");
+  assert.equal(retry.ticket.stage, "working", "the re-record is not capped");
+  // A genuinely new review (new findings) at the same sha still hits the cap.
+  const fourth = round(c2, "p2-dup-cap", { findingsMarker: "r4", reviewed: sha2 });
+  assert.equal(fourth.status, 0, fourth.stderr);
+  assert.equal(fourth.ticket.stage, "blocked");
+  assert.equal(fourth.ticket.blocked.reason, "rounds_exhausted");
 });
 
 test("round: INVALID findings (no BLAST RADIUS) are refused before the cap; ticket unchanged", () => {
@@ -1191,7 +1232,7 @@ test("round: INVALID findings after three counted rounds are refused, not rounds
   const sha = landBlastFile(c);
   // Seed three counted rounds (approved findings each time), exhausting the cap.
   for (let i = 1; i <= 3; i++) {
-    const r = round(c, "p2-invalid-after-cap", { reviewed: sha });
+    const r = round(c, "p2-invalid-after-cap", { findingsMarker: `r${i}`, reviewed: sha });
     assert.equal(r.status, 0, `counted round ${i}: ${r.stderr}`);
     assert.equal(r.ticket.rounds.length, i);
     assert.equal(r.ticket.rounds[i - 1].counted, true);
@@ -1390,7 +1431,7 @@ test("phase 2 case 13: senior is required by a critic, by a third counted round,
   const c2 = mk();
   workingTicket(c2, "p2-three");
   const sha2 = landBlastFile(c2);
-  for (let i = 1; i <= 3; i++) assert.equal(round(c2, "p2-three", { reviewed: sha2 }).status, 0);
+  for (let i = 1; i <= 3; i++) assert.equal(round(c2, "p2-three", { findingsMarker: `r${i}`, reviewed: sha2 }).status, 0);
   const t2 = JSON.parse(bytes(ticketFile(c2, "p2-three")));
   assert.equal(t2.senior.required, true);
   assert.ok(t2.senior.reasons.includes("counted rounds 3 > 2"), JSON.stringify(t2.senior.reasons));
@@ -1537,7 +1578,7 @@ test("ready: --senior-skip is refused for guarded-path and counted-rounds reason
   const c2 = mk();
   workingTicket(c2, "rs4");
   const sha2 = landBlastFile(c2);
-  for (let i = 1; i <= 3; i++) assert.equal(round(c2, "rs4", { reviewed: head(c2) }).status, 0);
+  for (let i = 1; i <= 3; i++) assert.equal(round(c2, "rs4", { findingsMarker: `r${i}`, reviewed: head(c2) }).status, 0);
   const t2 = JSON.parse(bytes(ticketFile(c2, "rs4")));
   assert.ok(t2.senior.reasons.includes("counted rounds 3 > 2"), JSON.stringify(t2.senior.reasons));
   signedCritic(c2, "rs4");
@@ -2553,6 +2594,40 @@ test("scope: re-parses the Mandate's blast radius and replaces the stored list (
   const h = r.ticket.history.at(-1);
   assert.equal(h.cmd, "scope");
   assert.equal(h.note, "split the ticket; scope bin/a.mjs -> bin/a.mjs; blast_radius `run()` in `bin/a.mjs` -> `run()` in `bin/b.mjs`", "note ends with the blast_radius part");
+});
+
+test("scope: two callers on each side; note joins them with ` | `", { timeout: 30_000 }, () => {
+  const c = mk();
+  const mandate = blastMandate(c.root, "blast-two", [
+    "- `run()` in `bin/a1.mjs` — unchanged",
+    "- `run()` in `bin/a2.mjs` — unchanged",
+  ]);
+  board(c, "create", "blast-two", "--mandate", mandate, "--scope", "bin/a.mjs");
+  // Split the ticket mid-flight: the Mandate now names callers b1 and b2 instead of a1 and a2.
+  fs.writeFileSync(mandate, blastText("blast-two", [
+    "- `run()` in `bin/b1.mjs` — unchanged",
+    "- `run()` in `bin/b2.mjs` — unchanged",
+  ]));
+  const r = board(c, "scope", "blast-two", "--scope", "bin/a.mjs", "--reason", "two callers each side", "--by", "rick");
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.ticket.blast_radius.map((b) => b.caller), ["`run()` in `bin/b1.mjs`", "`run()` in `bin/b2.mjs`"], "callers are now [B1, B2]");
+  const h = r.ticket.history.at(-1);
+  assert.equal(h.cmd, "scope");
+  assert.equal(h.note, "two callers each side; scope bin/a.mjs -> bin/a.mjs; blast_radius `run()` in `bin/a1.mjs` | `run()` in `bin/a2.mjs` -> `run()` in `bin/b1.mjs` | `run()` in `bin/b2.mjs`", "note joins several callers with ` | `");
+});
+
+test("scope: expect-only change; note is `blast_radius A -> A`", { timeout: 30_000 }, () => {
+  const c = mk();
+  const mandate = blastMandate(c.root, "blast-expect", ["- `run()` in `bin/a.mjs` — unchanged"]);
+  board(c, "create", "blast-expect", "--mandate", mandate, "--scope", "bin/a.mjs");
+  // Only the expectation changes: same caller, new expect that names a test.
+  fs.writeFileSync(mandate, blastText("blast-expect", ["- `run()` in `bin/a.mjs` — now returns 2; test: tests/a.test.mjs"]));
+  const r = board(c, "scope", "blast-expect", "--scope", "bin/a.mjs", "--reason", "expect only", "--by", "rick");
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.ticket.blast_radius, [{ caller: "`run()` in `bin/a.mjs`", expect: "now returns 2", test: "tests/a.test.mjs" }], "stored entry keeps the new expect and test");
+  const h = r.ticket.history.at(-1);
+  assert.equal(h.cmd, "scope");
+  assert.equal(h.note, "expect only; scope bin/a.mjs -> bin/a.mjs; blast_radius `run()` in `bin/a.mjs` -> `run()` in `bin/a.mjs`", "same caller on both sides: blast_radius A -> A");
 });
 
 test("scope: an unchanged Mandate keeps blast_radius and writes no blast_radius part", { timeout: 30_000 }, () => {
