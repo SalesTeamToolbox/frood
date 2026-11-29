@@ -487,7 +487,12 @@ trap: a cc reader gets only the short pointer prompt from `claude -p`, so its ro
 ### oc-worker live progress
 handler: orchestrator/bin/oc-worker.mjs progressLine (pure event formatter) + the attempt-loop stderr progress writer + detachRun live relay; orchestrator/tests/oc-worker-progress.test.mjs
 decides: progress lines (`[Nm] ...`) go to stderr, never stdout: one per agent event (opencode tool_use with the command/path/pattern input, text, error; Claude stream-json assistant tool_use/text; step events print nothing), one per resume retry and fallback hop, plus a `waiting (no output ...)` heartbeat after ORCH_PROGRESS_QUIET_MIN minutes of silence (default 5, fractional allowed, on the attempt watchdog — no new timer); elapsed is whole minutes, lines collapse whitespace and truncate at 120 chars with `...`, prompt bodies are never printed and obvious secrets in a shown command are masked as `***`; ORCH_PROGRESS=0 turns every progress line off; detached launchers relay `<out>.detached.log` live (poll ~1 s with an fd + offset) and write only the unseen remainder at exit, so stdout stays exactly the one receipt JSON line
-sibling traps: oc-worker cc-worker backend (headless Claude Code), oc-worker --role worker chain, oc-worker dispatch preflight, Live worker view (headless runs)
+sibling traps: oc-worker cc-worker backend (headless Claude Code), oc-worker --role worker chain, oc-worker dispatch preflight, Live worker view (headless runs), oc-worker idle exemption (suite lock / live test)
+
+### oc-worker idle exemption (suite lock / live test)
+handler: orchestrator/bin/oc-worker.mjs suiteLockState, liveTestChild, the watchdog stall branch; orchestrator/tests/oc-worker-lock-idle.test.mjs
+decides: held/queued pid in the run's tree or CPU-active test child → no idle kill, one `waiting on suite lock (holder: …)` / `test run still working (…)` line per idle window, --timeout-min still applies; trap: the ticket pid is the `$$` of the sourcing shell, a descendant of opencode; a hung test with no CPU still gets the hung-tool kill
+sibling traps: oc-worker live progress, oc-worker: visible slot waits, earlier nudges, hung tool calls, oc-worker: timed-out worker whose work landed counts done
 
 ### oc-worker --role worker chain
 handler: orchestrator/bin/oc-worker.mjs --role <name> (expands to --agent/--fallback from CHAINS); orchestrator/bin/chains.mjs (CHAINS source, re-exported by orchestrator/bin/router-health.mjs)
