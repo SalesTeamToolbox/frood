@@ -103,6 +103,75 @@ test("UserPromptSubmit with unread mail prints the notice with subjects", () => 
   assert.match(d.hookSpecificOutput.additionalContext, /m2 from critic: CHANGES_REQUESTED on blast radius/);
 });
 
+test("SessionStart: notice rows are not listed; a (+N notices) line is appended", () => {
+  const db = tmpDir();
+  const mdb = path.join(db, "mailbox.db");
+  makeMailbox(mdb, [
+    { id: "n1", to_session: "ses_cc1", from_title: "orchestrator desk", subject: "notice: desk: merged abc by the desk", status: "unread" },
+    { id: "n2", to_session: "ses_cc1", from_title: "orchestrator desk", subject: "  notice: desk: [nested s1] worker-timeout", status: "unread" },
+    { id: "a1", to_session: "ses_cc1", from_title: "orchestrator desk", subject: "ESCALATE no-ticket", status: "unread" },
+  ]);
+  const r = spawnHook({ hook_event_name: "SessionStart", session_id: "ses_cc1" }, mdb);
+  assert.equal(r.status, 0, r.stderr);
+  const d = parseStdout(r);
+  assert.ok(d);
+  assert.match(d.hookSpecificOutput.additionalContext, /ESCALATE no-ticket/, "the action row is listed");
+  assert.doesNotMatch(d.hookSpecificOutput.additionalContext, /notice:/, "notice rows are not listed");
+  assert.match(d.hookSpecificOutput.additionalContext, /\(\+2 notices in notices\.jsonl\)/, "a single count line for the skipped notices");
+});
+
+test("EGM L: 6 notices newer than 1 action row still list the action row", () => {
+  const db = tmpDir();
+  const mdb = path.join(db, "mailbox.db");
+  const rows = [];
+  // Newest first: six notices would otherwise fill the LIMIT 6 and push the action row out.
+  for (let i = 0; i < 6; i++) {
+    rows.push({ id: `n${i}`, to_session: "ses_cc1", from_title: "orchestrator desk", subject: `notice: desk: item ${i}`, status: "unread", ts: 2000 + i });
+  }
+  rows.push({ id: "a1", to_session: "ses_cc1", from_title: "orchestrator desk", subject: "ESCALATE question /x/q.md", status: "unread", ts: 1000 });
+  makeMailbox(mdb, rows);
+  const r = spawnHook({ hook_event_name: "SessionStart", session_id: "ses_cc1" }, mdb);
+  assert.equal(r.status, 0, r.stderr);
+  const d = parseStdout(r);
+  assert.ok(d);
+  assert.match(d.hookSpecificOutput.additionalContext, /ESCALATE question \/x\/q\.md/, "the older action row is still listed");
+  assert.doesNotMatch(d.hookSpecificOutput.additionalContext, /notice: desk: item/, "the notices are not listed");
+  assert.match(d.hookSpecificOutput.additionalContext, /\(\+6 notices in notices\.jsonl\)/, "all six skipped notices are counted");
+});
+
+test("SessionStart: only notices prints no unread line for them", () => {
+  const db = tmpDir();
+  const mdb = path.join(db, "mailbox.db");
+  makeMailbox(mdb, [
+    { id: "n1", to_session: "ses_cc1", from_title: "orchestrator desk", subject: "notice: desk: merged abc by the desk", status: "unread" },
+    { id: "n2", to_session: "ses_cc1", from_title: "orchestrator desk", subject: "notice: desk: worker-timeout", status: "unread" },
+  ]);
+  const r = spawnHook({ hook_event_name: "SessionStart", session_id: "ses_cc1" }, mdb);
+  assert.equal(r.status, 0, r.stderr);
+  const d = parseStdout(r);
+  assert.ok(d);
+  assert.match(d.hookSpecificOutput.additionalContext, /Inbox: no unread messages\./, "no unread line for notices only");
+  assert.match(d.hookSpecificOutput.additionalContext, /\(\+2 notices in notices\.jsonl\)/, "still reports the notice count");
+});
+
+test("UserPromptSubmit: notices are excluded from the 6 and never print the count line", () => {
+  const db = tmpDir();
+  const mdb = path.join(db, "mailbox.db");
+  makeMailbox(mdb, [
+    { id: "n1", to_session: "ses_cc1", from_title: "orchestrator desk", subject: "notice: desk: merged abc by the desk", status: "unread" },
+    { id: "a1", to_session: "ses_cc1", from_title: "orchestrator desk", subject: "ESCALATE no-ticket", status: "unread" },
+  ]);
+  const r = spawnHook({ hook_event_name: "UserPromptSubmit", session_id: "ses_cc1" }, mdb);
+  assert.equal(r.status, 0, r.stderr);
+  const d = parseStdout(r);
+  assert.ok(d);
+  assert.equal(d.hookSpecificOutput.hookEventName, "UserPromptSubmit");
+  assert.match(d.hookSpecificOutput.additionalContext, /peer-mail: 1 unread/, "only the non-notice is counted");
+  assert.match(d.hookSpecificOutput.additionalContext, /ESCALATE no-ticket/);
+  assert.doesNotMatch(d.hookSpecificOutput.additionalContext, /notice:/);
+  assert.doesNotMatch(d.hookSpecificOutput.additionalContext, /notices in notices\.jsonl/, "no count line at UserPromptSubmit");
+});
+
 test("UserPromptSubmit with no unread mail prints nothing (empty stdout)", () => {
   const db = tmpDir();
   const mdb = path.join(db, "mailbox.db");

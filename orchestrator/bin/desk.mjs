@@ -123,6 +123,191 @@ const nowMs = () => (process.env.ORCH_NOW_MS ? Number(process.env.ORCH_NOW_MS) :
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const isStr = (v) => typeof v === "string";
 
+// ---------------------------------------------------------------- mail class (notice / digest / now)
+
+// `ORCH_DIGEST_MIN`: parsed like the other ORCH_* numbers at use time (honours a test's env);
+// `0` means flush every tick.
+const digestMin = () => {
+  const n = Number(process.env.ORCH_DIGEST_MIN);
+  return Number.isFinite(n) && n >= 0 ? n : 15;
+};
+
+// Only the daemon queues (EGM F): `daemonRun` flips this on, and the interactive
+// `/frood-desk` step/verdict paths (flag off) mail digest-class reasons at once exactly as
+// today. Tests drive the daemon path through `setDigestEnabled(true)`.
+let digestEnabled = false;
+export function setDigestEnabled(on) {
+  digestEnabled = !!on;
+}
+export const digestIsEnabled = () => digestEnabled;
+
+// Digest is an allow-list of first tokens (EGM B). Everything else is `now` (fail open),
+// explicitly including question, senior, owner-signoff, rounds-exhausted, worktree-escape,
+// unreviewed-merge, scope-check-failed, every merge*, push-*, shipped-failed and every
+// step2 <what>-failed. `mailClass` strips one leading `ESCALATE ` and matches the first token.
+const DIGEST_PREFIX = ["worker-", "critic-", "agent-"];
+const DIGEST_EXACT = new Set([
+  "run-dead", "board-round", "findings-hashed", "verdict-failed",
+  "scope-findings-failed", "resume-unparseable", "resume-spawn-failed",
+  "step-failed", "no-ticket", "no-session", "review-unlinked", "unknown-event",
+]);
+
+// Classify a raw decision line as `notice`, `digest` or `now`.
+export function mailClass(reason) {
+  let r = String(reason ?? "");
+  r = r.replace(/^ESCALATE\s+/i, ""); // one leading ESCALATE, case-insensitive like the wake hook
+  const token = r.split(/\s+/, 1)[0] ?? "";
+  if (!token) return "now";
+  if (DIGEST_PREFIX.some((p) => token.startsWith(p))) return "digest";
+  if (DIGEST_EXACT.has(token)) return "digest";
+  return "now";
+}
+
+// ---------------------------------------------------------------- digest queue
+
+// Queue file lives next to the daemon state: ${ORCH_HOME||~}/.config/orchestrator/desk-daemon/.
+const digestQueueFile = () => path.join(daemonDir(), "digest-queue.jsonl");
+// Dry run: the queue lives in memory only (never written), keyed by its would-be file path so a
+// test's scratch ORCH_HOME keeps its own queue (EGM J).
+const digestQueueMemory = new Map();
+
+function readDigestQueue() {
+  const f = digestQueueFile();
+  if (DAEMON_DRY()) {
+    if (!digestQueueMemory.has(f)) digestQueueMemory.set(f, []);
+    return digestQueueMemory.get(f);
+  }
+  try {
+    if (!fs.existsSync(f)) return [];
+    return fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => {
+      try { return JSON.parse(l); } catch { return null; }
+    }).filter(Boolean);
+  } catch { return []; }
+}
+
+function writeDigestQueue(items) {
+  const f = digestQueueFile();
+  if (DAEMON_DRY()) { digestQueueMemory.set(f, items.slice()); return; }
+  fs.mkdirSync(daemonDir(), { recursive: true });
+  const tmp = f + ".tmp." + process.pid;
+  fs.writeFileSync(tmp, items.map((i) => JSON.stringify(i)).join("\n") + (items.length ? "\n" : ""));
+  fs.renameSync(tmp, f); // atomic: tmp + rename
+}
+
+// Resolve the recipient (+ `--by`) for a queue item at flush time, re-reading the stream file.
+// Returns { to, by } or null when the stream has no live holder (item is dropped).
+function queueRecipient(item) {
+  try {
+    const s = readStream(item.stream);
+    if (!s) return null;
+    // EGM H: an item whose stream has no live holder any more is dropped — the orphan path
+    // pages the owner and the escalation is already in escalations.jsonl / `desk status`.
+    if (streamOrphaned(item.stream).orphaned) return null;
+    let to, by;
+    if (item.parent) {
+      const raw = typeof s.held_parent === "string" && s.held_parent ? s.held_parent : null;
+      const pid = raw ? resolvePeerSession(raw) : null;
+      if (!pid) return null;
+      to = pid; by = s.held_by === "cc" ? "cc" : "oc";
+    } else {
+      to = s.held_session;
+      if (!to || !HELD_SESSION_RE.test(to)) return null;
+      by = s.held_by === "cc" ? "cc" : "oc";
+    }
+    return { to, by };
+  } catch { return null; }
+}
+
+// Is an escalation key already resolved (its ack is resolved)? Dropped from the queue before flush.
+function queueItemResolved(item) {
+  try {
+    const lines = readAckLines(item.stream);
+    return lines.some((l) => l.key === item.key && l.resolved);
+  } catch { return false; }
+}
+
+// Group queue items by recipient, dropping resolved and holder-less items.
+function groupByRecipient(items) {
+  const groups = new Map();
+  for (const it of items) {
+    if (queueItemResolved(it)) continue;
+    const rc = queueRecipient(it);
+    if (!rc) continue; // no live holder: drop
+    let g = groups.get(rc.to);
+    if (!g) { g = { by: rc.by, items: [] }; groups.set(rc.to, g); }
+    g.items.push(it);
+  }
+  return groups;
+}
+
+// Digest body for one recipient: one line per item plus its exact resolve command. `by` is
+// the recipient's harness (cc/oc) re-read at flush time; queue items store only {at, stream,
+// key, reason, parent} — nothing is persisted on them (EGM H).
+function digestBody(items, by) {
+  return items.map((it) => {
+    const line = `${it.stream}/${it.key}: ${it.reason}`;
+    const cmd = `  node ${SELF_BIN} step ${it.stream} ${it.key} --by ${by}\n  node ${SELF_BIN} resolve ${it.stream} ${it.key} --note "<what you did>"`;
+    return `${line}\n${cmd}`;
+  }).join("\n");
+}
+
+// Flush the digest queue: one mail per recipient whose oldest item is at least ORCH_DIGEST_MIN
+// old (0 = every tick). `forceAll` (daemon's first tick) flushes every group regardless of age.
+// Items resolved before the flush are dropped. The queue is rewritten atomically after each
+// successful send; a failed send keeps its items for the next tick.
+// At-least-once: a crash between send and rewrite re-sends that digest once (accepted — documented).
+export function flushDigestQueue(forceAll = false) {
+  if (!digestEnabled) return; // only the daemon flushes (EGM F)
+  const items = readDigestQueue();
+  const groups = groupByRecipient(items);
+  if (groups.size === 0) {
+    if (items.length) writeDigestQueue([]); // every queued item was resolved or lost its holder
+    return;
+  }
+  const now = nowMs();
+  const min = digestMin();
+  const kept = [];
+  for (const [to, g] of groups) {
+    const oldest = Math.min(...g.items.map((it) => it.at));
+    const ageMin = (now - oldest) / 60000;
+    const ready = forceAll || min === 0 || ageMin >= min;
+    if (!ready) { kept.push(...g.items); continue; }
+    if (DAEMON_DRY()) {
+      // EGM J: a rehearsal writes no queue file and sends nothing — it says what it would send.
+      console.log(`daemon: DRY would send digest to ${to} (${g.items.length} items)`);
+      continue;
+    }
+    const subject = `desk: digest — ${g.items.length} escalation(s) on ${[...new Set(g.items.map((it) => it.stream))].join(", ")}`;
+    const body = `${g.items.length} queued desk escalation(s) for ${to}:\n${digestBody(g.items, g.by)}`;
+    if (sendDeskMail(to, subject, body)) {
+      // sent: do not keep (rewritten below without them)
+    } else {
+      kept.push(...g.items); // failed send: keep for the next tick
+    }
+  }
+  writeDigestQueue(kept);
+}
+
+// Collect this recipient's pending digest items (and their `Also pending:` body lines) from
+// `items` without mutating the queue: resolved items and items belonging to another recipient
+// stay in `rest`; `mine` holds this recipient's items as {it, by} pairs. The caller decides when
+// to drop `mine` (only after its mail actually sends — EGM #2). Nothing is persisted on the
+// items themselves: queue items store only {at, stream, key, reason, parent} (EGM H).
+function pendingDigestItems(recipient, items) {
+  const mine = [], rest = [];
+  for (const it of items) {
+    if (queueItemResolved(it)) continue; // resolved before the flush: dropped, not mailed
+    const rc = queueRecipient(it);
+    if (rc && rc.to === recipient) mine.push({ it, by: rc.by });
+    else rest.push(it);
+  }
+  let lines = "";
+  if (mine.length) {
+    lines = mine.map(({ it, by }) => `${it.stream}/${it.key}: ${it.reason}\n  node ${SELF_BIN} step ${it.stream} ${it.key} --by ${by}\n  node ${SELF_BIN} resolve ${it.stream} ${it.key} --note "<what you did>"`).join("\n");
+  }
+  return { lines, mine, rest };
+}
+
 // Peer-mail to the stream's holding session: the desk notifies the responsible
 // orchestration session instead of paging the user directly. That session's agent
 // resolves the escalation and brings questions to the user.
@@ -183,23 +368,111 @@ export function sendDeskMail(toSession, subject, body) {
  *  subject — the child session may be gone while its parent is the owner's only thread.
  *  Returns true when either mail was written. Best-effort: never crashes the desk
  *  loop and never pages itself — a false return is the caller's notify-send decision. */
-function notifyHeldSession(stream, key, reason) {
+// EGM D: only Claude Code sessions relay a `notice:` subject (peer-mail-wake.js skips nothing else).
+// The holder's harness is its stream's own `held_by`; a nested parent is looked up by any stream it
+// holds and then in the peer-mail `peers` table (harness column). Unknown → false: keep today's
+// `desk: …` subject rather than mail a notice nobody relays.
+function noticeAllowed(id, s = null) {
+  if (s && typeof s.held_by === "string" && s.held_by) return s.held_by === "cc";
+  try {
+    for (const st of listStreams()) {
+      if (st && st.held_session === id && st.held_by) return st.held_by === "cc";
+    }
+  } catch {}
+  try {
+    const file = mailboxDb();
+    if (fs.existsSync(file)) {
+      const { DatabaseSync } = requireSqlite("node:sqlite");
+      const db = new DatabaseSync(file, { readOnly: true });
+      try {
+        const row = db.prepare("SELECT harness FROM peers WHERE session_id = ?").get(id);
+        if (row && typeof row.harness === "string" && row.harness) return row.harness === "claude";
+      } finally {
+        db.close();
+      }
+    }
+  } catch {}
+  return false;
+}
+
+// `cls` is the mail class (mailClass's own answer when the caller passes nothing). `out.queued` is
+// set when the daemon queue took the mail instead of sending it, so dpage can treat it as mailed
+// without losing the distinction (EGM G).
+function notifyHeldSession(stream, key, reason, cls = mailClass(reason), out = {}) {
   const s = readStream(stream);
   const toSession = s?.held_session;
   if (typeof toSession !== "string" || !HELD_SESSION_RE.test(toSession)) return false;
   const by = s.held_by === "cc" ? "cc" : "oc";
-  const body =
-    `${reason}\n\nStream: ${stream}\nEvent: ${key}\nResolve with:\n  node ${SELF_BIN} step ${stream} ${key} --by ${by}\n` +
-    `After you handle it: node ${SELF_BIN} resolve ${stream} ${key} --note "<what you did>"\n`;
-  const mailed = sendDeskMail(toSession, `desk: ${reason}`, body);
   // A nested claim: wake the parent alongside the child (same body, nested subject). The parent id is
   // resolved at use time — never stored mapped — so a `local_…` host id still tracks its session.
-  let parentMailed = false;
   const rawParent = typeof s?.held_parent === "string" && s.held_parent ? s.held_parent : null;
   const parent = rawParent ? resolvePeerSession(rawParent) : null;
-  if (parent && parent !== toSession) parentMailed = sendDeskMail(parent, `desk: [nested ${stream}] ${reason}`, body);
+
+  // The daemon queues digest-class mail (EGM F): a separate item for the child and for the parent,
+  // each landing in that recipient's own digest. Queued counts as mailed (EGM G). The write is
+  // atomic (tmp + rename) so either every item lands or none; on any write failure we fall back to
+  // mailing at once instead of throwing out of dpage/notifyHeldSession (EGM #3).
+  if (cls === "digest" && digestEnabled) {
+    try {
+      out.queued = true;
+      const items = readDigestQueue();
+      items.push({ at: nowMs(), stream, key, reason, parent: false });
+      if (parent && parent !== toSession) items.push({ at: nowMs(), stream, key, reason, parent: true });
+      writeDigestQueue(items);
+      return true;
+    } catch (e) {
+      console.error(`daemon: cannot queue digest for ${stream}/${key}: ${e.message}; sending at once`);
+    }
+    cls = "now"; // fail open: mail at once; nothing was persisted (atomic write)
+  }
+  if (cls === "digest") cls = "now"; // interactive (flag off): mail at once, exactly as today
+  let body =
+    `${reason}\n\nStream: ${stream}\nEvent: ${key}\nResolve with:\n  node ${SELF_BIN} step ${stream} ${key} --by ${by}\n` +
+    `After you handle it: node ${SELF_BIN} resolve ${stream} ${key} --note "<what you did>"\n`;
+  // `notice:` subjects only reach Claude Code holders (D).
+  const childSubject = cls === "notice" && noticeAllowed(toSession, s) ? `notice: desk: ${reason}` : `desk: ${reason}`;
+  // Mandate item 3: only a `now`-class reason flushes that recipient's queue under `Also pending:`
+  // (a notice mail never drains it — peer-mail-wake.js relays only the subject, so queued
+  // escalations would otherwise vanish from the orchestrator's context). An interactive
+  // (`digestEnabled` off) path treats digest as now-class and drains exactly as today.
+  if (cls === "now") {
+    const queued = readDigestQueue();
+    const child = pendingDigestItems(toSession, queued);
+    const parentP = parent && parent !== toSession ? pendingDigestItems(parent, child.rest) : { lines: "", mine: [], rest: child.rest };
+    if (child.lines) body += `\nAlso pending:\n${child.lines}\n`;
+    const mailed = sendDeskMail(toSession, childSubject, body);
+    let parentMailed = false;
+    if (parent && parent !== toSession) {
+      let pbody = body;
+      if (parentP.lines) pbody += `\nAlso pending:\n${parentP.lines}\n`;
+      const parentSubject = cls === "notice" && noticeAllowed(parent)
+        ? `notice: desk: [nested ${stream}] ${reason}`
+        : `desk: [nested ${stream}] ${reason}`;
+      parentMailed = sendDeskMail(parent, parentSubject, pbody);
+    }
+    // Drop an item only when its recipient's mail sent; a failed send keeps its items for the next tick.
+    // Only rewrite when something was actually drained, so a now-mail that finds an empty queue never
+    // creates a spurious queue file.
+    const drainedAny = child.mine.length > 0 || parentP.mine.length > 0;
+    if (drainedAny && (mailed || parentMailed)) {
+      let keep = parentP.rest;
+      if (!mailed) keep.push(...child.mine.map(({ it }) => it));
+      if (!parentMailed) keep.push(...parentP.mine.map(({ it }) => it));
+      writeDigestQueue(keep);
+    }
+    return mailed || parentMailed;
+  }
+  const mailed = sendDeskMail(toSession, childSubject, body);
+  let parentMailed = false;
+  if (parent && parent !== toSession) {
+    const parentSubject = cls === "notice" && noticeAllowed(parent)
+      ? `notice: desk: [nested ${stream}] ${reason}`
+      : `desk: [nested ${stream}] ${reason}`;
+    parentMailed = sendDeskMail(parent, parentSubject, body);
+  }
   return mailed || parentMailed;
 }
+export { notifyHeldSession };
 
 export const lockPath = () => path.join(orchRoot(), ".config", "orchestrator", "desk-watch.lock");
 
@@ -762,7 +1035,7 @@ function adoptLegacyPaged(state) {
 // dpage itself enforces once-only: every call site may page unconditionally and a stuck key still
 // notifies exactly once, no matter which path (verdict, critic, resume, merge) hits it. Best effort
 // throughout: paging must never crash the loop.
-function dpage(stream, key, reason) {
+export function dpage(stream, key, reason) {
   const entry = { at: new Date().toISOString(), stream, key, reason };
   try {
     fs.mkdirSync(daemonDir(), { recursive: true });
@@ -776,18 +1049,20 @@ function dpage(stream, key, reason) {
   }
   const text = `desk daemon: ${reason} (${stream} ${key}) — open a /frood-desk`;
   console.log(text);
-  // Notify the responsible orchestration session (stream holder) via peer-mail.
-  // That session's agent resolves the escalation and brings questions to the user.
-  // Desktop notify only for an unheld stream (no agent can act). A held stream whose holder cannot be
-  // mailed is left for that holder: the escalation stays in the ack file, escalations.jsonl and `status`.
-  const mailed = notifyHeldSession(stream, key, reason);
+  // Notify the responsible orchestration session (stream holder) via peer-mail. A digest-class reason
+  // is queued for the daemon to flush instead of mailed now; `queued` counts as mailed (EGM G).
+  const info = {};
+  const mailed = notifyHeldSession(stream, key, reason, mailClass(reason), info);
   // The one desktop path: a stream nobody live is working (unheld, or its holder gone quiet) gets the
   // once-per-stream notice with a "Resolve in new session" action. A live holder keeps peer-mail only.
   // A stream whose idle child still has a live nested parent wakes the parent instead of the owner.
+  // The orphan branch runs first: an orphaned stream still pages at once even when its escalation
+  // was queued (EGM E).
   if (streamOrphaned(stream).orphaned) {
     pageOrphanOrParent(stream);
     return;
   }
+  if (info.queued) return; // no desktop notice and no "left for holder" for a queued item (EGM G)
   // A missing, done or parked stream has no session to resume (/frood-next refuses it): plain page, no action.
   const cur = readStream(stream);
   if (!cur || cur.status === "done" || cur.status === "parked") {
@@ -2239,22 +2514,31 @@ export function wakeHolder(stream, key, decision, result) {
   }
   // The body keeps dpage's shape (reason + Stream/Event/Resolve with): one session reads both.
   const run = runOfKey(key) ?? key;
-  let reason;
+  let reason, cls;
   if (result?.outcome === "merged") {
+    // The desk merged it (ship and push did not page): a notice, relayed by peer-mail-wake.js, never a wake.
     reason = `${result.line} by the desk — nothing left to do`; // doMerge's own words: `merged <sha>`
+    cls = "notice";
+  } else if (result?.outcome === "merged-ship-failed" || result?.outcome === "merged-push-failed") {
+    // shipAndPush paged (shipped-failed / push-failed), so the ledger above normally stands this
+    // down. If it ever reaches here it is NOT a notice (EGM C): the failure was a real page.
+    reason = `${result.line} by the desk — nothing left to do`;
+    cls = "now";
   } else if (decision.startsWith("ESCALATE merge")) {
     // `ESCALATE merge <ticket.json> <sha>`: the sha is the reviewed head, and it is what a merge acts on.
     // The text states what actually ran: waiting for you on the dry/session-driven path (the desk has not
     // merged it there), while a merge the daemon made itself reports through the `merged` branch above.
     const sha = decision.trim().split(/\s+/).pop() ?? "";
     reason = `${run} is approved and ready to merge${/^[0-9a-f]{7,64}$/.test(sha) ? ` at ${sha.slice(0, 12)}` : ""} — waiting for you`;
+    cls = "now";
   } else {
     reason = decision.replace(/^ESCALATE /, ""); // senior <findings> | owner-signoff <findings> (free review: …)
+    cls = "now";
   }
   console.log(`daemon: waking the holder: ${reason} (${stream} ${key})`);
   // Held streams only: with no held_session this returns without a word, and it is the one page the
   // Mandate left alone (the desktop fallback stays dpage's, on the paths dpage owns).
-  notifyHeldSession(stream, key, reason);
+  notifyHeldSession(stream, key, reason, cls);
 }
 
 // Rehearsal line for the board round a live verdictFlow would record (see recordBoardRound): the slug and
@@ -2626,10 +2910,11 @@ export function shipAndPush(ticket, sha, stream, key) {
   });
   if (ship.status !== 0) {
     // stderr and stdout are never both set (see doMerge's step2): first non-empty wins, then the
-    // spawn error, so the page carries the reason.
+    // spawn error, so the page carries the reason. A distinct outcome so the completion wake-up does
+    // not report "merged by the desk — nothing left to do" when shipping failed (EGM C).
     const firstLine = String(ship.stderr || ship.stdout || ship.error?.message || "").split(/\r?\n/).find((l) => l.trim()) ?? `exit ${ship.status}`;
     dpage(stream, key, `shipped-failed ${firstLine}`);
-    return { stream, key, line: `merged ${sha}`, outcome: "merged" };
+    return { stream, key, line: `merged ${sha}`, outcome: "merged-ship-failed" };
   }
   try { noteStream(stream, { next: `daemon: shipped ${ticket.branch} as ${sha}` }); } catch {}
   // auto_push: anything but "false" is on; unreadable is on.
@@ -2652,30 +2937,37 @@ export function shipAndPush(ticket, sha, stream, key) {
   } catch {}
   if (branch === null || branch !== baseLast) {
     dpage(stream, key, `push-skipped-branch ${branch ?? "unknown"}`);
-    return { stream, key, line: `merged ${sha}`, outcome: "merged" };
+    return { stream, key, line: `merged ${sha}`, outcome: "merged-push-failed" };
   }
   const push = spawnSync("git", ["-C", ticket.repo, "push"], { encoding: "utf8", timeout: 120000 });
   if (push.status !== 0) {
     const first300 = String(push.stderr ?? push.stdout ?? push.error?.message ?? "").slice(0, 300);
     dpage(stream, key, `push-failed ${first300}`);
-    return { stream, key, line: `merged ${sha}`, outcome: "merged" };
+    return { stream, key, line: `merged ${sha}`, outcome: "merged-push-failed" };
   }
   return { stream, key, line: `merged ${sha}`, outcome: "merged" };
 }
 
 // One poll + act iteration. Pure driver for the daemon loop; also the unit-test seam (no lock, no sleep).
+// The digest flush runs in a finally so a throwing handler cannot skip it.
 export async function driveOnce(ctx, opts = {}) {
   const handled = [];
   const lines = [];
   poll({ by: opts.by, interval: opts.interval ?? DEFAULT_INTERVAL_S, lastPoll: ctx.lastPoll ?? null, printed: ctx.printed ?? new Set(), out: (l) => lines.push(l), err: () => {} });
   ctx.lastPoll = Date.now();
-  for (const line of lines) {
-    const m = /^EVENT (\S+) (\S+) (\S+)/.exec(line);
-    if (m) handled.push(await handleEvent(m[1], m[2], opts.by));
+  try {
+    for (const line of lines) {
+      const m = /^EVENT (\S+) (\S+) (\S+)/.exec(line);
+      if (m) handled.push(await handleEvent(m[1], m[2], opts.by));
+    }
+    if (!opts.skipVerdicts) await sweepVerdicts(opts);
+    sweepOrphans();
+    return handled;
+  } finally {
+    if (digestEnabled) {
+      try { flushDigestQueue(); } catch {} // a throwing handler must not skip the flush
+    }
   }
-  if (!opts.skipVerdicts) await sweepVerdicts(opts);
-  sweepOrphans();
-  return handled;
 }
 
 // Critic completions become verdicts without waiting for their own EVENT turn (their run-done is never stepped).
@@ -2707,6 +2999,8 @@ const asleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // The headless loop: hold the lock, drive events, release on fence/stop. Exits 0 when someone else owns the lock.
 async function daemonRun(by, interval, token) {
   let stopping = false;
+  let firstTick = true;
+  setDigestEnabled(true); // only the daemon queues digest-class mail (EGM F)
   process.on("SIGTERM", () => {
     stopping = true;
   });
@@ -2723,12 +3017,20 @@ async function daemonRun(by, interval, token) {
     } catch (e) {
       console.error(`daemon: poll failed: ${e.message}`);
     }
+    // The daemon flushes its whole queue regardless of age on its first tick after start.
+    if (firstTick) {
+      firstTick = false;
+      try { flushDigestQueue(true); } catch {}
+    }
     for (let i = 0; i < interval * 2 && !stopping; i++) await asleep(500);
     if (stopping) break;
   }
   try {
     if (readOwner()?.token === token) fs.rmSync(lockPath(), { recursive: true, force: true });
   } catch {}
+  // Best-effort flush on SIGTERM / `daemon stop` before exit.
+  try { flushDigestQueue(); } catch {}
+  setDigestEnabled(false);
   return 0;
 }
 

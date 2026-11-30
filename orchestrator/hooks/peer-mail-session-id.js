@@ -8,11 +8,10 @@
  * injects it as `peer-mail id`. It also opens the mailbox READ-ONLY and lists unread subjects,
  * so mail is seen at start without relying on the model remembering to poll.
  *
- * SessionStart keeps today's output byte-for-byte (id line, then unread mail or "no unread").
- * UserPromptSubmit prints nothing when there is no unread mail; otherwise it emits one
- * hookSpecificOutput notice: `peer-mail: N unread …` plus up to 6 `id from: subject` lines,
- * so mail that arrives mid-session surfaces at the next prompt instead of waiting for the
- * next SessionStart.
+ * SessionStart lists unread mail whose subject is not a `notice:` (those are relayed to
+ * `notices.jsonl` by peer-mail-wake.js and never wake), and appends a single
+ * `(+N notices in notices.jsonl)` line when any notices were skipped. UserPromptSubmit lists
+ * unread non-notice mail only and never prints the notices count line.
  *
  * Never breaks a prompt: any failure exits 0 with no output.
  */
@@ -20,19 +19,51 @@ const os = require("node:os");
 const path = require("node:path");
 const fs = require("node:fs");
 
-function unreadFor(id) {
-  const dbPath = (process.env.PEER_MAIL_DB || "").trim() ||
+// A subject is a notice when it starts with `notice:` — case-insensitive, optional leading
+// whitespace. Mirrors peer-mail-wake.js's NOTICE_PREFIX so both hooks agree on what is a notice.
+const NOTICE_WHERE = "LTRIM(subject, ' '||char(9)||char(10)||char(13)) NOT LIKE 'notice:%'";
+const NOTICE_LIKE = "LTRIM(subject, ' '||char(9)||char(10)||char(13)) LIKE 'notice:%'";
+
+function mailboxDb() {
+  return (process.env.PEER_MAIL_DB || "").trim() ||
     path.join(os.homedir(), ".local", "share", "opencode-peer-mail", "mailbox.db");
-  if (!fs.existsSync(dbPath)) return [];
+}
+
+function openReadOnly() {
+  if (!fs.existsSync(mailboxDb())) return null;
   process.emitWarning = () => {}; // node:sqlite prints an ExperimentalWarning otherwise
   const { DatabaseSync } = require("node:sqlite");
-  const db = new DatabaseSync(dbPath, { readOnly: true });
+  return new DatabaseSync(mailboxDb(), { readOnly: true });
+}
+
+// Unread non-notice messages addressed to this session (notices are excluded before the LIMIT).
+function unreadFor(id) {
+  const db = openReadOnly();
+  if (!db) return [];
   try {
     return db
       .prepare(
-        "SELECT id, from_title, subject FROM messages WHERE to_session = ? AND status = 'unread' AND expires_at > ? ORDER BY ts DESC LIMIT 6",
+        `SELECT id, from_title, subject FROM messages WHERE to_session = ? AND status = 'unread' AND expires_at > ? AND ${NOTICE_WHERE} ORDER BY ts DESC LIMIT 6`,
       )
       .all(id, Date.now());
+  } finally {
+    db.close();
+  }
+}
+
+// Count of unread notice messages addressed to this session.
+function noticeCount(id) {
+  const db = openReadOnly();
+  if (!db) return 0;
+  try {
+    const row = db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM messages WHERE to_session = ? AND status = 'unread' AND expires_at > ? AND ${NOTICE_LIKE}`,
+      )
+      .get(id, Date.now());
+    return Number((row && row.n) ?? 0);
+  } catch {
+    return 0;
   } finally {
     db.close();
   }
@@ -67,16 +98,19 @@ process.stdin.on("end", () => {
       return;
     }
 
-    // SessionStart (or anything else): today's output, byte-for-byte.
+    // SessionStart: id line, then unread non-notice mail, plus a single notices count line when
+    // any notices were skipped (printed here, never at UserPromptSubmit).
     let ctx =
       `peer-mail: your session id for the peer_* messaging tools is ${id}. ` +
       `Pass it as from_session_id / for_session_id; other sessions address you by it ([claude] in peer_sessions).`;
     try {
       const rows = unreadFor(id);
+      const notices = noticeCount(id);
       if (rows.length) {
         ctx += ` You have ${rows.length >= 6 ? "6+" : rows.length} unread message(s) — read with peer_read { for_session_id, id }:` +
           rows.map((r) => `\n- ${r.id} from ${r.from_title || "?"}: ${r.subject}`).join("");
       } else ctx += " Inbox: no unread messages.";
+      if (notices > 0) ctx += `\n(+${notices} notices in notices.jsonl)`;
     } catch {
       ctx += " (Could not read the mailbox — check peer_inbox.)";
     }
