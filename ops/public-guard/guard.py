@@ -579,6 +579,53 @@ def private_path_spans(text: str):
             yield (m.start(), m.end(), m.group(0))
 
 
+_REDACTED_TOKEN = "[redacted]"
+_REDACTED_TOKEN_RE = re.compile(r"\[redacted\]")
+
+
+def _token_spans(line: str):
+    """Spans of [redacted] tokens in `line` (the redaction output marker)."""
+    return [(m.start(), m.end()) for m in _REDACTED_TOKEN_RE.finditer(line)]
+
+
+def _match_inside_token(m, spans):
+    """True if match `m` lies entirely within one [redacted] token span."""
+    return any(s <= m.start() and m.end() <= e for s, e in spans)
+
+
+def _line_has_leak(line: str, deny) -> bool:
+    """True if any denylist entry matches `line` outside a [redacted] token."""
+    token_spans = _token_spans(line)
+    for rx in deny:
+        for m in rx.finditer(line):
+            if not _match_inside_token(m, token_spans):
+                return True
+    return False
+
+
+def _self_check_has_leak(text: str, deny) -> bool:
+    """Re-scan redacted `text` with exactly the scan's matchers under both line models.
+
+    Diff/audit model: split on "\n", keep any trailing "\r". Commit-message model:
+    str.splitlines(). Also re-scan for raw private paths with the scan's own
+    private_path_hits. Any remaining denylist hit outside a [redacted] token, or any
+    raw private-path hit, means redaction failed → leak.
+    """
+    # Diff/audit model: "\n"-split lines, "\r" kept.
+    for part in text.split("\n"):
+        if _line_has_leak(part, deny):
+            return True
+        if any(True for _ in private_path_hits(part)):
+            return True
+    # Commit-message model: splitlines().
+    for seg in text.splitlines():
+        if _line_has_leak(seg, deny):
+            return True
+        if any(True for _ in private_path_hits(seg)):
+            return True
+    return False
+
+
 def forbidden_match(path: str):
     p = path.replace("\\", "/")
     pl = p.lower()
@@ -1247,10 +1294,20 @@ def cmd_redact(args: list[str]) -> int:
         # load_denylist() and redact_text() are fail-closed: any error (bad denylist, a
         # pathological entry, a decode/redaction problem) blocks with nothing on stdout.
         deny = load_denylist()
+        # Fail closed at load: an entry that matches its own "[redacted]" output token
+        # (as a whole) can never be fully removed, so refuse outright instead of looping.
+        if any(rx.fullmatch(_REDACTED_TOKEN) for rx in deny):
+            sys.stderr.write("PUBLIC-GUARD: redact: denylist unavailable (fail closed)\n")
+            return 2
         text = redact_text(data.decode("utf-8", "replace"), deny)
     except Exception:  # noqa: BLE001 - fail closed on any denylist/redaction error
         # denylist path/entries never appear on stderr: reason is generic and path-free
         sys.stderr.write("PUBLIC-GUARD: redact: denylist unavailable (fail closed)\n")
+        return 2
+    # Fail-closed self-check: re-scan the redacted output with exactly the scan's
+    # matchers under both line models. Any remaining hit means redaction failed.
+    if _self_check_has_leak(text, deny):
+        sys.stderr.write("PUBLIC-GUARD: redact: redaction failed (fail closed)\n")
         return 2
     sys.stdout.buffer.write(text.encode("utf-8"))
     sys.stdout.buffer.flush()

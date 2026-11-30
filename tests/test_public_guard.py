@@ -1444,6 +1444,33 @@ def test_redact_catches_unexpected_error_exits_2(inproc, monkeypatch, capsys):
     assert DENY_EMAIL not in out.out + out.err
 
 
+def test_redact_selfcheck_forced_mismatch_exits_2(inproc, monkeypatch, capsys):
+    # Self-check must reject output that still contains a denylist hit: force
+    # redact_text to pass input through unchanged → exit 2, empty stdout.
+    g = inproc
+    monkeypatch.setattr(g, "redact_text", lambda text, deny: text)
+    monkeypatch.setattr(sys, "stdin", _Stdin(f"keep {DENY_EMAIL}\n".encode()))
+    captured = _BufOut()
+    monkeypatch.setattr(sys, "stdout", captured)
+    assert g.cmd_redact([]) == 2
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert captured.buffer.getvalue() == b""
+    assert out.err.strip()
+    assert DENY_EMAIL not in out.out + out.err
+
+
+def test_redact_selfcheck_redacted_token_entry_exits_2(env, monkeypatch, capsys):
+    # An entry that matches the "[redacted]" token itself (as a whole) is refused
+    # at load: it can never be fully removed → exit 2, empty stdout.
+    env.write_denylist("[redacted]")
+    res = run_redact(env, "hello\n")
+    assert res.returncode == 2, res.stderr
+    assert res.stdout == ""
+    assert res.stderr.strip()
+    assert DENY_EMAIL not in res.stdout + res.stderr
+
+
 def test_redact_anchored_re_entry_redacts_every_line(inproc):
     # Scanner.text is fed one line at a time: an anchored re: entry must match per
     # line, not just at the very start of the whole stream.
