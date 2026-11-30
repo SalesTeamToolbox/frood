@@ -122,7 +122,7 @@ same target (install errors out).
 
 | Hook | Purpose |
 |---|---|
-| `peer-mail-session-id.js` | SessionStart: injects this session's peer-mail id and lists unread subjects (read-only). |
+| `peer-mail-session-id.js` | SessionStart: injects this session's peer-mail id and lists unread subjects, excluding `notice:` rows (relayed to `notices.jsonl` by peer-mail-wake.js and never waking); appends a single `(+N notices in notices.jsonl)` line when any notices were skipped. UserPromptSubmit lists unread non-notice mail only and never prints the count line. Read-only. |
 | `peer-mail-wake.js` | Stop hook with `{"type":"command","command":"node ~/.claude/hooks/peer-mail-wake.js","asyncRewake":true,"timeout":86400}`: polls the mailbox every `PEER_WAKE_POLL_MS`. A message whose subject starts with `notice:` (case-insensitive, after optional whitespace) never wakes — it is marked announced and appended as one JSON line `{at, id, from, subject}` to `${ORCH_HOME||~}/.config/orchestrator/notices.jsonl`. Any other unread mail prints the messages and exits 2, which wakes the idle model via asyncRewake. Single instance per session (pid file in `${ORCH_HOME||~}/.config/orchestrator/peer-wake/`), `announced` is the still-unread set (no cap), exits 0 after `PEER_WAKE_MAX_MIN`. Not read-only (writes notices.jsonl), never throws. |
 | `orchestrator-handoff.js` | SessionStart: announces a pending handoff so the owner only types `/frood-next`. UserPromptSubmit: names the session tab after the work on `/frood-next` and `/frood-gauntlet` (wire it under both events). |
 | `cross-harness-statusline.js` | Two-line statusline plus HTML/text/JSON dashboard (`--html`, `--text`, `--json`). |

@@ -194,21 +194,15 @@ function writeDigestQueue(items) {
   fs.renameSync(tmp, f); // atomic: tmp + rename
 }
 
-// Append one digest-class escalation to the queue. `parent` marks a nested-parent copy: the
-// item is delivered to the resolved parent of `stream` instead of `stream`'s own holder.
-function queueDigest(stream, key, reason, parent) {
-  const item = { at: nowMs(), stream, key, reason, parent: !!parent };
-  const items = readDigestQueue();
-  items.push(item);
-  writeDigestQueue(items);
-}
-
 // Resolve the recipient (+ `--by`) for a queue item at flush time, re-reading the stream file.
 // Returns { to, by } or null when the stream has no live holder (item is dropped).
 function queueRecipient(item) {
   try {
     const s = readStream(item.stream);
     if (!s) return null;
+    // EGM H: an item whose stream has no live holder any more is dropped — the orphan path
+    // pages the owner and the escalation is already in escalations.jsonl / `desk status`.
+    if (streamOrphaned(item.stream).orphaned) return null;
     let to, by;
     if (item.parent) {
       const raw = typeof s.held_parent === "string" && s.held_parent ? s.held_parent : null;
@@ -294,12 +288,11 @@ export function flushDigestQueue(forceAll = false) {
   writeDigestQueue(kept);
 }
 
-// Drain ALL queued digest items for one recipient, used when a now-class mail goes to the same
-// recipient so the orchestrator never gets two mails in one tick. Returns body lines (without a
-// leading header) and removes the drained items from the queue.
-function drainDigestFor(recipient) {
-  if (!digestEnabled) return ""; // an interactive (flag off) path mails exactly as today
-  const items = readDigestQueue();
+// Collect this recipient's pending digest items (and their `Also pending:` body lines) from
+// `items` without mutating the queue: resolved items and items belonging to another recipient
+// stay in `rest`; `mine` holds this recipient's items. The caller decides when to drop `mine`
+// (only after its mail actually sends — EGM #2).
+function pendingDigestItems(recipient, items) {
   const mine = [], rest = [];
   for (const it of items) {
     if (queueItemResolved(it)) continue; // resolved before the flush: dropped, not mailed
@@ -307,10 +300,12 @@ function drainDigestFor(recipient) {
     if (rc && rc.to === recipient) mine.push(it);
     else rest.push(it);
   }
-  writeDigestQueue(rest);
-  if (mine.length === 0) return "";
-  mine.forEach((it) => { it._by = (queueRecipient(it) || { by: "oc" }).by; });
-  return mine.map((it) => `${it.stream}/${it.key}: ${it.reason}\n  node ${SELF_BIN} step ${it.stream} ${it.key} --by ${it._by}\n  node ${SELF_BIN} resolve ${it.stream} ${it.key} --note "<what you did>"`).join("\n");
+  let lines = "";
+  if (mine.length) {
+    mine.forEach((it) => { it._by = (queueRecipient(it) || { by: "oc" }).by; });
+    lines = mine.map((it) => `${it.stream}/${it.key}: ${it.reason}\n  node ${SELF_BIN} step ${it.stream} ${it.key} --by ${it._by}\n  node ${SELF_BIN} resolve ${it.stream} ${it.key} --note "<what you did>"`).join("\n");
+  }
+  return { lines, mine, rest };
 }
 
 // Peer-mail to the stream's holding session: the desk notifies the responsible
@@ -414,32 +409,55 @@ function notifyHeldSession(stream, key, reason, cls = mailClass(reason), out = {
   const parent = rawParent ? resolvePeerSession(rawParent) : null;
 
   // The daemon queues digest-class mail (EGM F): a separate item for the child and for the parent,
-  // each landing in that recipient's own digest. Queued counts as mailed (EGM G).
+  // each landing in that recipient's own digest. Queued counts as mailed (EGM G). The write is
+  // atomic (tmp + rename) so either every item lands or none; on any write failure we fall back to
+  // mailing at once instead of throwing out of dpage/notifyHeldSession (EGM #3).
   if (cls === "digest" && digestEnabled) {
-    out.queued = true;
-    queueDigest(stream, key, reason, false);
-    if (parent && parent !== toSession) queueDigest(stream, key, reason, true);
-    return true;
+    try {
+      out.queued = true;
+      const items = readDigestQueue();
+      items.push({ at: nowMs(), stream, key, reason, parent: false });
+      if (parent && parent !== toSession) items.push({ at: nowMs(), stream, key, reason, parent: true });
+      writeDigestQueue(items);
+      return true;
+    } catch (e) {
+      console.error(`daemon: cannot queue digest for ${stream}/${key}: ${e.message}; sending at once`);
+    }
+    cls = "now"; // fail open: mail at once; nothing was persisted (atomic write)
   }
   if (cls === "digest") cls = "now"; // interactive (flag off): mail at once, exactly as today
   let body =
     `${reason}\n\nStream: ${stream}\nEvent: ${key}\nResolve with:\n  node ${SELF_BIN} step ${stream} ${key} --by ${by}\n` +
     `After you handle it: node ${SELF_BIN} resolve ${stream} ${key} --note "<what you did>"\n`;
-  // A now-class mail flushes this recipient's digest queue in the same mail (digest lines appended
-  // under `Also pending:`), so the orchestrator never gets two mails in one tick.
-  if (cls === "now") {
-    const pending = drainDigestFor(toSession);
-    if (pending) body += `\nAlso pending:\n${pending}\n`;
-  }
   // `notice:` subjects only reach Claude Code holders (D).
   const childSubject = cls === "notice" && noticeAllowed(toSession, s) ? `notice: desk: ${reason}` : `desk: ${reason}`;
+  // A now-class mail flushes this recipient's digest queue in the same mail (digest lines appended
+  // under `Also pending:`). When the body also goes to a nested parent, the parent's pending items
+  // are drained too. Items are removed from the queue only after their mail actually sends, so a
+  // failed send keeps them for the next tick (EGM #2/#5).
+  const queued = readDigestQueue();
+  const child = pendingDigestItems(toSession, queued);
+  const parentP = parent && parent !== toSession ? pendingDigestItems(parent, child.rest) : { lines: "", mine: [], rest: child.rest };
+  if (child.lines) body += `\nAlso pending:\n${child.lines}\n`;
   const mailed = sendDeskMail(toSession, childSubject, body);
   let parentMailed = false;
   if (parent && parent !== toSession) {
+    let pbody = body;
+    if (parentP.lines) pbody += `\nAlso pending:\n${parentP.lines}\n`;
     const parentSubject = cls === "notice" && noticeAllowed(parent)
       ? `notice: desk: [nested ${stream}] ${reason}`
       : `desk: [nested ${stream}] ${reason}`;
-    parentMailed = sendDeskMail(parent, parentSubject, body);
+    parentMailed = sendDeskMail(parent, parentSubject, pbody);
+  }
+  // Drop an item only when its recipient's mail sent; a failed send keeps its items for the next tick.
+  // Only rewrite when something was actually drained, so a now-mail that finds an empty queue never
+  // creates a spurious queue file.
+  const drainedAny = child.mine.length > 0 || parentP.mine.length > 0;
+  if (drainedAny && (mailed || parentMailed)) {
+    let keep = parentP.rest;
+    if (!mailed) keep.push(...child.mine);
+    if (!parentMailed) keep.push(...parentP.mine);
+    writeDigestQueue(keep);
   }
   return mailed || parentMailed;
 }

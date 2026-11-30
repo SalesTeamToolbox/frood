@@ -122,11 +122,8 @@ had already handled: the escalation stayed open because nothing resolved the des
   `idleMs <= wakeWindowMs()` (`PEER_WAKE_MAX_MIN`, default 1440, same var and default as the peer-mail wake hook),
   a parent with no live pid keeps the `orphanThresholdMs()` bound — a live pid alone still never suppresses the
   owner page forever.
-- **`desk.mjs sendDeskMail(toSession, subject, body)`** (split out of `notifyHeldSession`) writes one
-  peer-mail row, true only when written. `notifyHeldSession` mails the holder as today and, when
-  `held_parent` resolves to a different id, the parent too (`desk: [nested <stream>]` subject, same body).
-  Every desk mail body gains, after the `step` resolve line:
-  `After you handle it: node <desk.mjs> resolve <stream> <key> --note "<what you did>"`.
+- **`desk.mjs mailClass(reason)`** classifies a raw decision line (`desk.mjs` strips one leading `ESCALATE `, matches the first token): `digest` is the allow-list (`worker-*`, `critic-*`, `agent-*`, `run-dead`, `board-round`, `findings-hashed`, `verdict-failed`, `scope-findings-failed`, `resume-unparseable`, `resume-spawn-failed`, `step-failed`, `no-ticket`, `no-session`, `review-unlinked`, `unknown-event`); `notice` is only `wakeHolder`'s outcome-`merged` branch; every other reason is `now` (question, senior, owner-signoff, rounds-exhausted, worktree-escape, merge*, push-*, shipped-failed, step2 `<what>-failed`) — unknown reasons fail open to `now`.
+- **`desk.mjs notifyHeldSession(stream, key, reason, cls)`**: for a `now`-class reason mails the holder at once (and drains that recipient's pending digest under `Also pending:`); a `digest`-class reason from the daemon is queued in `desk-daemon/digest-queue.jsonl` instead of mailed — one item per recipient plus a separate nested-parent item — flushed once per `ORCH_DIGEST_MIN` (default 15); a desk-finished merge is `notice: desk: …` only when the holder is Claude Code (`held_by` cc), else `desk: …`. Digest bodies carry only per-item `step`/`resolve` commands (no `After you handle it:`); `now`/`notice` bodies carry it. When `held_parent` resolves to a different id the parent gets the same body under `desk: [nested <stream>]` (`notice:` prefixed when the parent is cc). Only Claude Code holders receive `notice:` subjects; OpenCode holders keep `desk: …`.
 - **`desk.mjs pageOrphanOrParent(stream)`** (from `dpage`'s orphan branch and `sweepOrphans`): when the
   stream is orphaned AND held AND its parent is live, the parent gets
   `desk: [nested <stream>] child session idle with N open escalation(s)` (open keys from
