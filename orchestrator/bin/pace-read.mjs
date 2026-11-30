@@ -8,10 +8,16 @@
 //   when the pace is "under" (never twice), except senior while Fable is over (pace.fable.state "over"); every
 //   other role (scout, orchestrator, …) and every other state returns the chain unchanged.
 //   ccPaceRecord(pace, prepended, role) is the receipt's `cc_pace` field.
+//   readGoPace({maxAgeMin, path}) reads go-pace-state.json (no spawn): ORCH_NO_GO_PACE=1 =>
+//   {state:"off"} without touching the file; missing/junk => {state:"unknown", reason:"go pace: no state"};
+//   older than maxAgeMin (default 30) => {state:"unknown", reason:"go pace: stale"}; else the record. Never throws.
+//   goPaceRecord(p) is the receipt's `go_pace`: {state, mode, line, at, reason}; absent/junk => the unknown record.
+//   Shadow only: never routes.
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { GO_PACE_STATE_FILE, readGoPaceFile } from "./go-pace-run.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const PACE_TIMEOUT_MS = 10000;
@@ -80,5 +86,39 @@ export function ccPaceRecord(pace, prepended = false, role = null) {
     prepended: prepended === true,
     role: typeof role === "string" && role ? role : null,
     shadow: shadowOf(p),
+  };
+}
+
+/**
+ * The Go pace state file (no spawn): ORCH_NO_GO_PACE=1 => {state: "off"} without reading the file;
+ * missing/junk => {state: "unknown", reason: "go pace: no state"}; older than maxAgeMin (default 30) =>
+ * {state: "unknown", reason: "go pace: stale"}; else the record. Never throws.
+ */
+export function readGoPace({ maxAgeMin = 30, path = GO_PACE_STATE_FILE } = {}) {
+  if (process.env.ORCH_NO_GO_PACE === "1") return { state: "off" };
+  try {
+    const rec = readGoPaceFile({ path });
+    if (!rec) return { state: "unknown", reason: "go pace: no state" };
+    const at = typeof rec.at === "string" ? Date.parse(rec.at) : NaN;
+    if (!Number.isFinite(at)) return { state: "unknown", reason: "go pace: no state" };
+    if (Date.now() - at > maxAgeMin * 60 * 1000) return { state: "unknown", reason: "go pace: stale" };
+    return rec;
+  } catch {
+    return { state: "unknown", reason: "go pace: no state" };
+  }
+}
+
+/**
+ * The receipt's go_pace: { state, mode, line, at, reason }; absent/junk => the unknown record
+ * (mirrors ccPaceRecord, which never returns null), state defaults "unknown". Shadow only: never routes.
+ */
+export function goPaceRecord(p) {
+  if (!p || typeof p !== "object") return { state: "unknown", mode: null, line: null, at: null, reason: null };
+  return {
+    state: typeof p.state === "string" ? p.state : "unknown",
+    mode: typeof p.mode === "string" ? p.mode : null,
+    line: typeof p.line === "string" ? p.line : null,
+    at: typeof p.at === "string" ? p.at : null,
+    reason: typeof p.reason === "string" ? p.reason : null,
   };
 }
