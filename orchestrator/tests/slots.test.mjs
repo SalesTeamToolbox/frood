@@ -6,7 +6,7 @@ import path from "path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-import { readSample, slotConfig, allowedSlots, decisionLog, readClearState, writeClearState, nvidiaCap, nvidiaCapNow, readNvidiaState, recordNvidia429 } from "../bin/slots.mjs";
+import { readSample, slotConfig, allowedSlots, suiteLockHeld, decisionLog, readClearState, writeClearState, nvidiaCap, nvidiaCapNow, readNvidiaState, recordNvidia429 } from "../bin/slots.mjs";
 import { acquireSlot, slotDir } from "../bin/oc-worker.mjs";
 import { installFixtureGuard } from "./fixtures/fixture-guard.mjs";
 
@@ -86,16 +86,57 @@ test("readSample: missing any file or field returns null", () => {
   }
 });
 
+// ---------------------------------------------------------------- suite lock (readSample)
+
+test("readSample: suiteLockHeld true while held/owner is fresh, false when absent or stale (300 s window)", () => {
+  const procRoot = tmp();
+  procFixture(procRoot, { psi: "some avg300=5\n", load: "0.53 0.83 1.00\n", mem: "MemAvailable: 13500000 kB\n" });
+  const lockRoot = tmp();
+  fs.mkdirSync(path.join(lockRoot, "held"), { recursive: true });
+  const owner = path.join(lockRoot, "held", "owner");
+  fs.writeFileSync(owner, "ticket-1\n");
+  fs.utimesSync(owner, (Date.now() - 10000) / 1000, (Date.now() - 10000) / 1000); // 10 s old -> held
+  assert.equal(readSample({ procRoot, lockRoot }).suiteLockHeld, true);
+  fs.utimesSync(owner, (Date.now() - 301000) / 1000, (Date.now() - 301000) / 1000); // 301 s old -> stale -> not held
+  assert.equal(readSample({ procRoot, lockRoot }).suiteLockHeld, false);
+  fs.rmSync(owner); // missing owner -> not held
+  assert.equal(readSample({ procRoot, lockRoot }).suiteLockHeld, false);
+  fs.rmSync(path.join(lockRoot, "held"), { recursive: true, force: true }); // missing root -> not held
+  assert.equal(readSample({ procRoot, lockRoot }).suiteLockHeld, false);
+  // direct export, same rules
+  fs.mkdirSync(path.join(lockRoot, "held"), { recursive: true });
+  fs.writeFileSync(owner, "ticket-2\n");
+  fs.utimesSync(owner, (Date.now() - 5000) / 1000, (Date.now() - 5000) / 1000);
+  assert.equal(suiteLockHeld(lockRoot), true);
+  fs.utimesSync(owner, (Date.now() - 301000) / 1000, (Date.now() - 301000) / 1000);
+  assert.equal(suiteLockHeld(lockRoot), false);
+  // SUITE_LOCK_ROOT env override (never the real lock)
+  const old = process.env.SUITE_LOCK_ROOT;
+  fs.writeFileSync(owner, "ticket-3\n");
+  fs.utimesSync(owner, (Date.now() - 5000) / 1000, (Date.now() - 5000) / 1000);
+  process.env.SUITE_LOCK_ROOT = lockRoot;
+  try {
+    assert.equal(readSample({ procRoot }).suiteLockHeld, true);
+  } finally {
+    if (old === undefined) delete process.env.SUITE_LOCK_ROOT;
+    else process.env.SUITE_LOCK_ROOT = old;
+  }
+});
+
 // ---------------------------------------------------------------- slotConfig
 
 test("slotConfig: --slots beats WORKER_SLOTS; empty string = unset", () => {
   assert.deepEqual(slotConfig({ WORKER_SLOTS: "5" }, 3), { mode: "fixed", n: 3 });
   assert.deepEqual(slotConfig({ WORKER_SLOTS: "5" }, ""), { mode: "fixed", n: 5 }); // WORKER_SLOTS non-empty wins
-  assert.deepEqual(slotConfig({ WORKER_SLOTS: "" }, ""), { mode: "dynamic", min: 2, max: 10 }); // both unset
-  assert.deepEqual(slotConfig({}, undefined), { mode: "dynamic", min: 2, max: 10 });
+  assert.deepEqual(slotConfig({ WORKER_SLOTS: "" }, ""), {
+    mode: "dynamic", min: 2, max: 10, suiteCpuCeil: 40, workerGib: 0.8,
+  }); // both unset
+  assert.deepEqual(slotConfig({}, undefined), {
+    mode: "dynamic", min: 2, max: 10, suiteCpuCeil: 40, workerGib: 0.8,
+  });
   assert.deepEqual(slotConfig({ WORKER_SLOTS: "4" }, undefined), { mode: "fixed", n: 4 });
   assert.deepEqual(slotConfig({ WORKER_SLOTS: "", WORKER_SLOTS_MIN: "3", WORKER_SLOTS_MAX: "9" }, undefined), {
-    mode: "dynamic", min: 3, max: 9,
+    mode: "dynamic", min: 3, max: 9, suiteCpuCeil: 40, workerGib: 0.8,
   });
 });
 
@@ -177,6 +218,80 @@ test("allowedSlots: reason text format", () => {
   assert.equal(r.reason, "slots 2/6 (cpu wait 5%, load 1, 13 GiB free)");
   const r2 = allowedSlots(null, { mode: "dynamic", min: 2, max: 6 }, { clearSince: null }, 1000);
   assert.equal(r2.reason, "slots 2/6 (no load sample: /proc)");
+});
+
+test("allowedSlots: suite held ignores load5, raises the PSI ceiling to 40, keeps the memory rule", () => {
+  const cfg = { mode: "dynamic", min: 2, max: 10 };
+  const state = { clearSince: 1000 };
+  const now = 100000; // 99 s of clear -> max whenever the sample is clear
+  // held = 3: ceiling = max(2, 3 + floor(6/0.8)=10) = 10, so it does not bind below max here
+  const held = 3;
+  const suite = (o = {}) => ({ cpuSomeAvg300: 25, load5: 9, nproc: 8, memAvailGiB: 10, source: "x", suiteLockHeld: true, ...o });
+  // PSI 25 < 40, load 9 ignored (0.75*8 = 6 would fail without the suite), mem 10 > 4 -> max
+  assert.equal(allowedSlots(suite(), cfg, state, now, held).allowed, 10, "suite held, cpu wait 25, load 9, mem 10 -> max");
+  // PSI 45 >= 40 -> not clear even under a suite -> min
+  assert.equal(allowedSlots(suite({ cpuSomeAvg300: 45 }), cfg, state, now, held).allowed, 2, "suite held, PSI 45 -> min");
+  // mem 3 GiB -> memory rule unchanged under a suite -> not clear -> min
+  assert.equal(allowedSlots(suite({ cpuSomeAvg300: 5, memAvailGiB: 3 }), cfg, state, now, held).allowed, 2, "suite held, mem 3 GiB -> min");
+  // no suite + load5 7 (0.75 * 8 = 6) -> min: byte-identical to today
+  assert.equal(allowedSlots(suite({ suiteLockHeld: false, cpuSomeAvg300: 5, load5: 7 }), cfg, state, now, held).allowed, 2, "no suite, load5 7 -> min");
+  // reason names the suite hold
+  assert.equal(allowedSlots(suite(), cfg, state, now, held).reason, "slots 10/10 (suite held, cpu wait 25%, 10 GiB free)");
+});
+
+test("allowedSlots: memory ceiling held 6, mem 6 GiB -> min(10, 6 + floor(2/0.8)) = 8", () => {
+  const cfg = { mode: "dynamic", min: 2, max: 10 };
+  const sample = { cpuSomeAvg300: 5, load5: 1, nproc: 8, memAvailGiB: 6, source: "x", suiteLockHeld: false };
+  const r = allowedSlots(sample, cfg, { clearSince: 1000 }, 100000, 6);
+  assert.equal(r.allowed, 8, "mem ceiling: held 6, mem 6 GiB -> 8");
+  assert.match(r.reason, /mem ceiling 8/, "reason names the mem ceiling");
+  // never below cfg.min: no held slots, mem just over 4 GiB -> ceiling clamps to min (2)
+  const r2 = allowedSlots({ ...sample, memAvailGiB: 4.1 }, cfg, { clearSince: 1000 }, 100000, 0);
+  assert.equal(r2.allowed, 2, "mem ceiling never below min");
+  assert.match(r2.reason, /mem ceiling 2/);
+  // plenty of headroom, few held -> ceiling above max, result unchanged
+  const r3 = allowedSlots({ ...sample, memAvailGiB: 13 }, cfg, { clearSince: 1000 }, 100000, 1);
+  assert.equal(r3.allowed, 10, "ceiling above max leaves max untouched");
+});
+
+test("allowedSlots: the suite CPU ceiling and worker GiB knobs inject through cfg (pure, no env leak)", () => {
+  const state = { clearSince: 1000 };
+  const now = 100000;
+  // injected suiteCpuCeil=20: PSI 25 >= 20 -> not clear -> min even under a suite hold
+  assert.equal(
+    allowedSlots(
+      { cpuSomeAvg300: 25, load5: 9, nproc: 8, memAvailGiB: 13, source: "x", suiteLockHeld: true },
+      { mode: "dynamic", min: 2, max: 10, suiteCpuCeil: 20, workerGib: 0.8 },
+      state,
+      now,
+    ).allowed,
+    2,
+    "injected suiteCpuCeil=20 floors PSI 25",
+  );
+  // injected workerGib=2: held 6, mem 6 GiB -> headroom 2 GiB -> floor(2/2)=1 -> max(2, 6+1)=7
+  assert.equal(
+    allowedSlots(
+      { cpuSomeAvg300: 5, load5: 1, nproc: 8, memAvailGiB: 6, source: "x", suiteLockHeld: false },
+      { mode: "dynamic", min: 2, max: 10, suiteCpuCeil: 40, workerGib: 2 },
+      state,
+      now,
+      6,
+    ).allowed,
+    7,
+    "injected workerGib=2 -> held 6, mem 6 GiB -> 7",
+  );
+  // cfg without the keys falls back to the documented constants
+  assert.equal(
+    allowedSlots(
+      { cpuSomeAvg300: 25, load5: 9, nproc: 8, memAvailGiB: 10, source: "x", suiteLockHeld: true },
+      { mode: "dynamic", min: 2, max: 10 },
+      state,
+      now,
+      3,
+    ).allowed,
+    10,
+    "no keys -> default ceiling 40, default 0.8 GiB/worker",
+  );
 });
 
 // ---------------------------------------------------------------- acquireSlot with injection

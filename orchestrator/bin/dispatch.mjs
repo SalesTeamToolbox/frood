@@ -48,7 +48,7 @@ import path from "node:path";
 import os from "node:os";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { slotConfig, readSample, allowedSlots } from "./slots.mjs";
+import { slotConfig, readSample, allowedSlots, heldCount } from "./slots.mjs";
 import { activeRuns } from "./oc-worker.mjs";
 
 // build defaults to "auto" (the live machine slots decision, WORKER_SLOTS_MIN..MAX) for every Frood repo;
@@ -447,7 +447,7 @@ export function capStatus(root, kind, exclude = []) {
     // already-sustained (clearSince in the past) so allowed resolves to max immediately.
     const cfg = slotConfig(process.env, undefined);
     const sample = readSample();
-    const { allowed, reason: r } = allowedSlots(sample, cfg, { clearSince: Date.now() - 120000 }, Date.now());
+    const { allowed, reason: r } = allowedSlots(sample, cfg, { clearSince: Date.now() - 120000 }, Date.now(), heldCount());
     max = allowed;
     reason = r + " (advisory)";
   } else {
