@@ -25,30 +25,33 @@ const SAVED_INHIBIT_BIN = process.env.ORCH_INHIBIT_BIN;
 after(() => {
   // Reap any fake-inhibit still alive from this suite's ledger, then assert none survives.
   // One pid at a time, never by name pattern (a pattern also matches oc-worker / this shell).
+  let pids = [];
   try {
-    const pids = fs.readFileSync(FAKE_INHIBIT_LEDGER, "utf8").split(/\s+/).filter(Boolean).map(Number).filter(Number.isFinite);
-    for (const pid of pids) {
-      let alive = false;
-      try { process.kill(pid, 0); alive = true; } catch (e) { if (e.code !== "ESRCH") alive = true; }
-      if (!alive) continue;
-      let namesFake = false;
-      try { namesFake = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").includes("fake-inhibit.mjs"); } catch {}
-      if (namesFake) { try { process.kill(pid, "SIGKILL"); } catch {} }
-    }
-    // Poll for at most 3 s: none of the ledger pids may survive.
-    const deadline = Date.now() + 3000;
-    let survivor = null;
-    while (Date.now() < deadline) {
-      survivor = null;
-      for (const pid of pids) {
-        try { process.kill(pid, 0); survivor = pid; break; } catch (e) { if (e.code !== "ESRCH") { survivor = pid; break; } }
-      }
-      if (survivor === null) break;
-      const start = Date.now();
-      while (Date.now() - start < 50) {}
-    }
-    assert.equal(survivor, null, `fake-inhibit pid(s) still alive after reaping: ${survivor}`);
+    pids = fs.readFileSync(FAKE_INHIBIT_LEDGER, "utf8").split(/\s+/).filter(Boolean).map(Number).filter(Number.isFinite);
   } catch {}
+  const isFakeInhibit = (pid) => {
+    try { return fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").includes("fake-inhibit.mjs"); } catch { return false; }
+  };
+  const stillAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code !== "ESRCH"; } };
+  for (const pid of pids) {
+    if (!stillAlive(pid)) continue;
+    if (isFakeInhibit(pid)) { try { process.kill(pid, "SIGKILL"); } catch {} }
+  }
+  // Poll for at most 3 s: none of the ledger pids that name fake-inhibit.mjs may survive.
+  // Re-apply the cmdline predicate so a recycled pid (now held by an unrelated process) does not fail the suite spuriously.
+  const deadline = Date.now() + 3000;
+  let survivor = null;
+  while (Date.now() < deadline) {
+    survivor = null;
+    for (const pid of pids) {
+      if (!stillAlive(pid)) continue;
+      if (isFakeInhibit(pid)) { survivor = pid; break; }
+    }
+    if (survivor === null) break;
+    const start = Date.now();
+    while (Date.now() - start < 50) {}
+  }
+  assert.equal(survivor, null, `fake-inhibit pid(s) still alive after reaping: ${survivor}`);
   for (const d of CLEAN) fs.rmSync(d, { recursive: true, force: true, maxRetries: 10 });
   if (SAVED_NO_INHIBIT === undefined) delete process.env.ORCH_NO_INHIBIT;
   else process.env.ORCH_NO_INHIBIT = SAVED_NO_INHIBIT;
@@ -3175,6 +3178,7 @@ test("inhibitor: the fake systemd-inhibit exits by itself after its sleep bound 
   // We await the exit event (yielding to the event loop) so libuv reaps the child; a busy-wait here would
   // leave it a zombie and kill(pid, 0) would never report ESRCH.
   const b = spawn(process.execPath, [fake, "sleep", "1260"], { stdio: "ignore" });
+  b.unref(); // don't pin the test process if SIGTERM fails and this child outlives the assertions
   const hard = setTimeout(() => { try { b.kill("SIGKILL"); } catch {} }, 5000);
   b.kill("SIGTERM");
   let exited = false;
@@ -3182,9 +3186,9 @@ test("inhibitor: the fake systemd-inhibit exits by itself after its sleep bound 
     new Promise((res) => b.once("exit", () => { exited = true; res(); })),
     new Promise((res) => setTimeout(res, 3000)),
   ]);
-  clearTimeout(hard);
   assert.ok(exited, `fake pid ${b.pid} did not exit within 3 s after SIGTERM`);
   assert.ok(pidGone(b.pid, 1000), `fake pid ${b.pid} still present after exit`);
+  clearTimeout(hard);
 });
 
 test("inhibitor: ORCH_NO_INHIBIT=1 spawns nothing and the run succeeds", { skip: process.platform === "win32" }, () => {
