@@ -31,6 +31,9 @@ Write `<repo>/.opencode/reports/<id>/mandate.md` — the same shape `/frood-orch
 - **Atlas refs consulted / updated?** — what the repo map said about these entry points and which map lines the
   diff must update. Write `no map` plainly when the repo has none; silence is refused.
 - **Pass bars** — the exact gate commands and the expected output, plus the tests the diff must add or keep green.
+  For a diff under orchestrator/, the review-round test command is `node orchestrator/bin/affected-tests.mjs --run`
+  (plus any targeted test files the Mandate names). Never name the full orchestrator suite (`npm test`, or
+  `tests/**/*.test.mjs`) as a review-round pass bar: `make check` runs it once at the merge gate.
 - **Gates** — the repo's `.opencode/board/adapter.json` gate list, and whether EGM or senior review is triggered.
 - **Process safety** (copy into every Mandate verbatim) — every child process a test or tool starts has a
   timeout (`spawnSync(…, { timeout })`, `timeout <s>` around each test run), and no test leaves a process behind.

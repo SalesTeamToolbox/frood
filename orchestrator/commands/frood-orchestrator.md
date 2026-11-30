@@ -55,7 +55,7 @@ fails; never block on it.
 - Owner explicitly says "just do it" for a trivial fix
 
 **Direct handling pattern:**
-1. Write Mandate (scope, pass bars, test command)
+1. Write Mandate (scope, pass bars, test command) — for orchestrator/ code the test command is `node orchestrator/bin/affected-tests.mjs --run`; the full node suite runs once in `make check`.
 2. Dispatch `oc-worker.mjs --role worker` (or `--role worker-strong` for hard tickets)
 3. Worker runs tests, commits, writes report
 4. Orchestrator re-runs tests, verifies pass, writes receipt — **no critic round**
