@@ -946,7 +946,19 @@ function cmdClaim(ctx, id) {
     takeTicketLock(ctx, id, owner, harness);
     t.stage = STAGE.claim.to;
     t.worktree = wt;
-    t.base_sha = base;
+    // base_sha keep rule: keep an existing base_sha that is an ancestor of the worktree's HEAD;
+    // otherwise set it from adapter.base as today. First claims (no base_sha) are unchanged.
+    const oldBase = t.base_sha;
+    if (oldBase) {
+      try {
+        execFileSync("git", ["-C", wt, "merge-base", "--is-ancestor", oldBase, "HEAD"], { stdio: "ignore", timeout: 10000 });
+        t.base_sha = oldBase; // ancestor: keep it
+      } catch {
+        t.base_sha = base; // not an ancestor (or git failed): replace from adapter.base
+      }
+    } else {
+      t.base_sha = base;
+    }
     t.assignment = { owner, harness, since: now(), missed_sweeps: 0, worker: null, ...keepSession(t) };
   });
 }
