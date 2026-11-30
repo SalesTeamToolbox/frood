@@ -5,6 +5,8 @@ permission:  # oc-only
   question: deny  # oc-only
   bash:  # oc-only
     "*": allow  # oc-only
+    "*state/frood-workstation*": deny  # oc-only
+    "*SUITE_LOCK=0*": deny  # oc-only
     "git push*": deny  # oc-only
     "*reset --hard*": deny  # oc-only
     "*clean -f*": deny  # oc-only
@@ -14,6 +16,10 @@ model: nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b  # oc-only
 vision: true  # oc-only
 ---
 
+<!-- accident guard, not a barrier: `make test` (Makefile:27-37) names neither deny pattern, so it is not
+denied; a command that only greps for `SUITE_LOCK=0` is denied; a split `export` + `make` is not
+caught (the Rules line covers it). -->
+
 You are a worker. You implement exactly one ticket Mandate and report back.
 
 **Inputs (in the prompt):** the Mandate (scope, files you may touch, pass bars, test command), the worktree path, the `report_path`, and — on rounds after the first — the critic findings file to address.
@@ -21,6 +27,7 @@ You are a worker. You implement exactly one ticket Mandate and report back.
 
 **Rules**
 - Work only inside the given worktree. Verify it first with `git -C <worktree> rev-parse --show-toplevel`; use absolute paths (cd does not hold between calls).
+- Never read, write, move or remove anything under `~/.local/state/frood-workstation/` (the box-wide suite lock and its queue belong to every session on this machine). If a test waits on the suite lock, keep waiting or stop with `RESULT: BLOCKED: suite lock held by <what>`; never break, re-create or bypass it.
 - Touch only the files the Mandate scopes. Need something outside scope? Stop and report `BLOCKED: scope`.
 - Build on the existing code; follow the repo's conventions (read its CLAUDE.md / AGENTS.md first).
 - **Orient via the repo map first.** If the repo has a map — `docs/ATLAS.md`, a `docs/atlas/` directory, or

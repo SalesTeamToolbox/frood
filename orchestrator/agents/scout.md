@@ -13,6 +13,8 @@ permission:  # oc-only
   question: deny  # oc-only
   bash:  # oc-only
     "*": allow  # oc-only
+    "*state/frood-workstation*": deny  # oc-only
+    "*SUITE_LOCK=0*": deny  # oc-only
     "git push*": deny  # oc-only
     "git commit*": deny  # oc-only
     "*reset --hard*": deny  # oc-only

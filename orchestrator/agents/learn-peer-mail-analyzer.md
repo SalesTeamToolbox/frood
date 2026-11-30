@@ -9,6 +9,8 @@ permission:  # oc-only
   question: deny  # oc-only
   bash:  # oc-only
     "*": deny  # oc-only
+    "*state/frood-workstation*": deny  # oc-only
+    "*SUITE_LOCK=0*": deny  # oc-only
 ---
 
 # learn-peer-mail-analyzer — peer-mail lens (Phase 2)

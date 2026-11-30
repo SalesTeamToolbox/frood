@@ -7,7 +7,10 @@ mode: primary  # oc-only
 model: opencode-go/deepseek-v4.1-flash  # oc-only
 permission:  # oc-only
   edit: deny  # oc-only
-  bash: deny  # oc-only
+  bash:  # oc-only
+    "*": deny  # oc-only
+    "*state/frood-workstation*": deny  # oc-only
+    "*SUITE_LOCK=0*": deny  # oc-only
   question: deny  # oc-only
 ---
 

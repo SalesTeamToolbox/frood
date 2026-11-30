@@ -677,6 +677,7 @@ sibling traps: oc-worker load-based slots
 ### box-wide suite lock
 handler: orchestrator/ops/workstation/suite-lock.sh suite_lock_acquire / suite_lock_release
 decides: one pinned full suite at a time across every repo sharing one box-wide SUITE_LOCK_ROOT queue (arrival-order, heartbeat, two-read stale break, token-checked release); `suite_lock_acquire` fails fast (return 2, ERROR line) when the lock root cannot be placed (unset SUITE_LOCK_ROOT/HOME and no passwd home, or an unwritable root); the Makefile test recipe runs pytest inside a suite-run.sh transient unit (own cgroup, MemoryMax) and traps TERM/INT to kill the suite-run.sh child (whose trap stops the unit) and release the lock (exit 143/130); `make check` (ORCH_NODE=1) also runs the orchestrator node suite in the same lock when orchestrator/ differs from origin/main; every acquire/release/break/skip is appended to $SUITE_LOCK_DIR/history.jsonl (rotated at 1 MiB to .1)
+trap: headless agents are denied `state/frood-workstation` and `SUITE_LOCK=0` in `permission.bash` (last-match-wins) — the box-wide suite lock and its queue are never broken, re-created or bypassed by an agent; a test that waits on the lock keeps waiting or stops with BLOCKED.
 
 ### frood suite-run (transient unit)
 handler: orchestrator/ops/workstation/suite-run.sh
