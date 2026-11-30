@@ -496,6 +496,102 @@ def test_status(monkeypatch, capsys):
     assert "current mode: go" in out
 
 
+# --- handover ------------------------------------------------------------------
+
+
+def test_handover_delegates_to_cc_handover(monkeypatch, capsys):
+    calls = []
+
+    class FakeProc:
+        returncode = 3
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return FakeProc()
+
+    monkeypatch.setattr(launcher.subprocess, "run", fake_run)
+    with pytest.raises(SystemExit) as exc:
+        launcher.main(["handover", "--mode", "nvidia", "--dry-run", "--yes", "--force"])
+    assert exc.value.code == 3
+    assert calls
+    cmd = calls[0]
+    assert cmd[0] == "node"
+    assert str(cmd[1]).endswith("orchestrator/bin/cc-handover.mjs")
+    assert cmd[2:] == ["pick", "--mode", "nvidia", "--dry-run", "--yes", "--force"]
+    assert capsys.readouterr().out == ""
+
+
+def test_handover_defaults_to_go(monkeypatch):
+    calls = []
+
+    class FakeProc:
+        returncode = 0
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return FakeProc()
+
+    monkeypatch.setattr(launcher.subprocess, "run", fake_run)
+    with pytest.raises(SystemExit) as exc:
+        launcher.main(["handover"])
+    assert exc.value.code == 0
+    assert calls[0][2:] == ["pick", "--mode", "go"]
+
+
+def test_handover_bad_mode(monkeypatch, capsys):
+    monkeypatch.setattr(
+        launcher.subprocess,
+        "run",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not spawn")),
+    )
+    with pytest.raises(SystemExit) as exc:
+        launcher.main(["handover", "--mode", "bogus"])
+    assert exc.value.code == 2
+
+
+def test_handover_node_missing(monkeypatch, capsys):
+    def boom(cmd, **kwargs):
+        raise FileNotFoundError("node")
+
+    monkeypatch.setattr(launcher.subprocess, "run", boom)
+    with pytest.raises(SystemExit) as exc:
+        launcher.main(["handover"])
+    assert exc.value.code == 1
+    assert "node is not on PATH" in capsys.readouterr().out
+
+
+# --- --check -------------------------------------------------------------------
+
+
+def test_check_healthy_exits_0(monkeypatch, capsys):
+    monkeypatch.setattr(launcher, "ensure_token", lambda p=None: "tok")
+    _patch_fetch(monkeypatch, 200, 200, {"data": [{"id": m} for m in GO_IDS]})
+    monkeypatch.setattr(
+        launcher,
+        "find_claude",
+        lambda env: (_ for _ in ()).throw(AssertionError("must not launch")),
+    )
+    with pytest.raises(SystemExit) as exc:
+        launcher.main(["go", "--check"])
+    assert exc.value.code == 0
+
+
+def test_check_failure_exits_preflight_code(monkeypatch, capsys):
+    monkeypatch.setattr(launcher, "ensure_token", lambda p=None: "tok")
+    monkeypatch.setattr(launcher, "_fetch_json", lambda *a, **k: (None, None, ""))
+    with pytest.raises(SystemExit) as exc:
+        launcher.main(["nvidia", "--check"])
+    assert exc.value.code == 1
+    assert "Frood is not running" in capsys.readouterr().out
+
+
+def test_check_needs_gateway_mode(monkeypatch, capsys):
+    monkeypatch.setattr(launcher, "ensure_token", lambda p=None: "tok")
+    with pytest.raises(SystemExit) as exc:
+        launcher.main(["cc", "--check"])
+    assert exc.value.code == 2
+
+
 # --- command file --------------------------------------------------------------
 
 

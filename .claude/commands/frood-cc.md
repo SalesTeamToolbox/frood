@@ -49,4 +49,18 @@ subscription login.
 **Note:** the Claude Desktop app itself cannot be switched — its `ANTHROPIC_BASE_URL` is
 app-managed. This launcher only drives terminal Claude Code.
 
+**Move desktop sessions to terminals (`handover`):**
+```
+frood-cc-launcher.py handover [--mode go|nvidia] [--dry-run] [--yes] [--force]
+```
+Lists live desktop sessions grouped by repo in one picker, so no session ids need
+tracking down, then moves the ticked rows: claims the stream lease for the new
+session id, opens one terminal per session via `xdg-terminal-exec`, and mails the
+old session to stand down (the old session is never killed). A row with no stream
+resumes with `--resume <old> --fork-session` under a new id; when its transcript
+is over 2 MB it starts fresh with a prompt naming the old id and transcript path
+instead. `--dry-run` prints the plan and moves nothing; `--yes` takes the default
+ticks; `--force` also allows rows whose stream is held by another session.
+`--check` (`go`/`nvidia`) runs the gateway check and exits 0 when healthy.
+
 The previous provider-switching modes are retired; use `go`, `nvidia`, `cc` or `status`.

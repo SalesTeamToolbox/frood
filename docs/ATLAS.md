@@ -665,9 +665,16 @@ decides: install.mjs fills @PATH@ at install time (node's directory first, then 
 ## Claude Code launcher
 
 ### /frood-cc launcher (frood-cc-launcher.py)
-handler: frood-cc-launcher.py main / build_env / preflight / ensure_token
-decides: which mode (go | nvidia | cc | status); go/nvidia set ANTHROPIC_BASE_URL=http://127.0.0.1:8000/gw, pass the gateway token as ANTHROPIC_AUTH_TOKEN, set the per-tier ANTHROPIC_DEFAULT_OPUS_MODEL / ANTHROPIC_DEFAULT_SONNET_MODEL / ANTHROPIC_DEFAULT_HAIKU_MODEL ids, and strip the desktop CLAUDE_CODE_* host-auth and ANTHROPIC_* variables for a clean environment; cc runs the normal subscription; status prints health, gateway reachability/auth and tier ids
+handler: frood-cc-launcher.py main / build_env / preflight / ensure_token / run_handover
+decides: which mode (go | nvidia | cc | status | handover); go/nvidia set ANTHROPIC_BASE_URL=http://127.0.0.1:8000/gw, pass the gateway token as ANTHROPIC_AUTH_TOKEN, set the per-tier ANTHROPIC_DEFAULT_OPUS_MODEL / ANTHROPIC_DEFAULT_SONNET_MODEL / ANTHROPIC_DEFAULT_HAIKU_MODEL ids, and strip the desktop CLAUDE_CODE_* host-auth and ANTHROPIC_* variables for a clean environment; cc runs the normal subscription; status prints health, gateway reachability/auth and tier ids; handover delegates to cc-handover pick with the same --mode/--dry-run/--yes/--force flags; --check runs the token + preflight check and exits 0 when healthy
+sibling traps: cc-handover (desktop → terminal move)
 trap: the command doc is .claude/commands/frood-cc.md, installed by ops/install.mjs --global
+
+### cc-handover (desktop → terminal move)
+handler: orchestrator/bin/cc-handover.mjs discover (list), runPicker (pick), runMove (move)
+decides: which live desktop sessions (from ~/.claude/sessions/<pid>.json, pid liveness checked against /proc start time) move to gateway terminals, the launch argv per case (stream / fork / fresh over 2 MB), and the claim-then-spawn-then-mail order (claim only after --check passes, spawn before mail, one jsonl line per row)
+sibling traps: /frood-cc launcher (frood-cc-launcher.py)
+trap: the session id comes from ~/.claude/sessions/<pid>.json (checked against procStart), the claim happens only after --check passes, a stream held by another session is never taken without --force, and the old session is mailed, never killed
 
 ## Release train
 
