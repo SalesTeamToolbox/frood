@@ -63,7 +63,7 @@ function toPctRows(ledger, limits) {
       if (!r || typeof r !== "object") return { t: NaN, usd: 0 };
       const t = Number.isFinite(r.t) ? r.t : NaN;
       let usd;
-      if (typeof r.model === "string") {
+      if (Object.hasOwn(r, "model")) {
         const L = column[r.model] || minLimit;
         usd = Number.isFinite(r.usd) ? 100 * r.usd / L : 0;
       } else {
@@ -146,7 +146,7 @@ export function backtest({ now = Date.now(), limits = loadLimits(), ledger } = {
       wkErr += Math.abs(sumUsd(forPct, wk.start, at) - s.weekly.pct * 0.5);
       wkN++;
     }
-    const times = forPct.filter((r) => Number.isFinite(r.t) && r.t <= at).map((r) => r.t);
+    const times = forPct.filter((r) => Number.isFinite(r.t) && r.t <= at && r.usd > 0).map((r) => r.t);
     const w5 = fiveHourWindow(times, at);
     if (w5 && s.rolling && typeof s.rolling === "object" && Number.isFinite(s.rolling.pct)) {
       rollErr += Math.abs(sumUsd(forPct, w5.start, at) - s.rolling.pct * 0.2);

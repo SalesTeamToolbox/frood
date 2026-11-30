@@ -86,6 +86,14 @@ Orchestrator writes the ticket + Mandate → **worker** codes in the ticket work
      the unpaced chain, on purpose.
      Otherwise use the in-session Claude Code `worker` agent only when every OpenCode pool, including Nvidia
      after its retry, is out. The receipt states that reason, and the orchestrator tells the owner.
+
+   **Go pace** (shadow until the owner switches it on at G6): quota routing inside the merit-approved chains,
+   worker and worker-strong only (G-D6). Go `under` moves Go agents (`opencode-go/*`, not `-free`) to the front of
+   the chain's tail; Go `over` moves them to the end; `cc-*` agents (the cc-pace head) never move; `--session`
+   never reorders; critic, senior, scout and orchestrator are never reordered. Mode `shadow` keeps every chain
+   byte-identical and records what `on` would do as `would_chain`; live mode is `shadow` until the owner sets
+   `go.pace.mode: "on"` (G6). `ORCH_NO_GO_PACE=1` or `go.pace.enabled: false` turns it off and prints nothing.
+
   5. **Revision rounds stay on the same agent and session (`--session`).** Switch to the next stronger
      pool only after 2 rounds on one model. This replaces "round 2+ goes paid".
 

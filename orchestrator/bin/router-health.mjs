@@ -38,7 +38,7 @@ import { agentModel, providerOf, readProviders, SEED_PROVIDERS, classify, isDown
 import { collectUsage, poolHeadroom, loadLimits, LOW_HEADROOM_PCT_DEFAULT } from "./usage.mjs";
 import { opencodeBin } from "./oc-worker.mjs";
 import { CHAINS } from "./chains.mjs";
-import { readPace, PACE_POLICY } from "./pace-read.mjs";
+import { readPace, readGoPace, PACE_POLICY, pacedChain } from "./pace-read.mjs";
 import { statusLine as paceStatusLine } from "./cc-pace.mjs";
 import { collectSessions, buildReport, lineText, projectsDir as ccBurnProjectsDir } from "./cc-burn.mjs";
 
@@ -531,6 +531,14 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       } catch { /* a throw prints nothing */ }
     }
   }
+  // Go pace (G5b): one line after the CC pace/burn lines unless off; text mode only.
+  const goPace = readGoPace();
+  if (!flag("--json") && goPace.state !== "off") {
+    const gLine = typeof goPace.line === "string"
+      ? goPace.line
+      : `go pace: UNKNOWN (${String(goPace.reason).replace(/^go pace: /, "")})`;
+    console.log(gLine.slice(0, 100));
+  }
   const mf = val("--models-file");
   const live = liveModels(mf);
   // Detection is cheap, so it runs even when --if-stale skips the probes.
@@ -555,15 +563,36 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     } catch {}
   }
   const report = await check({ probeModels: flag("--probe") || flag("--probe-all"), probeAll: flag("--probe-all"), models: live, newProviders: detected.providers, free: flag("--free"), probeFree: flag("--probe-free"), authFile: val("--auth-file") });
-  if (flag("--json")) console.log(JSON.stringify({ ...report, pace }, null, 2));
+  if (flag("--json")) console.log(JSON.stringify({ ...report, pace, go_pace: goPace }, null, 2));
   else {
+    // Go pace (G5b): role-line reorder for worker/worker-strong. Mode `shadow` keeps today's lines and records
+    // `would_chain` (printed below as `would use` lines). Mode `on` rewrites the role line when the reordered
+    // head differs from today's `r.use`; a down Go pool is still skipped by health (r.use already reflects it).
+    const goMode = goPace && typeof goPace.mode === "string" ? goPace.mode : "shadow";
+    const shadowWouldUse = [];
     for (const [role, r] of Object.entries(report.roles)) {
       const why = r.chain.filter((c) => c.state !== "healthy").map((c) => `${c.agent}: ${c.state}${c.detail ? ` (${c.detail})` : ""}`);
       const visionInfo = r.use ? (r.chain.find(c => c.agent === r.use)?.vision ? " 👁" : "") : "";
       const pacePrefix = pacePrefixFor(role, pace);
       const paceSuffix = pacePrefix && role === "senior" ? " (not for guarded paths)" : ""; // guarded senior stays in-session Fable
-      console.log(`${role.padEnd(14)} use ${pacePrefix}${r.use || "NONE — no healthy agent in chain"}${visionInfo}${paceSuffix}${why.length ? `   [skipped ${why.join("; ")}]` : ""}`);
+      const rUse = r.use || null;
+      let line = `${role.padEnd(14)} use ${pacePrefix}${r.use || "NONE — no healthy agent in chain"}${visionInfo}${paceSuffix}${why.length ? `   [skipped ${why.join("; ")}]` : ""}`;
+      if (role === "worker" || role === "worker-strong") {
+        const route = pacedChain(role, CHAINS[role], { cc: pace, go: goPace });
+        const head = route.chain[0];
+        if (goMode === "on" && head !== rUse) {
+          if (goPace.state === "under") {
+            line = `${role.padEnd(14)} use ${head} (go pace UNDER), fallback ${r.use || "NONE"}${visionInfo}${paceSuffix}${why.length ? `   [skipped ${why.join("; ")}]` : ""}`;
+          } else if (goPace.state === "over") {
+            line = `${role.padEnd(14)} use ${head} (go pace OVER), Go last${visionInfo}${paceSuffix}${why.length ? `   [skipped ${why.join("; ")}]` : ""}`;
+          }
+        } else if (goMode === "shadow" && route.would_chain && route.would_chain[0] !== rUse) {
+          shadowWouldUse.push(`go pace (shadow): would use ${route.would_chain[0]} for ${role}`);
+        }
+      }
+      console.log(line);
     }
+    for (const l of shadowWouldUse) console.log(l);
     for (const n of report.notes) console.log(`note: ${n}`);
     // Print free inventory summary ALWAYS (when live available), details only with --free/--probe-free
     if (report.free_inventory) {

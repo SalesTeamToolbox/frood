@@ -18,6 +18,8 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { GO_PACE_STATE_FILE, readGoPaceFile } from "./go-pace-run.mjs";
+import { goTail, DEFAULT_ROLES } from "./go-pace.mjs";
+import { agentModel as poolAgentModel } from "./pool-health.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const PACE_TIMEOUT_MS = 10000;
@@ -59,6 +61,27 @@ export function paceChain(role, chain, pace) {
   const agent = PACE_POLICY[role];
   if (chain[0] === agent) return chain;
   return [agent, ...chain];
+}
+
+/**
+ * Compose the CC pace prepend (paceChain) with the Go tail reorder (goTail).
+ * `c1 = paceChain(role, chain, cc)` unchanged (A4); then
+ * `goTail(role, c1, go, mode, {agentModel, roles, session})` with
+ * `mode = go?.mode === "on" ? "on" : "shadow"` (absent/unrecognised mode ⇒ shadow).
+ * `prepended = c1.length > chain.length`; the returned `chain` is goTail's `chain`.
+ * `agentModel` defaults to pool-health `agentModel`; `roles` defaults to goTail's default.
+ * Never throws: a goTail throw ⇒ {chain: c1, prepended, reordered: false, would_chain: null}.
+ */
+export function pacedChain(role, chain, { cc, go, agentModel, roles, session } = {}) {
+  const c1 = paceChain(role, chain, cc);
+  const prepended = c1.length > chain.length;
+  try {
+    const mode = go && typeof go.mode === "string" && go.mode === "on" ? "on" : "shadow";
+    const result = goTail(role, c1, go, mode, { agentModel: agentModel ?? poolAgentModel, roles, session });
+    return { chain: result.chain, prepended, reordered: result.reordered === true, would_chain: result.would_chain };
+  } catch {
+    return { chain: c1, prepended, reordered: false, would_chain: null };
+  }
 }
 
 const num = (v) => (Number.isFinite(v) ? v : null);
@@ -109,16 +132,21 @@ export function readGoPace({ maxAgeMin = 30, path = GO_PACE_STATE_FILE } = {}) {
 }
 
 /**
- * The receipt's go_pace: { state, mode, line, at, reason }; absent/junk => the unknown record
- * (mirrors ccPaceRecord, which never returns null), state defaults "unknown". Shadow only: never routes.
+ * The receipt's go_pace: { state, mode, line, at, reason, reordered, would_chain }; absent/junk => the unknown
+ * record (mirrors ccPaceRecord, which never returns null), state defaults "unknown". `reordered` and
+ * `would_chain` are taken from `route` (the pacedChain result) when given, else read from `p` itself so a
+ * `paceDecision` round-trip keeps them. Shadow only: never routes.
  */
-export function goPaceRecord(p) {
-  if (!p || typeof p !== "object") return { state: "unknown", mode: null, line: null, at: null, reason: null };
+export function goPaceRecord(p, route = null) {
+  if (!p || typeof p !== "object") return { state: "unknown", mode: null, line: null, at: null, reason: null, reordered: false, would_chain: null };
+  const hasRoute = route && typeof route === "object";
   return {
     state: typeof p.state === "string" ? p.state : "unknown",
     mode: typeof p.mode === "string" ? p.mode : null,
     line: typeof p.line === "string" ? p.line : null,
     at: typeof p.at === "string" ? p.at : null,
     reason: typeof p.reason === "string" ? p.reason : null,
+    reordered: hasRoute ? route.reordered === true : p.reordered === true,
+    would_chain: hasRoute ? (Array.isArray(route.would_chain) ? route.would_chain : null) : (Array.isArray(p.would_chain) ? p.would_chain : null),
   };
 }

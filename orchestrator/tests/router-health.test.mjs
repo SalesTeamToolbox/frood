@@ -93,7 +93,7 @@ const AUTH = [
 ].join("\n");
 const PREFIXES = ["alibaba/q", "anthropic/c", "google/g", "nvidia/a", "nvidia/b", "opencode/m", "opencode-go/m", "openrouter/z"];
 const SMALL = { worker: "opencode-go/mimo-v2.6-flash", critic: "opencode/mimo-v2.6-flash-free" };
-const envFor = (h) => ({ ...process.env, ORCH_HOME: h });
+const envFor = (h) => ({ ...process.env, ORCH_HOME: h, ORCH_NO_GO_PACE: "1" });
 function runAuth(h, models, auth, ...args) {
   const af = path.join(h, "auth.txt");
   fs.writeFileSync(af, auth);

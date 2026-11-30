@@ -164,3 +164,40 @@ test("tests/fixtures paths are never scanned, even as extra files", () => {
   const r = checkRouting({ root: fixture({}), extra: [f], models: new Set([...MODELS, "opencode-go/claude-haiku-5-5"]) });
   assert.deepEqual(r.problems, []);
 });
+
+// ---- carry-over 5(1): wildcard `opencode-go/claude-*` passes the Claude-via-Go ban ----
+test("check-routing: wildcard `opencode-go/claude-*` yields no Claude-via-Go problem", () => {
+  const r = run({ "rules/01-orchestrator-models.md": "# routing\nNever route `opencode-go/claude-*` through Go." });
+  assert.ok(!r.problems.some((p) => /Claude model through OpenCode Go/.test(p)), r.problems.join("\n"));
+});
+
+// ---- carry-over 5(2): non-wildcard `opencode-go/claude-haiku-5-5` still fails ----
+test("check-routing: non-wildcard `opencode-go/claude-haiku-5-5` still yields a Claude-via-Go problem", () => {
+  const live = new Set([...MODELS, "opencode-go/claude-haiku-5-5"]);
+  const r = checkRouting({
+    root: fixture({ "commands/w.md": "use opencode-go/claude-haiku-5-5 here" }),
+    extra: [],
+    models: live,
+  });
+  assert.ok(r.problems.some((p) => /Claude model through OpenCode Go `opencode-go\/claude-haiku-5-5`/.test(p)), r.problems.join("\n"));
+});
+
+// ---- carry-over 5(2): installed agent pinned to Claude-via-Go yields exactly one problem ----
+test("check-routing: installed agent pinned to Claude-via-Go yields exactly one problem (skip modelAllowed)", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "orch-route-agent-"));
+  const agentsDir = path.join(home, ".config", "opencode", "agents");
+  fs.mkdirSync(agentsDir, { recursive: true });
+  fs.writeFileSync(path.join(agentsDir, "critic.md"), "---\nmode: subagent\nmodel: opencode-go/claude-haiku-5-5  # oc-only\n---\nx\n");
+  const live = new Set([...MODELS, "opencode-go/claude-haiku-5-5"]);
+  const savedHome = process.env.ORCH_HOME;
+  process.env.ORCH_HOME = home;
+  try {
+    const r = checkRouting({ root: fixture({}), extra: [], models: live });
+    const claude = r.problems.filter((p) => /Claude model through OpenCode Go/.test(p));
+    assert.equal(claude.length, 1, `expected exactly 1 Claude-via-Go problem, got ${claude.length}: ${r.problems.join("\n")}`);
+    assert.ok(!r.problems.some((p) => /provider policy does not allow/.test(p)), "modelAllowed line must be skipped for Claude-via-Go: " + r.problems.join("\n"));
+  } finally {
+    if (savedHome === undefined) delete process.env.ORCH_HOME;
+    else process.env.ORCH_HOME = savedHome;
+  }
+});
