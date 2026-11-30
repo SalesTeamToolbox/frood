@@ -73,6 +73,22 @@ The tab title is set by the `orchestrator-handoff.js` hook to `[<stream>] <repo>
      Show that line and ask: "Stream <n> is claimed by session <s> since <t>. Take it over?" with options
      **Take over** / **Leave it**. **Leave it** stops with **NEEDS YOU**. On **Take over**, re-run the claim with
      `--takeover` (records `taken_from`); no peer-mail needed since it's the same harness.
+   - Exit 6: the stream's board ticket is `working` under another live session — that session owns the board ticket
+     but never took the stream lease, so a second session can still run `claim`/`consume` and race it. stderr is
+     `handoff: stream <n> ticket <id> is worked by session  (board, updated <age> ago); re-run with --takeover to take it over`.
+     Show that line and ask: "Stream <n>'s ticket <id> is worked by session  on the board. Take it over?" with options
+     **Take over** / **Leave it**.
+     <!-- cc-only -->
+     (AskUserQuestion).
+     <!-- /cc-only -->
+     <!-- oc-only -->
+     (a numbered list).
+     <!-- /oc-only -->
+     **Leave it** stops with **NEEDS YOU**. Never take over without that yes. On **Take over**, re-run the claim with
+     `--takeover` (audit-logged to the stream's `lease.jsonl` like a lease takeover); no peer-mail needed since it's
+     the same harness.
+     In a nested session report it as `NEEDS OWNER: stream <n> ticket <id> worked by session  on the board` and
+     stop; never ask the owner directly (no AskUserQuestion).
    - Exit 2: usage error (often a bad `--session`).
      <!-- cc-only -->
      Fix the session id and retry once; if it still fails, show the error and stop.
@@ -128,8 +144,9 @@ The tab title is set by the `orchestrator-handoff.js` hook to `[<stream>] <repo>
 5. Run `node {{ORCH_REPO}}/bin/handoff.mjs consume --stream <name> [--session <id>] [--takeover]` once you have loaded the
    plan, so a second `/frood-next` does not replay it. `consume` accepts a pending, consumed or stale stream and refuses
    `parked` and `done`; without `--stream` it works only when exactly one stream is pending. With `--session` it enforces
-   the same claim rules as step 3 (exit 4 if a live session holds it; `--takeover` overrides); without `--session` it
-   is byte-identical to the previous behaviour.
+   the same claim rules as step 3 (exit 4 if a live session holds it, exit 6 if the stream's board ticket is worked
+   by another live session; `--takeover` overrides both); without `--session` it is byte-identical to the previous
+   behaviour.
 6. Tell the owner what you are about to do in the start card below, then do it:
 
    ```

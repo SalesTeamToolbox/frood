@@ -22,7 +22,9 @@
 // Exit codes: 0 ok, 1 no stream / parked / done, 2 usage or lock timeout, 3 held by the other harness,
 //             4 claimed by a live session (only with --session; --takeover overrides),
 //             5 refused: open follow-ups in the plan's Handoff section (ticket or defer them, or pass
-//             --follow-ups-deferred "<reason>"; stored on the stream as followups_deferred).
+//             --follow-ups-deferred "<reason>"; stored on the stream as followups_deferred),
+//             6 the stream's board ticket is worked by another live session (only with --session;
+//             --takeover overrides; audit-logged like a lease takeover).
 //
 // State lives in <ORCH_HOME || ~>/.config/orchestrator/streams/:
 //   <name>.json         the pointer (plan, next, done, waiting, status, followups_deferred, timestamps) — verbs here only
@@ -358,6 +360,56 @@ function resolveClaim(name, cur, session, nowMs, takeover) {
   return { code: 0, claim: { session, at, taken_from: cur.session }, expired: live ? undefined : { session: cur.session, ageMs } };
 }
 
+// ---------------------------------------------------------------- board-ticket liveness guard
+
+// The stream's board ticket lives at <repo>/.opencode/board/tickets/<stream-name>.json. Rule: claim/consume look up
+// the ticket whose id equals the stream name (a stream name satisfies the ticket id grammar, so this link is
+// reliable without parsing plan/next). A `working` ticket whose assignment.owner (or assignment.session) is a
+// different, live session blocks claim/consume with exit 6; --takeover overrides. Never throws: no board dir, no
+// ticket file, unparsable JSON, a missing/unreadable adapter or a non-working ticket all read as "not busy".
+function readJsonQuiet(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function ticketAge(t, nowMs) {
+  const ts = t?.updated;
+  const tms = typeof ts === "string" ? Date.parse(ts) : NaN;
+  return Number.isFinite(tms) ? Math.max(0, nowMs - tms) : null;
+}
+
+function boardTicketBusy(repo, id, session, nowMs) {
+  if (!repo || typeof repo !== "string") return { busy: false };
+  const board = path.join(repo, ".opencode", "board");
+  let staleMinutes;
+  try {
+    staleMinutes = (readJsonQuiet(path.join(board, "adapter.json")) ?? {}).stale_minutes;
+  } catch {
+    staleMinutes = undefined;
+  }
+  if (!Number.isFinite(staleMinutes) || staleMinutes <= 0) staleMinutes = undefined;
+  let ticket;
+  try {
+    ticket = readJsonQuiet(path.join(board, "tickets", `${id}.json`));
+  } catch {
+    ticket = null;
+  }
+  if (!ticket || typeof ticket !== "object" || Array.isArray(ticket)) return { busy: false };
+  if (ticket.stage !== "working") return { busy: false };
+  const assignment = ticket.assignment;
+  if (!assignment || typeof assignment !== "object" || Array.isArray(assignment)) return { busy: false };
+  const owner = assignment.owner ?? assignment.session;
+  if (!owner || owner === session) return { busy: false };
+  const worker = assignment.worker;
+  const pidAlive = worker && Number.isInteger(worker.pid) && worker.pid > 0 && alive(worker.pid);
+  const fresh = staleMinutes !== undefined && ticketAge(ticket, nowMs) < staleMinutes * 60_000;
+  if (!pidAlive && !fresh) return { busy: false };
+  return { busy: true, session: owner, id: ticket.id ?? id, ageMs: ticketAge(ticket, nowMs) };
+}
+
 // NAME  STATE  AGE  NEXT, with the stale hint on its own line under the table.
 function formatTable(streams, now = Date.now()) {
   if (!streams.length) return "(no streams)";
@@ -616,6 +668,15 @@ export function consumeStream(name, { session, takeover = false } = {}) {
       if (d.code !== 0) return d;
       claim = d.claim;
       expired = d.expired;
+      // Board-ticket liveness guard: a `working` ticket owned by another live session must not be silently consumed.
+      const b = boardTicketBusy(cur.repo, name, session, Date.now());
+      if (b.busy) {
+        if (!takeover) return { code: 6, msg: `stream ${name} ticket ${b.id} is worked by session ${b.session} (board, updated ${fmtAge(b.ageMs ?? 0)} ago); re-run with --takeover to take it over` };
+        const takeAt = new Date().toISOString();
+        fs.appendFileSync(leaseFile(name), JSON.stringify({
+          key: `takeover:${takeAt}`, kind: "takeover", from: "board", from_session: b.session, to: null, to_session: session ?? null, at: takeAt
+        }) + "\n");
+      }
     }
     const { state, ...obj } = cur;
     if (session !== undefined) obj.claim = claim;
@@ -665,6 +726,14 @@ export function claimStream(name, by, { session, takeover = false, parent } = {}
       if (d.code !== 0) return d;
       claim = d.claim;
       expired = d.expired;
+      // Board-ticket liveness guard: a `working` ticket owned by another live session must not be silently claimed.
+      const b = boardTicketBusy(cur.repo, name, session, Date.now());
+      if (b.busy) {
+        if (!takeover) return { code: 6, msg: `stream ${name} ticket ${b.id} is worked by session ${b.session} (board, updated ${fmtAge(b.ageMs ?? 0)} ago); re-run with --takeover to take it over` };
+        fs.appendFileSync(leaseFile(name), JSON.stringify({
+          key: `takeover:${now}`, kind: "takeover", from: "board", from_session: b.session, to: by ?? null, to_session: session ?? null, at: now
+        }) + "\n");
+      }
     }
     if (cur.held_by === by) {
       if (session !== undefined) obj.held_session = session;
