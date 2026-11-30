@@ -11,8 +11,8 @@
 //   readGoPace({maxAgeMin, path}) reads go-pace-state.json (no spawn): ORCH_NO_GO_PACE=1 =>
 //   {state:"off"} without touching the file; missing/junk => {state:"unknown", reason:"go pace: no state"};
 //   older than maxAgeMin (default 30) => {state:"unknown", reason:"go pace: stale"}; else the record. Never throws.
-//   goPaceRecord(p) is the receipt's `go_pace`: {state, mode, line, at, reason}; absent/junk => the unknown record.
-//   Shadow only: never routes.
+//   goPaceRecord(p, route) is the receipt's `go_pace`: {state, mode, line, at, reason, reordered, would_chain};
+//   absent/junk => the unknown record. Shadow only: never routes.
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
