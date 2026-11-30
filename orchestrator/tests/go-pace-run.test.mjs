@@ -155,6 +155,7 @@ test("goPaceNow: ledger: null stays null and does not read the opencode DB", () 
   const prevRec = { state: "over", reason: "proj 96", line: "go pace (shadow): OVER mo 96%", at: iso(now), mode: "shadow" };
   fs.writeFileSync(prevFile, JSON.stringify(prevRec) + "\n");
   const rNull = goPaceNow({
+    path: prevFile,
     now,
     limits: { go: { plan: "go", period_anchor: "2026-12-01T00:00:00.000Z" } },
     ledger: { rows: [{ t: now - HOUR, usd: 2.6 }] },
@@ -165,6 +166,7 @@ test("goPaceNow: ledger: null stays null and does not read the opencode DB", () 
   });
   assert.equal(rNull.state, "on", "prev: null => on (prev not read, no hysteresis memory)");
   const rFile = inHome(h, () => goPaceNow({
+    path: prevFile,
     now,
     limits: { go: { plan: "go", period_anchor: "2026-12-01T00:00:00.000Z" } },
     ledger: { rows: [{ t: now - HOUR, usd: 2.6 }] },
