@@ -56,16 +56,17 @@ test("paths respond to HOME changes (lazy, no import-time constant)", () => {
 
 test("USERPROFILE is used when HOME is unset", () => {
   const homeDir = makeTmpHome();
+  const prevHome = process.env.HOME;
+  const prevProfile = process.env.USERPROFILE;
+  delete process.env.HOME;
+  process.env.USERPROFILE = homeDir;
   try {
-    const prevHome = process.env.HOME;
-    const prevProfile = process.env.USERPROFILE;
-    delete process.env.HOME;
-    process.env.USERPROFILE = homeDir;
     assert.equal(home(), homeDir);
-    process.env.HOME = prevHome;
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
     if (prevProfile === undefined) delete process.env.USERPROFILE;
     else process.env.USERPROFILE = prevProfile;
-  } finally {
     rmSync(homeDir, { recursive: true, force: true });
   }
 });

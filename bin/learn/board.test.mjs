@@ -80,3 +80,24 @@ test("board events() window filter", () => {
     assert.deepEqual(mid.map((r) => r.data.cmd), ["round"]);
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test("board events() skips a ticket file before opening it (skip predicate)", () => {
+  const home = makeTmpHome();
+  try {
+    const repo = path.join(home, "repo");
+    fs.mkdirSync(repo, { recursive: true });
+    writeTicket(repo, "t1", [{ id: "h1", at: "2026-01-01T00:01:00Z", cmd: "claim", from: "q", to: "w", by: "b1" }]);
+    const p = path.join(repo, ".opencode", "board", "tickets", "t1.json");
+    const opened = [];
+    const realReadFileSync = fs.readFileSync;
+    fs.readFileSync = function (file) {
+      opened.push(String(file));
+      return realReadFileSync.apply(this, arguments);
+    };
+    try {
+      const rows = withEnv("HOME", home, () => Array.from(events({ repos: [repo], skip: (path) => path === p })));
+      assert.deepEqual(rows, []);
+      assert.ok(!opened.includes(p), `skipped ticket was opened: ${opened.join(",")}`);
+    } finally { fs.readFileSync = realReadFileSync; }
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});

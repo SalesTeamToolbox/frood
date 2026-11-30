@@ -38,8 +38,6 @@ function sessionMessageSql(sessionId, rows) {
   return `INSERT INTO session_message(session_id, type, data, seq, time_created, time_updated) VALUES ${ins};`;
 }
 
-// NOTE: readOpenCodeSession caches opencode.db availability on first call, so the
-// first readOpenCodeSession test in this file uses a HOME that HAS the db.
 test("readOpenCodeSession reads a session and its messages from a fixture db", () => {
   const home = makeTmpHome();
   try {
@@ -159,6 +157,36 @@ test("oc events() emits every kind: prompt, tool_call, peer_send, peer_inbox, pe
       assert.equal(r.session, "ses_5");
       assert.equal(r.ref.db, path.join(home, ".local", "share", "opencode", "opencode.db"));
     }
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("oc events() parts query survives a malformed data row (good rows still returned)", () => {
+  const home = makeTmpHome();
+  try {
+    const goodPart = JSON.stringify({ type: "tool", id: "call-1", name: "bash", state: { status: "completed" } });
+    writeOcDb(home, [
+      "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, title TEXT, time_created INTEGER, time_updated INTEGER, directory TEXT);",
+      "CREATE TABLE session_message (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, type TEXT, data TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER);",
+      "CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, call_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT, PRIMARY KEY(message_id, ordinal));",
+      "INSERT INTO session_v2 VALUES ('ses_6','t',1700000000000,1700000300000,'/synth/repo');",
+      sessionMessageSql("ses_6", [["m1", "user", { text: "prompt text" }, 1700000100000]]),
+      // good tool row
+      `INSERT INTO session_part(message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) VALUES('m1','ses_6',1,'tool','c1',1700000100000,1700000150000,'${goodPart}');`,
+      // malformed data row in the middle
+      `INSERT INTO session_part(message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) VALUES('m1','ses_6',2,'tool','c2',1700000110000,1700000160000,'not-json{');`,
+      // another good peer row after the bad one
+      `INSERT INTO session_part(message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) VALUES('m1','ses_6',3,'tool','c3',1700000120000,1700000170000,'${JSON.stringify({ type: "tool", id: "call-3", name: "peer_send", state: { status: "completed" } })}');`,
+    ]);
+    const rows = withEnv("HOME", home, () => Array.from(events()));
+    // prompt + 3 session_part rows; the malformed row yields a null name but is not dropped
+    const parts = rows.filter((r) => r.ref.table === "session_part");
+    assert.equal(parts.length, 3);
+    assert.deepEqual(parts.map((r) => r.data.name), ["bash", null, "peer_send"]);
+    // malformed row surfaces as a tool_call with null name
+    const malformed = rows.find((r) => r.data && r.data.name === null);
+    assert.ok(malformed, "malformed row should surface as a tool_call with null name");
+    assert.equal(malformed.kind, "tool_call");
+    assert.equal(malformed.session, "ses_6");
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 

@@ -99,3 +99,45 @@ test("stream events() window filter and multi-stream", () => {
     assert.deepEqual(mid.map((r) => r.stream), ["b"]);
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test("stream events() binds orchRoot at call time, not at first next()", () => {
+  const a = makeTmpHome();
+  const b = makeTmpHome();
+  try {
+    writeEvents(a, "fx", [
+      JSON.stringify({ key: "run:fx/r1:queued", kind: "queued", at: "2026-01-01T00:01:00Z", session: "ses_1", run: "fx/r1" }),
+    ]);
+    writeEvents(b, "fx", [
+      JSON.stringify({ key: "run:fx/r2:queued", kind: "queued", at: "2026-01-01T00:02:00Z", session: "ses_2", run: "fx/r2" }),
+    ]);
+    let iter;
+    withEnv("HOME", a, () => { iter = events(); });
+    const rows = withEnv("HOME", b, () => Array.from(iter));
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].session, "ses_1");
+    assert.equal(rows[0].stream, "fx");
+  } finally {
+    rmSync(a, { recursive: true, force: true });
+    rmSync(b, { recursive: true, force: true });
+  }
+});
+
+test("stream events() skips a file before opening it (skip predicate)", () => {
+  const home = makeTmpHome();
+  try {
+    const p = writeEvents(home, "fx", [
+      JSON.stringify({ key: "run:fx/r1:queued", kind: "queued", at: "2026-01-01T00:01:00Z", session: "ses_1", run: "fx/r1" }),
+    ]);
+    const opened = [];
+    const realReadFileSync = fs.readFileSync;
+    fs.readFileSync = function (file) {
+      opened.push(String(file));
+      return realReadFileSync.apply(this, arguments);
+    };
+    try {
+      const rows = withEnv("HOME", home, () => Array.from(events({ skip: (path) => path === p })));
+      assert.deepEqual(rows, []);
+      assert.ok(!opened.includes(p), `skipped file was opened: ${opened.join(",")}`);
+    } finally { fs.readFileSync = realReadFileSync; }
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
