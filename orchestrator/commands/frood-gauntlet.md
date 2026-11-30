@@ -57,7 +57,7 @@ fails; never block on it.
 
 1. Build on the existing stack (reuse, do not greenfield).
 2. Focused tests for the module, in the repo's own runner (pytest / vitest /
-   `npm test` — detect, don't assume).
+   `npm test` — detect, don't assume). For orchestrator/ code: `node orchestrator/bin/affected-tests.mjs --run`.
 3. Live smoke (two windows/sessions where stateful) + soak per the plan's pass bars.
 4. Reconnect/kill: restores state, no duplicates.
 5. Adversarial: injection via user inputs; privileged actions refused at the enforcement
