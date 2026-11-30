@@ -2759,3 +2759,48 @@ test("scope: dropping a blast-radius caller merges two dispatch plan groups", { 
   const after = dispatch("x-ticket", "y-ticket");
   assert.ok(after.groups.some((g) => g.includes("x-ticket") && g.includes("y-ticket")), "after: dropping the caller puts them in one group");
 });
+
+// ---------------------------------------------------------------- base_sha keep rule on re-claim
+
+test("base_sha: re-claim keeps an existing base_sha that is an ancestor of the worktree HEAD", () => {
+  const c = mk();
+  const t = created(c, "base-keep", "--title", "Keep base");
+  waived(c, "base-keep");
+  const claimed = claim(c, "base-keep", "s1");
+  assert.equal(claimed.status, 0, claimed.stderr);
+  const firstBase = claimed.ticket.base_sha;
+  assert.match(firstBase, /^[0-9a-f]{40}$/);
+
+  // Release back to queued.
+  const rel = board(c, "release", "base-keep", "--owner", "s1");
+  assert.equal(rel.status, 0, rel.stderr);
+  assert.equal(rel.ticket.stage, "queued");
+
+  // Advance adapter.base (main) with a new commit; the worktree (feat/demo) is unchanged.
+  git(c.repo, "checkout", "-q", "main");
+  fs.writeFileSync(path.join(c.repo, "advance.txt"), "advance\n");
+  git(c.repo, "add", "advance.txt");
+  git(c.repo, "commit", "-m", "advance main");
+  const newBase = git(c.repo, "rev-parse", "main");
+  assert.notEqual(newBase, firstBase, "main advanced");
+
+  // Re-claim: old base_sha (firstBase) is still an ancestor of feat/demo HEAD -> kept.
+  const again = claim(c, "base-keep", "s2");
+  assert.equal(again.status, 0, again.stderr);
+  assert.equal(again.ticket.base_sha, firstBase, "re-claim kept the ancestor base_sha");
+  assert.equal(again.ticket.worktree, c.wt);
+});
+
+test("base_sha: a base_sha that is not an ancestor of HEAD is replaced from adapter.base", () => {
+  const c = mk();
+  const t = created(c, "base-replace", "--title", "Replace base");
+  waived(c, "base-replace");
+  // Seed a bogus base_sha that is not in the repo at all.
+  editTicket(c, "base-replace", (t) => { t.base_sha = "0000000000000000000000000000000000000000"; });
+
+  const claimed = claim(c, "base-replace", "s1");
+  assert.equal(claimed.status, 0, claimed.stderr);
+  const adapterBase = git(c.repo, "rev-parse", "main");
+  assert.equal(claimed.ticket.base_sha, adapterBase, "bogus base_sha replaced from adapter.base");
+  assert.notEqual(claimed.ticket.base_sha, "0000000000000000000000000000000000000000");
+});

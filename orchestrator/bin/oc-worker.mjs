@@ -188,6 +188,8 @@ import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { gate } from "./verdict-gate.mjs";
 import { watch, processStart } from "./proc-tree.mjs";
+import { suiteLockState } from "./suite-lock-state.mjs";
+export { suiteLockState };
 import { diff, homeDir } from "./install.mjs";
 import { agentModel, classify, isDown, isPolicyFree, markDown, markGroupDown, markUp, modelAllowed, policyReason, providerOf, hasRestrictivePolicy, readHealth, isCcPool } from "./pool-health.mjs";
 import crypto from "node:crypto";
@@ -626,59 +628,8 @@ function alive(pid) {
   }
 }
 
-// Idle exemption: where the box-wide suite lock lives. Resolution mirrors
-// orchestrator/ops/workstation/suite-lock.sh: SUITE_LOCK_ROOT (non-empty) is used as the lock
-// directory as-is, otherwise $HOME/.local/state/frood-workstation/suite-lock.
-export function suiteLockRoot() {
-  try {
-    const env = process.env.SUITE_LOCK_ROOT;
-    if (typeof env === "string" && env !== "") return env;
-    const home = (typeof os.homedir === "function" && os.homedir()) || process.env.HOME;
-    if (typeof home === "string" && home !== "") return path.join(home, ".local", "state", "frood-workstation", "suite-lock");
-  } catch {}
-  return null;
-}
-
-// Idle exemption: does any pid in `pids` (a Set/array of live pids of this run's tree) hold or queue
-// for the suite lock? Returns null or { state: "held" | "waiting", pid, holder }. `held` wins over
-// `waiting`. For `waiting`, `holder` is the owner label of whoever holds the lock, or
-// "nothing (about to start)". Every fs error is treated as absent (never throws).
-export function suiteLockState(pids, { root } = {}) {
-  try {
-    const dir = root || suiteLockRoot();
-    if (!dir) return null;
-    let set;
-    try {
-      set = new Set([...pids].map(Number).filter(Number.isFinite));
-    } catch {
-      return null;
-    }
-    if (!set.size) return null;
-    // The holder: held/owner line 1 is the label, line 2 carries `pid <N>`.
-    let holder = "";
-    let heldPid = null;
-    try {
-      const owner = fs.readFileSync(path.join(dir, "held", "owner"), "utf8");
-      const lines = String(owner).split("\n");
-      holder = (lines[0] || "").trim().slice(0, 80);
-      const m = (lines[1] || "").match(/pid\s+(\d+)/);
-      heldPid = m ? Number(m[1]) : null;
-    } catch {}
-    if (heldPid !== null && set.has(heldPid)) return { state: "held", pid: heldPid, holder };
-    // Waiters: queue/<epoch-ns>-<pid> (the pid is the text after the last `-`).
-    try {
-      for (const name of fs.readdirSync(path.join(dir, "queue"))) {
-        const m = String(name).match(/-(\d+)$/);
-        if (m && set.has(Number(m[1]))) {
-          return { state: "waiting", pid: Number(m[1]), holder: holder || "nothing (about to start)" };
-        }
-      }
-    } catch {}
-    return null;
-  } catch {
-    return null;
-  }
-}
+// Idle exemption: the suite-lock helpers live in ./suite-lock-state.mjs (imported above);
+// oc-worker.mjs re-exports suiteLockState under the same name for its watchdog and tests.
 
 // Idle exemption: commands that count as a running test. A hung test with no CPU advance is NOT live,
 // so the hung-tool kill still covers a truly stuck `node --test`.
