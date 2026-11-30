@@ -74,9 +74,10 @@ import "./no-window.mjs"; // hide console windows of every child process (Window
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { gate } from "./verdict-gate.mjs";
+import { suiteLockState } from "./suite-lock-state.mjs";
 import { agentModel, isPolicyFree } from "./pool-health.mjs";
 import { matchAny, DENY, checkScope, diffFrom } from "./scope-check.mjs";
 import { sameStart } from "./proc-tree.mjs"; // process-start identity with a 3 s tolerance (design B7)
@@ -94,7 +95,16 @@ const ROUND_CAP = 3; // counted rounds 1..3 are allowed; a 4th blocks the ticket
 const REOPEN_CAP = 2; // `reopen` laps per ticket; each lap gets its own ROUND_CAP, so the review spend stays bounded
 // Per adapter gate; a timeout is a failed gate, never a hang. BOARD_GATE_TIMEOUT_MS overrides it (tests use seconds,
 // so one stalled process spawn fails fast instead of holding the suite for 20 minutes — seen 2026-11-12).
+// Gates run async with a lock-aware deadline: every BOARD_GATE_POLL_MS (default 5000) the gate's live
+// descendants are listed (read-only `ps` walk) and checked against the box-wide suite lock; while a
+// descendant queues for the lock that interval does NOT count toward the budget (`held` counts normally).
+// Total uncounted wait is capped by BOARD_GATE_LOCK_WAIT_MAX_MS (default 90 min) — past it the gate is
+// killed as a timeout. A timeout kills the gate's process group (detached spawn, SIGTERM then SIGKILL
+// after 10 s; on Windows the child alone), never by name. Exit stays 124 for a timeout, 127 for a gate
+// that never started.
 const GATE_TIMEOUT_MS = Number(process.env.BOARD_GATE_TIMEOUT_MS) || 20 * 60_000;
+const GATE_POLL_MS = Number(process.env.BOARD_GATE_POLL_MS) || 5000;
+const GATE_LOCK_WAIT_MAX_MS = Number(process.env.BOARD_GATE_LOCK_WAIT_MAX_MS) || 90 * 60_000;
 const DROP = Symbol("drop-lock"); // a write callback returns this to release the ticket lock inside the write
 // The stage machine: any pair not listed is refused (exit 1, no write). Later phases slot in as rows.
 const STAGE = {
@@ -1286,7 +1296,145 @@ function cmdSignoff(ctx, id) {
   });
 }
 
-function cmdGates(ctx, id) {
+// Live descendants of one pid, read-only via `ps` (never throws; off Linux or when `ps`
+// fails it falls back to the root pid alone). The command line is never used to match.
+function gateTreePids(rootPid) {
+  try {
+    const out = execFileSync("ps", ["-eo", "pid=,ppid="], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 20_000,
+    });
+    const kids = new Map();
+    for (const line of String(out).split("\n")) {
+      const m = line.trim().match(/^(\d+)\s+(\d+)$/);
+      if (!m) continue;
+      const pid = Number(m[1]);
+      const ppid = Number(m[2]);
+      if (!kids.has(ppid)) kids.set(ppid, []);
+      kids.get(ppid).push(pid);
+    }
+    const seen = new Set([rootPid]);
+    const queue = [rootPid];
+    while (queue.length) {
+      for (const c of kids.get(queue.shift()) || []) {
+        if (!seen.has(c)) {
+          seen.add(c);
+          queue.push(c);
+        }
+      }
+    }
+    return seen;
+  } catch {
+    return new Set([rootPid]);
+  }
+}
+
+// Run one gate argv with the lock-aware deadline. Resolves { exit } after writing the log:
+// stdout+stderr plus `board: gate timed out after <S> s` (counted budget) and, when the gate
+// spent any whole-or-rounded second queued on the suite lock, `board: gate waited <N> s on the
+// suite lock (not counted)`. 124 = timed out (counted budget, or the lock-wait cap), 127 = never ran.
+function runGate(argv, cwd, logPath) {
+  return new Promise((resolve) => {
+    const budgetMs = GATE_TIMEOUT_MS;
+    const pollMs = GATE_POLL_MS;
+    const maxWaitMs = GATE_LOCK_WAIT_MAX_MS;
+    let child;
+    try {
+      child = spawn(argv[0], argv.slice(1), {
+        cwd,
+        encoding: "utf8",
+        shell: false, // argv only: a gate is never handed to a shell
+        detached: process.platform !== "win32", // its own process group, so a timeout kills the group
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+    } catch (e) {
+      const note = `\nboard: gate could not start: ${e.message}\n`;
+      fs.writeFileSync(logPath, note);
+      resolve({ exit: 127 });
+      return;
+    }
+    const MAX = 16 * 1024 * 1024;
+    let out = "";
+    let err = "";
+    child.stdout?.on("data", (d) => {
+      if (out.length < MAX) out += String(d).slice(0, MAX - out.length);
+    });
+    child.stderr?.on("data", (d) => {
+      if (err.length < MAX) err += String(d).slice(0, MAX - err.length);
+    });
+    let countedMs = 0;
+    let waitMs = 0;
+    let last = Date.now();
+    let done = false;
+    let timedOut = false;
+    let spawnError = null;
+    const finish = (exit) => {
+      if (done) return;
+      done = true;
+      clearInterval(timer);
+      const output = out + err;
+      const waitedS = Math.round(waitMs / 1000);
+      let note = "";
+      if (spawnError) note += `\nboard: gate could not start: ${spawnError.message}\n`;
+      else if (timedOut) note += `\nboard: gate timed out after ${Math.round(budgetMs / 1000)} s\n`;
+      if (waitedS > 0) note += `\nboard: gate waited ${waitedS} s on the suite lock (not counted)\n`;
+      fs.writeFileSync(logPath, output + note);
+      resolve({ exit });
+    };
+    // Timeout kill = the gate's process group, never by name. On Windows the child alone.
+    const killGroup = (sig) => {
+      if (process.platform === "win32") {
+        try {
+          child.kill(sig);
+        } catch {}
+        return;
+      }
+      try {
+        process.kill(-child.pid, sig);
+      } catch {
+        try {
+          child.kill(sig);
+        } catch {}
+      }
+    };
+    child.on("error", (e) => {
+      spawnError = e;
+    });
+    child.on("close", (code) => {
+      // A gate that never started (ENOENT, EACCES) is a broken adapter, not a slow gate: 127.
+      if (spawnError) finish(127);
+      else if (timedOut) finish(124);
+      else finish(code ?? 1);
+    });
+    const timer = setInterval(() => {
+      if (done) return;
+      const nowMs = Date.now();
+      const elapsed = nowMs - last;
+      last = nowMs;
+      let waiting = false;
+      try {
+        if (child.pid) waiting = suiteLockState(gateTreePids(child.pid))?.state === "waiting";
+      } catch {
+        waiting = false;
+      }
+      if (waiting) waitMs += elapsed;
+      else countedMs += elapsed;
+      if (countedMs >= budgetMs || waitMs > maxWaitMs) {
+        timedOut = true;
+        clearInterval(timer);
+        killGroup("SIGTERM");
+        setTimeout(() => {
+          if (!done) killGroup("SIGKILL");
+        }, 10_000).unref?.();
+      }
+    }, pollMs);
+    timer.unref?.();
+  });
+}
+
+async function cmdGates(ctx, id) {
   const o = ctx.o;
   const owner = need(o, "owner");
   // Validate before the (possibly slow) run; the write below re-checks under the lock.
@@ -1301,25 +1449,8 @@ function cmdGates(ctx, id) {
   const results = [];
   for (const [i, argv] of ctx.adapter.gates.entries()) {
     const logPath = path.join(ticketsDir(ctx.root), `${id}.gate-${i + 1}.log`);
-    const r = spawnSync(argv[0], argv.slice(1), {
-      cwd: wt,
-      encoding: "utf8",
-      timeout: GATE_TIMEOUT_MS,
-      windowsHide: true,
-      shell: false, // argv only: a gate is never handed to a shell
-      maxBuffer: 16 * 1024 * 1024,
-    });
-    const timedOut = r.signal != null || r.error?.code === "ETIMEDOUT";
-    // A gate that never started (ENOENT, EACCES) is a broken adapter, not a slow gate: its own code, its own line.
-    const spawnError = !timedOut && Boolean(r.error);
-    const output = String(r.stdout || "") + String(r.stderr || "");
-    const note = spawnError
-      ? `\nboard: gate could not start: ${r.error.message}\n`
-      : timedOut
-        ? `\nboard: gate timed out after ${Math.round(GATE_TIMEOUT_MS / 1000)} s\n`
-        : "";
-    fs.writeFileSync(logPath, output + note);
-    const exit = timedOut ? 124 : spawnError ? 127 : r.status ?? 1; // 124 = timed out, 127 = never ran
+    const r = await runGate(argv, wt, logPath);
+    const exit = r.exit; // 124 = timed out, 127 = never ran
     results.push({ argv: [...argv], exit, sha, at: now(), log_path: logPath });
     if (exit !== 0) break; // stop at the first failure; ready wants every gate green at the sha
   }
@@ -1770,7 +1901,7 @@ const COMMANDS = {
   shipped: (ctx, id) => cmdShipped(ctx, id),
   reopen: (ctx, id) => cmdReopen(ctx, id),
 };
-function main(argv) {
+async function main(argv) {
   const [cmd, ...rest] = argv;
   const o = parseArgs(rest, ["json", "force"]);
   const ctx = { root: repoRoot(one(o, "repo") || process.cwd()), o };
@@ -1796,7 +1927,7 @@ if (argv.includes("--help") || argv.includes("-h")) {
   process.exit(0);
 }
 try {
-  const out = main(argv);
+  const out = await main(argv);
   // A command may return [ticket, ...extraLines] when it prints more than the ticket (ready's wake-up line).
   if (isArr(out)) {
     console.log(JSON.stringify(out[0]));
