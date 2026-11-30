@@ -106,7 +106,7 @@ export { streamOrphaned } from "./orphan.mjs";
 import { killPid, processStart, isZombie, sameStart } from "./proc-tree.mjs";
 import { agentModel, isPolicyFree, isDown, modelAllowed, policyReason } from "./pool-health.mjs";
 import { chainFor } from "./chains.mjs";
-import { slotConfig, readSample, allowedSlots } from "./slots.mjs";
+import { slotConfig, readSample, allowedSlots, heldCount } from "./slots.mjs";
 import { readPace } from "./pace-read.mjs";
 import { statusLine as paceStatusLine } from "./cc-pace.mjs";
 
@@ -600,7 +600,7 @@ function cmdStatus(opts) {
   // Live slot snapshot: a point-in-time sample (no hysteresis state here), printed above the stream rows.
   const slotCfg = slotConfig(process.env, undefined);
   const slotSample = readSample();
-  const { allowed, max, reason } = allowedSlots(slotSample, slotCfg, { clearSince: null }, Date.now());
+  const { allowed, max, reason } = allowedSlots(slotSample, slotCfg, { clearSince: null }, Date.now(), heldCount());
   // Pace (cc-pacing M6): one readPace() per status call (one child process, 10 s timeout, never throws). Text mode
   // prints `pace: <statusLine>` first; `off` omits the line and the JSON key. A failed read shows as UNKNOWN.
   const pace = readPace();

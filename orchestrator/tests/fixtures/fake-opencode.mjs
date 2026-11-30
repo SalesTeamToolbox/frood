@@ -14,6 +14,11 @@
 //   nudge-once      -> silent forever on the first call; the resumed call finishes (the nudge worked)
 //   hung-tool       -> spawns a detached child that sleeps forever, emits one text, then stays silent;
 //                      the resumed call records whether the first opencode was alive when it started
+//   lock-wait       -> emits one text event (a session id), spawns a sleeper shell child that stays in this
+//                      process's tree, then stays silent (the run would stall). With FAKE_OC_LOCK_TICKET=1
+//                      the sleeper first writes a suite-lock queue ticket named with its own pid under
+//                      SUITE_LOCK_ROOT, so the run's tree is waiting on the suite lock and must be exempt.
+//                      Without it the same silent tree stalls (the hung-tool kill takes the sleeper first).
 //   silent-no-session -> no session id in any event, then sleeps (a stall with nothing to resume)
 //   landed          -> git add -A + commit (moves HEAD), writes "RESULT: DONE" to the --report path,
 //                     then hangs (a worker that committed and reported done before the timeout killed it)
@@ -230,6 +235,20 @@ else if (mode === "hung-tool") {
     ev("step_finish", { type: "step-finish", cost: 0.0012, tokens: { input: 100, output: 20, reasoning: 5, cache: { read: 1000, write: 0 } } });
     process.exit(0);
   }
+}
+else if (mode === "lock-wait") {
+  // One text event (a session id), a sleeper shell child that stays in this process's tree, then
+  // silence: the run would stall unless the suite-lock exemption applies. With FAKE_OC_LOCK_TICKET=1
+  // the sleeper first writes a suite-lock queue ticket named with its own pid under SUITE_LOCK_ROOT.
+  process.stdout.write(JSON.stringify({ type: "text", sessionID: session, part: { sessionID: session, messageID: "msg_1", type: "text", text: "starting the queued suite run" } }) + "\n");
+  try {
+    const root = process.env.SUITE_LOCK_ROOT || "";
+    const script = process.env.FAKE_OC_LOCK_TICKET === "1" && root
+      ? 'mkdir -p "$1/queue"; echo "fake suite run" > "$1/queue/$(date +%s%N)-$$"; exec sleep 60'
+      : "exec sleep 60";
+    spawn("sh", ["-c", script, "sh", root], { stdio: "ignore", windowsHide: true });
+  } catch {}
+  setInterval(() => {}, 1000);
 }
 else if (mode === "silent-no-session") {
   // No session id in any event, then silence: a stall with nothing to resume must never spawn a fresh

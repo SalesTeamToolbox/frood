@@ -301,6 +301,14 @@ If `SUITE_LOCK_ROOT` and `HOME` are both unset and no passwd home exists, or the
 `suite_lock_acquire` fails fast: it prints an `==> suite lock: ERROR:` line to stderr and returns 2 instead of
 waiting forever, so `make test` exits at once (`suite_lock_acquire … || exit 1`).
 
+A held box-wide suite lock is bounded load, not a reason to cut workers to the floor of 2: while
+`<suite-lock>/held/owner` is younger than 300 s, `orchestrator/bin/slots.mjs` treats the sample as
+`suiteLockHeld` — it ignores the load5 rule and raises the PSI clear ceiling to `SLOTS_SUITE_CPU_CEIL`
+(default 40, the memory rule stays), then applies a memory ceiling in dynamic mode
+`max(cfg.min, held + floor((MemAvailable - 4 GiB) / SLOTS_WORKER_GIB))` (`SLOTS_WORKER_GIB` default 0.8)
+so the cap never falls below `WORKER_SLOTS_MIN`; a fixed `WORKER_SLOTS=N` wins outright and is untouched. The decision log, dispatch's advisory cap and desk status
+name it as `suite held` / `mem ceiling` in the reason text.
+
 ### Recommended parallelism caps (documented, not enforced)
 
 None of Frood's runners are capped by this ticket; set these where you run them:
