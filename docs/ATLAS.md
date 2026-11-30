@@ -524,7 +524,7 @@ decides: worker looks hung / waiting for a slot → oc-worker acquireSlot + idle
 
 ### oc-worker: sleep inhibitor during runs
 handler: orchestrator/bin/oc-worker.mjs (runWorker: while slots are held a systemd inhibitor `systemd-inhibit --what=idle:handle-lid-switch --mode=block --who=oc-worker --why="worker run <title>" sleep <timeout+grace+5min>` is spawned detached and its pid released in the run's `finally`, signal handlers, and on a setup error too; skipped on Windows/macOS and with ORCH_NO_INHIBIT=1; a missing `systemd-inhibit` (or any failed spawn) warns once on stderr and the run continues)
-decides: idle and lid-switch sleep are blocked only while a run is active; UPower battery-critical suspend and logind `sleep` requests from other tools are not inhibited
+decides: idle and lid-switch sleep are blocked only while a run is active; UPower battery-critical suspend and logind `sleep` requests from other tools are not inhibited; the test fake (`fakeInhibit` in oc-worker.test.mjs) is bounded to at most 60 s, exits 0 on SIGTERM/SIGINT/SIGHUP, appends its pid to the suite ledger (FAKE_INHIBIT_LEDGER), and the suite after() reaps and asserts every surviving ledger pid whose cmdline names fake-inhibit.mjs
 
 ### frood-learn per-run opencode join
 handler: bin/frood-learn.mjs (perRunOpencodeFindings: readStreamEvents (bin/learn/stream.mjs) queued/run-done → opencode.db session_message via dbQuery, sessionToolParts (bin/learn/oc.mjs) for after-kill parts)
