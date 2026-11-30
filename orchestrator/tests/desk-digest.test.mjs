@@ -306,6 +306,32 @@ test("digest: a question mails at once with queued items under Also pending, the
   }
 });
 
+// ---------------------------------------------------------------- r4 finding #1: a failed queue write must not claim `queued`
+
+test("queue write failure: the mail goes at once and out.queued stays false", async () => {
+  const h = home();
+  mkStream(h);
+  mkMailbox(h);
+  // Make the queue path a directory: writeDigestQueue's tmp+rename then throws (rename onto a dir).
+  fs.mkdirSync(queueFile(h), { recursive: true });
+  const saved = { ...process.env };
+  try {
+    Object.assign(process.env, { ORCH_NO_NOTIFY: "1" });
+    setDigestEnabled(true); // daemon path: digest-class reasons queue (EGM F)
+    const info = {};
+    const mailed = await inHome(h, Date.now(), () =>
+      notifyHeldSession("m6a", "run:m6a/worker-r1:done", "ESCALATE worker-timeout /x/out.md", "digest", info));
+    assert.equal(mailed, true, "fail open: the escalation was mailed at once");
+    assert.notEqual(info.queued, true, "queued is set only after the queue write lands (r4 finding #1)");
+    const mail = mailTo(mailboxPath(h), "ses_holder");
+    assert.equal(mail.length, 1, "one mail sent immediately");
+    assert.match(mail[0].subject, /^desk: ESCALATE worker-timeout/);
+  } finally {
+    setDigestEnabled(false);
+    restoreEnv(saved);
+  }
+});
+
 // ---------------------------------------------------------------- pass bar 3: notice vs now for merge completions
 
 test("wakeHolder: desk-finished merge is notice for a cc holder, `desk:` for an oc one; waiting-for-you keeps desk:", () => {

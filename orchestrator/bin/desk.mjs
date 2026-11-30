@@ -414,11 +414,11 @@ function notifyHeldSession(stream, key, reason, cls = mailClass(reason), out = {
   // mailing at once instead of throwing out of dpage/notifyHeldSession (EGM #3).
   if (cls === "digest" && digestEnabled) {
     try {
-      out.queued = true;
       const items = readDigestQueue();
       items.push({ at: nowMs(), stream, key, reason, parent: false });
       if (parent && parent !== toSession) items.push({ at: nowMs(), stream, key, reason, parent: true });
       writeDigestQueue(items);
+      out.queued = true; // only once the write landed: a throw below falls back to mailing at once
       return true;
     } catch (e) {
       console.error(`daemon: cannot queue digest for ${stream}/${key}: ${e.message}; sending at once`);
