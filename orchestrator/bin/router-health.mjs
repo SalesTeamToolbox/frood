@@ -20,7 +20,7 @@
 // Pace (cc-pacing M4): every run except --decide reads `cc-pace.mjs status --json` once, before the --if-stale
 //   early return, and in text mode prints `pace: <cc-pace status line>` as the first stdout line (both paths).
 //   OVER adds `pace: OVER — conserve: ...` right after it, then `pace: OVER — critic and senior via oc-worker --role,
-//   not Agent(critic|senior) unless guarded`. UNDER (cc-pacing-v2 A4) changes only the worker, worker-strong, critic
+//   not Agent(critic|senior) unless guarded (enforced by hooks/pace-agent-gate.js once registered)`. UNDER (cc-pacing-v2 A4) changes only the worker, worker-strong, critic
 //   and senior lines to `use cc-<role> (pace UNDER), fallback <agent>` (PACE_POLICY in pace-read.mjs), except when
 //   that cc agent is down in pool-health (isDown) or, for senior, while Fable is over: then the line is today's.
 //   The paced senior line ends ` (not for guarded paths)`: a guarded-path senior review stays the in-session Fable senior.
