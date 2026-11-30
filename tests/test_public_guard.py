@@ -1510,6 +1510,40 @@ def test_redact_selfcheck_selfcheck_raises_exits_2(inproc, monkeypatch, capsys):
     assert out.err.strip()
 
 
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "(?=x)",
+        "a|",
+        "x*",
+        r"\b",
+        "(?<=a)",
+        "^",
+        "$",
+    ],
+    ids=["lookahead", "alt-empty", "star", "word-boundary", "lookbehind", "caret", "dollar"],
+)
+def test_redact_empty_matching_entry_refused_at_load(env, pattern):
+    # Any entry that can match the empty string is refused at denylist load:
+    # exit 2, empty stdout, generic stderr (no entry text).
+    env.write_denylist(f"re:{pattern}")
+    res = run_redact(env, "pw hunter2 end\n")
+    assert res.returncode == 2, (pattern, res.stderr)
+    assert res.stdout == ""
+    assert res.stderr.strip()
+    assert "hunter2" not in res.stdout + res.stderr
+    assert DENY_EMAIL not in res.stdout + res.stderr
+
+
+def test_redact_non_empty_entry_still_redacts(env):
+    # Control: a non-empty-matching entry loads and redacts normally.
+    env.write_denylist("re:x+")
+    res = run_redact(env, "x xxxx end\n")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == "[redacted] [redacted] end\n"
+    assert "x" not in res.stdout
+
+
 def test_redact_anchored_re_entry_redacts_every_line(inproc):
     # Scanner.text is fed one line at a time: an anchored re: entry must match per
     # line, not just at the very start of the whole stream.

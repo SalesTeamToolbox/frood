@@ -424,6 +424,19 @@ def git_blob(rev_path: str, cwd=None):
 # --------------------------------------------------------------------------- denylist + rules
 
 
+def _pattern_matches_empty(pattern: str, flags: int) -> bool:
+    """True if `pattern` can match the empty string (minimum width == 0).
+
+    Such an entry would splice "[redacted]" at every position and can never be
+    bounded, so it is refused at denylist load time (fail closed).
+    """
+    try:
+        return re._parser.parse(pattern, flags).getwidth()[0] == 0
+    except Exception:
+        # Cannot determine width: fail closed.
+        return True
+
+
 def load_denylist():
     path = os.path.join(conf_dir(), "denylist.txt")
     try:
@@ -438,9 +451,16 @@ def load_denylist():
             continue
         try:
             if ln.startswith("re:"):
-                entries.append(re.compile(ln[3:]))
+                pattern = ln[3:]
+                flags = 0
             else:
-                entries.append(re.compile(re.escape(ln), re.I))
+                pattern = re.escape(ln)
+                flags = re.I
+            rx = re.compile(pattern, flags)
+            # Fail closed: refuse any entry that can match an empty string.
+            if _pattern_matches_empty(pattern, flags):
+                raise GuardError(f"empty-matching entry in denylist; fix {path}")
+            entries.append(rx)
         except re.error as exc:
             raise GuardError(f"invalid regex in denylist ({exc}); fix {path}") from exc
     return entries
