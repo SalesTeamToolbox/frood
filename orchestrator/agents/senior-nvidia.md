@@ -41,6 +41,10 @@ BLAST RADIUS:
 - unchanged | intended | UNREQUESTED — <caller path:line>[: <detail>]
 TOKEN SURFACE:
 - ok — <token-check summary line, or: no token surface>
+RESOLVED:
+- r<N>#<M> fixed — <evidence: path:line>
+- r<N>#<M> disputed — <why the finding does not apply>
+(round > 1 only; earlier findings go here, never in the numbered list; numbered lines are OPEN findings only)
 1. [blocker|major] path:line — what is wrong — what to do (or "none")
 ```
 

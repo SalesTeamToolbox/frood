@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { gate } from "../bin/verdict-gate.mjs";
 
 const doc = (verdict, blast, findings = "1. [minor] a.py:1 — nit — none", tokens = "- ok — no token surface") =>
@@ -512,4 +515,95 @@ test("TOKEN SURFACE right after BLAST RADIUS entries, with and without a blank l
   const noBlank = `VERDICT: APPROVED\nTESTS: ok\nBLAST RADIUS:\n- a.py:1 — unchanged\nTOKEN SURFACE:\n- ok — token-check: A +0 tok/session\n1. [minor] a.py:1 — nit\nSENIOR_REVIEW: not-needed — small`;
   assert.equal(gate(withBlank).effective, "APPROVED");
   assert.equal(gate(noBlank).effective, "APPROVED");
+});
+
+// ---------------- RESOLVED recaps (verdict-gate-resolved) ----------------
+
+// (a) The fake-inhibit-reap findings-r3 shape: an APPROVED verdict whose numbered
+// findings only recap earlier findings as FIXED stays APPROVED. The [major] recap
+// lands in `resolved`; the [minor] recaps were never counted anyway.
+test("resolved recap: APPROVED with FIXED recaps of earlier findings stays APPROVED (a)", () => {
+  const d = doc(
+    "APPROVED",
+    "- a.py:1 — unchanged",
+    "1. [major] r1 finding 1 (assert swallowed by try/catch) — FIXED: wrapped in assert.throws, see a.py:12\n2. [minor] r1 finding 2 (typo in comment) — FIXED: corrected, see a.py:3\n3. [minor] r1 finding 3 (unused import) — FIXED: removed, see a.py:1",
+  );
+  const r = gate(d);
+  assert.equal(r.effective, "APPROVED");
+  assert.equal(r.overridden, false);
+  assert.deepEqual(r.majors, []);
+  assert.equal(r.resolved.length, 1);
+  assert.match(r.resolved[0], /r1 finding 1/);
+});
+
+// (b) A recap that says NOT FIXED is still an open finding.
+test("resolved recap: NOT FIXED recap stays CHANGES_REQUESTED (b)", () => {
+  const d = doc("APPROVED", "- a.py:1 — unchanged", "1. [major] r1 finding 1 — NOT FIXED: still swallows the assert");
+  const r = gate(d);
+  assert.equal(r.effective, "CHANGES_REQUESTED");
+  assert.equal(r.overridden, true);
+  assert.equal(r.majors.length, 1);
+  assert.deepEqual(r.resolved, []);
+});
+
+// (c) A partially-fixed recap is still an open finding.
+test("resolved recap: partially-fixed recap stays CHANGES_REQUESTED (c)", () => {
+  const d = doc("APPROVED", "- a.py:1 — unchanged", "1. [major] r2#3 — partially fixed: edge case remains");
+  const r = gate(d);
+  assert.equal(r.effective, "CHANGES_REQUESTED");
+  assert.equal(r.majors.length, 1);
+  assert.deepEqual(r.resolved, []);
+});
+
+// (d) A "fixed" word without a prior-finding reference is still an open finding.
+test("resolved recap: fixed-size wording without a prior reference stays CHANGES_REQUESTED (d)", () => {
+  const d = doc("APPROVED", "- a.py:1 — unchanged", "1. [major] path:12 — fixed-size buffer overflows on long input");
+  const r = gate(d);
+  assert.equal(r.effective, "CHANGES_REQUESTED");
+  assert.equal(r.majors.length, 1);
+  assert.deepEqual(r.resolved, []);
+});
+
+// (e) A RESOLVED: section with no numbered majors stays APPROVED, and its lines
+// are never counted (they are not numbered, so the majors regex skips them).
+test("RESOLVED: section lines never count; no numbered majors stays APPROVED (e)", () => {
+  const d = doc(
+    "APPROVED",
+    "- a.py:1 — unchanged",
+    "RESOLVED:\n- r1#1 fixed — a.py:12\n- r1#2 disputed — not applicable, see a.py:3\n1. [minor] a.py:1 — nit",
+  );
+  const r = gate(d);
+  assert.equal(r.effective, "APPROVED");
+  assert.deepEqual(r.majors, []);
+  assert.deepEqual(r.resolved, []);
+});
+
+// (f) One resolved recap plus one genuinely open [major]: CHANGES_REQUESTED with
+// exactly the open line in majors and the recap in resolved.
+test("resolved recap: one resolved recap plus one open major blocks only on the open line (f)", () => {
+  const d = doc(
+    "APPROVED",
+    "- a.py:1 — unchanged",
+    "1. [major] r1 finding 1 — FIXED: wrapped in assert.throws, see a.py:12\n2. [major] b.py:7 — null deref on empty input — guard",
+  );
+  const r = gate(d);
+  assert.equal(r.effective, "CHANGES_REQUESTED");
+  assert.equal(r.majors.length, 1);
+  assert.match(r.majors[0], /b\.py:7/);
+  assert.equal(r.resolved.length, 1);
+  assert.match(r.resolved[0], /r1 finding 1/);
+});
+
+// (g) Every agent contract carrying the numbered findings template also carries
+// the RESOLVED: section.
+test("agent contracts: every numbered-findings template has a RESOLVED: section (g)", () => {
+  const dir = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "agents");
+  const files = fs.readdirSync(dir).filter((f) => f.endsWith(".md"));
+  assert.ok(files.length > 0);
+  const withTemplate = files.filter((f) => /1\. \[blocker/.test(fs.readFileSync(path.join(dir, f), "utf8")));
+  assert.ok(withTemplate.length > 0);
+  for (const f of withTemplate) {
+    const text = fs.readFileSync(path.join(dir, f), "utf8");
+    assert.ok(text.includes("RESOLVED:"), `${f} has the numbered template but no RESOLVED: section`);
+  }
 });

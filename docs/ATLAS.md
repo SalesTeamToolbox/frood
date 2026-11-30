@@ -616,8 +616,8 @@ trap: reuses orchestrator/bin/pace-read.mjs's single child process (10 s timeout
 
 ### Verdict gate (verdict-gate)
 handler: orchestrator/bin/verdict-gate.mjs gate() (CLI `<findings.md> [--free]`; imported by board.mjs, desk.mjs, oc-worker.mjs)
-decides: a findings file's effective verdict — INVALID with no VERDICT line, no BLAST RADIUS entries, no TOKEN SURFACE entries, or a [major]/[blocker] WASTE line without try:/keeps:; CHANGES_REQUESTED for an UNREQUESTED blast line, a numbered [blocker]/[major] finding, or a complete TOKEN SURFACE WASTE line tagged [major]/[blocker]; tradeoff and ok never block; --free turns APPROVED into APPROVED_FREE
-trap: the critic's own VERDICT is advice; every critic AND senior contract must write both sections, and the desk's synthesized scope-fence file writes a TOKEN SURFACE ok line, or board round refuses it as INVALID
+decides: a findings file's effective verdict — INVALID with no VERDICT line, no BLAST RADIUS entries, no TOKEN SURFACE entries, or a [major]/[blocker] WASTE line without try:/keeps:; CHANGES_REQUESTED for an UNREQUESTED blast line, a numbered [blocker]/[major] finding, or a complete TOKEN SURFACE WASTE line tagged [major]/[blocker]; a numbered [blocker]/[major] line that recaps an earlier finding (`r<N> finding <M>` / `r<N>#<M>`) as FIXED/RESOLVED without a negation is resolved, not open (`resolved` array), and RESOLVED: section lines never count; tradeoff and ok never block; --free turns APPROVED into APPROVED_FREE
+trap: the critic's own VERDICT is advice; every critic AND senior contract must write both sections, and the desk's synthesized scope-fence file writes a TOKEN SURFACE ok line, or board round refuses it as INVALID; a "fixed" word without a prior-finding reference is still an open finding
 
 ### Token surface check (token-check)
 handler: orchestrator/bin/token-check.mjs (`classify`, `RULES`, `parseDiff`, `scanDiff`, `scan`, `loadConfig`; CLI `[--dir] [--base] [--json] [--all]`)
