@@ -133,7 +133,14 @@ function parseArgs(argv) {
 
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i];
-    const v = () => argv[++i];
+    const v = () => {
+      const val = argv[++i];
+      if (val === undefined) {
+        console.error(`frood-learn: ${k} requires a value`);
+        process.exit(2);
+      }
+      return val;
+    };
     if (k === "--phase") args.phase = parseInt(v(), 10);
     else if (k === "--lens") args.lens = v();
     else if (k === "--propose") args.propose = true;
@@ -2429,12 +2436,34 @@ async function main() {
       console.log("sweep detectors land in M2; use --dump-timeline");
       process.exit(2);
     }
-    const { runSweep } = await import("./learn/sweep.mjs");
+    const { runSweep, parseWindow } = await import("./learn/sweep.mjs");
+    // Validate window/format flags before running: an unparseable --since or
+    // --until, or an unsupported --format, exits 2 with a one-line message.
+    if (args.since != null) {
+      const sinceMs = parseWindow(args.since);
+      if (sinceMs === null) {
+        console.error(`frood-learn: invalid --since value: ${args.since}`);
+        process.exit(2);
+      }
+    }
+    if (args.until != null) {
+      const untilMs = parseWindow(args.until);
+      if (untilMs === null) {
+        console.error(`frood-learn: invalid --until value: ${args.until}`);
+        process.exit(2);
+      }
+    }
+    if (args.format != null && args.format !== "json") {
+      console.error(`frood-learn: unsupported --format value: ${args.format}`);
+      process.exit(2);
+    }
     const result = runSweep({
       since: args.since,
       until: args.until,
       includeScratch: !!args.includeScratch,
-      metaExclusions: META_REVIEW_EXCLUSION.map((name) => path.join(orchRoot(), name)),
+      // META_REVIEW_EXCLUSION holds bare basenames; isExcluded matches a ref's
+      // full path OR its basename, so pass the names through unchanged.
+      metaExclusions: META_REVIEW_EXCLUSION,
     });
     console.log(JSON.stringify(result, null, 2));
     // Return instead of process.exit(0): a forced exit can drop the tail of

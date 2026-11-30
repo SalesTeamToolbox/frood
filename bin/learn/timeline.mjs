@@ -93,7 +93,13 @@ export function buildIdentity({
   };
 
   for (const p of peers) register(p.session_id, true);
-  for (const s of streams) register(s.held_session, true);
+  // streams items carry {name, held_session}; held_by_stream maps stream name
+  // to its held_session so graph.mjs can resolve the stream's holder at a time.
+  const heldByStream = new Map();
+  for (const s of streams) {
+    register(s.held_session, true);
+    if (s.name) heldByStream.set(s.name, s.held_session);
+  }
   for (const b of boardSteps) register(b.by, true);
 
   for (const d of desktopMeta) {
@@ -124,7 +130,7 @@ export function buildIdentity({
     if (child && parent && child !== parent) parents.push({ child, parent, ref: d.ref });
   }
 
-  return { canonical, nodes, parents };
+  return { canonical, nodes, parents, heldByStream };
 }
 
 // Read-only listing of `local_*.json` desktop session metadata files under
@@ -182,10 +188,10 @@ export function desktopAliases() {
 // True for any ref (string or {file, ...} object) under ~/Vault, ~/.vault,
 // a Claude project dir whose slug marks scratch/tmp (`-tmp-`, `/tmp/`,
 // `scratchpad`) unless includeScratch, plus anything in metaExclusions (default []).
-// `metaExclusions` must hold full paths: membership is an exact `includes`
-// match on the ref's file/path/db string. sweep.mjs maps the basenames in
-// META_REVIEW_EXCLUSION to full paths before passing them in, so nothing is
-// excluded by a bare basename.
+// `metaExclusions` entries match a ref's full path OR its basename, so a list
+// of bare basenames (e.g. META_REVIEW_EXCLUSION hook names) excludes any ref
+// carrying that basename. sweep.mjs passes META_REVIEW_EXCLUSION names through
+// unchanged.
 export function isExcluded(ref, { includeScratch = false, metaExclusions = [] } = {}) {
   if (ref == null) return false;
   let p;
@@ -199,7 +205,7 @@ export function isExcluded(ref, { includeScratch = false, metaExclusions = [] } 
   const vaultDot = path.join(home, ".vault");
   if (p === vaultHome || p.startsWith(vaultHome + path.sep)) return true;
   if (p === vaultDot || p.startsWith(vaultDot + path.sep)) return true;
-  if (metaExclusions.includes(p)) return true;
+  if (metaExclusions.includes(p) || metaExclusions.includes(path.basename(p))) return true;
   if (!includeScratch) {
     const lower = p.toLowerCase();
     if (lower.includes("-tmp-") || lower.includes("/tmp/") || lower.includes("scratchpad")) return true;

@@ -8,6 +8,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 
 import { runSweep, parseWindow, coverage } from "./sweep.mjs";
+import { isExcluded } from "./timeline.mjs";
 
 // The fixture home must live outside /tmp: isExcluded treats /tmp/ paths as
 // scratch and would exclude every fixture file. An isolated dir under HOME
@@ -101,7 +102,7 @@ function makeSweepHome() {
     JSON.stringify({ key: "run:fx/r1:queued", kind: "queued", at: "2026-01-01T00:04:00Z", session: "ses_1", run: "fx/r1" }),
     JSON.stringify({ key: "run:fx/r1:done", kind: "run-done", at: "2026-01-01T00:05:00Z", session: "ses_1", outcome: "done", exit: 0, agent: "worker", run: "fx/r1", out: path.join(home, "runs", "fx", "worker-r1.md") }),
   ]);
-  fs.writeFileSync(path.join(streams, "fx.json"), JSON.stringify({ name: "fx", held_session: "ses_a" }), "utf8");
+  fs.writeFileSync(path.join(streams, "fx.json"), JSON.stringify({ name: "fx", held_session: "ses_a", repo: path.join(home, "repo") }), "utf8");
   writeJsonl(streams, "fx.acks.jsonl", [
     JSON.stringify({ at: "2026-01-01T00:02:00Z", key: "k1", resolved: true, session: "ses_a" }),
   ]);
@@ -259,15 +260,98 @@ test("runSweep: graph edges for peer_mail, claim_handover, run_owner, parent", (
     const out = withEnv("HOME", home, () => runSweep({
       since: "2026-01-01T00:00:00Z", until: "2026-01-02T00:00:00Z",
     }));
-    const kinds = new Map(out.graph.edges.map((e) => [e.kind, true]));
-    assert.ok(kinds.has("peer_mail"), "peer_mail edge missing: " + JSON.stringify(out.graph.edges));
-    assert.ok(kinds.has("claim_handover"), "claim_handover edge missing");
-    const handover = out.graph.edges.find((e) => e.kind === "claim_handover");
+    const byKind = new Map(out.graph.edges.map((e) => [e.kind, e]));
+    assert.ok(byKind.has("peer_mail"), "peer_mail edge missing: " + JSON.stringify(out.graph.edges));
+    assert.ok(byKind.has("claim_handover"), "claim_handover edge missing");
+    const handover = byKind.get("claim_handover");
     assert.equal(handover.from, "ses_a");
     assert.equal(handover.to, "ses_b");
-    // run_owner only fires when a run_start carries data.ocSession (stream
-    // events do not supply one today); the branch is covered by graph.test.mjs.
-    assert.ok(out.graph.edges.every((e) => e.kind !== "run_owner" || (e.from && e.to)));
+    // run_owner: holder at run_start time (00:04 -> latest claim ses_b) -> run_done.session (ses_1).
+    const owner = byKind.get("run_owner");
+    assert.ok(owner, "run_owner edge missing: " + JSON.stringify(out.graph.edges));
+    assert.equal(owner.from, "ses_b");
+    assert.equal(owner.to, "ses_1");
+    assert.equal(owner.at, "2026-01-01T00:04:00.000Z");
+    // parent: stream child event sess_c at 00:03 -> holder at 00:03 (ses_b).
+    const parent = out.graph.edges.find((e) => e.kind === "parent" && e.from === "sess_c");
+    assert.ok(parent, "child parent edge missing: " + JSON.stringify(out.graph.edges));
+    assert.equal(parent.to, "ses_b");
+    const sessC = out.graph.nodes.find((n) => n.id === "sess_c");
+    assert.ok(sessC);
+    assert.equal(sessC.parent, "ses_b");
+    // harness: stream rows never set it; ses_1 (run session) keeps oc-derived
+    // harness or null, never "desk".
+    const ses1 = out.graph.nodes.find((n) => n.id === "ses_1");
+    assert.ok(ses1);
+    assert.notEqual(ses1.harness, "desk");
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+// Fix 5: runSweep writes no file anywhere — snapshot mtimes of the fixture
+// tree and the repo's working tree before/after (excluding the test's own
+// mkdtemp dirs under HOME).
+test("runSweep: writes no file (mtime snapshot before/after)", () => {
+  const { home } = makeSweepHome();
+  try {
+    const mtimesBefore = treeMtimes(home);
+    const repoBefore = worktreeMtimes();
+    withEnv("HOME", home, () => runSweep({
+      since: "2026-01-01T00:00:00Z", until: "2026-01-02T00:00:00Z",
+    }));
+    const mtimesAfter = treeMtimes(home);
+    const repoAfter = worktreeMtimes();
+    assert.deepEqual(mtimesAfter, mtimesBefore, "fixture tree mtimes changed");
+    assert.deepEqual(repoAfter, repoBefore, "worktree mtimes changed");
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+// Fix 6: nothing under ~/Vault or ~/.vault is ever stat/readdir'd. Stub fs to
+// record every readdirSync/statSync path and assert Vault is never probed.
+test("runSweep: never touches ~/Vault or ~/.vault (fs stub)", () => {
+  const { home } = makeSweepHome();
+  try {
+    const vault = path.join(home, "Vault");
+    const vaultDot = path.join(home, ".vault");
+    fs.mkdirSync(vaultDot, { recursive: true });
+    const touched = [];
+    const realReaddir = fs.readdirSync;
+    const realStat = fs.statSync;
+    fs.readdirSync = function (p) { touched.push({ op: "readdirSync", path: String(p) }); return realReaddir.apply(this, arguments); };
+    fs.statSync = function (p) { touched.push({ op: "statSync", path: String(p) }); return realStat.apply(this, arguments); };
+    try {
+      withEnv("HOME", home, () => runSweep({
+        since: "2026-01-01T00:00:00Z", until: "2026-01-02T00:00:00Z",
+      }));
+    } finally {
+      fs.readdirSync = realReaddir;
+      fs.statSync = realStat;
+    }
+    const underVault = touched.filter((t) =>
+      t.path === vault || t.path.startsWith(vault + path.sep) ||
+      t.path === vaultDot || t.path.startsWith(vaultDot + path.sep));
+    assert.deepEqual(underVault, [], `Vault/.vault was probed: ${JSON.stringify(underVault)}`);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+// Fix 8: metaExclusions match a ref's basename; sweep passes the names through
+// unchanged, so a transcript on the list is excluded.
+test("runSweep: metaExclusions basename match excludes a transcript", () => {
+  const { home } = makeSweepHome();
+  try {
+    // Direct predicate: basename match.
+    assert.ok(isExcluded({ file: "/any/dir/sess-main.jsonl" }, { metaExclusions: ["sess-main.jsonl"] }));
+    assert.ok(isExcluded({ file: "/any/dir/sess-main.jsonl" }, { metaExclusions: ["/any/dir/sess-main.jsonl"] }));
+    assert.ok(!isExcluded({ file: "/any/dir/sess-other.jsonl" }, { metaExclusions: ["sess-main.jsonl"] }));
+    // Via runSweep: the cc transcript on the exclusion list contributes nothing.
+    const out = withEnv("HOME", home, () => runSweep({
+      since: "2026-01-01T00:00:00Z", until: "2026-01-02T00:00:00Z", metaExclusions: ["sess-main.jsonl"],
+    }));
+    assert.ok(!out.timeline.some((r) => r.source === "cc"), "cc rows leaked despite exclusion");
+    const cc = out.coverage.find((c) => c.source === "cc");
+    // source dir exists, so status stays "ok" but from/to are null (no rows yielded).
+    assert.equal(cc.status, "ok");
+    assert.equal(cc.from, null);
+    assert.equal(cc.to, null);
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
@@ -277,3 +361,44 @@ test("coverage: missing source without crash", () => {
   assert.equal(got[0].source, "nope");
   assert.equal(got[0].status, "missing");
 });
+
+// Collect mtimeMs of every regular file under a dir (recursive), skipping the
+// test's own mkdtemp dirs so the snapshot is stable.
+function treeMtimes(root) {
+  const out = [];
+  const walk = (dir) => {
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        if (full.includes(".learn-sweep-test-")) continue; // test's own tmp dir
+        walk(full);
+      } else if (e.isFile() || e.isSymbolicLink()) {
+        let m;
+        try { m = fs.statSync(full).mtimeMs; } catch { continue; }
+        out.push([full, m]);
+      }
+    }
+  };
+  walk(root);
+  out.sort((a, b) => a[0] < b[0] ? -1 : 1);
+  return out;
+}
+
+// mtimeMs of git-tracked files in the worktree (repo's working tree).
+function worktreeMtimes() {
+  const out = [];
+  let result;
+  try { result = spawnSync("git", ["ls-files", "-z"], { encoding: "utf8", timeout: 10000 }); } catch { return out; }
+  if (result.status !== 0) return out;
+  for (const rel of result.stdout.split("\0")) {
+    if (!rel) continue;
+    const full = path.join(process.cwd(), rel);
+    let m;
+    try { m = fs.statSync(full).mtimeMs; } catch { continue; }
+    out.push([rel, m]);
+  }
+  out.sort((a, b) => a[0] < b[0] ? -1 : 1);
+  return out;
+}

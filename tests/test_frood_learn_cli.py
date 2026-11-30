@@ -1270,6 +1270,8 @@ def test_claimant_plus_child_same_id_one_child_role_nested(tmp_path):
 def test_handoff_claim_appends_claim_event(tmp_path):
     """A.1: `claim --session X` appends one claim event; `--takeover` appends
     another; claim without `--session` appends none."""
+    import subprocess
+
     home = tmp_path / "home"
     home.mkdir(parents=True)
     try:
@@ -2235,6 +2237,10 @@ def sweep_home(tmp_path):
     home = Path.home() / f".learn-sweep-fixture-{uuid.uuid4().hex}"
     try:
         shutil.copytree(SWEEP_FIXTURE, home)
+        # The stream's `repo` field names the board repo (fix 6); point it at
+        # the fixture's own repo dir so board rows appear in the sweep.
+        fx = home / ".config" / "orchestrator" / "streams" / "fx.json"
+        fx.write_text(json.dumps({**json.loads(fx.read_text()), "repo": str(home / "repo")}))
         _build_sqlite_db(
             home / ".local" / "share" / "opencode" / "opencode.db",
             [
@@ -2321,6 +2327,35 @@ def test_sweep_dump_timeline_without_since(sweep_home):
     d = json.loads(r.stdout)
     assert set(d) == {"schema", "window", "timeline", "graph", "coverage"}
     assert d["schema"] == 1
+
+
+def test_sweep_invalid_window_exits_2(sweep_home):
+    """An unparseable --since/--until exits 2 with a one-line message."""
+    home = sweep_home
+    for args in (
+        ["--dump-timeline", "--format", "json", "--since", "garbage"],
+        ["--dump-timeline", "--format", "json", "--until", "not-a-time"],
+        ["--dump-timeline", "--format", "json", "--since", ""],
+    ):
+        r = run(args, home)
+        assert r.returncode == 2, (args, r.stdout, r.stderr)
+        assert "invalid --" in r.stderr, r.stderr
+
+
+def test_sweep_flag_without_value_exits_2(sweep_home):
+    """A sweep flag given with no value exits 2 with a one-line message."""
+    home = sweep_home
+    r = run(["--dump-timeline", "--format", "json", "--since"], home)
+    assert r.returncode == 2, (r.stdout, r.stderr)
+    assert "requires a value" in r.stderr, r.stderr
+
+
+def test_sweep_unsupported_format_exits_2(sweep_home):
+    """An unsupported --format value exits 2 with a one-line message."""
+    home = sweep_home
+    r = run(["--dump-timeline", "--since", "24h", "--format", "xml"], home)
+    assert r.returncode == 2, (r.stdout, r.stderr)
+    assert "unsupported --format" in r.stderr, r.stderr
 
 
 def test_sweep_dump_timeline_golden(sweep_home):

@@ -186,7 +186,11 @@
       "repo": null,
       "stream": "fx",
       "kind": "child",
-      "data": {},
+      "data": {
+        "child": "sess_c",
+        "role": "nested",
+        "harness": null
+      },
       "ref": {
         "file": "<HOME>/.config/orchestrator/streams/fx.events.jsonl",
         "line": 3
@@ -200,7 +204,9 @@
       "repo": null,
       "stream": "fx",
       "kind": "run_start",
-      "data": {},
+      "data": {
+        "run": "fx/r1"
+      },
       "ref": {
         "file": "<HOME>/.config/orchestrator/streams/fx.events.jsonl",
         "line": 4
@@ -237,7 +243,9 @@
       "data": {
         "outcome": "done",
         "exit": 0,
-        "agent": "worker"
+        "agent": "worker",
+        "session": "ses_1",
+        "run": "fx/r1"
       },
       "ref": {
         "file": "<HOME>/.config/orchestrator/streams/fx.events.jsonl",
@@ -255,11 +263,11 @@
         "first_at": "2026-01-01T00:01:30.000Z",
         "last_at": "2026-01-01T00:01:30.000Z",
         "parent": null,
-        "resolved": false
+        "resolved": true
       },
       {
         "id": "ses_1",
-        "harness": "desk",
+        "harness": null,
         "repo": null,
         "title": null,
         "first_at": "2026-01-01T00:04:00.000Z",
@@ -269,7 +277,7 @@
       },
       {
         "id": "ses_a",
-        "harness": "desk",
+        "harness": "claude-code",
         "repo": null,
         "title": null,
         "first_at": "2026-01-01T00:01:00.000Z",
@@ -279,7 +287,7 @@
       },
       {
         "id": "ses_b",
-        "harness": "desk",
+        "harness": null,
         "repo": null,
         "title": null,
         "first_at": "2026-01-01T00:02:00.000Z",
@@ -289,7 +297,7 @@
       },
       {
         "id": "ses_board",
-        "harness": "train",
+        "harness": null,
         "repo": "<HOME>/repo",
         "title": null,
         "first_at": "2026-01-01T00:01:00.000Z",
@@ -305,7 +313,7 @@
         "first_at": "2026-01-01T00:00:30.000Z",
         "last_at": "2026-01-01T00:01:00.000Z",
         "parent": null,
-        "resolved": false
+        "resolved": true
       },
       {
         "id": "ses_oc",
@@ -315,16 +323,16 @@
         "first_at": "2026-01-01T00:01:30.000Z",
         "last_at": "2026-01-01T00:01:40.000Z",
         "parent": null,
-        "resolved": false
+        "resolved": true
       },
       {
         "id": "sess_c",
-        "harness": "desk",
+        "harness": null,
         "repo": null,
         "title": null,
         "first_at": "2026-01-01T00:03:00.000Z",
         "last_at": "2026-01-01T00:03:00.000Z",
-        "parent": null,
+        "parent": "ses_b",
         "resolved": false
       }
     ],
@@ -349,6 +357,23 @@
           "file": "<HOME>/.config/orchestrator/streams/fx.events.jsonl",
           "line": 2
         }
+      },
+      {
+        "from": "sess_c",
+        "to": "ses_b",
+        "kind": "parent",
+        "at": "2026-01-01T00:03:00.000Z",
+        "ref": {
+          "file": "<HOME>/.config/orchestrator/streams/fx.events.jsonl",
+          "line": 3
+        }
+      },
+      {
+        "from": "ses_b",
+        "to": "ses_1",
+        "kind": "run_owner",
+        "at": "2026-01-01T00:04:00.000Z",
+        "ref": null
       }
     ]
   },

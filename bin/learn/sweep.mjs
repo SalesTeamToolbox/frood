@@ -52,8 +52,10 @@ function streamsDir() {
   return path.join(orchRoot(), "streams");
 }
 
-// One coverage row per source.
-export function coverage(sources, { since = null, until = null } = {}) {
+// One coverage row per source. `skip` is the same bound predicate runSweep
+// binds to `isExcluded({file: p}, {includeScratch, metaExclusions})`, so
+// coverage and timeline agree on what is opened (and what is excluded).
+export function coverage(sources, { since = null, until = null, skip = () => false } = {}) {
   const sinceMs = msBound(since);
   const untilMs = msBound(until);
   const out = [];
@@ -81,9 +83,7 @@ export function coverage(sources, { since = null, until = null } = {}) {
       // timeline(); from/to are the oldest/newest event `at` in the window.
       const ats = [];
       try {
-        const iter = src.events
-          ? src.events({ since, until, skip: (p) => isExcluded({ file: p }) })
-          : src;
+        const iter = src.events ? src.events({ since, until, skip }) : src;
         for (const row of iter) {
           if (row && row.at) ats.push(String(row.at));
         }
@@ -144,8 +144,9 @@ function oldestSurvivingCc() {
   return oldest;
 }
 
-// Stream states held on the stream pointers (.json files): held_session
-// aliases fed into the identity join table.
+// Stream states held on the stream pointers (.json files): {name, held_session}
+// fed into the identity join table (held_by_stream) and used to discover board
+// repositories (the stream's `repo` field).
 function streamStates() {
   const out = [];
   try {
@@ -153,28 +154,27 @@ function streamStates() {
     for (const f of fs.readdirSync(sdir).filter((f) => f.endsWith(".json"))) {
       let s;
       try { s = JSON.parse(fs.readFileSync(path.join(sdir, f), "utf8")); } catch { continue; }
-      if (s && s.held_session) out.push({ held_session: s.held_session });
+      if (s && s.held_session) out.push({ name: f.slice(0, -".json".length), held_session: s.held_session });
     }
   } catch {}
   return out;
 }
 
-// Repositories under `home` that carry board tickets, discovered so the board
-// source has somewhere to look (runSweep takes no `repos` argument).
-function discoverBoardRepos(homeDir) {
+// Repository directories named by stream state files (streams/*.json "repo"
+// field). Each candidate is passed through isExcluded before any fs call on it,
+// so nothing under ~/Vault or ~/.vault is ever probed (hard constraint).
+function boardRepos({ includeScratch = false, metaExclusions = [] } = {}) {
   const repos = [];
   try {
-    for (const entry of fs.readdirSync(homeDir)) {
-      const full = path.join(homeDir, entry);
-      let stat;
-      try { stat = fs.statSync(full); } catch { continue; }
-      if (!stat.isDirectory()) continue;
-      let tickets;
-      try { tickets = fs.readdirSync(path.join(full, ".opencode", "board", "tickets")); } catch { continue; }
-      if (tickets.some((f) => f.endsWith(".json"))) repos.push(full);
+    const sdir = streamsDir();
+    for (const f of fs.readdirSync(sdir).filter((f) => f.endsWith(".json"))) {
+      let s;
+      try { s = JSON.parse(fs.readFileSync(path.join(sdir, f), "utf8")); } catch { continue; }
+      if (!s || typeof s.repo !== "string") continue;
+      if (isExcluded({ file: s.repo }, { includeScratch, metaExclusions })) continue;
+      repos.push(s.repo);
     }
   } catch {}
-  repos.sort();
   return repos;
 }
 
@@ -186,10 +186,9 @@ export function runSweep({
 } = {}) {
   const sinceMs = parseWindow(since);
   const untilMs = parseWindow(until);
-  const homeDir = home();
   const skip = (p) => isExcluded({ file: p }, { includeScratch, metaExclusions });
 
-  const repos = discoverBoardRepos(homeDir);
+  const repos = boardRepos({ includeScratch, metaExclusions });
   const boardPath = repos.length ? path.join(repos[0], ".opencode", "board", "tickets") : null;
 
   const sources = [
@@ -232,6 +231,6 @@ export function runSweep({
     },
     timeline: rows,
     graph,
-    coverage: coverage(sources, { since: sinceMs, until: untilMs }),
+    coverage: coverage(sources, { since: sinceMs, until: untilMs, skip }),
   };
 }

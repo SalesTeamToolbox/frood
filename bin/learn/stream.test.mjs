@@ -77,7 +77,7 @@ test("stream events() maps every kind and skips unmapped", () => {
     assert.equal(rows[0].stream, "fx");
     assert.equal(rows[0].ref.file, p);
     assert.equal(rows[0].ref.line, 2); // line 1 is bad json
-    assert.deepEqual(rows[4].data, { outcome: "timeout", exit: 1, agent: "worker" });
+    assert.deepEqual(rows[4].data, { outcome: "timeout", exit: 1, agent: "worker", session: "ses_1", run: "fx/r1" });
     assert.equal(rows[5].session, null);
     // read-only: fixture mtime untouched
     assert.equal(fs.statSync(p).mtimeMs, before);

@@ -42,31 +42,36 @@ test("buildGraph: empty input", () => {
 });
 
 test("buildGraph: nodes from rows, first_at/last_at, harness, repo, sorted by id", () => {
-  // Rows in chronological order (as timeline() would deliver): the last row
-  // for a session wins its harness/repo.
+  // A node's harness comes only from cc/oc rows; s3 appears only as a peer
+  // target (never a cc/oc session) so it stays resolved:false.
   const rows = [
-    row({ session: "s1", at: "2026-01-01T00:01:00.000Z", kind: "prompt" }),
-    row({ session: "s2", at: "2026-01-01T00:02:00.000Z", kind: "tool_call" }),
-    row({ session: "s3", at: "2026-01-01T00:03:00.000Z", kind: "prompt" }),
-    row({ session: "s2", at: "2026-01-01T00:05:00.000Z", harness: "opencode", repo: "/r2", kind: "prompt" }),
+    row({ session: "s1", at: "2026-01-01T00:01:00.000Z", kind: "prompt" }), // cc -> claude-code, resolved
+    row({ source: "oc", session: "s2", at: "2026-01-01T00:02:00.000Z", kind: "prompt", repo: "/r2" }), // oc -> opencode, resolved
+    row({ source: "peer", session: "s1", kind: "peer_send", data: { to: "s3", status: "unread" } }), // s3: peer target only
   ];
   const got = buildGraph(rows, iden());
   assert.deepEqual(got.nodes.map((n) => n.id), ["s1", "s2", "s3"]);
   const n1 = got.nodes.find((n) => n.id === "s1");
   assert.equal(n1.harness, "claude-code");
   assert.equal(n1.repo, "/r");
-  assert.equal(n1.first_at, "2026-01-01T00:01:00.000Z");
+  // the peer_send row (session s1, at 00:00:00) is an s1 event too
+  assert.equal(n1.first_at, "2026-01-01T00:00:00.000Z");
   assert.equal(n1.last_at, "2026-01-01T00:01:00.000Z");
+  assert.equal(n1.resolved, true);
   const n2 = got.nodes.find((n) => n.id === "s2");
   assert.equal(n2.harness, "opencode");
   assert.equal(n2.repo, "/r2");
   assert.equal(n2.first_at, "2026-01-01T00:02:00.000Z");
-  assert.equal(n2.last_at, "2026-01-01T00:05:00.000Z");
+  assert.equal(n2.last_at, "2026-01-01T00:02:00.000Z");
   assert.equal(n2.resolved, true);
   const n3 = got.nodes.find((n) => n.id === "s3");
+  assert.equal(n3.harness, null);
   assert.equal(n3.resolved, false);
   assert.equal(n3.parent, null);
-  assert.deepEqual(got.edges, []);
+  // peer_mail edge s1 -> s3
+  assert.deepEqual(got.edges, [
+    { from: "s1", to: "s3", kind: "peer_mail", at: "2026-01-01T00:00:00.000Z", ref: REF },
+  ]);
 });
 
 test("buildGraph: title rows set node title", () => {
@@ -120,15 +125,17 @@ test("buildGraph: claim_handover edges across streams sorted by at", () => {
   ]);
 });
 
-test("buildGraph: run_owner from run_start with data.ocSession", () => {
+test("buildGraph: run_owner from stream holder at run_start -> run_done.session", () => {
   const rows = [
-    row({ source: "stream", session: "s1", kind: "run_start", data: { ocSession: "s2" } }),
-    row({ source: "stream", session: "s1", kind: "run_start", data: {} }), // ocSession unknown -> no edge
-    row({ source: "stream", session: "s1", kind: "run_start", data: { ocSession: "s1" } }), // self -> no edge
+    row({ source: "stream", stream: "fx", session: "s1", kind: "claim", at: "2026-01-01T00:01:00.000Z" }), // holder = s1
+    row({ source: "stream", stream: "fx", session: "s1", kind: "run_start", data: { run: "r1" }, at: "2026-01-01T00:02:00.000Z" }),
+    row({ source: "stream", stream: "fx", session: "s9", kind: "run_done", data: { run: "r1", session: "s2" }, at: "2026-01-01T00:04:00.000Z" }),
+    // run_done without a matching run_start -> no edge
+    row({ source: "stream", stream: "fx", session: "s7", kind: "run_done", data: { run: "r2", session: "s8" }, at: "2026-01-01T00:05:00.000Z" }),
   ];
   const got = buildGraph(rows, iden());
   assert.deepEqual(got.edges, [
-    { from: "s1", to: "s2", kind: "run_owner", at: "2026-01-01T00:00:00.000Z", ref: REF },
+    { from: "s1", to: "s2", kind: "run_owner", at: "2026-01-01T00:02:00.000Z", ref: null },
   ]);
 });
 
