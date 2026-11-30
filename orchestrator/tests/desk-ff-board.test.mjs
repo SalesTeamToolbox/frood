@@ -20,11 +20,40 @@ else process.env.ORCH_OC_WORKER = SAVED_OC_WORKER;
 import { appendEvent, orchRoot } from "../bin/handoff.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const STUB_BIN = path.join(HERE, "fixtures", "desk-ff-stub-bin");
 const CLEAN = [];
 after(() => {
   for (const d of CLEAN) fs.rmSync(d, { recursive: true, force: true, maxRetries: 10 });
 });
+
+// Stub merge-chain scripts, written at runtime into a temp bin dir (like desk-safety's boardStub):
+// install.mjs logs its argv and exits ORCH_INSTALL_STUB_EXIT (default 0); wt-finish.mjs logs its
+// argv and exits 0, unless ORCH_WT_FINISH_FAIL=1 (prints ORCH_WT_FINISH_FAIL_LINE on STDOUT, exit 1 —
+// wt-finish reports its FAIL line on stdout, never stderr) or ORCH_WT_FINISH_STDERR=1 (one FAIL line
+// on stderr AND one on stdout, exit 1 — pins step2's first-nonempty order).
+function stubBin() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orch-ffboard-bin-"));
+  CLEAN.push(dir);
+  fs.writeFileSync(path.join(dir, "install.mjs"), `import fs from "node:fs";
+const log = process.env.ORCH_STUB_BIN_LOG;
+if (log) fs.appendFileSync(log, JSON.stringify(["install", ...process.argv.slice(2)]) + "\\n");
+process.exit(Number(process.env.ORCH_INSTALL_STUB_EXIT ?? 0));
+`);
+  fs.writeFileSync(path.join(dir, "wt-finish.mjs"), `import fs from "node:fs";
+const log = process.env.ORCH_STUB_BIN_LOG;
+if (log) fs.appendFileSync(log, JSON.stringify(["wt-finish", ...process.argv.slice(2)]) + "\\n");
+if (process.env.ORCH_WT_FINISH_FAIL === "1") {
+  console.log(process.env.ORCH_WT_FINISH_FAIL_LINE ?? "FAIL worktree-busy stub marker");
+  process.exit(1);
+}
+if (process.env.ORCH_WT_FINISH_STDERR === "1") {
+  console.error("FAIL wt-stderr-marker held by pid 4242");
+  console.log("FAIL wt-stdout-marker");
+  process.exit(1);
+}
+process.exit(0);
+`);
+  return dir;
+}
 
 const REAL_HOME = os.homedir();
 const GIT_TIMEOUT_MS = 30000;
@@ -212,11 +241,12 @@ function mergeRun(h, stream, slug, { worktree, repo, reviewedSha }) {
   return { runDir, ticketPath, run, key: `verdict:${run}` };
 }
 
-// The merge-chain env: fixture repo counts as the desk repo, stub bin scripts, no notify, live mode,
-// and no ORCH_BOARD_BIN so the real board.mjs verifies (cwd = the fixture repo).
+// The merge-chain env: fixture repo counts as the desk repo, a runtime stub bin dir stands in for
+// the checkout's bin/, no notify, live mode, and no ORCH_BOARD_BIN so the real board.mjs verifies
+// (cwd = the fixture repo).
 const mergeEnv = (repo, extra = {}) => ({
   ORCH_DESK_REPO_ROOT: repo,
-  ORCH_DESK_BIN_DIR: STUB_BIN,
+  ORCH_DESK_BIN_DIR: stubBin(),
   ORCH_NO_NOTIFY: "1",
   ORCH_BOARD_BIN: undefined,
   ORCH_DAEMON_DRY_RUN: undefined,
