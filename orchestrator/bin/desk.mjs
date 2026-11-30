@@ -43,7 +43,7 @@
 //   or the child's code (3 when a live owner holds it). `daemon stop` SIGTERMs a live daemon (3 when a live
 //   session holds the lock instead), clears a stale one. `daemon status` prints the `watch` line plus pending
 //   escalations. The driver executes ACTION lines itself (critic prompt + headless oc-worker, detached resume,
-//   ff-merge path) and pages once per ESCALATE (escalations.jsonl + notify-send). ORCH_DAEMON_DRY_RUN=1 logs
+//   board-verified ff-merge path) and pages once per ESCALATE (escalations.jsonl + notify-send). ORCH_DAEMON_DRY_RUN=1 logs
 //   every action instead of spawning anything.
 //   A judgment call is peer-mailed to the stream's holding session instead of the user (`notifyHeldSession`),
 //   whichever harness holds it (an OpenCode `ses_…` id or a Claude Code peer-mail id), with the notify-send
@@ -2530,7 +2530,11 @@ async function doResume(stream, key, events, cmd) {
   return { stream, key, line: cmd, outcome: "resume" };
 }
 
-// The merge path from frood-desk.md, executed: ff-only into the Frood repo, then install + check + wt-finish.
+// The merge path from frood-desk.md, executed: board verify, ff-only into the Frood repo, then
+// install + check + wt-finish. A ticket with a board file merges only when the board verifies ready
+// at the sha the merge would land; otherwise the desk pages `merge-needs-board` and merges, installs
+// and removes nothing — the worktree stays for signoff -> gates -> ready by hand. The desk never runs
+// `board gates` itself: a make check gate takes 20+ min and would block the daemon loop.
 // Anything else (train repos, non-ff, a FAIL) pages the owner — the daemon never merges what a session would not.
 function doMerge(stream, key, ticketPath, sha) {
   const run = runOfKey(key);
@@ -2551,22 +2555,53 @@ function doMerge(stream, key, ticketPath, sha) {
     dpage(stream, key, `merge-check ${(mc.out.split(/\r?\n/).filter(Boolean)[0] ?? "FAIL").trim()} ${run}`);
     return { stream, key, line: "", outcome: "paged" };
   }
-  if (!ticket || ticket.merge !== "ff" || !isDeskRepo(ticket.repo)) {
+  if (!ticket || ticket.merge !== "ff" || !isDeskRepo(ticket.repo, process.env.ORCH_DESK_REPO_ROOT || REPO_ROOT)) {
     dpage(stream, key, `merge-train ${ticket?.branch ?? ticketPath} (${ticket?.repo ?? "unknown repo"})`);
     return { stream, key, line: "", outcome: "paged" };
   }
+  // Board gate before the merge: a ticket with a board file merges only when `board verify` passes
+  // at the sha the merge would land — the verdict's reviewed sha, or the branch HEAD when merge-check
+  // accepted a patch-identical rebase. Otherwise page `merge-needs-board <stage> <run>` and merge,
+  // install and remove nothing. Tickets without a board file merge as before. The desk never runs
+  // `board gates` itself (a make check gate takes 20+ min and would block the daemon loop).
+  const gateTicket = boardTicketFor(ticket);
+  if (gateTicket) {
+    let landing = sha;
+    try {
+      const head = execFileSync("git", ["-C", ticket.worktree, "rev-parse", "HEAD"], { encoding: "utf8", timeout: GIT_TIMEOUT_MS }).trim();
+      if (head) landing = head;
+    } catch {}
+    const slug = typeof ticket.ticket === "string" && ticket.ticket ? ticket.ticket : "";
+    // ORCH_BOARD_BIN at call time (like shipAndPush below), so tests can stub the verify call; the
+    // default is this checkout's board.mjs, exactly as the design names it.
+    const boardBin = process.env.ORCH_BOARD_BIN || path.join(REPO_ROOT, "bin", "board.mjs");
+    const v = spawnSync(process.execPath, [boardBin, "verify", slug, "--sha", landing], { encoding: "utf8", timeout: 30000, cwd: ticket.repo });
+    if (v.status !== 0) {
+      const stage = typeof gateTicket.stage === "string" && gateTicket.stage ? gateTicket.stage : "unknown";
+      const owner = gateTicket.assignment && typeof gateTicket.assignment.owner === "string" && gateTicket.assignment.owner ? gateTicket.assignment.owner : stream;
+      dpage(stream, key, `merge-needs-board ${stage} ${run} (board not ready at ${String(landing).slice(0, 12)}: run board.mjs signoff ${slug} --by critic --owner ${owner}, board.mjs gates ${slug} --owner ${owner}, board.mjs ready ${slug} --owner ${owner}, then desk.mjs step ${stream} ${key} --by cc to merge)`);
+      return { stream, key, line: "", outcome: "paged" };
+    }
+  }
+  // ORCH_DESK_BIN_DIR stands in for this checkout's bin/ in tests, so the merge chain's install and
+  // wt-finish spawns can be stubbed; production leaves it unset and runs the real scripts.
+  const deskBin = process.env.ORCH_DESK_BIN_DIR || path.join(REPO_ROOT, "bin");
   const step2 = (cmd, args, what, timeoutMs) => {
     const r = spawnSync(cmd, args, { encoding: "utf8", timeout: timeoutMs });
     if (r.status !== 0) {
-      dpage(stream, key, `${what}-failed ${(String(r.stderr ?? r.stdout ?? "").trim().split(/\r?\n/)[0] ?? "").slice(0, 160)}`);
+      // stderr and stdout are never both set: wt-finish prints its FAIL line on stdout, so `??`
+      // kept the empty stderr and paged a bare `<what>-failed`. First non-empty wins, then the
+      // spawn error when the command could not start at all.
+      const detail = String(r.stderr || r.stdout || (r.error && r.error.message) || "").trim().split(/\r?\n/)[0] || "";
+      dpage(stream, key, `${what}-failed ${detail.slice(0, 160)}`);
       return false;
     }
     return true;
   };
   if (!step2("git", ["-C", ticket.repo, "merge", "--ff-only", ticket.branch], "merge", 120000)) return { stream, key, line: "", outcome: "paged" };
-  if (!step2(process.execPath, [path.join(REPO_ROOT, "bin", "install.mjs")], "install", 300000)) return { stream, key, line: "", outcome: "paged" };
-  if (!step2(process.execPath, [path.join(REPO_ROOT, "bin", "install.mjs"), "--check"], "install-check", 300000)) return { stream, key, line: "", outcome: "paged" };
-  if (!step2(process.execPath, [path.join(REPO_ROOT, "bin", "wt-finish.mjs"), ticket.worktree, "--delete-branch"], "wt-finish", 120000)) return { stream, key, line: "", outcome: "paged" };
+  if (!step2(process.execPath, [path.join(deskBin, "install.mjs")], "install", 300000)) return { stream, key, line: "", outcome: "paged" };
+  if (!step2(process.execPath, [path.join(deskBin, "install.mjs"), "--check"], "install-check", 300000)) return { stream, key, line: "", outcome: "paged" };
+  if (!step2(process.execPath, [path.join(deskBin, "wt-finish.mjs"), ticket.worktree, "--delete-branch"], "wt-finish", 120000)) return { stream, key, line: "", outcome: "paged" };
   // Record the merged ack BEFORE ship and push, so a later poll never re-enters doMerge.
   try {
     appendAck(stream, key, `merged ${sha}`, { resolved: true, ticket: ticket.ticket });
@@ -2590,7 +2625,9 @@ export function shipAndPush(ticket, sha, stream, key) {
     encoding: "utf8", timeout: 120000, cwd: ticket.repo,
   });
   if (ship.status !== 0) {
-    const firstLine = String(ship.stderr ?? ship.stdout ?? ship.error?.message ?? "").split(/\r?\n/).find((l) => l.trim()) ?? `exit ${ship.status}`;
+    // stderr and stdout are never both set (see doMerge's step2): first non-empty wins, then the
+    // spawn error, so the page carries the reason.
+    const firstLine = String(ship.stderr || ship.stdout || ship.error?.message || "").split(/\r?\n/).find((l) => l.trim()) ?? `exit ${ship.status}`;
     dpage(stream, key, `shipped-failed ${firstLine}`);
     return { stream, key, line: `merged ${sha}`, outcome: "merged" };
   }

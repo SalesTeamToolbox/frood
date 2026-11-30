@@ -555,9 +555,17 @@ decides: an idle holder session is "waiting on you" (notice text + `Open session
 sibling traps: orchestrator/bin/desk.mjs (holder paging, `pageOrphanOrParent`, `cmdResolve`, sweepOrphans, pruneOrphanLedger, status), orchestrator/bin/launch-config.mjs ({session} substitution)
 trap: an idle Claude Code holder is alive but unreachable by peer-mail, so the page is right to fire but its text must say "waiting on you", not "no live session"
 
+### desk ff merge needs a ready board ticket
+handler: orchestrator/bin/desk.mjs doMerge (board gate, merge/install/wt-finish step2) + orchestrator/bin/board.mjs verify (cmdVerify)
+decides: board ticket present → merge only when board verify passes at the landing sha (ready stage, live signoff at that exact sha; the branch HEAD when merge-check accepted a patch-identical rebase), else page `merge-needs-board <stage>` and merge/install/remove nothing; no board file → merge as before
+sibling traps: desk session-driven guard
+topic: docs/atlas/desk.md
+trap: the desk never runs `board gates` itself (a make check gate would block the daemon loop), and wt-finish reports its FAIL line on stdout (step2 reads stderr first-nonempty)
+
 ### desk session-driven guard
 handler: orchestrator/bin/desk.mjs sessionDriven() (the act-layer guard; callers actOn, verdictFlow and sweepVerdicts), orchestrator/bin/desk.mjs doCritic() and the critic -alt retry (findings-hashed refusal), orchestrator/bin/desk.mjs doResume() and doCritic() (board-final refusal)
 decides: whether the desk acts on a run a live session drives — a run whose ticket.json has `"driver": "session"` or whose board ticket has a native-critic round (`critic.source === "native"` or `critic.fenced_source === "native"`, the scope fence keeping the original source) returns `session-driven` (no spawn, no ack) instead of ACTION critic / resume-worker / merge; a run whose board ticket already hashed the target findings file — matching the round's `findings` path recorded by board.mjs cmdRound, or the critic's `findings_sha256` — refuses with `findings-hashed` (one page, no write); a run whose board ticket is ready/shipped/closed or signed off returns `board-final` (no spawn, no page); a live held_session or assignment.session alone never stops the desk
+sibling traps: desk ff merge needs a ready board ticket
 topic: docs/atlas/desk.md
 
 ### Claude plan-usage snapshots
