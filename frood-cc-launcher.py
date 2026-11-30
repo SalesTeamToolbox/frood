@@ -10,12 +10,22 @@ Modes:
     nvidia    Claude Code via Nvidia models through the Frood gateway.
     cc        Claude Code on the owner's normal Anthropic subscription (no gateway).
     status    Print one-line health, gateway and tier status.
+    handover  Move live desktop sessions to gateway terminals (one picker, no ids).
 
 Flags:
     --here        Replace this process with claude in the current terminal (execvpe).
     --print-cmd   Print the one-line launch command only; do not launch.
     --isolated    Use an isolated CLAUDE_CONFIG_DIR (XDG_CONFIG_HOME/frood/cc-gateway).
     --no-check    Skip the /gw/v1/models tier-id list check (health + auth still run).
+    --check       Gateway modes only: run the token + preflight check and exit
+                  (0 healthy, else preflight's exit code). Prints nothing secret.
+    --mode <m>    Handover only: gateway mode for the new terminals (go, nvidia).
+    --dry-run     Handover only: print the move plan; move nothing.
+    --yes         Handover only: take the default ticks without prompting.
+    --force       Handover only: allow ticking streams held by another session.
+
+Handover usage:
+    python frood-cc-launcher.py handover [--mode go|nvidia] [--dry-run] [--yes] [--force]
 
 Extra args after `--` are passed verbatim to `claude`.
 
@@ -433,6 +443,29 @@ def print_command(
     print(" ".join(parts))
 
 
+def run_handover(handover_mode: str, dry_run: bool, yes: bool, force: bool) -> int:
+    """Run the desktop-to-terminal picker; return its exit code.
+
+    Delegates to orchestrator/bin/cc-handover.mjs pick so the launcher stays a
+    thin wrapper. Never prints the gateway token (it is not in argv or env).
+    """
+    script = Path(__file__).resolve().parent / "orchestrator" / "bin" / "cc-handover.mjs"
+    cmd = ["node", str(script), "pick", "--mode", handover_mode]
+    if dry_run:
+        cmd.append("--dry-run")
+    if yes:
+        cmd.append("--yes")
+    if force:
+        cmd.append("--force")
+    try:
+        proc = subprocess.run(cmd)
+        return proc.returncode
+    except FileNotFoundError:
+        print("node is not on PATH: install node and try again")
+        return 1
+    # No timeout: the interactive picker must not be killed mid-prompt.
+
+
 # --- status --------------------------------------------------------------------
 
 
@@ -490,21 +523,34 @@ def usage() -> str:
 def parse_args(argv: list):
     """Parse argv into (mode, flags, claude_args).
 
-    flags: dict with here/print_cmd/isolated/no_check booleans.
+    flags: dict with here/print_cmd/isolated/no_check/check/dry_run/yes/force
+    booleans and handover_mode ("go" or "nvidia" after validation in main).
     Returns (mode or None, flags, claude_args).
     """
-    flags = {"here": False, "print_cmd": False, "isolated": False, "no_check": False}
+    flags = {
+        "here": False,
+        "print_cmd": False,
+        "isolated": False,
+        "no_check": False,
+        "check": False,
+        "dry_run": False,
+        "yes": False,
+        "force": False,
+        "handover_mode": "go",
+    }
     mode = None
     claude_args = []
     after_dash_dash = False
-    for token in argv:
+    i = 0
+    while i < len(argv):
+        token = argv[i]
         if after_dash_dash:
             claude_args.append(token)
+            i += 1
             continue
         if token == "--":
             after_dash_dash = True
-            continue
-        if token == "--here":
+        elif token == "--here":
             flags["here"] = True
         elif token == "--print-cmd":
             flags["print_cmd"] = True
@@ -512,6 +558,22 @@ def parse_args(argv: list):
             flags["isolated"] = True
         elif token == "--no-check":
             flags["no_check"] = True
+        elif token == "--check":
+            flags["check"] = True
+        elif token == "--dry-run":
+            flags["dry_run"] = True
+        elif token == "--yes":
+            flags["yes"] = True
+        elif token == "--force":
+            flags["force"] = True
+        elif token == "--mode":
+            # Value flag for handover; validated in main. A missing value is
+            # left for main to refuse.
+            if i + 1 < len(argv) and not argv[i + 1].startswith("--"):
+                flags["handover_mode"] = argv[i + 1]
+                i += 1
+            else:
+                flags["handover_mode"] = ""
         elif token.startswith("--") or token.startswith("-"):
             # Unknown flag: ignore (or could error); treat as claude arg only if after mode.
             # Keep simple: unknown leading flags are errors handled by mode routing below.
@@ -520,6 +582,7 @@ def parse_args(argv: list):
             mode = token
         else:
             claude_args.append(token)
+        i += 1
     return mode, flags, claude_args
 
 
@@ -550,10 +613,18 @@ def main(argv: list | None = None) -> int:
         )
         sys.exit(EXIT_USAGE)
 
-    if mode_lower not in ("go", "nvidia", "cc", "status"):
+    if mode_lower not in ("go", "nvidia", "cc", "status", "handover"):
         print(f"unknown mode: {mode}")
         print(usage())
         sys.exit(EXIT_USAGE)
+
+    if mode_lower == "handover":
+        handover_mode = str(flags.get("handover_mode") or "")
+        if handover_mode not in ("go", "nvidia"):
+            print(f"handover --mode must be go or nvidia, not {handover_mode!r}")
+            print(usage())
+            sys.exit(EXIT_USAGE)
+        sys.exit(run_handover(handover_mode, flags["dry_run"], flags["yes"], flags["force"]))
 
     flags_list = []
     if flags["isolated"]:
@@ -585,6 +656,15 @@ def main(argv: list | None = None) -> int:
 
     if flags["print_cmd"]:
         print_command(mode_lower, flags_list, claude_args, launcher_path, here=True)
+        sys.exit(0)
+
+    # Health check only: token + preflight, exit 0 when healthy, else
+    # preflight's exit code. Prints nothing secret (preflight redacts).
+    if flags["check"]:
+        if mode_lower not in ("go", "nvidia"):
+            print("--check needs go or nvidia")
+            sys.exit(EXIT_USAGE)
+        preflight(mode_lower, token, flags["no_check"])
         sys.exit(0)
 
     # Preflight for go/nvidia.
