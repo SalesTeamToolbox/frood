@@ -57,9 +57,10 @@
 //   the detection rules (`resolvePeerSession`, `parentSession`) and `pageOrphanOrParent` for the fork.
 //   That same wake-up also fires when a
 //   ticket reaches a terminal state the owner should hear about through that session — `ESCALATE merge`
-//   (ready, or merged by the daemon itself), `ESCALATE senior`, `ESCALATE owner-signoff` and `ESCALATE scope-loop`
-//   (the fence rejects the same path set twice in a row for one ticket — fence verdicts are uncounted, so
-//   ROUND_CAP never bounds them) — so the owner never has to watch `status` for a merge. Quiet for `ACTION resume-worker`, critic dispatches and retries, and
+//   (ready, or merged by the daemon itself), `ESCALATE senior`, `ESCALATE owner-signoff` — so the owner never
+//   has to watch `status` for a merge. (`ESCALATE scope-loop` — the fence rejected the same path set twice in a
+//   row for one ticket; fence verdicts are uncounted, so ROUND_CAP never bounds them — is an ordinary dpage
+//   escalation, not one of these wake-ups.) Quiet for `ACTION resume-worker`, critic dispatches and retries, and
 //   held streams only (it reaches a session, never the desktop). Once-only is the one ledger in
 //   state.json, shared with dpage and keyed by stream+event (`pagedIds`), so one stream's escalation can
 //   never suppress another's same-named event; ORCH_DAEMON_DRY_RUN=1 keeps a wake-up out of the file so a
