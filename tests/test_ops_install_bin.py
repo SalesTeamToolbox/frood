@@ -10,6 +10,7 @@ Verifies:
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -68,3 +69,51 @@ def test_readme_names_orchestrator_bin():
     assert "orchestrator/bin/router-health.mjs" in readme
     for line in readme.splitlines():
         assert not line.startswith("| **`bin/"), f"README table row references root bin/: {line}"
+
+
+def _run_global(tmp_path: Path, *args: str) -> subprocess.CompletedProcess:
+    env = {**os.environ, "ORCH_HOME": str(tmp_path)}
+    return subprocess.run(
+        ["node", "ops/install.mjs", "--global", *args],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+    )
+
+
+def test_global_writes_claude_and_opencode_copies(tmp_path):
+    """--global writes every /frood-* command to ~/.claude/commands and
+    frood-cc.md (only) to ~/.config/opencode/commands, running the repo launcher."""
+    result = _run_global(tmp_path)
+    assert result.returncode == 0, result.stderr
+    claude_cc = tmp_path / ".claude" / "commands" / "frood-cc.md"
+    opencode_cc = tmp_path / ".config" / "opencode" / "commands" / "frood-cc.md"
+    assert claude_cc.exists()
+    assert opencode_cc.exists()
+    # Only frood-cc goes to OpenCode.
+    assert sorted(p.name for p in (tmp_path / ".config" / "opencode" / "commands").iterdir()) == [
+        "frood-cc.md"
+    ]
+    # Both copies are the same rendered text; the OpenCode one runs the
+    # repo-root launcher (no stale orphan path).
+    want = f"python3 {REPO}/frood-cc-launcher.py $ARGUMENTS"
+    for copy in (claude_cc, opencode_cc):
+        text = copy.read_text(encoding="utf-8")
+        assert want in text, copy
+        assert "frood-wt/frood-cc-takeover" not in text, copy
+    assert claude_cc.read_text(encoding="utf-8") == opencode_cc.read_text(encoding="utf-8")
+
+
+def test_global_check_reports_opencode_drift(tmp_path):
+    """--global --check reports drift when the OpenCode copy is edited."""
+    assert _run_global(tmp_path).returncode == 0
+    opencode_cc = tmp_path / ".config" / "opencode" / "commands" / "frood-cc.md"
+    opencode_cc.write_text(
+        opencode_cc.read_text(encoding="utf-8") + "\nlocal edit\n", encoding="utf-8"
+    )
+    result = _run_global(tmp_path, "--check")
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "DRIFT" in result.stdout
+    assert str(opencode_cc) in result.stdout

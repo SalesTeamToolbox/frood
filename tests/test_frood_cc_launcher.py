@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 import stat
+import sys
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -39,6 +40,32 @@ def _patch_fetch(monkeypatch, health, models_status, models_data=None, models_bo
         return (models_status, models_data, models_body)
 
     monkeypatch.setattr(launcher, "_fetch_json", fetch)
+
+
+def _patch_tty(monkeypatch, value):
+    """Force sys.stdin.isatty() to value (handover branches on it)."""
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: value)
+
+
+def _patch_systemctl(monkeypatch, calls, cat_code=0, journal=""):
+    """Fake _systemctl: record argv, cat exits cat_code, journal prints journal."""
+
+    def fake(args, timeout=15):
+        calls.append(list(args))
+        m = MagicMock()
+        m.returncode = cat_code if list(args)[:3] == ["systemctl", "--user", "cat"] else 0
+        m.stdout = journal
+        m.stderr = ""
+        return m
+
+    monkeypatch.setattr(launcher, "_systemctl", fake)
+
+
+def _patch_sleep(monkeypatch, calls):
+    def fake(s):
+        calls.append(s)
+
+    monkeypatch.setattr(launcher, "_sleep", fake)
 
 
 # --- build_env -----------------------------------------------------------------
@@ -198,13 +225,115 @@ def test_cc_does_not_touch_env(monkeypatch, capsys):
 # --- preflight -----------------------------------------------------------------
 
 
-def test_preflight_health_down(monkeypatch, capsys):
+def test_preflight_health_down_starts_waits_then_journal(monkeypatch, capsys):
+    # Health down: start frood.service, poll 60 s (mocked sleep), still down
+    # → last journal lines + EXIT_PREFAIL instead of exiting at once.
     monkeypatch.setattr(launcher, "ensure_token", lambda p=None: "tok")
     monkeypatch.setattr(launcher, "_fetch_json", lambda *a, **k: (None, None, ""))
+    calls = []
+    _patch_systemctl(monkeypatch, calls, cat_code=0, journal="journal line 1\njournal line 2")
+    sleeps = []
+    _patch_sleep(monkeypatch, sleeps)
     with pytest.raises(SystemExit) as exc:
         launcher.main(["go"])
     assert exc.value.code == 1
-    assert "Frood is not running: start it with" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "journal line 1" in out
+    assert "journal line 2" in out
+    assert "starting Frood" not in out  # never became healthy
+    assert any(a[:3] == ["systemctl", "--user", "start"] for a in calls)
+    assert len(sleeps) == 60  # polled every 1 s for the full 60 s
+
+
+def test_preflight_down_start_then_healthy_in_n_seconds(monkeypatch, capsys):
+    # Health fails three times, then passes: one start + 2 polls → ready in 2s.
+    monkeypatch.setattr(launcher, "ensure_token", lambda p=None: "tok")
+    states = iter([None, None, None, 200])
+
+    def fetch(url, headers, timeout=5.0):
+        if "/health" in url:
+            return (next(states, 200), None, "")
+        return (200, {"data": [{"id": m} for m in GO_IDS]}, "")
+
+    monkeypatch.setattr(launcher, "_fetch_json", fetch)
+    calls = []
+    _patch_systemctl(monkeypatch, calls, cat_code=0)
+    sleeps = []
+    _patch_sleep(monkeypatch, sleeps)
+    with pytest.raises(SystemExit) as exc:
+        launcher.main(["go", "--check"])
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    assert "starting Frood… ready in 2s" in out
+    assert sleeps == [1, 1]
+    assert ["systemctl", "--user", "start", "frood.service"] in calls
+
+
+def test_preflight_down_unit_missing_starts_adhoc(monkeypatch, capsys):
+    # systemctl cat non-zero: systemd-run frood-adhoc, never a child process.
+    monkeypatch.setattr(launcher, "ensure_token", lambda p=None: "tok")
+    _patch_fetch(monkeypatch, 200, 200, {"data": [{"id": m} for m in GO_IDS]})
+    calls = []
+    _patch_systemctl(monkeypatch, calls, cat_code=1)
+    sleeps = []
+    _patch_sleep(monkeypatch, sleeps)
+    # Health fails twice (pre-check + first poll), then passes: one adhoc
+    # start, one 1 s poll.
+    seen = {"n": 0}
+
+    def health():
+        seen["n"] += 1
+        return seen["n"] > 2
+
+    monkeypatch.setattr(launcher, "_health_ok", health)
+    with pytest.raises(SystemExit) as exc:
+        launcher.main(["go", "--check"])
+    assert exc.value.code == 0
+    runs = [a for a in calls if a[0] == "systemd-run"]
+    assert len(runs) == 1
+    argv = runs[0]
+    assert argv[:4] == ["systemd-run", "--user", "--unit=frood-adhoc", "--collect"]
+    assert any(a.startswith("WorkingDirectory=") for a in argv)
+    assert f"{launcher._repo_root()}/.venv/bin/python" in argv
+    assert argv[-3:] == ["frood.py", "--port", "8000"]
+    assert not any(a[:3] == ["systemctl", "--user", "start"] for a in calls)
+    assert "starting Frood… ready in 1s" in capsys.readouterr().out
+
+
+def test_preflight_new_token_restarts(monkeypatch, capsys):
+    # ensure_token just generated: restart frood.service and wait, no start.
+    def fake_token(p=None):
+        return "tok"
+
+    fake_token.just_generated = True
+    monkeypatch.setattr(launcher, "ensure_token", fake_token)
+    monkeypatch.setattr(launcher, "_health_ok", lambda: True)
+    _patch_fetch(monkeypatch, 200, 200, {"data": [{"id": m} for m in GO_IDS]})
+    calls = []
+    _patch_systemctl(monkeypatch, calls, cat_code=0)
+    with pytest.raises(SystemExit) as exc:
+        launcher.main(["go", "--check"])
+    assert exc.value.code == 0
+    assert ["systemctl", "--user", "restart", "frood.service"] in calls
+    assert not any(a[:3] == ["systemctl", "--user", "start"] for a in calls)
+    assert "restarted Frood… ready in 0s" in capsys.readouterr().out
+
+
+def test_preflight_no_check_runs_no_systemctl(monkeypatch, capsys):
+    # --no-check skips start, restart and polling (ensure_token still runs).
+    ran = []
+    monkeypatch.setattr(launcher, "ensure_token", lambda p=None: ran.append(1) or "tok")
+    monkeypatch.setattr(launcher, "_fetch_json", lambda *a, **k: (None, None, ""))
+    monkeypatch.setattr(
+        launcher,
+        "_systemctl",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not run")),
+    )
+    with pytest.raises(SystemExit) as exc:
+        launcher.main(["go", "--no-check"])
+    assert exc.value.code == 1
+    assert ran == [1]
+    assert "Frood is not running" in capsys.readouterr().out
 
 
 def test_preflight_401(monkeypatch, capsys):
@@ -500,6 +629,7 @@ def test_status(monkeypatch, capsys):
 
 
 def test_handover_delegates_to_cc_handover(monkeypatch, capsys):
+    _patch_tty(monkeypatch, True)
     calls = []
 
     class FakeProc:
@@ -522,6 +652,7 @@ def test_handover_delegates_to_cc_handover(monkeypatch, capsys):
 
 
 def test_handover_defaults_to_go(monkeypatch):
+    _patch_tty(monkeypatch, True)
     calls = []
 
     class FakeProc:
@@ -538,6 +669,67 @@ def test_handover_defaults_to_go(monkeypatch):
     assert calls[0][2:] == ["pick", "--mode", "go"]
 
 
+def test_handover_off_tty_with_display_opens_terminal(monkeypatch, capsys):
+    # No TTY (e.g. OpenCode) + display: re-spawn the picker in a new terminal.
+    _patch_tty(monkeypatch, False)
+    monkeypatch.setenv("WAYLAND_DISPLAY", "1")
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.setattr(
+        launcher.shutil,
+        "which",
+        lambda cmd, path=None: "/usr/bin/xdg-terminal-exec" if cmd == "xdg-terminal-exec" else None,
+    )
+    popen_calls = []
+
+    def fake_popen(cmd, **kwargs):
+        popen_calls.append(list(cmd))
+        m = MagicMock()
+        m.pid = 1
+        return m
+
+    monkeypatch.setattr(launcher.subprocess, "Popen", fake_popen)
+    with pytest.raises(SystemExit) as exc:
+        launcher.main(["handover", "--mode", "nvidia", "--dry-run"])
+    assert exc.value.code == 0
+    assert len(popen_calls) == 1
+    argv = popen_calls[0]
+    repo = str(Path(launcher.__file__).resolve().parent)
+    launcher_path = str(Path(launcher.__file__).resolve())
+    assert argv == [
+        "xdg-terminal-exec",
+        "--title=frood-cc handover",
+        f"--dir={repo}",
+        "--",
+        sys.executable,
+        launcher_path,
+        "handover",
+        "--mode",
+        "nvidia",
+        "--dry-run",
+    ]
+    assert "opened a new terminal: frood-cc handover" in capsys.readouterr().out
+
+
+def test_handover_off_tty_no_display_prints_command(monkeypatch, capsys):
+    # No TTY and no display: print the by-hand line, exit EXIT_PREFAIL.
+    _patch_tty(monkeypatch, False)
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.setattr(
+        launcher.subprocess,
+        "run",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not delegate")),
+    )
+    with pytest.raises(SystemExit) as exc:
+        launcher.main(["handover", "--mode", "nvidia", "--yes"])
+    assert exc.value.code == 1
+    out = capsys.readouterr().out
+    assert "python3" in out
+    assert "handover" in out
+    assert "--mode" in out and "nvidia" in out
+    assert "--yes" in out
+
+
 def test_handover_bad_mode(monkeypatch, capsys):
     monkeypatch.setattr(
         launcher.subprocess,
@@ -550,6 +742,8 @@ def test_handover_bad_mode(monkeypatch, capsys):
 
 
 def test_handover_node_missing(monkeypatch, capsys):
+    _patch_tty(monkeypatch, True)
+
     def boom(cmd, **kwargs):
         raise FileNotFoundError("node")
 
@@ -579,10 +773,27 @@ def test_check_healthy_exits_0(monkeypatch, capsys):
 def test_check_failure_exits_preflight_code(monkeypatch, capsys):
     monkeypatch.setattr(launcher, "ensure_token", lambda p=None: "tok")
     monkeypatch.setattr(launcher, "_fetch_json", lambda *a, **k: (None, None, ""))
+    calls = []
+    _patch_systemctl(monkeypatch, calls, cat_code=0, journal="tail line")
+    _patch_sleep(monkeypatch, [])
     with pytest.raises(SystemExit) as exc:
         launcher.main(["nvidia", "--check"])
     assert exc.value.code == 1
-    assert "Frood is not running" in capsys.readouterr().out
+    assert "tail line" in capsys.readouterr().out
+
+
+def test_check_healthy_with_claude_env_unset(monkeypatch, capsys):
+    # Handover path needs no Claude login: --check succeeds with every
+    # Anthropic/Claude credential variable unset.
+    for key in list(os.environ):
+        if key.startswith("ANTHROPIC_") or key.startswith("CLAUDE_CODE_"):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(launcher, "ensure_token", lambda p=None: "tok")
+    monkeypatch.setattr(launcher, "_health_ok", lambda: True)
+    _patch_fetch(monkeypatch, 200, 200, {"data": [{"id": m} for m in GO_IDS]})
+    with pytest.raises(SystemExit) as exc:
+        launcher.main(["go", "--check"])
+    assert exc.value.code == 0
 
 
 def test_check_needs_gateway_mode(monkeypatch, capsys):

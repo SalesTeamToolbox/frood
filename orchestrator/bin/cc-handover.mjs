@@ -9,8 +9,10 @@
 // file's procStart and whose entrypoint is claude-desktop, and joins the
 // stream (handoff.mjs list --json) and transcript
 // (~/.claude/projects/<slug>/<sessionId>.jsonl, slug = cwd with every char
-// outside [A-Za-z0-9] replaced by -). The picker ticks rows (stream, or
-// activity within 2 h), then the move claims the stream lease, spawns a
+// outside [A-Za-z0-9] replaced by -). The picker ticks rows active within
+// 2 h that are not nested under a parent stream and not busy, then the move
+// (no display, or no cwd: the rows are skipped, never claimed) claims the
+// stream lease, spawns a
 // terminal per row, mails the old session to stand down, and appends one
 // jsonl line per row. All side effects go through one injectable deps object
 // so tests use fakes (never a real terminal, mail or claim).
@@ -25,8 +27,16 @@ import { fileURLToPath } from "node:url";
 import { orchDir } from "./usage.mjs";
 import { sendDeskMail } from "./desk.mjs";
 
-export const FRESH_BYTES = 2 * 1024 * 1024;
+export const FRESH_BYTES = 25 * 1024 * 1024;
+export const FRESH_MB_DEFAULT = 25;
 export const TICK_MS = 2 * 3600_000;
+
+/** Fresh-transcript threshold in bytes: CC_HANDOVER_FRESH_MB (a positive
+ * number) overrides the 25 MB default; anything else falls back to 25. */
+export function freshBytes(env = process.env) {
+  const mb = Number(env?.CC_HANDOVER_FRESH_MB);
+  return (Number.isFinite(mb) && mb > 0 ? mb : FRESH_MB_DEFAULT) * 1024 * 1024;
+}
 const GIT_TIMEOUT_MS = 5000;
 const STREAMS_TIMEOUT_MS = 10_000;
 const PREFLIGHT_TIMEOUT_MS = 30_000;
@@ -225,11 +235,15 @@ export function discover({ env = process.env, streams = null, runGit = defaultRu
     const updated = Number(data.updatedAt) || 0;
     const git = runGit(cwd);
     let stream = null;
+    let nested = false;
     for (const s of list) {
       if (!s || typeof s !== "object") continue;
       if (s.state === "done" || s.state === "parked") continue;
       if (s.held_session !== sid) continue;
       stream = typeof s.name === "string" ? s.name : null;
+      // A row whose stream is held under a parent session moves with the
+      // parent: shown nested and unticked by default.
+      nested = Boolean(s.held_parent);
       break;
     }
     rows.push({
@@ -242,6 +256,7 @@ export function discover({ env = process.env, streams = null, runGit = defaultRu
       repo: git.repo,
       worktree: git.worktree,
       stream,
+      nested,
       // Never set by the held_session-only join above, but the picker and
       // the move both gate on it: a row whose stream is held by another
       // session is unticked/untickable without --force and skipped by
@@ -268,16 +283,20 @@ export function tickable(row, force = false) {
   return !row.held_by || force;
 }
 
-/** Default tick: a stream, or activity within the last 2 h. Held rows stay unticked. */
+/** Default tick: active within the last 2 h, not nested under a parent stream,
+ * and not busy. A stream row idle longer than that stays unticked (shown with
+ * its stream name and idle age). Held rows stay unticked without --force;
+ * --force overrides only the held rule, never nested or busy. */
 export function defaultTicked(row, now = Date.now(), force = false) {
   if (!tickable(row, force)) return false;
-  if (row.stream) return true;
+  if (row.nested) return false;
+  if (row.status === "busy") return false;
   return now - row.last_activity < TICK_MS;
 }
 
-export function rowKind(row) {
+export function rowKind(row, limit = freshBytes()) {
   if (row.stream) return "stream";
-  if (row.transcript_bytes > FRESH_BYTES) return "fresh";
+  if (row.transcript_bytes > limit) return "fresh";
   return "fork";
 }
 
@@ -287,10 +306,12 @@ export function formatRow(n, row, ticked, { now = Date.now(), home = os.homedir(
   const stream = row.stream ? `[${row.stream}]` : "[--]";
   let extra = "";
   if (rowKind(row) === "fresh") extra = " fresh (big transcript)";
+  if (row.nested) extra += " nested";
   if (row.held_by) extra += ` held by ${cut8(row.held_by)}`;
   if (row.worktree) extra += " worktree";
   const age = row.last_activity ? formatAge(now - row.last_activity) : "-";
-  return `[${box}] ${n}  ${stream} ${homeRel(row.cwd, home)}  "${row.name || cut8(row.session_id)}"  ${row.status || "-"} ${age}  ${formatBytes(row.transcript_bytes)}${extra}`;
+  const state = row.status === "busy" ? "busy" : `idle ${age}`;
+  return `[${box}] ${n}  ${stream} ${homeRel(row.cwd, home)}  "${row.name || cut8(row.session_id)}"  ${state}  ${formatBytes(row.transcript_bytes)}${extra}`;
 }
 
 export function renderList(rows, ticked, { now = Date.now(), home = os.homedir(), error = null } = {}) {
@@ -542,7 +563,7 @@ export const defaultDeps = {
 // stream rows, spawn the terminal, mail the old session, append the jsonl
 // line). Returns an exit code. --dry-run prints everything and touches
 // nothing (no lock file either).
-export async function runMove(selected, { mode = "go", dryRun = false, force = false, deps = defaultDeps, print = console.log, now = null } = {}) {
+export async function runMove(selected, { mode = "go", dryRun = false, force = false, deps = defaultDeps, print = console.log, now = null, env = process.env } = {}) {
   const d = { ...defaultDeps, ...deps };
   const clock = now ?? d.now;
   const root = froodRoot();
@@ -574,6 +595,12 @@ export async function runMove(selected, { mode = "go", dryRun = false, force = f
   };
   process.on("SIGINT", onSigint);
   try {
+    // No display means no terminal can open: skip every row with one line
+    // before any claim is made (exit 3).
+    if (!env.WAYLAND_DISPLAY && !env.DISPLAY) {
+      print("no display: WAYLAND_DISPLAY and DISPLAY are unset, no terminal can be opened");
+      return 3;
+    }
     const pre = d.preflight(mode);
     if (pre.code !== 0) {
       print(pre.lastLine);
@@ -599,6 +626,12 @@ export async function runMove(selected, { mode = "go", dryRun = false, force = f
       const newId = d.uuid();
       const { argv, kind } = buildLaunch(row, newId, { mode, root });
       const tag = row.stream ? `[${row.stream}]` : "[--]";
+      if (!row.cwd) {
+        const manual = argv.slice(argv.indexOf("python3")).join(" ");
+        print(`${tag} ${cut8(row.session_id)} skipped: no cwd; to run by hand: ${manual}`);
+        appendRecord({ row, newId, stream: row.stream, mode, how: kind, mailed: false, ok: false, now: clock });
+        continue;
+      }
       if (row.held_by && !force) {
         print(`${tag} ${cut8(row.session_id)} skipped: held by ${cut8(row.held_by)} (use --force to take it)`);
         continue;

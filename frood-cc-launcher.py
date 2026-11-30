@@ -44,6 +44,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -163,9 +164,13 @@ def ensure_token(env_path: Path = ENV_PATH) -> str:
     A missing .env is created with mode 0600. An existing file's mode is left
     unchanged unless it is looser than 0600, in which case it is tightened and one
     line is printed. Returns the token (never printed).
+
+    Sets ensure_token.just_generated True when this call generated a token (so
+    the caller can restart Frood to pick it up), False when it reused one.
     """
     token = read_token(env_path)
     if token:
+        ensure_token.just_generated = False
         return token
 
     token = secrets.token_urlsafe(32)
@@ -191,11 +196,13 @@ def ensure_token(env_path: Path = ENV_PATH) -> str:
         print(f"cannot write gateway token to {env_path}: {exc}")
         sys.exit(EXIT_PREFAIL)
 
-    print(
-        "generated a gateway token in .env: restart Frood (python frood.py) "
-        "so the gateway picks it up"
-    )
+    print("generated a gateway token in .env: restarting Frood so the gateway picks it up")
+    ensure_token.just_generated = True
     return token
+
+
+# A fresh import never generated: main() reads this to decide a restart.
+ensure_token.just_generated = False
 
 
 # --- Env building --------------------------------------------------------------
@@ -306,6 +313,150 @@ def build_env(mode: str, token: str, base_env: dict, isolated: bool = False) -> 
     return env
 
 
+# --- Frood auto-start ---------------------------------------------------------
+
+FROOD_START_TIMEOUT_S = 15
+FROOD_WAIT_S = 60
+FROOD_POLL_S = 1
+
+
+def _systemctl(args, timeout=FROOD_START_TIMEOUT_S):
+    """Run a systemd command (systemctl / journalctl / systemd-run argv).
+
+    The seam tests monkeypatch: no test ever starts a real unit through this.
+    """
+    return subprocess.run(list(args), capture_output=True, text=True, timeout=timeout)
+
+
+def _health_ok():
+    """True when Frood answers the health endpoint (wraps _fetch_json)."""
+    try:
+        status, _, _ = _fetch_json(HEALTH_URL, {})
+    except Exception:
+        return False
+    return status == 200
+
+
+def _sleep(seconds):
+    time.sleep(seconds)
+
+
+def _repo_root():
+    return str(Path(__file__).resolve().parent)
+
+
+def _frood_unit_exists():
+    """True when `systemctl --user cat frood.service` succeeds (unit exists)."""
+    try:
+        r = _systemctl(
+            ["systemctl", "--user", "cat", "frood.service"],
+            timeout=FROOD_START_TIMEOUT_S,
+        )
+    except Exception:
+        return False
+    return r.returncode == 0
+
+
+def _tail_journal(unit, lines=20):
+    """Print the last lines of the unit's journal (best effort, never throws)."""
+    try:
+        r = _systemctl(
+            ["journalctl", "--user", "-u", unit, "--no-pager", "-n", str(lines)],
+            timeout=FROOD_START_TIMEOUT_S,
+        )
+    except Exception as exc:
+        print(f"could not read {unit} journal: {exc}")
+        return
+    out = (r.stdout or "").strip()
+    if out:
+        print(out)
+    elif (r.stderr or "").strip():
+        print((r.stderr or "").strip())
+
+
+def _poll_healthy(timeout_s=FROOD_WAIT_S):
+    """Poll the health endpoint every 1 s; return (healthy, waited_seconds)."""
+    waited = 0
+    while True:
+        if _health_ok():
+            return True, waited
+        if waited >= timeout_s:
+            return False, waited
+        _sleep(FROOD_POLL_S)
+        waited += FROOD_POLL_S
+
+
+def _start_frood():
+    """Start Frood and wait up to 60 s. Exits EXIT_PREFAIL when still down."""
+    if _frood_unit_exists():
+        unit = "frood.service"
+        try:
+            _systemctl(
+                ["systemctl", "--user", "start", unit],
+                timeout=FROOD_START_TIMEOUT_S,
+            )
+        except Exception as exc:
+            print(f"could not start {unit}: {exc}")
+            sys.exit(EXIT_PREFAIL)
+    else:
+        # Never a child of the terminal or the app scope: oomd kills those.
+        unit = "frood-adhoc"
+        repo = _repo_root()
+        try:
+            _systemctl(
+                [
+                    "systemd-run",
+                    "--user",
+                    "--unit=frood-adhoc",
+                    "--collect",
+                    "-p",
+                    f"WorkingDirectory={repo}",
+                    f"{repo}/.venv/bin/python",
+                    "frood.py",
+                    "--port",
+                    "8000",
+                ],
+                timeout=FROOD_START_TIMEOUT_S,
+            )
+        except Exception as exc:
+            print(f"could not start {unit}: {exc}")
+            sys.exit(EXIT_PREFAIL)
+    ok, waited = _poll_healthy()
+    if ok:
+        print(f"starting Frood… ready in {waited}s")
+        return
+    _tail_journal(unit)
+    sys.exit(EXIT_PREFAIL)
+
+
+def _restart_frood():
+    """Restart frood.service after a new token; wait up to 60 s for health."""
+    try:
+        _systemctl(
+            ["systemctl", "--user", "restart", "frood.service"],
+            timeout=FROOD_START_TIMEOUT_S,
+        )
+    except Exception as exc:
+        print(f"could not restart frood.service: {exc}")
+        sys.exit(EXIT_PREFAIL)
+    ok, waited = _poll_healthy()
+    if ok:
+        print(f"restarted Frood… ready in {waited}s")
+        return
+    _tail_journal("frood.service")
+    sys.exit(EXIT_PREFAIL)
+
+
+def _ensure_frood(token_new):
+    """Start or restart Frood as needed; return when the health check passes."""
+    if token_new and _frood_unit_exists():
+        _restart_frood()
+        return
+    if _health_ok():
+        return
+    _start_frood()
+
+
 # --- HTTP preflight ------------------------------------------------------------
 
 
@@ -354,15 +505,20 @@ def _gateway_error_message(body: str, token: str, status: int | None = None) -> 
 
 
 def preflight(mode: str, token: str, no_check: bool) -> None:
-    """Run gateway preflight for go/nvidia. Exits on failure."""
-    # 1. Health.
-    try:
-        status, _, _ = _fetch_json(HEALTH_URL, {})
-    except Exception:
-        status = None
-    if status != 200:
-        print("Frood is not running: start it with `python frood.py`")
-        sys.exit(EXIT_PREFAIL)
+    """Run gateway preflight for go/nvidia. Exits on failure.
+
+    Unless no_check, a failed health check starts Frood (frood.service, or a
+    frood-adhoc unit when the service is missing) and waits up to 60 s, and a
+    newly generated token restarts it first. no_check skips the start, restart
+    and polling (the fast health/auth failures stay), but ensure_token still ran.
+    """
+    token_new = getattr(ensure_token, "just_generated", False) is True
+    if no_check:
+        if not _health_ok():
+            print("Frood is not running: start it with `systemctl --user start frood.service`")
+            sys.exit(EXIT_PREFAIL)
+    else:
+        _ensure_frood(token_new)
 
     # 2. /gw/v1/models with bearer auth.
     headers = {"Authorization": f"Bearer {token}"}
@@ -448,7 +604,52 @@ def run_handover(handover_mode: str, dry_run: bool, yes: bool, force: bool) -> i
 
     Delegates to orchestrator/bin/cc-handover.mjs pick so the launcher stays a
     thin wrapper. Never prints the gateway token (it is not in argv or env).
+
+    From a TTY the picker runs in place, as today. Off a TTY (e.g. OpenCode)
+    with a display, the picker is re-spawned detached in a new terminal and this
+    process exits 0; off a TTY with no display, the by-hand command is printed
+    and this returns EXIT_PREFAIL (a handover that cannot open anything fails,
+    on purpose unlike the go/nvidia print path).
     """
+    launcher_path = str(Path(__file__).resolve())
+    repo = str(Path(__file__).resolve().parent)
+    same_flags = ["--mode", handover_mode]
+    if dry_run:
+        same_flags.append("--dry-run")
+    if yes:
+        same_flags.append("--yes")
+    if force:
+        same_flags.append("--force")
+    try:
+        tty = sys.stdin.isatty()
+    except Exception:
+        tty = False
+    if not tty:
+        manual = " ".join(["python3", launcher_path, "handover", *same_flags])
+        has_display = bool(os.getenv("WAYLAND_DISPLAY") or os.getenv("DISPLAY"))
+        if has_display and shutil.which("xdg-terminal-exec"):
+            try:
+                subprocess.Popen(
+                    [
+                        "xdg-terminal-exec",
+                        "--title=frood-cc handover",
+                        f"--dir={repo}",
+                        "--",
+                        sys.executable,
+                        launcher_path,
+                        "handover",
+                        *same_flags,
+                    ],
+                    start_new_session=True,
+                )
+            except (FileNotFoundError, OSError) as exc:
+                print(manual)
+                print(f"could not open a terminal: {exc}")
+                return EXIT_PREFAIL
+            print("opened a new terminal: frood-cc handover")
+            return 0
+        print(manual)
+        return EXIT_PREFAIL
     script = Path(__file__).resolve().parent / "orchestrator" / "bin" / "cc-handover.mjs"
     cmd = ["node", str(script), "pick", "--mode", handover_mode]
     if dry_run:
@@ -470,18 +671,28 @@ def run_handover(handover_mode: str, dry_run: bool, yes: bool, force: bool) -> i
 
 
 def status() -> None:
-    """Print one-line status for health, gateway, tiers and current mode."""
+    """Print one-line status for health, gateway, tiers and current mode.
+
+    A failed health check starts Frood first (as in preflight); status never
+    generates or writes .env.
+    """
     # Frood health.
     try:
         h_status, _, _ = _fetch_json(HEALTH_URL, {}, timeout=3.0)
-        if h_status is None:
-            health = "unreachable"
-        elif h_status == 200:
-            health = "ok"
-        else:
-            health = f"unreachable ({h_status})"
     except Exception:
+        h_status = None
+    if h_status != 200:
+        _ensure_frood(False)
+        try:
+            h_status, _, _ = _fetch_json(HEALTH_URL, {}, timeout=3.0)
+        except Exception:
+            h_status = None
+    if h_status is None:
         health = "unreachable"
+    elif h_status == 200:
+        health = "ok"
+    else:
+        health = f"unreachable ({h_status})"
     print(f"frood health: {health}")
 
     # Gateway reachability + auth (no token shown). Read-only token read only;

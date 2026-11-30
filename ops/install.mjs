@@ -12,6 +12,9 @@
 // `--global` installs the /frood-* slash commands user-wide (~/.claude/commands) so they
 // show in every repo, rendering {{ORCH_REPO}} to this checkout and pointing relative
 // bin/ ops/ scripts/ paths at it. `--global --check` reports drift for those copies.
+// /frood-cc is additionally installed to the OpenCode commands dir
+// (~/.config/opencode/commands) so it works from an OpenCode terminal; no other
+// command gets an OpenCode copy.
 //
 // oc-worker.mjs imports { diff, homeDir } from this module so it can run from bin/.
 //
@@ -88,6 +91,10 @@ const CMD_DIR = path.join(REPO, ".claude", "commands");
 export function globalCommandsDir() {
   return path.join(homeDir(), ".claude", "commands");
 }
+// The OpenCode copy of /frood-cc only (handover backup when CC is at 100%).
+export function opencodeCommandsDir() {
+  return path.join(homeDir(), ".config", "opencode", "commands");
+}
 export function renderGlobal(text) {
   const body = text.replaceAll("{{ORCH_REPO}}", REPO);
   const note = `${GLOBAL_MARK}\n> Frood repo root: \`${REPO}\` — run any relative \`bin/\`, \`ops/\`, \`orchestrator/\` or \`scripts/\` path from there.\n\n`;
@@ -96,18 +103,27 @@ export function renderGlobal(text) {
 }
 export function globalPlan() {
   const dest = globalCommandsDir();
-  return fs.readdirSync(CMD_DIR)
+  const odest = opencodeCommandsDir();
+  const out = [];
+  for (const f of fs.readdirSync(CMD_DIR)
     .filter((f) => /^frood-.*\.md$/.test(f))
-    .sort()
-    .map((f) => {
-      const target = path.join(dest, f);
-      const want = renderGlobal(fs.readFileSync(path.join(CMD_DIR, f), "utf8"));
-      const have = fs.existsSync(target) ? fs.readFileSync(target, "utf8") : null;
-      return { f, target, want, state: have === null ? "missing" : have === want ? "ok" : "differs" };
-    });
+    .sort()) {
+    const want = renderGlobal(fs.readFileSync(path.join(CMD_DIR, f), "utf8"));
+    const target = path.join(dest, f);
+    const have = fs.existsSync(target) ? fs.readFileSync(target, "utf8") : null;
+    out.push({ f, target, want, state: have === null ? "missing" : have === want ? "ok" : "differs" });
+    if (f === "frood-cc.md") {
+      // Only frood-cc goes to OpenCode (the handover backup path).
+      const otarget = path.join(odest, f);
+      const ohave = fs.existsSync(otarget) ? fs.readFileSync(otarget, "utf8") : null;
+      out.push({ f, target: otarget, want, state: ohave === null ? "missing" : ohave === want ? "ok" : "differs" });
+    }
+  }
+  return out;
 }
 export function installGlobal({ log = console.log } = {}) {
   fs.mkdirSync(globalCommandsDir(), { recursive: true });
+  fs.mkdirSync(opencodeCommandsDir(), { recursive: true });
   let n = 0;
   for (const p of globalPlan()) {
     if (p.state === "ok") continue;
