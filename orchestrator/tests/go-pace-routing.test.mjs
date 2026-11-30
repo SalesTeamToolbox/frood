@@ -182,6 +182,7 @@ function ocw(h, argvExtra, extraEnv = {}, name = "w") {
   const out = path.join(h, "out", `${name}.md`);
   const env = { ...process.env, ORCH_HOME: h, ORCH_CLAUDE_BIN: FAKE_CC, OPENCODE_BIN: FAKE_OC, ORCH_NO_PROCTREE: "1", ORCH_CC_POLL_MS: "50", ORCH_NO_PACE: "1", FAKE_CC_MAX_MS: "60000", FAKE_OC_MAX_MS: "60000", ...extraEnv };
   delete env.WORKER_SLOTS;
+  if (!("ORCH_NO_GO_PACE" in extraEnv)) delete env.ORCH_NO_GO_PACE;
   const r = spawnSync(process.execPath, [OCW, "--dir", dir, "--prompt", prompt, "--out", out, ...argvExtra], { env, encoding: "utf8", timeout: 60000 });
   const line = r.stdout.trim().split("\n").filter((l) => l.startsWith("{")).pop();
   const fileReceipt = fs.existsSync(out + ".receipt.json") ? JSON.parse(fs.readFileSync(out + ".receipt.json", "utf8")) : null;
@@ -255,7 +256,9 @@ function rhGo(h, extraEnv, ...argv) {
   fs.writeFileSync(mf, Object.values(ALL).join("\n"));
   const auth = path.join(h, "empty-auth.txt");
   fs.writeFileSync(auth, "");
-  return spawnSync(process.execPath, [RH, "--models-file", mf, "--auth-file", auth, ...argv], { env: { ...process.env, ORCH_HOME: h, OPENCODE_DB: path.join(h, "oc.db"), ...extraEnv }, encoding: "utf8", timeout: 60000 });
+  const env = { ...process.env, ORCH_HOME: h, OPENCODE_DB: path.join(h, "oc.db"), ...extraEnv };
+  if (!("ORCH_NO_GO_PACE" in extraEnv)) delete env.ORCH_NO_GO_PACE;
+  return spawnSync(process.execPath, [RH, "--models-file", mf, "--auth-file", auth, ...argv], { env, encoding: "utf8", timeout: 60000 });
 }
 
 test("router-health shadow golden go-shadow.txt", () => {
