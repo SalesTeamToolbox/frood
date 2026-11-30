@@ -986,6 +986,206 @@ test("claim/consume without --session: existing tests still pass (byte-identical
   assert.match(c3.stderr, /handoff: stream c5 held by cc/);
 });
 
+// ------------------------------------------------------------------ board-ticket guard (exit 6)
+
+// A scratch repo whose .opencode/board holds one `working` ticket (id == stream name "s1") owned by sess-a,
+// fresh (updated now) and with no worker pid: live through the ticket's `updated`.
+function boardEnv() {
+  const { h, plan, e } = env();
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "orch-board-"));
+  const board = path.join(repo, ".opencode", "board");
+  const tickets = path.join(board, "tickets");
+  fs.mkdirSync(tickets, { recursive: true });
+  fs.writeFileSync(path.join(board, "adapter.json"), JSON.stringify({ base: "origin/main", branch_prefix: "", gates: [], stale_minutes: 45 }));
+  const id = "s1";
+  const now = new Date().toISOString();
+  const ticket = {
+    schema: 1, id, title: "t", stage: "working",
+    epoch: 0, mandate_path: "/x/m.md", scope: [], blast_radius: [],
+    egm: { required: false, status: "waived", triggers: [] },
+    worktree: null, base_sha: null,
+    assignment: { owner: "sess-a", session: "sess-a", harness: "cc", since: now, missed_sweeps: 0, worker: null },
+    blocked: null, closed: null, rounds: [], signoffs: [], gates: [], history: [],
+    senior: { required: false, reasons: [] },
+    created: now, updated: now,
+  };
+  const ticketFile = path.join(tickets, `${id}.json`);
+  fs.writeFileSync(ticketFile, JSON.stringify(ticket));
+  return { h, plan, e, repo, id, ticketFile };
+}
+
+test("claim --session: live board ticket owned by another session -> exit 6 with the documented line, file unchanged", () => {
+  const { h, plan, e, repo, id } = boardEnv();
+  assert.equal(run(e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
+  const bytes = fs.readFileSync(jpath(h, id));
+  const c = run(e, "claim", "--stream", id, "--by", "cc", "--session", "sess-b");
+  assert.equal(c.status, 6);
+  assert.match(c.stderr, new RegExp(`handoff: stream ${id} ticket ${id} is worked by session sess-a \\(board, updated \\d+s ago\\); re-run with --takeover to take it over`));
+  assert.deepEqual(fs.readFileSync(jpath(h, id)), bytes, "a refused claim writes nothing");
+});
+
+test("claim --session: same session as the ticket owner -> exit 0", () => {
+  const { h, plan, e, repo, id } = boardEnv();
+  assert.equal(run(e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
+  const c = run(e, "claim", "--stream", id, "--by", "cc", "--session", "sess-a");
+  assert.equal(c.status, 0);
+  assert.equal(JSON.parse(c.stdout).claim.session, "sess-a");
+});
+
+test("claim --session: dead ticket owner (stale updated, no live pid) -> exit 0", () => {
+  const { h, plan, e, repo, id, ticketFile } = boardEnv();
+  const ticket = JSON.parse(fs.readFileSync(ticketFile, "utf8"));
+  ticket.updated = new Date(Date.now() - 100 * 60_000).toISOString(); // older than stale_minutes (45 min)
+  ticket.assignment.worker = { pid: 999999999, started: ticket.updated, out_path: path.join(repo, "out.md") };
+  fs.writeFileSync(ticketFile, JSON.stringify(ticket));
+  assert.equal(run(e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
+  const c = run(e, "claim", "--stream", id, "--by", "cc", "--session", "sess-b");
+  assert.equal(c.status, 0);
+});
+
+test("claim --session --takeover: live board ticket -> exit 0 plus a board takeover lease line", () => {
+  const { h, plan, e, repo, id } = boardEnv();
+  assert.equal(run(e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
+  const c = run(e, "claim", "--stream", id, "--by", "cc", "--session", "sess-b", "--takeover");
+  assert.equal(c.status, 0);
+  const lines = leaseLines(h, id);
+  const takeover = lines.filter((l) => l.kind === "takeover" && l.from === "board");
+  assert.equal(takeover.length, 1, `expected one board takeover line, got ${lines.length}`);
+  assert.deepEqual(takeover[0], { key: takeover[0].key, kind: "takeover", from: "board", from_session: "sess-a", to: "cc", to_session: "sess-b", at: takeover[0].at });
+});
+
+test("claim --session: no board dir -> unchanged (exit 0)", () => {
+  const { h, plan, e } = env();
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "orch-noboard-"));
+  assert.equal(run(e, "write", "--stream", "n1", "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
+  assert.equal(run(e, "claim", "--stream", "n1", "--by", "cc", "--session", "sess-b").status, 0);
+});
+
+test("claim --session: board without the ticket file -> unchanged (exit 0)", () => {
+  const { h, plan, e } = env();
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "orch-noticket-"));
+  const board = path.join(repo, ".opencode", "board");
+  fs.mkdirSync(path.join(board, "tickets"), { recursive: true });
+  fs.writeFileSync(path.join(board, "adapter.json"), JSON.stringify({ base: "origin/main", branch_prefix: "", gates: [], stale_minutes: 45 }));
+  assert.equal(run(e, "write", "--stream", "n2", "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
+  assert.equal(run(e, "claim", "--stream", "n2", "--by", "cc", "--session", "sess-b").status, 0);
+});
+
+test("claim --session: corrupt ticket JSON -> unchanged (exit 0)", () => {
+  const { h, plan, e, repo, id, ticketFile } = boardEnv();
+  fs.writeFileSync(ticketFile, "{not json");
+  assert.equal(run(e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
+  assert.equal(run(e, "claim", "--stream", id, "--by", "cc", "--session", "sess-b").status, 0);
+});
+
+test("claim --session: ticket stage shipped -> unchanged (exit 0)", () => {
+  const { h, plan, e, repo, id, ticketFile } = boardEnv();
+  const ticket = JSON.parse(fs.readFileSync(ticketFile, "utf8"));
+  ticket.stage = "shipped";
+  fs.writeFileSync(ticketFile, JSON.stringify(ticket));
+  assert.equal(run(e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
+  assert.equal(run(e, "claim", "--stream", id, "--by", "cc", "--session", "sess-b").status, 0);
+});
+
+function splitTicket(ticketFile, owner, session) {
+  const ticket = JSON.parse(fs.readFileSync(ticketFile, "utf8"));
+  ticket.assignment = { owner, session, harness: "cc", since: ticket.updated, missed_sweeps: 0, worker: null };
+  fs.writeFileSync(ticketFile, JSON.stringify(ticket));
+}
+
+test("claim/consume --session matches assignment.session when owner differs (regression: peer-a owner, sess-b session)", () => {
+  // Stream A: claim/consume by sess-b (matches assignment.session) -> 0
+  const { h, plan, e, repo, id, ticketFile } = boardEnv();
+  splitTicket(ticketFile, "peer-a", "sess-b");
+  assert.equal(run(e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
+  const c1 = run(e, "claim", "--stream", id, "--by", "cc", "--session", "sess-b");
+  assert.equal(c1.status, 0, `claim by sess-b should be 0: ${c1.stderr}`);
+  const c3 = run(e, "consume", "--stream", id, "--session", "sess-b");
+  assert.equal(c3.status, 0, `consume by sess-b should be 0: ${c3.stderr}`);
+  assert.ok(stream(h, id).consumed_at);
+
+  // Stream B: claim/consume by other (matches neither identity) -> 6 naming peer-a
+  const b = boardEnv();
+  splitTicket(b.ticketFile, "peer-a", "sess-b");
+  assert.equal(run(b.e, "write", "--stream", b.id, "--plan", b.plan, "--next", "M1", "--repo", b.repo).status, 0);
+  const claimOther = run(b.e, "claim", "--stream", b.id, "--by", "cc", "--session", "other");
+  assert.equal(claimOther.status, 6);
+  assert.match(claimOther.stderr, new RegExp(`handoff: stream ${b.id} ticket ${b.id} is worked by session peer-a \\(board, updated \\d+s ago\\); re-run with --takeover to take it over`));
+  assert.equal(stream(b.h, b.id).claim, null, "refused claim writes nothing");
+  const consumeOther = run(b.e, "consume", "--stream", b.id, "--session", "other");
+  assert.equal(consumeOther.status, 6);
+  assert.match(consumeOther.stderr, new RegExp(`handoff: stream ${b.id} ticket ${b.id} is worked by session peer-a \\(board, updated \\d+s ago\\); re-run with --takeover to take it over`));
+  assert.equal(stream(b.h, b.id).consumed_at, null, "refused consume writes nothing");
+});
+
+test("consume --session: live board ticket owned by another session -> exit 6 with the documented line", () => {
+  const { h, plan, e, repo, id } = boardEnv();
+  assert.equal(run(e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
+  const c = run(e, "consume", "--stream", id, "--session", "sess-b");
+  assert.equal(c.status, 6);
+  assert.match(c.stderr, new RegExp(`handoff: stream ${id} ticket ${id} is worked by session sess-a \\(board, updated \\d+s ago\\); re-run with --takeover to take it over`));
+  assert.equal(stream(h, id).consumed_at, null, "a refused consume writes nothing");
+});
+
+test("consume --session: same session as the ticket owner -> exit 0 and consumed", () => {
+  const { h, plan, e, repo, id } = boardEnv();
+  assert.equal(run(e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
+  const c = run(e, "consume", "--stream", id, "--session", "sess-a");
+  assert.equal(c.status, 0);
+  assert.ok(JSON.parse(c.stdout).consumed_at);
+  assert.equal(stream(h, id).claim.session, "sess-a");
+});
+
+test("consume --session: dead ticket owner (stale updated, no live pid) -> exit 0", () => {
+  const { h, plan, e, repo, id, ticketFile } = boardEnv();
+  const ticket = JSON.parse(fs.readFileSync(ticketFile, "utf8"));
+  ticket.updated = new Date(Date.now() - 100 * 60_000).toISOString();
+  ticket.assignment.worker = { pid: 999999999, started: ticket.updated, out_path: path.join(repo, "out.md") };
+  fs.writeFileSync(ticketFile, JSON.stringify(ticket));
+  assert.equal(run(e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
+  const c = run(e, "consume", "--stream", id, "--session", "sess-b");
+  assert.equal(c.status, 0);
+  assert.ok(stream(h, id).consumed_at);
+});
+
+test("consume --session --takeover: live board ticket -> exit 0 plus a board takeover lease line", () => {
+  const { h, plan, e, repo, id } = boardEnv();
+  assert.equal(run(e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
+  const c = run(e, "consume", "--stream", id, "--session", "sess-b", "--takeover");
+  assert.equal(c.status, 0);
+  const lines = leaseLines(h, id);
+  const takeover = lines.filter((l) => l.kind === "takeover" && l.from === "board");
+  assert.equal(takeover.length, 1);
+  assert.deepEqual(takeover[0], { key: takeover[0].key, kind: "takeover", from: "board", from_session: "sess-a", to: null, to_session: "sess-b", at: takeover[0].at });
+});
+
+test("consume --session: no board / missing ticket / corrupt ticket / shipped stage -> unchanged (exit 0)", () => {
+  const { plan, e } = env();
+  // no board dir
+  const r1 = fs.mkdtempSync(path.join(os.tmpdir(), "orch-c1-"));
+  assert.equal(run(e, "write", "--stream", "c1", "--plan", plan, "--next", "M1", "--repo", r1).status, 0);
+  assert.equal(run(e, "consume", "--stream", "c1", "--session", "sess-b").status, 0);
+  // board without ticket
+  const r2 = fs.mkdtempSync(path.join(os.tmpdir(), "orch-c2-"));
+  const b2 = path.join(r2, ".opencode", "board");
+  fs.mkdirSync(path.join(b2, "tickets"), { recursive: true });
+  fs.writeFileSync(path.join(b2, "adapter.json"), JSON.stringify({ base: "origin/main", branch_prefix: "", gates: [], stale_minutes: 45 }));
+  assert.equal(run(e, "write", "--stream", "c2", "--plan", plan, "--next", "M1", "--repo", r2).status, 0);
+  assert.equal(run(e, "consume", "--stream", "c2", "--session", "sess-b").status, 0);
+  // corrupt ticket
+  const { repo, id, ticketFile } = boardEnv();
+  fs.writeFileSync(ticketFile, "{not json");
+  assert.equal(run(e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
+  assert.equal(run(e, "consume", "--stream", id, "--session", "sess-b").status, 0);
+  // shipped ticket
+  const { repo: r3, id: i3, ticketFile: f3 } = boardEnv();
+  const t3 = JSON.parse(fs.readFileSync(f3, "utf8"));
+  t3.stage = "shipped";
+  fs.writeFileSync(f3, JSON.stringify(t3));
+  assert.equal(run(e, "write", "--stream", i3, "--plan", plan, "--next", "M1", "--repo", r3).status, 0);
+  assert.equal(run(e, "consume", "--stream", i3, "--session", "sess-b").status, 0);
+});
+
 test("write clears claim; done clears claim; release by holder clears claim", () => {
   const { h, plan, e } = env();
   assert.equal(run(e, "write", "--stream", "c6", "--plan", plan, "--next", "M1").status, 0);

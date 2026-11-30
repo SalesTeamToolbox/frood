@@ -541,6 +541,20 @@ trap: a `user` line holding only tool_results is not a prompt
 handler: orchestrator/bin/handoff.mjs writeStream
 decides: a write by the claim holder keeps the claim (refreshing claim.at, keeping consumed_at) unless `--release`; every other write clears claim and consumed_at; lease keys (held_by, …) always untouched; with `--status done` the follow-ups gate runs on the plan's Handoff section and refuses with exit 5 (`handoff: <n> open follow-ups in <plan> — ticket or defer them ...`) while open follow-ups remain, unless `--followups-deferred "<reason>"` is passed, which stores `followups_deferred: {reason, open, at}` on the stream (writeStream/noteStream/markDone preserve an existing `followups_deferred` key).
 
+### orchestrator handoff claim
+handler: orchestrator/bin/handoff.mjs claimStream and consumeStream (resolveClaim, then the board-ticket guard)
+decides: with `--session`, after the session claim is decided (exit 4 for a live same-harness claim), the stream's
+board ticket `<repo>/.opencode/board/tickets/<stream-name>.json` is read (ticket id == the stream name). A `working`
+ticket whose assignment.owner (or assignment.session) is a different session that is live — the worker pid is alive
+via `alive()`, or `updated` is younger than the adapter's `stale_minutes` — refuses with exit 6:
+`handoff: stream <n> ticket <id> is worked by session <session> (board, updated <age> ago); re-run with --takeover to take it over`.
+`--takeover` overrides and audit-logs a board takeover to `<name>.lease.jsonl` (like a lease takeover). No board dir,
+missing ticket, unparsable JSON, or a non-`working` stage leaves behaviour unchanged (exit 0); the guard never throws.
+trap: a board owner without a stream claim — a session works the ticket but never ran `handoff claim`, so `claim: null`
+/ `held_by: null` while the ticket is `working`; a second session's claim/consume used to race that live owner and now
+hits exit 6 instead.
+sibling traps: orchestrator handoff write
+
 ### follow-ups to board
 handler: orchestrator/bin/followups.mjs parseFollowups / markFollowups; orchestrator/bin/handoff.mjs done gate
 decides: which Handoff lines are follow-up items (a `## Handoff` section's `### … follow-ups …` heading or a line whose `follow-ups`/`followups` word starts the line after an optional bullet and up to three qualifier words; inline mentions such as `Next: … Follow-ups: …` are only warnings, never items), each item's state from its last marker (`→ ticket <id>` / `→ tickets <id>, <id>` ⇒ ticketed, `→ deferred: <reason>` ⇒ deferred, nothing ⇒ open), per-item `missing` for ticket ids not on this repo's board (information only, never gates), and that open items refuse `--status done`/`done` with exit 5 unless `--followups-deferred` is given.
