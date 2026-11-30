@@ -2180,6 +2180,60 @@ test("resume message shows commits since base and tells the worker not to re-rea
   assert.ok(msg.includes("git log --oneline"), "resumed message carries the git log header:\n" + msg);
 });
 
+test("resume log: empty base..HEAD prints (no commits yet), no merge-base fallback", () => {
+  const { h, sd } = streamHome();
+  const workdir = tmp(); CLEAN.push(workdir);
+  const originDir = tmp(); CLEAN.push(originDir);
+  const git = (...args) => spawnSync("git", ["-C", workdir, ...args], { encoding: "utf8" });
+  const orig = (...args) => spawnSync("git", ["-C", originDir, ...args], { encoding: "utf8" });
+  const ran = (...args) => { const r = git(...args); assert.equal(r.status, 0, `git ${args.join(" ")}: ${r.stderr}`); return r.stdout.trim(); };
+  assert.equal(ran("init", "-b", "main").length > 0, true, "git init");
+  ran("config", "user.email", "t@t");
+  ran("config", "user.name", "t");
+  fs.writeFileSync(path.join(workdir, ".gitignore"), "run/\n");
+  fs.writeFileSync(path.join(workdir, "a.txt"), "a\n");
+  ran("add", ".gitignore", "a.txt");
+  ran("commit", "-m", "ancestor");
+  const ancestor = ran("rev-parse", "HEAD");
+  fs.writeFileSync(path.join(workdir, "b.txt"), "b\n");
+  fs.writeFileSync(path.join(workdir, "mandate.md"), "Do the thing.\n");
+  ran("add", "b.txt", "mandate.md");
+  ran("commit", "-m", "base");
+  const base = ran("rev-parse", "HEAD");
+  assert.notEqual(base, ancestor, "base differs from ancestor");
+  assert.equal(ran("rev-parse", "HEAD"), base, "HEAD is the ticket base (empty base..HEAD)");
+  // origin/main points at the ancestor (strict ancestor of base), so merge-base resolves and
+  // `mergeBase..HEAD` would be non-empty. The resume must NOT fall back to it.
+  const bare = spawnSync("git", ["init", "--bare", originDir], { encoding: "utf8" });
+  assert.equal(bare.status, 0, `git init --bare ${originDir}: ${bare.stderr}`);
+  ran("remote", "add", "origin", originDir);
+  // Point origin/main at the strict ancestor directly (no push/fetch needed for this assertion).
+  assert.equal(ran("update-ref", "refs/remotes/origin/main", ancestor).length === 0, true, "origin/main set to the ancestor");
+  assert.equal(ran("merge-base", "HEAD", "origin/main"), ancestor, "merge-base resolves to the ancestor");
+
+  const state = tmp(); CLEAN.push(state);
+  const prompt = path.join(workdir, "mandate.md");
+  const runDir = path.join(workdir, "run");
+  fs.mkdirSync(runDir, { recursive: true });
+  fs.writeFileSync(path.join(runDir, "ticket.json"), JSON.stringify({ ticket: "m6a", worktree: runDir, base }));
+  const out = path.join(runDir, "worker-r1.md");
+  const argsFile = path.join(workdir, "args.json");
+  const r = spawnSync(process.execPath, [BIN, "--agent", "worker", "--dir", workdir, "--prompt", prompt, "--out", out, "--stream", "m6a", "--resume", "1"], {
+    env: { ...process.env, OPENCODE_BIN: FAKE, ORCH_NO_PROCTREE: "1", ORCH_HOME: h, FAKE_OC_MODE: "drop-once", FAKE_OC_STATE_DIR: state, FAKE_OC_ARGS_FILE: argsFile, ORCH_RESUME_WAIT_MS: "0" },
+    encoding: "utf8",
+    timeout: 60000,
+  });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const receipt = JSON.parse(r.stdout.trim());
+  assert.equal(receipt.resumed.length, 1, `expected one resume, got ${JSON.stringify(receipt.resumed)}`);
+  const calls = fs.readFileSync(path.join(state, "calls.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(calls.length, 2, "first (dropped) call plus one resumed call");
+  const msg = calls[1].at(-1);
+  assert.ok(msg.includes("(no commits yet)"), `resumed message prints '(no commits yet)' for empty base..HEAD:\n${msg}`);
+  assert.ok(!msg.includes("git log --oneline"), "no merge-base log section when base..HEAD is empty:\n" + msg);
+  assert.ok(msg.includes("do not re-read files you already read"), "no-re-read line present:\n" + msg);
+});
+
 test("--stream queued event carries slots (queue-time snapshot)", () => {
   const { h, sd } = streamHome();
   const r = streamRun(h, {}, "worker-r1.md");

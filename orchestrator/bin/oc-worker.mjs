@@ -2326,12 +2326,15 @@ export async function runWorker(a) {
       let log = null;
       const ticketBase = a.base;
       if (ticketBase) {
+        // The ticket base resolves: show commits since it. When base..HEAD is empty leave log
+        // null so the message prints (no commits yet) — do NOT fall back to merge-base, that
+        // would show commits the worker never made on this ticket branch.
         const out = gitOut(dir, ["log", "--oneline", "-n", "30", `${ticketBase}..HEAD`]);
         if (out && out !== "(clean)" && out !== "(git unavailable)") {
           log = `git log --oneline ${ticketBase}..HEAD:\n${out}`;
         }
-      }
-      if (!log) {
+      } else {
+        // No ticket base (non-stream run): fall back to merge-base HEAD origin/main.
         const mergeBase = gitOut(dir, ["merge-base", "HEAD", "origin/main"]);
         if (mergeBase && mergeBase !== "(clean)" && mergeBase !== "(git unavailable)") {
           const out = gitOut(dir, ["log", "--oneline", "-n", "30", `${mergeBase}..HEAD`]);
