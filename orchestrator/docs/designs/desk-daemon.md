@@ -139,6 +139,7 @@ page: an escalation on an unheld stream takes the same path; a live holder gets 
 - Zombie/dead daemon (crash, reboot without the service, killed): the owner record reads
   stale by the existing rules (zombie ⇒ stale, heartbeat expiry ⇒ stale) and the next
   `daemon start`, trigger, or interactive watch takes it without `--takeover`.
+- The systemd unit runs `daemon _run --wait-lock`: a live hand-started desk makes the unit wait (one log line per owner pid) and take over when that copy exits, instead of failing with exit 3 for good; the unit never uses `--takeover`.
 
 ## Launching orchestrator sessions (what the desk can and cannot do)
 

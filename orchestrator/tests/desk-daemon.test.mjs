@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { driveOnce, handleEvent, sweepOrphans } from "../bin/desk.mjs";
 import { appendAck, appendEvent, orchRoot, readAckLines, readEvents, unhandled } from "../bin/handoff.mjs";
@@ -242,6 +242,125 @@ test("daemon start refuses a live session lock; takes a stale one; stop clears i
   assert.match(stopped.stdout, new RegExp(`daemon: stopped pid ${daemonPid}`));
   assert.ok(!fs.existsSync(lockDirOf(h)), "stop releases the lock");
   assert.equal(cli(h, ["daemon", "stop"]).status, 0, "stop on no lock is 0");
+});
+
+// A live dummy owner (one `sleep` this test started): _run --wait-lock stays up and logs one
+// waiting line; after that one pid dies it takes the lock within a bounded time; SIGTERM exits 0.
+test("daemon _run --wait-lock waits behind a live owner, then takes over when it exits", { skip: process.platform === "win32" ? "POSIX sleep stub" : false, timeout: 90000 }, async () => {
+  const h = home();
+  mkStream(h);
+  const dummy = spawn("sleep", ["120"]);
+  const dummyPid = dummy.pid;
+  const ownerFile = path.join(lockDirOf(h), "owner");
+  fs.mkdirSync(lockDirOf(h), { recursive: true });
+  // --interval 30: the dummy's heartbeat stays fresh for 90s, so takeLock keeps refusing (code 3)
+  // and the waiter never takes the lock early via the stale-owner rule.
+  fs.writeFileSync(ownerFile, JSON.stringify({ pid: dummyPid, pid_start: processStart(dummyPid), at: at(), token: "live", by: "oc" }));
+  const logFile = path.join(h, "wait.log");
+  const logFd = fs.openSync(logFile, "a");
+  const child = spawn(process.execPath, [BIN, "daemon", "_run", "--wait-lock", "--interval", "30", "--by", "cc"], {
+    env: { ...process.env, ORCH_HOME: h, ORCH_DAEMON_WAIT_POLL_S: "1", ORCH_DAEMON_DRY_RUN: "1", ORCH_NO_NOTIFY: "1" },
+    stdio: ["ignore", "ignore", logFd],
+  });
+  const exited = new Promise((res) => child.once("exit", (code, signal) => res({ code, signal })));
+  try {
+    await new Promise((r) => setTimeout(r, 2500)); // two short polls at 1s
+    assert.equal(child.exitCode, null, "still running while the owner is live");
+    try {
+      process.kill(child.pid, 0);
+    } catch {
+      assert.fail("wait-lock child died while the owner was live");
+    }
+    const waiting = fs.readFileSync(logFile, "utf8").split("\n").filter((l) => l.includes("waiting to take over"));
+    assert.equal(waiting.length, 1, "exactly one waiting line");
+    assert.match(waiting[0], new RegExp(`lock held by pid ${dummyPid} \\(by oc\\)`));
+    dummy.kill("SIGKILL"); // the one pid this test started
+    await new Promise((res) => dummy.once("exit", res));
+    const end = Date.now() + 15000;
+    let owner = null;
+    while (Date.now() < end) {
+      try {
+        owner = JSON.parse(fs.readFileSync(ownerFile, "utf8"));
+      } catch {}
+      if (owner?.pid === child.pid && owner?.kind === "daemon") break;
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    assert.equal(owner?.pid, child.pid, "took the lock after the owner exited");
+    assert.equal(fs.readFileSync(logFile, "utf8").split("\n").filter((l) => l.includes("waiting to take over")).length, 1, "still one waiting line");
+    child.kill("SIGTERM");
+    const done = await Promise.race([exited, new Promise((r) => setTimeout(() => r(null), 8000))]);
+    assert.ok(done, "SIGTERM exited the daemon promptly");
+    assert.equal(done.code, 0);
+  } finally {
+    try {
+      child.kill("SIGKILL");
+    } catch {}
+    try {
+      dummy.kill("SIGKILL");
+    } catch {}
+    fs.closeSync(logFd);
+  }
+});
+
+// SIGTERM while waiting (before any takeover) exits 0 at once — well under the 30s poll.
+test("daemon _run --wait-lock exits 0 promptly on SIGTERM while waiting", { skip: process.platform === "win32" ? "POSIX sleep stub" : false, timeout: 60000 }, async () => {
+  const h = home();
+  mkStream(h);
+  const dummy = spawn("sleep", ["120"]);
+  fs.mkdirSync(lockDirOf(h), { recursive: true });
+  fs.writeFileSync(path.join(lockDirOf(h), "owner"), JSON.stringify({ pid: dummy.pid, pid_start: processStart(dummy.pid), at: at(), token: "live", by: "oc" }));
+  const logFile = path.join(h, "wait-sig.log");
+  const logFd = fs.openSync(logFile, "a");
+  const child = spawn(process.execPath, [BIN, "daemon", "_run", "--wait-lock", "--interval", "30", "--by", "cc"], {
+    env: { ...process.env, ORCH_HOME: h, ORCH_DAEMON_WAIT_POLL_S: "30", ORCH_DAEMON_DRY_RUN: "1", ORCH_NO_NOTIFY: "1" },
+    stdio: ["ignore", "ignore", logFd],
+  });
+  const exited = new Promise((res) => child.once("exit", (code) => res(code)));
+  try {
+    const end = Date.now() + 15000;
+    while (Date.now() < end) {
+      try {
+        if (fs.readFileSync(logFile, "utf8").includes("waiting to take over")) break;
+      } catch {}
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    assert.ok(fs.readFileSync(logFile, "utf8").includes("waiting to take over"), "the waiter logged its line");
+    const t0 = Date.now();
+    child.kill("SIGTERM");
+    const code = await Promise.race([exited, new Promise((r) => setTimeout(() => r(null), 8000))]);
+    assert.equal(code, 0, "SIGTERM while waiting exits 0");
+    assert.ok(Date.now() - t0 < 8000, "promptly, not after sleeping out the 30s poll");
+  } finally {
+    try {
+      child.kill("SIGKILL");
+    } catch {}
+    try {
+      dummy.kill("SIGKILL");
+    } catch {}
+    fs.closeSync(logFd);
+  }
+});
+
+// Without --wait-lock, _run behaves exactly as today: exit 3 on a live owner.
+test("daemon _run without --wait-lock still exits 3 on a live owner", { skip: process.platform === "win32" ? "POSIX sleep stub" : false } , () => {
+  const h = home();
+  mkStream(h);
+  const dummy = spawn("sleep", ["120"]);
+  try {
+    fs.mkdirSync(lockDirOf(h), { recursive: true });
+    fs.writeFileSync(path.join(lockDirOf(h), "owner"), JSON.stringify({ pid: dummy.pid, pid_start: processStart(dummy.pid), at: at(), token: "live", by: "oc" }));
+    const r = spawnSync(process.execPath, [BIN, "daemon", "_run", "--interval", "30", "--by", "cc"], {
+      env: { ...process.env, ORCH_HOME: h, ORCH_NO_NOTIFY: "1" },
+      encoding: "utf8",
+      timeout: 30000,
+    });
+    assert.equal(r.status, 3, r.stderr);
+    assert.match(r.stderr, /desk-watch: running as pid/);
+  } finally {
+    try {
+      dummy.kill("SIGKILL");
+    } catch {}
+  }
 });
 
 test("daemon status names a daemon owner and pending escalations", () => {
