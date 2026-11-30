@@ -1,7 +1,7 @@
 # public-guard
-Makes pushing secrets or private data to a PUBLIC repo mechanically hard: global git hooks,
-a CI scan and an agent tripwire. Fails closed (errors, missing gitleaks/denylist, bad input,
-unknown visibility).
+
+Makes pushing secrets or private data to a PUBLIC repo mechanically hard: global git hooks, a CI scan
+and an agent tripwire. Fails closed (errors, missing gitleaks/denylist, bad input, unknown visibility).
 
 ## 1. Install once per machine (root-owned, the real setup)
     ops/public-guard/install.sh --system   # PRINTS the sudo commands; read them, then run them yourself
@@ -15,14 +15,14 @@ Wire `agent-hooks/block-bypass.py` as a Claude Code PreToolUse hook (no matcher:
 Write/Edit and the GitHub MCP push tools) and merge `agent-hooks/opencode-permission.json`.
 Repos using the pre-commit framework: `pre-commit install` refuses while core.hooksPath is set. Owner runs
 `GIT_CONFIG_NOSYSTEM=1 .venv/bin/pre-commit install` once per clone; the guard still runs, then chains to it.
+
 ## 2. Before making ANY repo public
     python3 ops/public-guard/guard.py audit --history <repo>   # tree + every commit + messages
     ops/public-guard/github-harden.sh <owner/repo>             # secret scanning + push protection
     cp ops/public-guard/ci/secret-scan.yml <repo>/.github/workflows/secret-scan.yml
 Fix every finding (rewrite history if committed) until audit exits 0.
+Redact text: `guard.py redact` (stdin -> stdout, denylist hits and home paths redacted); non-zero exit = no text.
 
-## 3. Redact text
-    python3 ops/public-guard/guard.py redact  # stdin -> redacted stdout; fail closed
 ## What it checks (pre-push to a public remote; pre-commit on the staged diff)
 - gitleaks over pushed commits incl. merge resolutions and tag messages; config read from the REMOTE
   base, never the pushed tip; the denylist; forbidden paths (.env, keys, *.db ...); real home paths

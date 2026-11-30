@@ -28,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import warnings
 
 ZERO = "0" * 40
 DEFAULT_TOML = "[extend]\nuseDefault = true\n"
@@ -433,14 +434,18 @@ def _pattern_matches_empty(pattern: str, flags: int) -> bool:
     keep scanning with the original matcher set.
     """
     try:
-        return re._parser.parse(pattern, flags).getwidth()[0] == 0
+        parser = re._parser  # Python 3.11+
     except AttributeError:
-        import sre_parse
-
-        return sre_parse.parse(pattern, flags).getwidth()[0] == 0
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                import sre_parse as parser
+        except Exception:
+            return True  # cannot determine width: fail closed
+    try:
+        return parser.parse(pattern, flags).getwidth()[0] == 0
     except Exception:
-        # Cannot determine width: fail closed.
-        return True
+        return True  # cannot determine width: fail closed
 
 
 def load_denylist():

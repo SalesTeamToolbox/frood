@@ -1544,13 +1544,24 @@ def test_redact_empty_matching_entry_refused_at_load(env, inproc, pattern):
 
 @pytest.mark.parametrize(
     "pattern",
-    ["x+", "abc", "[a-z]", "re:abc"],
-    ids=["plus", "literal", "charclass", "composite"],
+    ["x+", "abc", "[a-z]", "re:abc", "a(?=b)", "(?=x)x"],
+    ids=["plus", "literal", "charclass", "composite", "char-then-lookahead", "lookahead-then-char"],
 )
 def test_redact_empty_matching_entry_refused_at_load_negative(inproc, pattern):
     # Non-empty-matching entries must NOT be flagged by _pattern_matches_empty.
     g = inproc
     assert g._pattern_matches_empty(pattern, 0) is False
+
+
+def test_pattern_matches_empty_fallback(inproc, monkeypatch):
+    # Without re._parser (Python < 3.11) the width check falls back to sre_parse;
+    # if neither parser is usable it fails closed (True).
+    g = inproc
+    monkeypatch.delattr(g.re, "_parser", raising=False)
+    assert g._pattern_matches_empty("(?=x)", 0) is True
+    assert g._pattern_matches_empty("x+", 0) is False
+    monkeypatch.setitem(sys.modules, "sre_parse", None)  # import sre_parse -> ImportError
+    assert g._pattern_matches_empty("x+", 0) is True
 
 
 def test_redact_non_empty_entry_still_redacts(env):
@@ -1575,7 +1586,9 @@ def test_redact_pre_commit_zero_width_entry_loads(env):
     assert res.returncode == 0, res.stderr
     res = env.git("commit", "-m", "add secret", cwd=repo)
     assert res.returncode != 0, res.stderr
-    assert "denylist" in res.stderr, res.stderr
+    # A denylist HIT (finding header), not a denylist LOAD error (fail-closed ERROR line).
+    assert "PUBLIC-GUARD: commit in PUBLIC repo" in res.stderr, res.stderr
+    assert "PUBLIC-GUARD: ERROR" not in res.stderr, res.stderr
     assert "hunter2" not in res.stderr, res.stderr
 
 
