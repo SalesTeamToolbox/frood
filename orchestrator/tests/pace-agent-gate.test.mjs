@@ -138,6 +138,13 @@ test("over + worker-strong with PACE_GATE: guarded -> still deny", () => {
   assertDeny(r, "worker-strong override ignored", ["--role worker-strong", OVER_LINE]);
 });
 
+test("over + general-purpose model full claude-opus id with PACE_GATE: guarded -> allow + override log line", () => {
+  const { home, pace } = makeHome();
+  const r = runHook(home, pace, agentInput({ subagent_type: "general-purpose", model: "claude-opus-4-6-20260514", prompt: "PACE_GATE: guarded review this file" }));
+  assertAllow(r, "general-purpose full id override");
+  logContains(home, `${SESSION} general-purpose claude-opus-4-6-20260514 override`);
+});
+
 // ---------------------------------------------------------------- built-in / unpinned cases
 
 test("over + general-purpose no model -> deny", () => {
@@ -176,6 +183,27 @@ test("over + claude tool no model -> deny", () => {
   const { home, pace } = makeHome();
   const r = runHook(home, pace, { tool_name: "Task", session_id: SESSION, tool_input: { prompt: "x" } });
   assertDeny(r, "Task no model", [OVER_LINE, `pass model: "haiku", or use scout`]);
+});
+
+test("over + Explore unset model -> deny", () => {
+  const { home, pace } = makeHome();
+  const r = runHook(home, pace, agentInput({ subagent_type: "Explore" }));
+  assertDeny(r, "Explore unset model", [OVER_LINE, `pass model: "haiku", or use scout`]);
+  logContains(home, `${SESSION} Explore - deny`);
+});
+
+test("over + general-purpose model inherit -> deny", () => {
+  const { home, pace } = makeHome();
+  const r = runHook(home, pace, agentInput({ subagent_type: "general-purpose", model: "inherit" }));
+  assertDeny(r, "general-purpose inherit", [OVER_LINE, `pass model: "haiku", or use scout`]);
+  logContains(home, `${SESSION} general-purpose inherit deny`);
+});
+
+test("over + Explore model full claude-opus id -> deny", () => {
+  const { home, pace } = makeHome();
+  const r = runHook(home, pace, agentInput({ subagent_type: "Explore", model: "claude-opus-4-6-20260514" }));
+  assertDeny(r, "Explore full model id", [OVER_LINE]);
+  logContains(home, `${SESSION} Explore claude-opus-4-6-20260514 deny`);
 });
 
 // ---------------------------------------------------------------- allowed roles / states
@@ -250,6 +278,48 @@ test("missing cc-pace (ORCH_PACE_BIN points nowhere) -> allow", () => {
   // a pace binary that does not exist; hook must fail open, not crash
   const r = runHook(home, path.join(home, "no-such-pace.mjs"), agentInput({ subagent_type: "worker" }));
   assertAllow(r, "missing pace");
+});
+
+// ---------------------------------------------------------------- log cap
+
+test("log rotates at the 1 MiB cap: pre-seeded MiB -> .1, new decision -> fresh log with one line", () => {
+  const home = tmpDir("pacegate-rotate-");
+  fs.mkdirSync(path.join(home, ".config", "orchestrator"), { recursive: true });
+  const fake = path.join(home, "fake-pace.mjs");
+  fs.writeFileSync(
+    fake,
+    `console.log(JSON.stringify(${JSON.stringify({ state: "over", line: OVER_LINE, reason: "projected >= 95" })}));\nprocess.exit(0);\n`,
+  );
+  const log = logPath(home);
+  fs.writeFileSync(log, "x".repeat(1024 * 1024)); // exactly 1 MiB -> already at the cap
+  const r = runHook(home, fake, agentInput({ subagent_type: "critic" }));
+  assertDeny(r, "rotate deny");
+  const rotated = log + ".1";
+  assert.ok(fs.existsSync(rotated), `rotated ${rotated} must exist`);
+  assert.equal(
+    fs.readFileSync(rotated, "utf8").length,
+    1024 * 1024,
+    "rotated file must hold the pre-seeded MiB",
+  );
+  const lines = fs.readFileSync(log, "utf8").trim().split(/\r?\n/).filter(Boolean);
+  assert.equal(lines.length, 1, `new log must have exactly 1 line, got ${lines.length}`);
+  assert.ok(lines[0].includes(`${SESSION} critic - deny`), lines[0]);
+});
+
+test("read-only log dir: decision unchanged (fail open), no crash", () => {
+  const home = tmpDir("pacegate-ro-");
+  const configDir = path.join(home, ".config", "orchestrator");
+  fs.mkdirSync(configDir, { recursive: true });
+  fs.chmodSync(configDir, 0o555);
+  const fake = path.join(home, "fake-pace.mjs");
+  fs.writeFileSync(
+    fake,
+    `console.log(JSON.stringify(${JSON.stringify({ state: "over", line: OVER_LINE, reason: "projected >= 95" })}));\nprocess.exit(0);\n`,
+  );
+  const r = runHook(home, fake, agentInput({ subagent_type: "critic" }));
+  assertDeny(r, "read-only log dir: deny still applies");
+  // restore permissions so the `after` hook can remove the temp dir
+  fs.chmodSync(configDir, 0o755);
 });
 
 // ---------------------------------------------------------------- off switch / non-agent / empty

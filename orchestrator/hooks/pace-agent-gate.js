@@ -12,7 +12,7 @@
  *
  * Denies only when state === "over" AND one of:
  *   a. subagent_type in {worker, worker-strong, critic, senior}
- *   b. subagent_type in {general-purpose, Explore, Plan, claude} (or absent) with no model, or with model in {opus, sonnet, fable}
+ *   b. subagent_type in {general-purpose, Explore, Plan, claude} (or absent) with any model other than exactly `haiku`
  * Everything else is allowed (scout, haiku-pinned calls, learn-*, claude-code-guide, any state but over).
  *
  * Deny = prints {"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny",
@@ -42,10 +42,10 @@ const os = require("node:os");
 const { spawnSync } = require("node:child_process");
 
 const DEFAULT_TIMEOUT_MS = 4000;
+const LOG_CAP_BYTES = 1024 * 1024; // 1 MiB: rotate pace-gate.log to pace-gate.log.1 before appending past it
 const DENY_ROLES = new Set(["worker", "worker-strong", "critic", "senior"]);
 const OVERRIDE_ROLES = new Set(["critic", "senior"]); // (a) roles the override may release
 const BUILTIN_ROLES = new Set(["general-purpose", "Explore", "Plan", "claude"]);
-const CLAUDE_MODELS = new Set(["opus", "sonnet", "fable"]);
 const OVERRIDE_PREFIX = "PACE_GATE: guarded";
 
 function configDir() {
@@ -116,8 +116,19 @@ function overrideAllowed(prompt) {
 
 function logDecision(sessionId, subagentType, model, decision) {
   try {
+    const log = logPath();
     fs.mkdirSync(configDir(), { recursive: true });
-    fs.appendFileSync(logPath(), `${new Date().toISOString()} ${String(sessionId ?? "-")} ${String(subagentType ?? "-")} ${String(model ?? "-")} ${decision}\n`);
+    // Cap the log at 1 MiB: when it is already at/over the cap, rotate it to
+    // pace-gate.log.1 (replacing any old .1) and append to a fresh file.
+    // A rotation failure never changes the decision — fail open.
+    try {
+      if (fs.existsSync(log) && fs.statSync(log).size >= LOG_CAP_BYTES) {
+        const rotated = log + ".1";
+        try { fs.unlinkSync(rotated); } catch { /* replace any old .1 */ }
+        fs.renameSync(log, rotated);
+      }
+    } catch { /* rotate failure -> append below anyway */ }
+    fs.appendFileSync(log, `${new Date().toISOString()} ${String(sessionId ?? "-")} ${String(subagentType ?? "-")} ${String(model ?? "-")} ${decision}\n`);
   } catch { /* never throw */ }
 }
 
@@ -167,8 +178,6 @@ async function main() {
 
     const isDenyRole = DENY_ROLES.has(subagentType);
     const isBuiltin = BUILTIN_ROLES.has(subagentType) || subagentType === undefined || subagentType === null || subagentType === "";
-    const noModel = model === undefined || model === null || model === "";
-    const claudeModel = CLAUDE_MODELS.has(model);
     const override = overrideAllowed(prompt);
 
     if (isDenyRole) {
@@ -178,7 +187,10 @@ async function main() {
       return deny(reason, sessionId, subagentType, model);
     }
 
-    if (isBuiltin && (noModel || claudeModel)) {
+    if (isBuiltin) {
+      // a built-in's only cheap exit while OVER is a haiku pin: unset, opus/sonnet/fable, inherit and
+      // full model ids are all denied; the guarded override still releases a built-in.
+      if (model === "haiku") return allow();
       if (override) return allowLogged(sessionId, subagentType, model);
       const reason = `Claude pace OVER (${pace.line || pace.reason}). pass model: "haiku", or use scout.`;
       return deny(reason, sessionId, subagentType, model);
