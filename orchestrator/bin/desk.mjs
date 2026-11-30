@@ -927,6 +927,37 @@ const daemonDir = () => path.join(orchRoot(), ".config", "orchestrator", "desk-d
 const daemonLogFile = () => path.join(daemonDir(), "daemon.log");
 const daemonStateFile = () => path.join(daemonDir(), "state.json");
 const daemonEscFile = () => path.join(daemonDir(), "escalations.jsonl");
+
+// Size of the daemon log right now (0 when it does not exist yet): used to scope a `daemon start`
+// --wait-lock timeout to the lines this start's own child wrote.
+const daemonSize = () => {
+  try {
+    return fs.statSync(daemonLogFile()).size;
+  } catch {
+    return 0;
+  }
+};
+
+// The waiting line waitForLock writes: `desk daemon: lock held by pid <p> (<who>) — waiting to take over`.
+// Returns the owner pid recorded in bytes written at or after `since`, or null when this start's child
+// is not yet waiting (e.g. it is merely slow to boot).
+const daemonWaitingOwner = (since) => {
+  try {
+    const data = fs.readFileSync(daemonLogFile(), "utf8");
+    const from = Math.min(Math.max(since, 0), data.length);
+    const m = data.slice(from).match(/lock held by pid (\d+)/);
+    return m ? m[1] : null;
+  } catch {
+    return null;
+  }
+};
+
+// `daemon start` waits this long for the child to take the lock before the timeout branch (default 10s).
+// ORCH_DAEMON_START_WAIT_MS lets tests shrink it without touching the shipped default.
+const startWaitMs = () => {
+  const n = Number(process.env.ORCH_DAEMON_START_WAIT_MS);
+  return Number.isFinite(n) && n > 0 ? n : 10000;
+};
 const DAEMON_DRY = () => process.env.ORCH_DAEMON_DRY_RUN === "1";
 
 export function readDaemonState() {
@@ -3133,6 +3164,8 @@ async function cmdDaemon(opts) {
   if (sub2 === "start") {
     fs.mkdirSync(daemonDir(), { recursive: true });
     const logFd = fs.openSync(daemonLogFile(), "a");
+    // Scope the --wait-lock timeout decision to lines this start's own child writes after this point.
+    const logSizeBefore = daemonSize();
     const child = spawn(process.execPath, [SELF_BIN, "daemon", "_run", ...(opts.by ? ["--by", opts.by] : []), "--interval", String(interval), ...(opts.takeover ? ["--takeover"] : []), ...(opts.waitLock ? ["--wait-lock"] : [])], {
       detached: process.platform !== "win32",
       stdio: ["ignore", logFd, logFd],
@@ -3150,7 +3183,7 @@ async function cmdDaemon(opts) {
         return "";
       }
     };
-    const end = Date.now() + 10000;
+    const end = Date.now() + startWaitMs();
     for (;;) {
       const owner = readOwner();
       if (owner?.pid === child.pid) {
@@ -3168,13 +3201,18 @@ async function cmdDaemon(opts) {
         return 2; // child died before taking the lock: the log tail names the reason
       }
       if (Date.now() > end) {
-        // With --wait-lock a live owner leaves the child waiting behind it (exit 0: the waiter is up).
+        // The child is alive here (a dead child returned 2 above).
         if (opts.waitLock) {
-          try {
-            process.kill(child.pid, 0);
-            console.log(`daemon waiting for lock pid=${child.pid} log=${daemonLogFile()}`);
+          const owner = daemonWaitingOwner(logSizeBefore);
+          if (owner !== null) {
+            console.log(`daemon waiting for lock pid=${child.pid} owner=${owner} log=${daemonLogFile()}`);
             return 0;
-          } catch {}
+          }
+          // Slow-to-boot rather than waiting: surface the tail so an operator can tell the two apart.
+          console.log(`daemon still starting pid=${child.pid} log=${daemonLogFile()}`);
+          const tail = logTail();
+          if (tail) console.error(tail);
+          return 0;
         }
         console.error(`desk: daemon did not take the lock in 10s (log: ${daemonLogFile()})`);
         return 2;
