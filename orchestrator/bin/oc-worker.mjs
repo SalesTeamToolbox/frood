@@ -86,6 +86,14 @@
 //   identified, so the normal stall kill runs instead — a pid is never guessed. Only pids from this run's
 //   opencode child tree are ever killed — never by name pattern. bin/proc-tree.mjs read-only helpers list
 //   descendants; its sweep rules are unchanged.
+// - Idle exemption (suite lock / live test): before the hung-tool kill above, the stall branch checks whether
+//   the run is only waiting — a live tree pid holds or queues for the box-wide suite lock
+//   (suiteLockState, read only when the stall rule fires) or a tracked test-runner descendant's subtree CPU
+//   time advanced since the previous watchdog tick (liveTestChild). An exempt run kills nothing: the stall
+//   clock restarts and one `[Nm] waiting on suite lock (holder: …)` / `[Nm] test run still working (…)` line
+//   goes to stderr (ORCH_PROGRESS=0 silences the line, never the exemption). A hung test with no CPU advance
+//   is NOT exempt, so the hung-tool kill above still covers a truly stuck `node --test`. --timeout-min and
+//   the grace rule are untouched: an exempt run still dies at its deadline.
 // - After every attempt (finished, failed, timeout, stall) the run's leftover descendants are killed (bin/proc-tree.mjs: the
 //   process table is sampled while opencode runs; a child whose parent died is still swept). Receipt orphans_killed
 //   [{pid, cmd}] appears only when something was killed. ORCH_NO_PROCTREE=1 disables.
@@ -615,6 +623,157 @@ function alive(pid) {
     return true;
   } catch (e) {
     return e.code === "EPERM";
+  }
+}
+
+// Idle exemption: where the box-wide suite lock lives. Resolution mirrors
+// orchestrator/ops/workstation/suite-lock.sh: SUITE_LOCK_ROOT (non-empty) is used as the lock
+// directory as-is, otherwise $HOME/.local/state/frood-workstation/suite-lock.
+export function suiteLockRoot() {
+  try {
+    const env = process.env.SUITE_LOCK_ROOT;
+    if (typeof env === "string" && env !== "") return env;
+    const home = (typeof os.homedir === "function" && os.homedir()) || process.env.HOME;
+    if (typeof home === "string" && home !== "") return path.join(home, ".local", "state", "frood-workstation", "suite-lock");
+  } catch {}
+  return null;
+}
+
+// Idle exemption: does any pid in `pids` (a Set/array of live pids of this run's tree) hold or queue
+// for the suite lock? Returns null or { state: "held" | "waiting", pid, holder }. `held` wins over
+// `waiting`. For `waiting`, `holder` is the owner label of whoever holds the lock, or
+// "nothing (about to start)". Every fs error is treated as absent (never throws).
+export function suiteLockState(pids, { root } = {}) {
+  try {
+    const dir = root || suiteLockRoot();
+    if (!dir) return null;
+    let set;
+    try {
+      set = new Set([...pids].map(Number).filter(Number.isFinite));
+    } catch {
+      return null;
+    }
+    if (!set.size) return null;
+    // The holder: held/owner line 1 is the label, line 2 carries `pid <N>`.
+    let holder = "";
+    let heldPid = null;
+    try {
+      const owner = fs.readFileSync(path.join(dir, "held", "owner"), "utf8");
+      const lines = String(owner).split("\n");
+      holder = (lines[0] || "").trim().slice(0, 80);
+      const m = (lines[1] || "").match(/pid\s+(\d+)/);
+      heldPid = m ? Number(m[1]) : null;
+    } catch {}
+    if (heldPid !== null && set.has(heldPid)) return { state: "held", pid: heldPid, holder };
+    // Waiters: queue/<epoch-ns>-<pid> (the pid is the text after the last `-`).
+    try {
+      for (const name of fs.readdirSync(path.join(dir, "queue"))) {
+        const m = String(name).match(/-(\d+)$/);
+        if (m && set.has(Number(m[1]))) {
+          return { state: "waiting", pid: Number(m[1]), holder: holder || "nothing (about to start)" };
+        }
+      }
+    } catch {}
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+// Idle exemption: commands that count as a running test. A hung test with no CPU advance is NOT live,
+// so the hung-tool kill still covers a truly stuck `node --test`.
+const TEST_RUNNER_RE = /(?:^|[\s\/;])(?:make\s+(?:check|test)|pytest(?:\s|$)|node\s+--test|vitest|npm\s+(?:run\s+)?test|affected-tests\.mjs\b[^\n]*?--run|ops\/train\.sh|verify-commit\.sh)/;
+
+// utime+stime (clock ticks) of one pid from /proc, or null when unreadable. Null off Linux, so this
+// check never exempts there (old behaviour).
+function defaultCpuOf(pid) {
+  if (process.platform !== "linux") return null;
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    const rest = stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/);
+    const utime = Number(rest[11]); // field 14 (fields 1-2 consumed: pid + (comm))
+    const stime = Number(rest[12]); // field 15
+    if (!Number.isFinite(utime) || !Number.isFinite(stime)) return null;
+    return utime + stime;
+  } catch {
+    return null;
+  }
+}
+
+// Idle exemption: among `tracked` (proc-tree entries {pid, ppid, cmd}), the first test-runner
+// descendant whose subtree CPU time (its own utime+stime plus its tracked live descendants') advanced
+// since the previous sample, else null. `prev` maps pid -> last subtree total and is updated in place
+// on every call (a first sample only records the baseline, never exempts); `cpuOf` and `alive` are
+// injectable for tests. Only test-matching pids and their tracked descendants are ever read.
+export function liveTestChild(tracked, { cpuOf = defaultCpuOf, prev = new Map(), alive: isAlive = alive } = {}) {
+  try {
+    const list = Array.isArray(tracked) ? tracked : [...(tracked || [])];
+    const cands = list.filter((t) => t && Number.isInteger(t.pid) && typeof t.cmd === "string" && TEST_RUNNER_RE.test(t.cmd));
+    if (!cands.length) return null;
+    const kids = new Map();
+    for (const t of list) {
+      if (!t || !Number.isInteger(t.pid)) continue;
+      if (!kids.has(t.ppid)) kids.set(t.ppid, []);
+      kids.get(t.ppid).push(t);
+    }
+    const memo = new Map();
+    const own = (pid) => {
+      if (!memo.has(pid)) {
+        let v = null;
+        try {
+          v = isAlive(pid) ? cpuOf(pid) : null;
+        } catch {
+          v = null;
+        }
+        memo.set(pid, v);
+      }
+      return memo.get(pid);
+    };
+    const subtree = (pid, seen = new Set()) => {
+      if (seen.has(pid)) return null;
+      seen.add(pid);
+      let sum = 0;
+      let any = false;
+      const o = own(pid);
+      if (typeof o === "number" && Number.isFinite(o)) {
+        sum += o;
+        any = true;
+      }
+      for (const k of kids.get(pid) || []) {
+        const s = subtree(k.pid, seen);
+        if (typeof s === "number") {
+          sum += s;
+          any = true;
+        }
+      }
+      return any ? sum : null;
+    };
+    let found = null;
+    for (const t of cands) {
+      let liveNow = false;
+      try {
+        liveNow = isAlive(t.pid);
+      } catch {
+        liveNow = false;
+      }
+      if (!liveNow) continue;
+      const cur = subtree(t.pid);
+      const before = prev.get(t.pid);
+      if (typeof cur === "number" && typeof before === "number" && cur > before) {
+        found = t;
+        break;
+      }
+    }
+    const next = new Map();
+    for (const t of cands) {
+      const cur = subtree(t.pid);
+      if (typeof cur === "number") next.set(t.pid, cur);
+    }
+    prev.clear();
+    for (const [k, v] of next) prev.set(k, v);
+    return found;
+  } catch {
+    return null;
   }
 }
 
@@ -1846,9 +2005,12 @@ export async function runWorker(a) {
       let stderr = "";
       let killReason = null;
       let lastOut = Date.now();      // stall watchdog (updated by stdout + host-sleep hack)
+      let stallSince = lastOut;      // stall decision clock: stdout AND an idle exemption restart it
       let lastRealOutput = null;     // real opencode stdout output only — used for the grace window
       let lastTick = Date.now();
-      let maxSilence = 0;
+      let maxSilence = 0;            // longest real stdout silence (receipt max_silence_s): exemptions never shrink it
+      let cpuPrev = new Map();       // idle-exemption CPU baseline, one entry per test-matching tracked pid
+      let lastLiveTest = null;       // newest liveTestChild result, sampled every watchdog tick
       const attemptStart = Date.now();
       let hungToolChild = null; // a descendant tool child killed because it outlived the idle window
       const childEnv = isReadOnly ? { ...workerEnv(), ORCH_SCRATCH: scratchDir, ...visionEnv } : { ...workerEnv(), ...visionEnv };
@@ -1888,6 +2050,7 @@ export async function runWorker(a) {
       let buf = "";
       child.stdout.on("data", (d) => {
         lastOut = Date.now();
+        stallSince = lastOut; // real output restarts both the silence measure and the stall decision
         lastRealOutput = Date.now(); // real opencode output, not the host-sleep hack
         events.write(d);
         buf += d;
@@ -1945,9 +2108,27 @@ export async function runWorker(a) {
             }
           }
           lastOut = now; // the host slept: never call that a stall
+          stallSince = now;
         }
         lastTick = now;
         maxSilence = Math.max(maxSilence, Date.now() - lastOut);
+        // Idle-exemption CPU baseline: sampled every tick. liveTestChild reads /proc only for
+        // tracked test-matching pids and their tracked descendants (nothing at all when no test
+        // command is in the tree); the stall branch below consumes lastLiveTest.
+        try {
+          if (tree) {
+            const live = tree.tracked().filter((t) => {
+              try {
+                return alive(t.pid);
+              } catch {
+                return false;
+              }
+            });
+            lastLiveTest = liveTestChild(live, { prev: cpuPrev });
+          }
+        } catch {
+          lastLiveTest = null;
+        }
         // Progress heartbeat: nothing printed for the quiet window — at most one line per window.
         if (progressOn && progressQuietMs > 0 && !killReason) {
           const sincePrint = now - (progressAt.lastPrint || started);
@@ -1957,19 +2138,44 @@ export async function runWorker(a) {
             process.stderr.write(progressFormat(now - started, `waiting (no output ${progressMinutes(now - lastOut)}m)`) + "\n");
           }
         }
-        if (idleMin > 0 && !killReason && Date.now() - lastOut > idleMin * 60000) {
-          const hung = findHungTool();
-          if (hung) {
-            // Kill only the hung tool child; opencode survives and is nudged by the tool failure. Never
-            // resolve while `child` is alive: a second opencode on the same session/worktree is exactly the
-            // bug killed-run-stops-agent fixed. If it stays silent for another idle window, the normal stall
-            // path below kills opencode, and the resume message carries `hungToolChild` into the nudge line.
-            hungToolChild = hung;
-            try { process.kill(hung.pid, "SIGKILL"); } catch {}
-            lastOut = Date.now(); // the tool kill is progress: restart the silence clock
+        if (idleMin > 0 && !killReason && Date.now() - stallSince > idleMin * 60000) {
+          // Idle exemption (suite lock / live test): the run is waiting, not stuck — kill nothing.
+          // The lock dir is read only here, when the stall rule would otherwise fire, never every tick.
+          let exempt = null;
+          try {
+            const live = new Set();
+            if (Number.isInteger(child.pid)) live.add(child.pid);
+            if (tree) {
+              for (const t of tree.tracked()) {
+                try {
+                  if (alive(t.pid)) live.add(t.pid);
+                } catch {}
+              }
+            }
+            const lock = suiteLockState(live);
+            if (lock) exempt = { kind: "lock", holder: lock.holder };
+            else if (lastLiveTest) exempt = { kind: "test", cmd: String(lastLiveTest.cmd || "test").slice(0, 60) };
+          } catch {}
+          if (exempt) {
+            stallSince = Date.now(); // waiting is progress for the stall decision; maxSilence still measures real stdout silence
+            progressEmit(exempt.kind === "lock"
+              ? `waiting on suite lock (holder: ${(exempt.holder || "unknown").slice(0, 80)})`
+              : `test run still working (${exempt.cmd || "test"})`);
           } else {
-            killReason = "stalled";
-            killTree(child);
+            const hung = findHungTool();
+            if (hung) {
+              // Kill only the hung tool child; opencode survives and is nudged by the tool failure. Never
+              // resolve while `child` is alive: a second opencode on the same session/worktree is exactly the
+              // bug killed-run-stops-agent fixed. If it stays silent for another idle window, the normal stall
+              // path below kills opencode, and the resume message carries `hungToolChild` into the nudge line.
+              hungToolChild = hung;
+              try { process.kill(hung.pid, "SIGKILL"); } catch {}
+              lastOut = Date.now(); // the tool kill is progress: restart the silence clock
+              stallSince = lastOut;
+            } else {
+              killReason = "stalled";
+              killTree(child);
+            }
           }
         }
       }, WATCHDOG_MS);
