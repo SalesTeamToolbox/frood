@@ -17,14 +17,21 @@
 //     closed by emphasis/brackets then a separator (` — ` ` – ` ` -- ` ` - ` `:` `|`) or end of line
 //     -> does not count; any other line (old format) -> today's separator walk plus the no-dash-separator
 //     fail safe -> CHANGES_REQUESTED if UNREQUESTED is in tag position.
-//   - any [blocker] or [major] finding       -> CHANGES_REQUESTED, whatever the critic wrote
+//   - any [blocker] or [major] finding       -> CHANGES_REQUESTED, whatever the critic wrote —
+//     EXCEPT a recap of an earlier finding: a numbered line that, after the tag, references a prior
+//     finding (`r<N> finding <M>`, `r<N>#<M>`, `r<N> #<M>`, case-insensitive) AND carries an uppercase
+//     `FIXED` or `RESOLVED` word AND carries no negation (`NOT FIXED`, `not fixed`, `UNFIXED`,
+//     `unresolved`, `NOT RESOLVED`, `still open`, `partially`, case-insensitive) is resolved, not open.
+//     A line without a prior-finding reference is never exempted, even if it contains "fixed".
+//     A `RESOLVED:` section line is never counted (its lines are not numbered, so the majors regex
+//     already skips them).
 //   - a [major]/[blocker] WASTE line without a non-empty `try:` AND a non-empty `keeps:`
 //     (or with `keeps: none`) -> INVALID (capability guard); a complete [major]/[blocker]
 //     WASTE line -> CHANGES_REQUESTED
 //   - otherwise the critic's verdict stands
 // --free marks the review as done on a free model: an APPROVED becomes APPROVED_FREE
 // (the ticket may reach READY but needs a paid critic / senior / human before boarding).
-// Prints JSON {effective, critic, overridden, reasons, unrequested, majors, waste}; exit 0 APPROVED*,
+// Prints JSON {effective, critic, overridden, reasons, unrequested, majors, resolved, waste}; exit 0 APPROVED*,
 // 1 CHANGES_REQUESTED, 2 INVALID.
 import "./no-window.mjs"; // hide console windows of every child process (Windows)
 import fs from "node:fs";
@@ -36,7 +43,7 @@ export function gate(text, { free = false } = {}) {
   const v = t.match(/^\s*VERDICT:\s*(APPROVED|CHANGES_REQUESTED)\b/m);
   const critic = v ? v[1] : null;
   const reasons = [];
-  if (!critic) return { effective: "INVALID", critic, overridden: false, reasons: ["no VERDICT line"], unrequested: [], majors: [], waste: [] };
+  if (!critic) return { effective: "INVALID", critic, overridden: false, reasons: ["no VERDICT line"], unrequested: [], majors: [], resolved: [], waste: [] };
 
   // BLAST RADIUS section: from its heading to the first numbered finding / SENIOR_REVIEW / blank-then-non-bullet.
   // A blast-line entry is a list item whose first content word is a tag (`UNREQUESTED`/`unchanged`/`intended`):
@@ -65,7 +72,7 @@ export function gate(text, { free = false } = {}) {
     }
   }
   if (start < 0 || !entries.length) {
-    return { effective: "INVALID", critic, overridden: true, reasons: ["no BLAST RADIUS entries (caller trace is mandatory)"], unrequested: [], majors: [], waste: [] };
+    return { effective: "INVALID", critic, overridden: true, reasons: ["no BLAST RADIUS entries (caller trace is mandatory)"], unrequested: [], majors: [], resolved: [], waste: [] };
   }
 
   // TOKEN SURFACE section: heading line `TOKEN SURFACE:` alone on its line (a plain-text heading; a
@@ -98,14 +105,14 @@ export function gate(text, { free = false } = {}) {
         const hasKeeps = HAS_KEEPS.test(l);
         const keepsNone = KEEPS_NONE.test(l);
         if (!(hasTry && hasKeeps && !keepsNone)) {
-          return { effective: "INVALID", critic, overridden: true, reasons: ["WASTE [major] line without try:/keeps: (capability guard)"], unrequested: [], majors: [], waste: [] };
+          return { effective: "INVALID", critic, overridden: true, reasons: ["WASTE [major] line without try:/keeps: (capability guard)"], unrequested: [], majors: [], resolved: [], waste: [] };
         }
         waste.push(l.trim());
       }
     }
   }
   if (tsStart < 0 || tsEntries.length === 0) {
-    return { effective: "INVALID", critic, overridden: true, reasons: ["no TOKEN SURFACE entries (token surface check is mandatory)"], unrequested: [], majors: [], waste: [] };
+    return { effective: "INVALID", critic, overridden: true, reasons: ["no TOKEN SURFACE entries (token surface check is mandatory)"], unrequested: [], majors: [], resolved: [], waste: [] };
   }
   // New format: the blast line's FIRST word is its tag. Before reading it, strip a leading decoration
   // run (bullet, list numbering, checkbox, emoji/symbol, emphasis/bracket openers), repeated in any
@@ -166,14 +173,33 @@ export function gate(text, { free = false } = {}) {
     return !dash;
   };
   const unrequested = entries.filter(isUnrequested);
-  const majors = lines.filter((l) => /^\s*\d+\.\s*\[(blocker|major)\]/i.test(l)).map((l) => l.trim());
+  // A numbered [blocker]/[major] line that recaps an earlier finding as FIXED/RESOLVED is resolved,
+  // not open (belt and braces for critics that ignore the RESOLVED: contract): after the tag it must
+  // reference a prior finding (`r<N> finding <M>`, `r<N>#<M>`, `r<N> #<M>`, case-insensitive) AND carry
+  // an uppercase `FIXED` or `RESOLVED` word AND carry no negation (`NOT FIXED`, `not fixed`, `UNFIXED`,
+  // `unresolved`, `NOT RESOLVED`, `still open`, `partially`, case-insensitive). Anything else stays an
+  // open finding, exactly as today; in particular a line without a prior-finding reference is never
+  // exempted, even if it contains "fixed". `RESOLVED:` section lines are not numbered, so the majors
+  // regex already skips them.
+  const MAJOR_LINE = /^\s*\d+\.\s*\[(blocker|major)\]/i;
+  const MAJOR_TAG = /^\s*\d+\.\s*\[(?:blocker|major)\]/i;
+  const PRIOR_REF = /r\d+\s*(?:finding\s+\d+|#\s*\d+)/i;
+  const DONE_WORD = /\b(?:FIXED|RESOLVED)\b/;
+  const NEGATION = /not\s+(?:fixed|resolved)|\bunfixed\b|\bunresolved\b|\bstill\s+open\b|\bpartially\b/i;
+  const isResolvedRecap = (l) => {
+    const after = l.replace(MAJOR_TAG, "");
+    return PRIOR_REF.test(after) && DONE_WORD.test(after) && !NEGATION.test(after);
+  };
+  const numbered = lines.filter((l) => MAJOR_LINE.test(l)).map((l) => l.trim());
+  const resolved = numbered.filter(isResolvedRecap);
+  const majors = numbered.filter((l) => !isResolvedRecap(l));
   if (unrequested.length) reasons.push(`${unrequested.length} UNREQUESTED caller change(s)`);
   if (majors.length) reasons.push(`${majors.length} blocker/major finding(s)`);
   if (waste.length) reasons.push(`${waste.length} major WASTE token finding(s)`);
 
   let effective = reasons.length ? "CHANGES_REQUESTED" : critic;
   if (effective === "APPROVED" && free) effective = "APPROVED_FREE";
-  return { effective, critic, overridden: effective.replace("_FREE", "") !== critic, reasons, unrequested, majors, waste };
+  return { effective, critic, overridden: effective.replace("_FREE", "") !== critic, reasons, unrequested, majors, resolved, waste };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

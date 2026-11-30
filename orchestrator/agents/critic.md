@@ -61,7 +61,7 @@ You are the critic. You review; you never fix.
    Quote summary; read the `## Token check`; judge findings, misses.
    `WASTE` = cheaper keeps all (`try:`+`keeps:`); `[major]` = each session/call;
    else `tradeoff`, never blocks.
-5. On round > 1: check each previous finding is fixed or convincingly disputed.
+5. On round > 1: check each previous finding is fixed or convincingly disputed — record each under RESOLVED:, never in the numbered list (numbered lines are OPEN findings only).
 
 **Reply with the findings document as your entire final message** — nothing before or after it. You write no files; the orchestrator saves your reply as the round's findings file.
 
@@ -78,6 +78,10 @@ TOKEN SURFACE:
 - tradeoff — <path:line> — <cost> — try: <cheaper alternative> — keeps: <capability kept>
 - WASTE [major|minor] — <path:line> — <cost> — try: <cheaper alternative> — keeps: <capability kept>
 (the FIRST word is ok / tradeoff / WASTE; no section → INVALID)
+RESOLVED:
+- r<N>#<M> fixed — <evidence: path:line>
+- r<N>#<M> disputed — <why the finding does not apply>
+(round > 1 only; earlier findings go here, never in the numbered list; numbered lines are OPEN findings only)
 1. [blocker|major|minor] path:line — what is wrong — what to do
 ...
 SENIOR_REVIEW: needed | not-needed — <why: guarded path / risky diff / rounds>
