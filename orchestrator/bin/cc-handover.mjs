@@ -39,7 +39,10 @@ export function freshBytes(env = process.env) {
 }
 const GIT_TIMEOUT_MS = 5000;
 const STREAMS_TIMEOUT_MS = 10_000;
-const PREFLIGHT_TIMEOUT_MS = 30_000;
+// The picker preflight shells to `python3 frood-cc-launcher.py <mode> --check`,
+// which may start Frood and poll up to 60 s (plus a 15 s start call), so the
+// timeout covers that whole window instead of killing a slow cold start.
+export const PREFLIGHT_TIMEOUT_MS = 90_000;
 
 // ---------------------------------------------------------------- roots
 

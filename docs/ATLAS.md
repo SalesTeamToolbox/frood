@@ -674,7 +674,7 @@ trap: the command doc is .claude/commands/frood-cc.md, installed by ops/install.
 handler: orchestrator/bin/cc-handover.mjs discover (list), runPicker (pick), runMove (move)
 decides: which live desktop sessions (from ~/.claude/sessions/<pid>.json, pid liveness checked against /proc start time) move to gateway terminals, the launch argv per case (stream / fork / fresh over 25 MB, env CC_HANDOVER_FRESH_MB), the default ticks (active within 2 h, not nested under a parent stream, not busy), and the claim-then-spawn-then-mail order (claim only after --check passes, spawn before mail, one jsonl line per row); no display skips every row with one line (exit 3) before any claim, and a row with no cwd is skipped per row with its --here command printed (ok:false)
 sibling traps: /frood-cc launcher (frood-cc-launcher.py)
-trap: the session id comes from ~/.claude/sessions/<pid>.json (checked against procStart), the claim happens only after --check passes, a stream held by another session is never taken without --force, the old session is mailed, never killed, and the OpenCode /frood-cc copy is installed by ops/install.mjs --global, not orchestrator/bin/install.mjs
+trap: the session id comes from ~/.claude/sessions/<pid>.json (checked against procStart), the claim happens only after --check passes, a stream held by another session is never taken without --force, the old session is mailed, never killed, runMove's preflight shells to `python3 frood-cc-launcher.py <mode> --check` (which may start Frood and poll up to 60 s, so PREFLIGHT_TIMEOUT_MS covers that window), and the OpenCode /frood-cc copy is installed by ops/install.mjs --global, not orchestrator/bin/install.mjs
 
 ## Release train
 

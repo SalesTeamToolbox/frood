@@ -628,6 +628,56 @@ def test_status(monkeypatch, capsys):
 # --- handover ------------------------------------------------------------------
 
 
+def test_status_starts_frood_then_reports_ok(monkeypatch, capsys):
+    # Patched seams: health down, start, then ok — the start line precedes
+    # the one-line health, and status still exits 0.
+    health_fetches = {"n": 0}
+
+    def fetch(url, headers, timeout=5.0):
+        if "/health" in url:
+            health_fetches["n"] += 1
+            return (None, None, "") if health_fetches["n"] == 1 else (200, None, "")
+        return (200, {"data": [{"id": "kimi-k3"}]}, "")
+
+    monkeypatch.setattr(launcher, "_fetch_json", fetch)
+    monkeypatch.setattr(launcher, "read_token", lambda p=None: "status-token-123")
+    seen = {"n": 0}
+
+    def health():
+        seen["n"] += 1
+        return seen["n"] > 1
+
+    monkeypatch.setattr(launcher, "_health_ok", health)
+    calls = []
+    _patch_systemctl(monkeypatch, calls, cat_code=0)
+    monkeypatch.setattr(launcher, "_sleep", lambda s: None)
+    with pytest.raises(SystemExit) as exc:
+        launcher.main(["status"])
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    assert "starting Frood… ready in 0s" in out
+    assert "frood health: ok" in out
+    assert "status-token-123" not in out
+    assert ["systemctl", "--user", "start", "frood.service"] in calls
+
+
+def test_status_no_systemd_prints_unreachable(monkeypatch, capsys):
+    # No systemd user bus (e.g. the claude.bat caller): the old one-line
+    # unreachable, still exit 0, never a traceback.
+    monkeypatch.setattr(launcher, "_fetch_json", lambda *a, **k: (None, None, ""))
+
+    def boom(args, timeout=15):
+        raise FileNotFoundError("systemctl")
+
+    monkeypatch.setattr(launcher, "_systemctl", boom)
+    monkeypatch.setattr(launcher, "read_token", lambda p=None: None)
+    with pytest.raises(SystemExit) as exc:
+        launcher.main(["status"])
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    assert "frood health: unreachable" in out
+
+
 def test_handover_delegates_to_cc_handover(monkeypatch, capsys):
     _patch_tty(monkeypatch, True)
     calls = []

@@ -27,7 +27,7 @@ subscription is already at 100%.
 /frood-cc handover [--mode go|nvidia] [--dry-run] [--yes] [--force]
 ```
 
-This runs `python3 {{ORCH_REPO}}/frood-cc-launcher.py $ARGUMENTS`, which:
+This runs `python3 frood-cc-launcher.py $ARGUMENTS` from the Frood repo root, which:
 
 1. Reads `FROOD_GATEWAY_TOKEN` from the repo `.env`, generating it there if missing.
    A newly generated token restarts Frood so the gateway picks it up.

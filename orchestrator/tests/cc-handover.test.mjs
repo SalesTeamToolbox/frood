@@ -23,6 +23,7 @@ import {
   resolveOnPath,
   defaultDeps,
   rowKind,
+  PREFLIGHT_TIMEOUT_MS,
   FRESH_BYTES,
   FRESH_MB_DEFAULT,
   freshBytes,
@@ -737,6 +738,12 @@ test("the gateway token never appears in argv, stdout or the jsonl", async () =>
 test("loadStreams returns [] when handoff fails", () => {
   assert.deepEqual(loadStreams(() => ({ code: 1, stdout: "", stderr: "boom" })), []);
   assert.deepEqual(loadStreams(() => ({ code: 0, stdout: "not json", stderr: "" })), []);
+});
+
+test("preflight timeout covers the launcher start window", () => {
+  // The picker preflight shells to the launcher's --check, which may start
+  // Frood (15 s start call + 60 s poll); the timeout must not kill it first.
+  assert.ok(PREFLIGHT_TIMEOUT_MS >= 75_000, PREFLIGHT_TIMEOUT_MS);
 });
 
 test("no Claude dependency: pick --dry-run succeeds with Anthropic/Claude env unset", () => {

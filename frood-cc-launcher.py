@@ -196,7 +196,7 @@ def ensure_token(env_path: Path = ENV_PATH) -> str:
         print(f"cannot write gateway token to {env_path}: {exc}")
         sys.exit(EXIT_PREFAIL)
 
-    print("generated a gateway token in .env: restarting Frood so the gateway picks it up")
+    print("generated a gateway token in .env")
     ensure_token.just_generated = True
     return token
 
@@ -386,41 +386,38 @@ def _poll_healthy(timeout_s=FROOD_WAIT_S):
         waited += FROOD_POLL_S
 
 
+class _NoSystemd(Exception):
+    """systemctl/systemd-run are absent (e.g. a non-systemd host)."""
+
+
 def _start_frood():
     """Start Frood and wait up to 60 s. Exits EXIT_PREFAIL when still down."""
     if _frood_unit_exists():
         unit = "frood.service"
-        try:
-            _systemctl(
-                ["systemctl", "--user", "start", unit],
-                timeout=FROOD_START_TIMEOUT_S,
-            )
-        except Exception as exc:
-            print(f"could not start {unit}: {exc}")
-            sys.exit(EXIT_PREFAIL)
+        argv = ["systemctl", "--user", "start", unit]
     else:
         # Never a child of the terminal or the app scope: oomd kills those.
         unit = "frood-adhoc"
         repo = _repo_root()
-        try:
-            _systemctl(
-                [
-                    "systemd-run",
-                    "--user",
-                    "--unit=frood-adhoc",
-                    "--collect",
-                    "-p",
-                    f"WorkingDirectory={repo}",
-                    f"{repo}/.venv/bin/python",
-                    "frood.py",
-                    "--port",
-                    "8000",
-                ],
-                timeout=FROOD_START_TIMEOUT_S,
-            )
-        except Exception as exc:
-            print(f"could not start {unit}: {exc}")
-            sys.exit(EXIT_PREFAIL)
+        argv = [
+            "systemd-run",
+            "--user",
+            "--unit=frood-adhoc",
+            "--collect",
+            "-p",
+            f"WorkingDirectory={repo}",
+            f"{repo}/.venv/bin/python",
+            "frood.py",
+            "--port",
+            "8000",
+        ]
+    try:
+        _systemctl(argv, timeout=FROOD_START_TIMEOUT_S)
+    except FileNotFoundError as exc:
+        raise _NoSystemd(f"{argv[0]} is not on PATH") from exc
+    except Exception as exc:
+        print(f"could not start {unit}: {exc}")
+        sys.exit(EXIT_PREFAIL)
     ok, waited = _poll_healthy()
     if ok:
         print(f"starting Frood… ready in {waited}s")
@@ -431,11 +428,14 @@ def _start_frood():
 
 def _restart_frood():
     """Restart frood.service after a new token; wait up to 60 s for health."""
+    print("restarting Frood to pick up the new gateway token…")
     try:
         _systemctl(
             ["systemctl", "--user", "restart", "frood.service"],
             timeout=FROOD_START_TIMEOUT_S,
         )
+    except FileNotFoundError as exc:
+        raise _NoSystemd("systemctl is not on PATH") from exc
     except Exception as exc:
         print(f"could not restart frood.service: {exc}")
         sys.exit(EXIT_PREFAIL)
@@ -518,7 +518,11 @@ def preflight(mode: str, token: str, no_check: bool) -> None:
             print("Frood is not running: start it with `systemctl --user start frood.service`")
             sys.exit(EXIT_PREFAIL)
     else:
-        _ensure_frood(token_new)
+        try:
+            _ensure_frood(token_new)
+        except _NoSystemd:
+            print("Frood is not running: start it with `python frood.py`")
+            sys.exit(EXIT_PREFAIL)
 
     # 2. /gw/v1/models with bearer auth.
     headers = {"Authorization": f"Bearer {token}"}
@@ -673,8 +677,9 @@ def run_handover(handover_mode: str, dry_run: bool, yes: bool, force: bool) -> i
 def status() -> None:
     """Print one-line status for health, gateway, tiers and current mode.
 
-    A failed health check starts Frood first (as in preflight); status never
-    generates or writes .env.
+    A failed health check starts Frood first (as in preflight, unless no
+    systemd user bus exists — then it stays read-only like before); status
+    never generates or writes .env and always exits 0.
     """
     # Frood health.
     try:
@@ -682,11 +687,15 @@ def status() -> None:
     except Exception:
         h_status = None
     if h_status != 200:
-        _ensure_frood(False)
         try:
-            h_status, _, _ = _fetch_json(HEALTH_URL, {}, timeout=3.0)
-        except Exception:
-            h_status = None
+            _ensure_frood(False)
+        except _NoSystemd:
+            h_status = None  # no systemd here (e.g. the claude.bat caller)
+        else:
+            try:
+                h_status, _, _ = _fetch_json(HEALTH_URL, {}, timeout=3.0)
+            except Exception:
+                h_status = None
     if h_status is None:
         health = "unreachable"
     elif h_status == 200:

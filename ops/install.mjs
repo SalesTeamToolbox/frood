@@ -113,10 +113,18 @@ export function globalPlan() {
     const have = fs.existsSync(target) ? fs.readFileSync(target, "utf8") : null;
     out.push({ f, target, want, state: have === null ? "missing" : have === want ? "ok" : "differs" });
     if (f === "frood-cc.md") {
-      // Only frood-cc goes to OpenCode (the handover backup path).
+      // Only frood-cc goes to OpenCode (the handover backup path). The
+      // repo-local source stays relative (runnable from the checkout); the
+      // OpenCode copy may run from any directory, so render the absolute
+      // launcher path into its body only (the install note already names the
+      // root in both copies).
       const otarget = path.join(odest, f);
+      const owant = want.replaceAll(
+        "python3 frood-cc-launcher.py",
+        `python3 ${path.join(REPO, "frood-cc-launcher.py")}`,
+      );
       const ohave = fs.existsSync(otarget) ? fs.readFileSync(otarget, "utf8") : null;
-      out.push({ f, target: otarget, want, state: ohave === null ? "missing" : ohave === want ? "ok" : "differs" });
+      out.push({ f, target: otarget, want: owant, state: ohave === null ? "missing" : ohave === owant ? "ok" : "differs" });
     }
   }
   return out;

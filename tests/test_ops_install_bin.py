@@ -96,14 +96,20 @@ def test_global_writes_claude_and_opencode_copies(tmp_path):
     assert sorted(p.name for p in (tmp_path / ".config" / "opencode" / "commands").iterdir()) == [
         "frood-cc.md"
     ]
-    # Both copies are the same rendered text; the OpenCode one runs the
-    # repo-root launcher (no stale orphan path).
-    want = f"python3 {REPO}/frood-cc-launcher.py $ARGUMENTS"
+    # Both copies name the rendered repo root (renderGlobal's note) and the
+    # launcher; the repo-local source stays relative (runnable in the
+    # checkout) while the OpenCode copy carries the absolute launcher path
+    # so it works from any directory.
     for copy in (claude_cc, opencode_cc):
         text = copy.read_text(encoding="utf-8")
-        assert want in text, copy
+        assert "frood-cc-launcher.py" in text, copy
+        assert f"Frood repo root: `{REPO}`" in text, copy
         assert "frood-wt/frood-cc-takeover" not in text, copy
-    assert claude_cc.read_text(encoding="utf-8") == opencode_cc.read_text(encoding="utf-8")
+        assert "{{ORCH_REPO}}" not in text, copy
+    assert "python3 frood-cc-launcher.py $ARGUMENTS" in claude_cc.read_text(encoding="utf-8")
+    assert f"python3 {REPO}/frood-cc-launcher.py $ARGUMENTS" in opencode_cc.read_text(
+        encoding="utf-8"
+    )
 
 
 def test_global_check_reports_opencode_drift(tmp_path):
