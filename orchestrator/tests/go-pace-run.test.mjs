@@ -47,6 +47,7 @@ function inHome(h, fn) {
 function env(h, extra = {}) {
   const e = { ...process.env, ORCH_HOME: h, ORCH_NO_NOTIFY: "1", ...extra };
   delete e.OPENCODE_GO_KEY;
+  if (!("ORCH_NO_GO_PACE" in extra)) delete e.ORCH_NO_GO_PACE;
   return e;
 }
 
@@ -125,7 +126,6 @@ test("goPaceNow: ledger: null stays null and does not read the opencode DB", () 
     path.join(h, ".config", "orchestrator", "usage-limits.json"),
     JSON.stringify({ go: { period_anchor: "2026-11-01T00:00:00.000Z" } }),
   );
-  const envDb = env(h, { OPENCODE_DB: db });
   inHome(h, () => {
     const saved = process.env.OPENCODE_DB;
     process.env.OPENCODE_DB = db;
@@ -146,10 +146,36 @@ test("goPaceNow: ledger: null stays null and does not read the opencode DB", () 
       else process.env.OPENCODE_DB = saved;
     }
   });
-  // prev: null also stays null (does not read the real state file)
-  const r2 = goPaceNow({ now, limits: { go: { plan: "go" } }, ledger: { rows: [] }, snapshots: [], health: {}, prev: null });
-  assert.equal(r2.state, "unknown", "prev: null does not read go-pace-state.json");
-  assert.match(r2.reason, /no ledger|no period/);
+  // prev: null must NOT read go-pace-state.json — runs inside inHome with a crafted prev file
+  // near a hysteresis boundary so it fails if prev were read: limits carry a period anchor and a
+  // ledger row on the boundary; the crafted file says over. proj ~91.7 sits in (90, 95): prev: null
+  // => on (no hysteresis memory, proj < 95); reading the file => over (last state over, proj > 90
+  // exit hysteresis). The two must disagree, proving prev is read when absent and not when null.
+  const prevFile = path.join(h, ".config", "orchestrator", "go-pace-state.json");
+  const prevRec = { state: "over", reason: "proj 96", line: "go pace (shadow): OVER mo 96%", at: iso(now), mode: "shadow" };
+  fs.writeFileSync(prevFile, JSON.stringify(prevRec) + "\n");
+  const rNull = goPaceNow({
+    path: prevFile,
+    now,
+    limits: { go: { plan: "go", period_anchor: "2026-12-01T00:00:00.000Z" } },
+    ledger: { rows: [{ t: now - HOUR, usd: 2.6 }] },
+    snapshots: [],
+    health: {},
+    prev: null,
+    noPace: false,
+  });
+  assert.equal(rNull.state, "on", "prev: null => on (prev not read, no hysteresis memory)");
+  const rFile = inHome(h, () => goPaceNow({
+    path: prevFile,
+    now,
+    limits: { go: { plan: "go", period_anchor: "2026-12-01T00:00:00.000Z" } },
+    ledger: { rows: [{ t: now - HOUR, usd: 2.6 }] },
+    snapshots: [],
+    health: {},
+    noPace: false,
+  }));
+  assert.equal(rFile.state, "over", "reading prev file => over (last state over, hysteresis)");
+  assert.notEqual(rNull.state, rFile.state, "prev:null and prev-from-file must disagree, proving prev is read when absent");
 });
 
 // ---- bar 3: CLI status ----
@@ -247,4 +273,35 @@ test("readGoPace: missing/junk => unknown/no state; 31-min-old => unknown/stale;
     }
   });
   assert.equal(fs.existsSync(stateFile), true, "state file still present, untouched by the off read");
+});
+
+// ---- carry-over 4(1): a ledger row with model: null is costed through column[r.model] || minLimit ----
+test("goPaceNow: a model: null row counts 100/minLimit pct, not the raw usd as pct", () => {
+  const h = home();
+  const now = Date.parse("2026-12-03T12:00:00.000Z");
+  const limits = { go: { plan: "go" } }; // minLimit = 15 (kimi-k3, deepseek-v4-pro, …)
+  // Old buggy branch: usd=1 treated as already-pct => p_wk = 2. Fixed: 100*1/15 = 6.67% => p_wk ~13.
+  const r = goPaceNow({ now, limits, ledger: { rows: [{ t: now - HOUR, usd: 1, model: null }] }, snapshots: [], health: {}, prev: null, noPace: false });
+  assert.ok(r.p_wk > 2, `model: null row must be costed via column limit, got p_wk ${r.p_wk}`);
+  assert.ok(Number.isFinite(r.p_wk) && r.p_wk <= 15, `p_wk within cap, got ${r.p_wk}`);
+  // A row with model: "deepseek-v4.1-flash" (limit 100) gives pct 1 => p_wk 2
+  const r2 = goPaceNow({ now, limits, ledger: { rows: [{ t: now - HOUR, usd: 1, model: "deepseek-v4.1-flash" }] }, snapshots: [], health: {}, prev: null, noPace: false });
+  assert.equal(r2.p_wk, 2, "named model row: $1 / $100 = 1% => p_wk 2");
+});
+
+// ---- carry-over 4(2): backtest rolling window opens from usd > 0 rows only ----
+test("backtest: rolling window ignores a $0 row that precedes the first priced row", () => {
+  const h = home();
+  const now = Date.parse("2026-12-03T12:00:00.000Z");
+  const jsonl = path.join(h, ".config", "orchestrator", "go-usage.jsonl");
+  const snap = { at: iso(now), weekly: { pct: 40, resets_at: iso(now + 7 * 24 * HOUR) }, rolling: { pct: 100, resets_at: iso(now + 5 * HOUR) } };
+  fs.writeFileSync(jsonl, JSON.stringify(snap) + "\n");
+  // $0 row (free model) one hour before, then a $20 row 30 min before now
+  const ledger = { rows: [{ t: now - 2 * HOUR, usd: 0 }, { t: now - 0.5 * HOUR, usd: 20 }], unrated: 0 };
+  const res = inHome(h, () => backtest({ now, limits: { go: { plan: "go" } }, ledger }));
+  assert.equal(res.n, 1);
+  // rolling: only the $20 row counts (usd > 0). |20 - 100*0.2| = 0 => MAE 0
+  assert.equal(res.rolling.mae, 0, `rolling MAE must be 0 (only $20 row), got ${res.rolling.mae}`);
+  // weekly: both rows sum to 20, |20 - 40*0.5| = 0
+  assert.equal(res.weekly.mae, 0, `weekly MAE must be 0, got ${res.weekly.mae}`);
 });

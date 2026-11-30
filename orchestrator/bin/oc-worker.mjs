@@ -172,8 +172,9 @@
 //   to that cc agent, in every pace state, without a pace decision; a `ses_` id keeps today's chain.
 //   With --vision (or an image Mandate) cc-worker counts as vision-capable; a first hop that is not the agent
 //   gets cc_pace {state, weekly, projected, at, prepended, role, shadow} (role: the --role, null for --agent) and
-//   go_pace {state, mode, line, at, reason} (go-pacing G4b shadow: read once per launch from go-pace-state.json,
-//   never fails the run; `ORCH_NO_GO_PACE=1` → `off`; no state file → `unknown`). Shadow only: never routes.
+//   go_pace {state, mode, line, at, reason, reordered, would_chain} (go-pacing G4b shadow: read once per launch
+//   from go-pace-state.json, never fails the run; `ORCH_NO_GO_PACE=1` → `off`; no state file → `unknown`.
+//   Shadow only: never routes; mode `on` records reordered/would_chain from the Go tail step).
 //   A detached child takes the launcher's read and chain (env ORCH_PACE_DECISION) and never reads again.
 //   ORCH_PACE_BIN overrides the cc-pace.mjs path (tests).
 // Exit: 0 finished, 3 no final text, 4 timeout, 5 opencode error, 6 every pool in the chain known-down, 7 board
@@ -197,7 +198,7 @@ import crypto from "node:crypto";
 import { appendEvent, atomicWrite, streamsDir } from "./handoff.mjs";
 import { workerOutcome } from "./outcome.mjs";
 import { CHAINS, chainFor } from "./chains.mjs";
-import { readPace, readGoPace, paceChain, ccPaceRecord, goPaceRecord, PACE_POLICY } from "./pace-read.mjs";
+import { readPace, readGoPace, paceChain, ccPaceRecord, goPaceRecord, pacedChain, PACE_POLICY } from "./pace-read.mjs";
 import { readSample, slotConfig, allowedSlots, decisionLog, heldCount, readClearState, writeClearState, nvidiaCapNow, recordNvidia429 } from "./slots.mjs";
 import { allowedRoots, findMain, gitStatusZ, parseStatusZ, footer, mergeEditFence, foldEscapes, finalizeEscapes, hasCompletedWrite } from "./worktree-fence.mjs";
 
@@ -363,6 +364,7 @@ const WATCHDOG_MS = 5000;
 // all night still ends the run.
 const MAX_SLEEP_EXTENSION_MS = 2 * 60 * 60_000;
 // opts.pace: the pace object (or a function returning it, called at most once) used by `--role` expansion;
+// opts.goPace: a function returning the Go pace record (read at most once via goPaceRead ??= readGoPace());
 // opts.chain: an already-decided chain (the detached child). Neither given: today's chain, no pace read.
 export function args(argv, opts = {}) {
   const a = { timeoutMin: 30, idleMin: undefined, resume: undefined, vision: false, graceMin: 15 };
@@ -412,13 +414,15 @@ export function args(argv, opts = {}) {
       if (chain[0] !== cc) chain = [cc, ...chain];
     } else if (!a.session && opts.pace !== undefined) {
       // Pace-aware routing (M4, v2 A4): an `under` pace puts the role's cc agent first (PACE_POLICY). --session pins
-      // the backend (a revision round stays on its agent and session), so it never prepends.
+      // the backend (a revision round stays on its agent and session), so it never prepends. Go pacing (G5b,
+      // shadow by default): `pacedChain` composes paceChain with goTail; mode `shadow` keeps the chain and records
+      // `would_chain`, mode `on` reorders worker/worker-strong by Go state. A launch reads the Go pace at most once.
       const pace = typeof opts.pace === "function" ? opts.pace() : opts.pace;
-      const next = paceChain(a.role, chain, pace);
-      if (next.length > chain.length) {
-        chain = next;
-        a.pacePrepended = true;
-      }
+      const goPace = typeof opts.goPace === "function" ? opts.goPace() : opts.goPace;
+      const route = pacedChain(a.role, chain, { cc: pace, go: goPace, session: false });
+      chain = route.chain;
+      a.pacePrepended = route.prepended === true;
+      a.goRoute = { reordered: route.reordered === true, would_chain: route.would_chain };
     }
     a.agent = chain[0];
     a.fallback = chain.slice(1);
@@ -2740,13 +2744,13 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const goPace = () => (goPaceRead ??= readGoPace());
   let a;
   try {
-    a = inherited ? args(argv, { chain: inherited.chain }) : args(argv, { pace });
+    a = inherited ? args(argv, { chain: inherited.chain }) : args(argv, { pace, goPace });
   } catch (e) {
     console.error(`oc-worker: ${e.message}`);
     process.exit(2);
   }
   a.ccPace = inherited ? inherited.cc_pace : ccPaceRecord(pace(), a.pacePrepended === true, a.role ?? null);
-  a.goPace = inherited ? inherited.go_pace : goPaceRecord(goPace()); // the launch's one Go pace read, on every receipt
+  a.goPace = inherited ? inherited.go_pace : goPaceRecord(goPace(), a.goRoute); // the launch's one Go pace read, on every receipt
   // cc-senior runs opus while fable is over pace: from the same single read (a detached child inherits it).
   a.fableOver = inherited ? inherited.fable_over === true : pace()?.fable?.state === "over";
   // Resolve the fixed/dynamic slot decision once at startup; a usage error exits 2.

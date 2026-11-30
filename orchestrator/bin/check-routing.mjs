@@ -122,10 +122,10 @@ export function checkRouting({ root = REPO, extra = [], models = null } = {}) {
       const at = `${rel.startsWith("..") ? file : rel}:${i + 1}`;
       for (const m of line.matchAll(OC_ID)) {
         const id = m[0];
+        if (/^[-/]*\*/.test(line.slice(m.index + id.length))) continue; // wildcard mention like commandcode/Qwen/* or opencode-go/claude-*
         // Owner rule (2026-11-26): never spend the Go allowance on a Claude model — flag it
         // whether or not the model is in `opencode models`.
         if (isClaudeViaGo(id)) problems.push(`${at}  Claude model through OpenCode Go \`${id}\` (owner rule: Claude runs on the Claude Code subscription)`);
-        if (/^\/?\*/.test(line.slice(m.index + id.length))) continue; // wildcard mention like commandcode/Qwen/*
         const prov = id.split("/")[0];
         if (models && !models.has(id) && !providerHasModels(prov)) absentProviders.set(prov, (absentProviders.get(prov) || 0) + 1);
         else if (models && !models.has(id)) problems.push(`${at}  unknown model ID \`${id}\` (not in opencode models)`);
@@ -170,7 +170,7 @@ export function checkRouting({ root = REPO, extra = [], models = null } = {}) {
       const m = fs.readFileSync(path.join(d, n), "utf8").split(/\r?\n---/)[0].match(/^model:\s*(\S+)/m);
       if (m && isClaudeViaGo(m[1])) problems.push(`${path.join(d, n)}  Claude model through OpenCode Go \`${m[1]}\` (owner rule: Claude runs on the Claude Code subscription)`);
       if (m && lacksDecision(m[1])) problems.push(`${path.join(d, n)}  provider ${m[1].split("/")[0]} has no owner decision (router-health --decide)`);
-      if (m && !modelAllowed(m[1])) problems.push(`${path.join(d, n)}  agent pinned to \`${m[1]}\`, which provider policy does not allow (providers.json)`);
+      if (m && !isClaudeViaGo(m[1]) && !modelAllowed(m[1])) problems.push(`${path.join(d, n)}  agent pinned to \`${m[1]}\`, which provider policy does not allow (providers.json)`);
     }
   }
   return { problems, warn, filesChecked: files.length };

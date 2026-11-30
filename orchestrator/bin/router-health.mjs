@@ -38,7 +38,7 @@ import { agentModel, providerOf, readProviders, SEED_PROVIDERS, classify, isDown
 import { collectUsage, poolHeadroom, loadLimits, LOW_HEADROOM_PCT_DEFAULT } from "./usage.mjs";
 import { opencodeBin } from "./oc-worker.mjs";
 import { CHAINS } from "./chains.mjs";
-import { readPace, PACE_POLICY } from "./pace-read.mjs";
+import { readPace, readGoPace, PACE_POLICY, pacedChain } from "./pace-read.mjs";
 import { statusLine as paceStatusLine } from "./cc-pace.mjs";
 import { collectSessions, buildReport, lineText, projectsDir as ccBurnProjectsDir } from "./cc-burn.mjs";
 
@@ -531,6 +531,14 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       } catch { /* a throw prints nothing */ }
     }
   }
+  // Go pace (G5b): one line after the CC pace/burn lines unless off; text mode only.
+  const goPace = readGoPace();
+  if (!flag("--json") && goPace.state !== "off") {
+    const gLine = typeof goPace.line === "string"
+      ? goPace.line
+      : `go pace: UNKNOWN (${String(goPace.reason).replace(/^go pace: /, "")})`;
+    console.log(gLine.slice(0, 100));
+  }
   const mf = val("--models-file");
   const live = liveModels(mf);
   // Detection is cheap, so it runs even when --if-stale skips the probes.
@@ -555,15 +563,55 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     } catch {}
   }
   const report = await check({ probeModels: flag("--probe") || flag("--probe-all"), probeAll: flag("--probe-all"), models: live, newProviders: detected.providers, free: flag("--free"), probeFree: flag("--probe-free"), authFile: val("--auth-file") });
-  if (flag("--json")) console.log(JSON.stringify({ ...report, pace }, null, 2));
+  if (flag("--json")) console.log(JSON.stringify({ ...report, pace, go_pace: goPace }, null, 2));
   else {
+    // Go pace (G5b): role-line reorder for worker/worker-strong. Mode `shadow` keeps today's lines and records
+    // `would_chain` (printed below as `would use` lines). Mode `on` rewrites the role line when the reordered
+    // head differs from today's `r.use`; a down Go pool is still skipped by health (r.use already reflects it).
+    // Head resolution (finding 1): walk `route.chain` against `report.roles[role].chain` states, taking the first
+    // agent the health report marks healthy (`state === "healthy"`, the same rule `r.use` uses). If `route.chain[0]`
+    // is a `cc-*` agent (Go never moves cc heads) or the resolved head equals `r.use`, keep today's line; the
+    // vision mark comes from the resolved head's row, not from `r.use`; the same resolved head drives the shadow
+    // `would use` line.
+    const goMode = goPace && typeof goPace.mode === "string" ? goPace.mode : "shadow";
+    const shadowWouldUse = [];
     for (const [role, r] of Object.entries(report.roles)) {
       const why = r.chain.filter((c) => c.state !== "healthy").map((c) => `${c.agent}: ${c.state}${c.detail ? ` (${c.detail})` : ""}`);
-      const visionInfo = r.use ? (r.chain.find(c => c.agent === r.use)?.vision ? " 👁" : "") : "";
       const pacePrefix = pacePrefixFor(role, pace);
       const paceSuffix = pacePrefix && role === "senior" ? " (not for guarded paths)" : ""; // guarded senior stays in-session Fable
-      console.log(`${role.padEnd(14)} use ${pacePrefix}${r.use || "NONE — no healthy agent in chain"}${visionInfo}${paceSuffix}${why.length ? `   [skipped ${why.join("; ")}]` : ""}`);
+      const rUse = r.use || null;
+      const visionInfo = rUse ? (r.chain.find((c) => c.agent === rUse)?.vision ? " 👁" : "") : "";
+      let line = `${role.padEnd(14)} use ${pacePrefix}${rUse || "NONE — no healthy agent in chain"}${visionInfo}${paceSuffix}${why.length ? `   [skipped ${why.join("; ")}]` : ""}`;
+      if (role === "worker" || role === "worker-strong") {
+        const route = pacedChain(role, CHAINS[role], { cc: pace, go: goPace });
+        const healthy = new Set(r.chain.filter((c) => c.state === "healthy").map((c) => c.agent));
+        const resolvedHead = route.chain.find((a) => healthy.has(a));
+        const isCcHead = typeof route.chain[0] === "string" && route.chain[0].startsWith("cc-");
+        // Mode `on`: rewrite the role line when the resolved reordered head differs from today's `r.use`.
+        // A `cc-*` head (Go never moves cc heads) or an unchanged head keeps today's line.
+        if (goMode === "on" && resolvedHead && !isCcHead && resolvedHead !== rUse) {
+          const headRow = r.chain.find((c) => c.agent === resolvedHead);
+          const visionInfo = headRow ? (headRow.vision ? " 👁" : "") : "";
+          if (goPace.state === "under") {
+            line = `${role.padEnd(14)} use ${resolvedHead} (go pace UNDER), fallback ${rUse || "NONE"}${visionInfo}${paceSuffix}${why.length ? `   [skipped ${why.join("; ")}]` : ""}`;
+          } else if (goPace.state === "over") {
+            line = `${role.padEnd(14)} use ${resolvedHead} (go pace OVER), Go last${visionInfo}${paceSuffix}${why.length ? `   [skipped ${why.join("; ")}]` : ""}`;
+          }
+        }
+        // Mode `shadow`: record `would use` for each role whose `would_chain` head differs from `r.use`,
+        // independent of the `on` rewrite above. A `cc-*` head (Go never moves cc heads) keeps today's line,
+        // matching what `on` would do (no `would use` printed).
+        if (goMode === "shadow" && route.would_chain) {
+          const resolvedWouldHead = route.would_chain.find((a) => healthy.has(a));
+          const isCcHead = typeof route.would_chain[0] === "string" && route.would_chain[0].startsWith("cc-");
+          if (resolvedWouldHead && !isCcHead && resolvedWouldHead !== rUse) {
+            shadowWouldUse.push(`go pace (shadow): would use ${resolvedWouldHead} for ${role}`);
+          }
+        }
+      }
+      console.log(line);
     }
+    for (const l of shadowWouldUse) console.log(l);
     for (const n of report.notes) console.log(`note: ${n}`);
     // Print free inventory summary ALWAYS (when live available), details only with --free/--probe-free
     if (report.free_inventory) {
