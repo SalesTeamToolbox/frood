@@ -2,6 +2,7 @@
 Makes pushing secrets or private data to a PUBLIC repo mechanically hard: global git hooks,
 a CI scan and an agent tripwire. Fails closed (errors, missing gitleaks/denylist, bad input,
 unknown visibility).
+
 ## 1. Install once per machine (root-owned, the real setup)
     ops/public-guard/install.sh --system   # PRINTS the sudo commands; read them, then run them yourself
 Layout: `/usr/local/lib/public-guard/` (guard.py, hooks), `/etc/public-guard/` (tools.json,
@@ -22,7 +23,6 @@ Fix every finding (rewrite history if committed) until audit exits 0.
 
 ## 3. Redact text
     python3 ops/public-guard/guard.py redact  # stdin -> redacted stdout; fail closed
-
 ## What it checks (pre-push to a public remote; pre-commit on the staged diff)
 - gitleaks over pushed commits incl. merge resolutions and tag messages; config read from the REMOTE
   base, never the pushed tip; the denylist; forbidden paths (.env, keys, *.db ...); real home paths

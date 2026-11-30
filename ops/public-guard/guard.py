@@ -434,6 +434,10 @@ def _pattern_matches_empty(pattern: str, flags: int) -> bool:
     """
     try:
         return re._parser.parse(pattern, flags).getwidth()[0] == 0
+    except AttributeError:
+        import sre_parse
+
+        return sre_parse.parse(pattern, flags).getwidth()[0] == 0
     except Exception:
         # Cannot determine width: fail closed.
         return True

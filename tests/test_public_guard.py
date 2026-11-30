@@ -1528,7 +1528,7 @@ def test_redact_selfcheck_selfcheck_raises_exits_2(inproc, monkeypatch, capsys):
     ],
     ids=["lookahead", "alt-empty", "star", "word-boundary", "lookbehind", "caret", "dollar"],
 )
-def test_redact_empty_matching_entry_refused_at_load(env, pattern):
+def test_redact_empty_matching_entry_refused_at_load(env, inproc, pattern):
     # Any entry that can match the empty string is refused at denylist load:
     # exit 2, empty stdout, generic stderr (no entry text).
     env.write_denylist(f"re:{pattern}")
@@ -1538,6 +1538,19 @@ def test_redact_empty_matching_entry_refused_at_load(env, pattern):
     assert res.stderr.strip()
     assert "hunter2" not in res.stdout + res.stderr
     assert DENY_EMAIL not in res.stdout + res.stderr
+    # Directly confirm the regex matches empty string at load time.
+    assert inproc._pattern_matches_empty(pattern, 0) is True
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    ["x+", "abc", "[a-z]", "re:abc"],
+    ids=["plus", "literal", "charclass", "composite"],
+)
+def test_redact_empty_matching_entry_refused_at_load_negative(inproc, pattern):
+    # Non-empty-matching entries must NOT be flagged by _pattern_matches_empty.
+    g = inproc
+    assert g._pattern_matches_empty(pattern, 0) is False
 
 
 def test_redact_non_empty_entry_still_redacts(env):
@@ -1547,6 +1560,23 @@ def test_redact_non_empty_entry_still_redacts(env):
     assert res.returncode == 0, res.stderr
     assert res.stdout == "[redacted] [redacted] end\n"
     assert "x" not in res.stdout
+
+
+def test_redact_pre_commit_zero_width_entry_loads(env):
+    # A zero-width denylist entry still loads and scans normally in pre-commit:
+    # the denylist is loadable (not refused), and a staged line containing the
+    # secret is flagged as a denylist hit (not redacted, since pre-commit doesn't
+    # redact — it only scans).
+    env.write_denylist("re:(?=hunter2)")
+    repo, remote = env.make_repo()
+    env.commit_raw(repo, {"notes.txt": "initial\n"}, "plant")
+    (repo / "notes.txt").write_text("pw hunter2 end\n")
+    res = env.git("add", "notes.txt", cwd=repo)
+    assert res.returncode == 0, res.stderr
+    res = env.git("commit", "-m", "add secret", cwd=repo)
+    assert res.returncode != 0, res.stderr
+    assert "denylist" in res.stderr, res.stderr
+    assert "hunter2" not in res.stderr, res.stderr
 
 
 def test_redact_anchored_re_entry_redacts_every_line(inproc):
