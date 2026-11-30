@@ -68,49 +68,51 @@ function goHome(extraAgents = {}) {
 function goRec(state, mode = "shadow") {
   return { state, reason: "r", line: `go pace: ${state}`, at: iso(Date.now()), mode };
 }
+// agentModel built from the temp ORCH_HOME agent map, never the real home
+const am = (name) => AGENT_MODELS[name] ?? null;
 test("pacedChain: shadow keeps chain, records would_chain; on reorders worker/worker-strong by Go state", () => {
   // worker, Go under, shadow: chain === paceChain's (cc-worker first), would_chain = goTail's (Go agents front)
-  const cShadow = pacedChain("worker", TODAY, { cc: { state: "under" }, go: goRec("under"), session: false });
+  const cShadow = pacedChain("worker", TODAY, { cc: { state: "under" }, go: goRec("under"), session: false, agentModel: am });
   assert.deepEqual(cShadow.chain, ["cc-worker", ...TODAY], "shadow chain unchanged by goTail");
   assert.deepEqual(cShadow.would_chain, ["cc-worker", "worker", "worker-nvidia", "worker-free"], "shadow would_chain = Go first in tail");
   assert.equal(cShadow.prepended, true);
   assert.equal(cShadow.reordered, false);
 
   // worker, Go under, on: reordered
-  const cOn = pacedChain("worker", TODAY, { cc: { state: "under" }, go: goRec("under", "on"), session: false });
+  const cOn = pacedChain("worker", TODAY, { cc: { state: "under" }, go: goRec("under", "on"), session: false, agentModel: am });
   assert.deepEqual(cOn.chain, ["cc-worker", "worker", "worker-nvidia", "worker-free"], "on: Go agents first in tail");
   assert.equal(cOn.reordered, true);
   assert.equal(cOn.would_chain, null);
 
   // worker, Go over, on: Go last
-  const cOver = pacedChain("worker", TODAY, { cc: { state: "on" }, go: goRec("over", "on"), session: false });
+  const cOver = pacedChain("worker", TODAY, { cc: { state: "on" }, go: goRec("over", "on"), session: false, agentModel: am });
   assert.deepEqual(cOver.chain, ["worker-nvidia", "worker-free", "worker"], "on over: Go last");
   assert.equal(cOver.reordered, true);
 
   // worker-strong, Go over, on
-  const cWs = pacedChain("worker-strong", WS_TODAY, { cc: { state: "on" }, go: goRec("over", "on"), session: false });
+  const cWs = pacedChain("worker-strong", WS_TODAY, { cc: { state: "on" }, go: goRec("over", "on"), session: false, agentModel: am });
   assert.deepEqual(cWs.chain, ["worker-nvidia", "worker-free", "worker-strong"], "on over worker-strong: Go last");
   assert.equal(cWs.reordered, true);
 
   // cc-worker head never moves (cc pace under puts cc-worker first already; goTail reorders tail by Go class:
   // worker is a Go agent -> front of tail under "under"; worker-nvidia is Nvidia -> "other", stays after Go)
-  const cCc = pacedChain("worker", ["cc-worker", "worker-nvidia", "worker"], { cc: { state: "under" }, go: goRec("under", "on"), session: false });
+  const cCc = pacedChain("worker", ["cc-worker", "worker-nvidia", "worker"], { cc: { state: "under" }, go: goRec("under", "on"), session: false, agentModel: am });
   assert.deepEqual(cCc.chain, ["cc-worker", "worker", "worker-nvidia"], "cc head never moves; Go agent front of tail");
 
   // critic/senior/scout never reordered by Go (roles not in DEFAULT_ROLES); CC pace prepend still applies
-  assert.deepEqual(pacedChain("critic", ["critic", "critic-go"], { cc: { state: "under" }, go: goRec("under", "on"), session: false }).chain, ["cc-critic", "critic", "critic-go"], "critic: cc prepend only, no Go reorder");
-  assert.deepEqual(pacedChain("senior", ["senior", "senior-nvidia"], { cc: { state: "under" }, go: goRec("under", "on"), session: false }).chain, ["cc-senior", "senior", "senior-nvidia"], "senior: cc prepend only, no Go reorder");
-  assert.deepEqual(pacedChain("scout", ["scout", "worker-nvidia"], { cc: { state: "on" }, go: goRec("under", "on"), session: false }).chain, ["scout", "worker-nvidia"], "scout: no cc prepend (not in PACE_POLICY), no Go reorder");
+  assert.deepEqual(pacedChain("critic", ["critic", "critic-go"], { cc: { state: "under" }, go: goRec("under", "on"), session: false, agentModel: am }).chain, ["cc-critic", "critic", "critic-go"], "critic: cc prepend only, no Go reorder");
+  assert.deepEqual(pacedChain("senior", ["senior", "senior-nvidia"], { cc: { state: "under" }, go: goRec("under", "on"), session: false, agentModel: am }).chain, ["cc-senior", "senior", "senior-nvidia"], "senior: cc prepend only, no Go reorder");
+  assert.deepEqual(pacedChain("scout", ["scout", "worker-nvidia"], { cc: { state: "on" }, go: goRec("under", "on"), session: false, agentModel: am }).chain, ["scout", "worker-nvidia"], "scout: no cc prepend (not in PACE_POLICY), no Go reorder");
 
   // session: true never reorders (Go tail skipped); CC pace prepend still applies
-  const cSess = pacedChain("worker", TODAY, { cc: { state: "under" }, go: goRec("under", "on"), session: true });
+  const cSess = pacedChain("worker", TODAY, { cc: { state: "under" }, go: goRec("under", "on"), session: true, agentModel: am });
   assert.deepEqual(cSess.chain, ["cc-worker", ...TODAY], "session: cc prepend only, no Go reorder");
   assert.equal(cSess.reordered, false);
   assert.equal(cSess.would_chain, null);
 
   // unknown/off Go state: no reorder
-  assert.deepEqual(pacedChain("worker", TODAY, { cc: { state: "on" }, go: goRec("unknown", "on"), session: false }).chain, TODAY, "unknown Go state: no reorder");
-  assert.deepEqual(pacedChain("worker", TODAY, { cc: { state: "on" }, go: goRec("off", "on"), session: false }).chain, TODAY, "off Go state: no reorder");
+  assert.deepEqual(pacedChain("worker", TODAY, { cc: { state: "on" }, go: goRec("unknown", "on"), session: false, agentModel: am }).chain, TODAY, "unknown Go state: no reorder");
+  assert.deepEqual(pacedChain("worker", TODAY, { cc: { state: "on" }, go: goRec("off", "on"), session: false, agentModel: am }).chain, TODAY, "off Go state: no reorder");
 });
 
 test("pacedChain: throwing agentModel => class other, no throw; chain === c1", () => {
@@ -122,10 +124,10 @@ test("pacedChain: throwing agentModel => class other, no throw; chain === c1", (
 });
 
 test("pacedChain: absent/unrecognised mode => shadow", () => {
-  const r1 = pacedChain("worker", TODAY, { cc: { state: "on" }, go: { ...goRec("under"), mode: "bogus" }, session: false });
+  const r1 = pacedChain("worker", TODAY, { cc: { state: "on" }, go: { ...goRec("under"), mode: "bogus" }, session: false, agentModel: am });
   assert.equal(r1.reordered, false, "unrecognised mode => shadow");
   assert.deepEqual(r1.chain, TODAY);
-  const r2 = pacedChain("worker", TODAY, { cc: { state: "on" }, go: { ...goRec("under") }, session: false }); // no mode
+  const r2 = pacedChain("worker", TODAY, { cc: { state: "on" }, go: { ...goRec("under") }, session: false, agentModel: am }); // no mode
   assert.equal(r2.reordered, false, "absent mode => shadow");
 });
 
