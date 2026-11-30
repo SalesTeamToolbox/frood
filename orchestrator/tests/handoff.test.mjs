@@ -1087,6 +1087,37 @@ test("claim --session: ticket stage shipped -> unchanged (exit 0)", () => {
   assert.equal(run(e, "claim", "--stream", id, "--by", "cc", "--session", "sess-b").status, 0);
 });
 
+function splitTicket(ticketFile, owner, session) {
+  const ticket = JSON.parse(fs.readFileSync(ticketFile, "utf8"));
+  ticket.assignment = { owner, session, harness: "cc", since: ticket.updated, missed_sweeps: 0, worker: null };
+  fs.writeFileSync(ticketFile, JSON.stringify(ticket));
+}
+
+test("claim/consume --session matches assignment.session when owner differs (regression: peer-a owner, sess-b session)", () => {
+  // Stream A: claim/consume by sess-b (matches assignment.session) -> 0
+  const { h, plan, e, repo, id, ticketFile } = boardEnv();
+  splitTicket(ticketFile, "peer-a", "sess-b");
+  assert.equal(run(e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
+  const c1 = run(e, "claim", "--stream", id, "--by", "cc", "--session", "sess-b");
+  assert.equal(c1.status, 0, `claim by sess-b should be 0: ${c1.stderr}`);
+  const c3 = run(e, "consume", "--stream", id, "--session", "sess-b");
+  assert.equal(c3.status, 0, `consume by sess-b should be 0: ${c3.stderr}`);
+  assert.ok(stream(h, id).consumed_at);
+
+  // Stream B: claim/consume by other (matches neither identity) -> 6 naming peer-a
+  const b = boardEnv();
+  splitTicket(b.ticketFile, "peer-a", "sess-b");
+  assert.equal(run(b.e, "write", "--stream", b.id, "--plan", b.plan, "--next", "M1", "--repo", b.repo).status, 0);
+  const claimOther = run(b.e, "claim", "--stream", b.id, "--by", "cc", "--session", "other");
+  assert.equal(claimOther.status, 6);
+  assert.match(claimOther.stderr, new RegExp(`handoff: stream ${b.id} ticket ${b.id} is worked by session peer-a \\(board, updated \\d+s ago\\); re-run with --takeover to take it over`));
+  assert.equal(stream(b.h, b.id).claim, null, "refused claim writes nothing");
+  const consumeOther = run(b.e, "consume", "--stream", b.id, "--session", "other");
+  assert.equal(consumeOther.status, 6);
+  assert.match(consumeOther.stderr, new RegExp(`handoff: stream ${b.id} ticket ${b.id} is worked by session peer-a \\(board, updated \\d+s ago\\); re-run with --takeover to take it over`));
+  assert.equal(stream(b.h, b.id).consumed_at, null, "refused consume writes nothing");
+});
+
 test("consume --session: live board ticket owned by another session -> exit 6 with the documented line", () => {
   const { h, plan, e, repo, id } = boardEnv();
   assert.equal(run(e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);

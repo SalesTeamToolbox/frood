@@ -75,8 +75,8 @@ The tab title is set by the `orchestrator-handoff.js` hook to `[<stream>] <repo>
      `--takeover` (records `taken_from`); no peer-mail needed since it's the same harness.
    - Exit 6: the stream's board ticket is `working` under another live session — that session owns the board ticket
      but never took the stream lease, so a second session can still run `claim`/`consume` and race it. stderr is
-     `handoff: stream <n> ticket <id> is worked by session  (board, updated <age> ago); re-run with --takeover to take it over`.
-     Show that line and ask: "Stream <n>'s ticket <id> is worked by session  on the board. Take it over?" with options
+     `handoff: stream <n> ticket <id> is worked by session `<session>` (board, updated <age> ago); re-run with --takeover to take it over`.
+     Show that line and ask: "Stream <n>'s ticket <id> is worked by session `<session>` on the board. Take it over?" with options
      **Take over** / **Leave it**.
      <!-- cc-only -->
      (AskUserQuestion).
@@ -87,7 +87,7 @@ The tab title is set by the `orchestrator-handoff.js` hook to `[<stream>] <repo>
      **Leave it** stops with **NEEDS YOU**. Never take over without that yes. On **Take over**, re-run the claim with
      `--takeover` (audit-logged to the stream's `lease.jsonl` like a lease takeover); no peer-mail needed since it's
      the same harness.
-     In a nested session report it as `NEEDS OWNER: stream <n> ticket <id> worked by session  on the board` and
+     In a nested session report it as `NEEDS OWNER: stream <n> ticket <id> worked by session `<session>` on the board` and
      stop; never ask the owner directly (no AskUserQuestion).
    - Exit 2: usage error (often a bad `--session`).
      <!-- cc-only -->

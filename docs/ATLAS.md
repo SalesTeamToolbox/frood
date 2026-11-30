@@ -546,7 +546,7 @@ decides: with `--session`, after the session claim is decided (exit 4 for a live
 board ticket `<repo>/.opencode/board/tickets/<stream-name>.json` is read (ticket id == the stream name). A `working`
 ticket whose assignment.owner (or assignment.session) is a different session that is live — the worker pid is alive
 via `alive()`, or `updated` is younger than the adapter's `stale_minutes` — refuses with exit 6:
-`handoff: stream <n> ticket <id> is worked by session  (board, updated <age> ago); re-run with --takeover to take it over`.
+`handoff: stream <n> ticket <id> is worked by session `<session>` (board, updated <age> ago); re-run with --takeover to take it over`.
 `--takeover` overrides and audit-logs a board takeover to `<name>.lease.jsonl` (like a lease takeover). No board dir,
 missing ticket, unparsable JSON, or a non-`working` stage leaves behaviour unchanged (exit 0); the guard never throws.
 trap: a board owner without a stream claim — a session works the ticket but never ran `handoff claim`, so `claim: null`

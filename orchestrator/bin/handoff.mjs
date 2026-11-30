@@ -401,13 +401,21 @@ function boardTicketBusy(repo, id, session, nowMs) {
   if (ticket.stage !== "working") return { busy: false };
   const assignment = ticket.assignment;
   if (!assignment || typeof assignment !== "object" || Array.isArray(assignment)) return { busy: false };
-  const owner = assignment.owner ?? assignment.session;
-  if (!owner || owner === session) return { busy: false };
+  const owner = assignment.owner;
+  const ticketSession = assignment.session;
+  // The claimer works this ticket when --session matches either identity field
+  // (owner is the peer-mail id, session is the desktop/session id per board.mjs).
+  // A falsy owner must not bypass the session check.
+  const isSame = session && (session === owner || session === ticketSession);
+  if (!owner && !ticketSession) return { busy: false }; // no owner recorded at all
+  if (isSame) return { busy: false };
+  // Report the owner id that did not match (owner first, session as fallback).
+  const workedBy = owner || ticketSession;
   const worker = assignment.worker;
   const pidAlive = worker && Number.isInteger(worker.pid) && worker.pid > 0 && alive(worker.pid);
   const fresh = staleMinutes !== undefined && ticketAge(ticket, nowMs) < staleMinutes * 60_000;
   if (!pidAlive && !fresh) return { busy: false };
-  return { busy: true, session: owner, id: ticket.id ?? id, ageMs: ticketAge(ticket, nowMs) };
+  return { busy: true, session: workedBy, id: ticket.id ?? id, ageMs: ticketAge(ticket, nowMs) };
 }
 
 // NAME  STATE  AGE  NEXT, with the stale hint on its own line under the table.
@@ -842,7 +850,8 @@ function usage() {
       "       handoff.mjs release --stream <n> --by <cc|oc> [--to <cc|oc>]\n" +
       "       handoff.mjs child --stream <n> --session <id> --harness <opencode|claude-code> --role <worker|critic|scout|senior|nested|orchestrator>\n" +
       "       (write and note also take --by <cc|oc>; exit 3 = held by the other harness; exit 4 = claimed by a live session with --session;\n" +
-    "        exit 5 = refused: open follow-ups in the plan's Handoff, ticket or defer them, or pass --followups-deferred)",
+    "        exit 5 = refused: open follow-ups in the plan's Handoff, ticket or defer them, or pass --followups-deferred;\n" +
+    "        exit 6 = the stream's board ticket is worked by another live session with --session; --takeover overrides)",
   );
 }
 
