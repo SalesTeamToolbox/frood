@@ -7,7 +7,10 @@ mode: subagent  # oc-only
 model: opencode-go/mimo-v2.6-flash  # oc-only
 permission:  # oc-only
   edit: deny  # oc-only
-  bash: deny  # oc-only
+  bash:  # oc-only
+    "*": deny  # oc-only
+    "*state/frood-workstation*": deny  # oc-only
+    "*SUITE_LOCK=0*": deny  # oc-only
   question: deny  # oc-only
 ---
 
