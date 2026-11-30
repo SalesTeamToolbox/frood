@@ -1,0 +1,4 @@
+{"type":"custom-title","customTitle":"Main session","timestamp":"2026-01-01T00:00:30Z","sessionId":"ses_main"}
+{"type":"user","message":{"content":"fix the bug"},"timestamp":"2026-01-01T00:01:00Z","sessionId":"ses_main","cwd":"/srv/demo-user/projects/frood"}
+{"type":"assistant","message":{"content":"done","model":"claude-sonnet-4-6"},"timestamp":"2026-01-01T00:02:00Z","sessionId":"ses_main"}
+{"type":"assistant","message":{"content":"","tool_use":[{"id":"call-1","name":"peer_send","input":{"to":"ses_b"}}],"timestamp":"2026-01-01T00:03:00Z","sessionId":"ses_main"}

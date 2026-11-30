@@ -70,9 +70,10 @@ export function* events({ since = null, until = null, orch = orchRoot(), skip = 
       let data = {};
       if (key.endsWith(":queued")) {
         kind = "run_start";
+        data = { run: e.run || null };
       } else if (e.kind === "run-done") {
         kind = "run_done";
-        data = { outcome: e.outcome, exit: e.exit, agent: e.agent };
+        data = { outcome: e.outcome, exit: e.exit, agent: e.agent, session: e.session || null, run: e.run || null };
       } else if (e.kind === "run-dead") {
         kind = "run_dead";
       } else if (e.event === "claim") {
@@ -81,6 +82,7 @@ export function* events({ since = null, until = null, orch = orchRoot(), skip = 
         kind = "release";
       } else if (e.event === "child") {
         kind = "child";
+        data = { child: e.session || null, role: e.role || null, harness: e.harness || null };
       }
       if (!kind) continue;
       yield {

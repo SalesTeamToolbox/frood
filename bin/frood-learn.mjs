@@ -124,11 +124,23 @@ function parseArgs(argv) {
     sessionId: null,
     noChildren: false,
     quick: false, // -a / --auto flag
+    since: null,
+    until: null,
+    dumpTimeline: false,
+    format: null,
+    includeScratch: false,
   };
 
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i];
-    const v = () => argv[++i];
+    const v = () => {
+      const val = argv[++i];
+      if (val === undefined) {
+        console.error(`frood-learn: ${k} requires a value`);
+        process.exit(2);
+      }
+      return val;
+    };
     if (k === "--phase") args.phase = parseInt(v(), 10);
     else if (k === "--lens") args.lens = v();
     else if (k === "--propose") args.propose = true;
@@ -139,6 +151,11 @@ function parseArgs(argv) {
     else if (k === "--auto-detect") args.autoDetect = true;
     else if (k === "--session") args.sessionId = v();
     else if (k === "--no-children") args.noChildren = true;
+    else if (k === "--since") args.since = v();
+    else if (k === "--until") args.until = v();
+    else if (k === "--dump-timeline") args.dumpTimeline = true;
+    else if (k === "--format") args.format = v();
+    else if (k === "--include-scratch") args.includeScratch = true;
     else if (k === "--help" || k === "-h") { printUsage(); process.exit(0); }
     else if (!args.stream && !k.startsWith("--")) args.stream = k;
     else if (k.startsWith("--")) { console.error(`frood-learn: unknown flag ${k}`); process.exit(2); }
@@ -2404,6 +2421,56 @@ function printUsage() {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
+
+  // Sweep mode (M1c-ii): --since/--until/--dump-timeline/--format/--include-scratch
+  // route to bin/learn/sweep.mjs (timeline -> graph + coverage). With none of
+  // these flags the rest of main() is unchanged (M0 golden, byte-identical).
+  const sweepRequested =
+    args.since != null ||
+    args.until != null ||
+    args.dumpTimeline ||
+    args.format != null ||
+    args.includeScratch;
+  if (sweepRequested) {
+    if (!args.dumpTimeline) {
+      console.log("sweep detectors land in M2; use --dump-timeline");
+      process.exit(2);
+    }
+    const { runSweep, parseWindow } = await import("./learn/sweep.mjs");
+    // Validate window/format flags before running: an unparseable --since or
+    // --until, or an unsupported --format, exits 2 with a one-line message.
+    if (args.since != null) {
+      const sinceMs = parseWindow(args.since);
+      if (sinceMs === null) {
+        console.error(`frood-learn: invalid --since value: ${args.since}`);
+        process.exit(2);
+      }
+    }
+    if (args.until != null) {
+      const untilMs = parseWindow(args.until);
+      if (untilMs === null) {
+        console.error(`frood-learn: invalid --until value: ${args.until}`);
+        process.exit(2);
+      }
+    }
+    if (args.format != null && args.format !== "json") {
+      console.error(`frood-learn: unsupported --format value: ${args.format}`);
+      process.exit(2);
+    }
+    const result = runSweep({
+      since: args.since,
+      until: args.until,
+      includeScratch: !!args.includeScratch,
+      // META_REVIEW_EXCLUSION holds bare basenames; isExcluded matches a ref's
+      // full path OR its basename, so pass the names through unchanged.
+      metaExclusions: META_REVIEW_EXCLUSION,
+    });
+    console.log(JSON.stringify(result, null, 2));
+    // Return instead of process.exit(0): a forced exit can drop the tail of
+    // large stdout when it is piped (short writes to a pipe are not retried);
+    // letting main() return lets Node flush stdout on normal exit.
+    return;
+  }
 
   // Quick mode (-a/--auto): phase 5 + apply + no-mcp (MUST BE FIRST)
   if (args.quick) {

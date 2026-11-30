@@ -130,6 +130,23 @@ test("peer events() window filter, unmapped harness kept as-is, missing source",
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
+test("peer events() skips the mailbox before querying it (skip predicate)", () => {
+  const home = makeTmpHome();
+  try {
+    const db = writeMailbox(home, [
+      "CREATE TABLE messages (id TEXT PRIMARY KEY, ts INTEGER NOT NULL, from_session TEXT NOT NULL, from_title TEXT NOT NULL DEFAULT '', from_branch TEXT NOT NULL DEFAULT '', to_session TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'unread', expires_at INTEGER NOT NULL);",
+      "CREATE TABLE peers (session_id TEXT PRIMARY KEY, harness TEXT NOT NULL DEFAULT 'claude', title TEXT NOT NULL DEFAULT '', directory TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '', first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL);",
+      "INSERT INTO peers VALUES ('ses_a','claude','A','/d','b',1,2);",
+      "INSERT INTO messages VALUES ('msg1',1700000100000,'ses_a','t','br','ses_b','s','b','unread',0);",
+    ]);
+    const all = withEnv("HOME", home, () => Array.from(events()));
+    assert.equal(all.length, 1);
+    // A valid mailbox yields rows, but skip(dbPath) gates before any query is run.
+    const skipped = withEnv("HOME", home, () => Array.from(events({ skip: (p) => p === db })));
+    assert.deepEqual(skipped, []);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
 test("peer events() binds mailboxDb at call time, not at first next()", () => {
   const a = makeTmpHome();
   const b = makeTmpHome();

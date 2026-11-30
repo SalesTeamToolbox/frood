@@ -109,6 +109,29 @@ test("receipts events() window filter and missing source", () => {
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
+test("receipts events() skips an events file before opening it (skip predicate)", () => {
+  const home = makeTmpHome();
+  try {
+    const out1 = path.join(home, "runs", "fx", "r1.md");
+    fs.mkdirSync(path.dirname(out1), { recursive: true });
+    const p = writeEvents(home, "fx", [
+      JSON.stringify({ key: "run:fx/r1:done", kind: "run-done", at: "2026-01-01T00:01:00Z", session: "ses_1", out: out1 }),
+    ]);
+    fs.writeFileSync(`${out1}.receipt.json`, JSON.stringify({ seconds: 1 }), "utf8");
+    const opened = [];
+    const realReadFileSync = fs.readFileSync;
+    fs.readFileSync = function (file) {
+      opened.push(String(file));
+      return realReadFileSync.apply(this, arguments);
+    };
+    try {
+      const rows = withEnv("HOME", home, () => Array.from(events({ skip: (fp) => fp === p })));
+      assert.deepEqual(rows, []);
+      assert.ok(!opened.includes(p), `skipped events file was opened: ${opened.join(",")}`);
+    } finally { fs.readFileSync = realReadFileSync; }
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
 test("receipts events() binds orchRoot at call time, not at first next()", () => {
   const a = makeTmpHome();
   const b = makeTmpHome();

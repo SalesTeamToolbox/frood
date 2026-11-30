@@ -139,3 +139,32 @@ test("desk events() skips the escalations file before opening it (skip predicate
     } finally { fs.readFileSync = realReadFileSync; }
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test("desk events() skips only the escalations read: acks still run", () => {
+  const home = makeTmpHome();
+  try {
+    const esc = writeDesk(home, "escalations.jsonl", [
+      JSON.stringify({ at: "2026-01-01T00:01:00Z", stream: "fx", key: "k1", reason: "ESCALATE x" }),
+    ].join("\n") + "\n");
+    // Resolutions come from streams/<stem>.acks.jsonl lines with resolved: true.
+    const streamsDir = path.join(home, ".config", "orchestrator", "streams");
+    fs.mkdirSync(streamsDir, { recursive: true });
+    const acks = path.join(streamsDir, "fx.acks.jsonl");
+    fs.writeFileSync(acks, JSON.stringify({ at: "2026-01-01T00:02:00Z", key: "k2", resolved: true }) + "\n", "utf8");
+    const opened = [];
+    const realReadFileSync = fs.readFileSync;
+    fs.readFileSync = function (file) {
+      opened.push(String(file));
+      return realReadFileSync.apply(this, arguments);
+    };
+    try {
+      const rows = withEnv("HOME", home, () => Array.from(events({ skip: (p) => p === esc })));
+      // Escalation suppressed, resolve from acks still yielded.
+      assert.deepEqual(rows.map((r) => [r.kind, r.data.key]), [["resolve", "k2"]]);
+      assert.equal(rows[0].source, "desk");
+      assert.equal(rows[0].stream, "fx");
+      assert.ok(!opened.includes(esc), `skipped escalations was opened: ${opened.join(",")}`);
+      assert.ok(opened.includes(acks), `acks file was not opened: ${opened.join(",")}`);
+    } finally { fs.readFileSync = realReadFileSync; }
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
