@@ -146,15 +146,34 @@ test("goPaceNow: ledger: null stays null and does not read the opencode DB", () 
       else process.env.OPENCODE_DB = saved;
     }
   });
-  // prev: null also stays null (does not read the real state file) — runs inside inHome with a crafted prev
-  // file near a hysteresis boundary so it would fail if prev were read: state file says over at the boundary,
-  // ledger-only says under without it; the two must disagree.
+  // prev: null must NOT read go-pace-state.json — runs inside inHome with a crafted prev file
+  // near a hysteresis boundary so it fails if prev were read: limits carry a period anchor and a
+  // ledger row on the boundary; the crafted file says over. proj ~91.7 sits in (90, 95): prev: null
+  // => on (no hysteresis memory, proj < 95); reading the file => over (last state over, proj > 90
+  // exit hysteresis). The two must disagree, proving prev is read when absent and not when null.
   const prevFile = path.join(h, ".config", "orchestrator", "go-pace-state.json");
-  const prevRec = { state: "over", reason: "proj 96", line: "go pace (shadow): OVER mo 96%", at: iso(Date.now()), mode: "shadow" };
+  const prevRec = { state: "over", reason: "proj 96", line: "go pace (shadow): OVER mo 96%", at: iso(now), mode: "shadow" };
   fs.writeFileSync(prevFile, JSON.stringify(prevRec) + "\n");
-  const r2 = inHome(h, () => goPaceNow({ now, limits: { go: { plan: "go" } }, ledger: { rows: [{ t: now - HOUR, usd: 5 }] }, snapshots: [], health: {}, prev: null }));
-  assert.equal(r2.state, "unknown", "prev: null does not read go-pace-state.json (ledger-only path, no period)");
-  assert.match(r2.reason, /no ledger|no period/);
+  const rNull = goPaceNow({
+    now,
+    limits: { go: { plan: "go", period_anchor: "2026-12-01T00:00:00.000Z" } },
+    ledger: { rows: [{ t: now - HOUR, usd: 2.6 }] },
+    snapshots: [],
+    health: {},
+    prev: null,
+    noPace: false,
+  });
+  assert.equal(rNull.state, "on", "prev: null => on (prev not read, no hysteresis memory)");
+  const rFile = inHome(h, () => goPaceNow({
+    now,
+    limits: { go: { plan: "go", period_anchor: "2026-12-01T00:00:00.000Z" } },
+    ledger: { rows: [{ t: now - HOUR, usd: 2.6 }] },
+    snapshots: [],
+    health: {},
+    noPace: false,
+  }));
+  assert.equal(rFile.state, "over", "reading prev file => over (last state over, hysteresis)");
+  assert.notEqual(rNull.state, rFile.state, "prev:null and prev-from-file must disagree, proving prev is read when absent");
 });
 
 // ---- bar 3: CLI status ----
