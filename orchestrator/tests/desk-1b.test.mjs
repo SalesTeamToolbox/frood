@@ -388,10 +388,10 @@ test("shipAndPush: board ticket not ready -> skipped without a page", async () =
 
 test("degraded mode: driveOnce on orphaned stream runs APPROVED daemon merge action", async () => {
   const h = home();
-  const stream = "s1";
+  const stream = "s1b-degraded"; // own stream/slug: wakeHolder's dry-run Set is process-wide under --test-isolation=none
   mkStream(h, stream);
   const repo = gitRepo();
-  const slug = "t9";
+  const slug = "t1b-degraded";
   const board = boardRoot({ slug, baseSha: repo.base, stage: "working" });
   const { runDir, ticketPath } = deskTicket(h, stream, slug, { worktree: repo.dir, repo: board, base: "main" });
   // driver=daemon ticket: the desk must still act on it while the stream is orphaned.
@@ -424,10 +424,16 @@ test("degraded mode: driveOnce on orphaned stream runs APPROVED daemon merge act
 
   const { driveOnce } = await import("../bin/desk.mjs");
   const ctx = { interval: 30, lastPoll: null, printed: new Set() };
+  const savedEnv = { ORCH_DAEMON_DRY_RUN: process.env.ORCH_DAEMON_DRY_RUN, ORCH_NOW_MS: process.env.ORCH_NOW_MS };
   await inHome(h, now + 90 * 60_000, async () => {
     process.env.ORCH_DAEMON_DRY_RUN = "1";
     process.env.ORCH_NOW_MS = String(now + 90 * 60_000);
-    const handled = await driveOnce(ctx);
+    let handled;
+    try {
+      handled = await driveOnce(ctx);
+    } finally {
+      for (const [k, v] of Object.entries(savedEnv)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    }
     const merge = handled.find((x) => x.key === `verdict:${slug}/worker-r1`);
     assert.ok(merge, "driveOnce handled the verdict event");
     assert.equal(merge.outcome, "merge", "orphaned daemon ticket gets merge action (dry run), not paged");
