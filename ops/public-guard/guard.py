@@ -8,6 +8,7 @@ Subcommands:
   pre-commit                            (git pre-commit hook; scans the staged diff)
   audit [--history] [<repo-path>]       (scan a whole repo before making it public)
   is-public <remote-url>                (print public|private|unknown)
+  redact                              (stdin -> redacted stdout; fail closed)
 
 There is deliberately NO environment variable, flag or file that skips a block.
 The only way past a finding is a human typing the repo name at /dev/tty.
@@ -18,6 +19,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import os
+import pwd
 import re
 import select
 import shutil
@@ -26,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import warnings
 
 ZERO = "0" * 40
 DEFAULT_TOML = "[extend]\nuseDefault = true\n"
@@ -39,6 +42,21 @@ PRIVATE_REMOTES_FILE = SYSTEM_DIR + "/private-remotes.txt"
 # any parent directory up to TRUST_ROOT may be group- or world-writable.
 TRUSTED_UID = 0
 TRUST_ROOT = "/"
+# Test-only escape hatch: when pytest is running (PYTEST_CURRENT_TEST set), the env
+# var PUBLIC_GUARD_TEST_NO_SYSTEM=1 forces system_mode() to False so the suite never
+# reads the real system config dir. A real hook run never sees PYTEST_CURRENT_TEST, and
+# even if every variable were forged the installed system copy is immune: system_mode()
+# ignores the switch when its own file is owned by uid 0 (TRUSTED_UID) or lies under
+# SYSTEM_DIR (/etc/public-guard), the system lib dir install.sh uses
+# (/usr/local/lib/public-guard) or the user config dir (~/.config/public-guard). The
+# user config dir is resolved from the passwd entry (not forgeable $HOME) and any
+# realpath with a /.config/public-guard/ segment also counts as installed. The defaults
+# below are captured at import so test monkeypatching of TRUSTED_UID/SYSTEM_DIR cannot
+# accidentally make a test copy immune.
+_TEST_NO_SYSTEM = "PYTEST_CURRENT_TEST" in os.environ
+_SYSTEM_DIR_DEFAULT = SYSTEM_DIR
+_SYSTEM_LIB_DIR_DEFAULT = "/usr/local/lib/public-guard"
+_TRUSTED_UID_DEFAULT = TRUSTED_UID
 CACHE_TTL = 24 * 3600
 POLICY_FILES = (".public-guard-allow", ".gitleaks.toml")
 MAX_SHOWN = 50
@@ -102,6 +120,41 @@ def untrusted_reason(path: str):
 
 
 def system_mode() -> bool:
+    # Test-only escape hatch: force non-system mode so the suite never reads the real
+    # system config dir. Honoured only under pytest (_TEST_NO_SYSTEM) with the env var
+    # set, and never for an installed/trusted guard.py copy (its own file owned by
+    # TRUSTED_UID, or lying under SYSTEM_DIR /etc/public-guard, the system lib dir
+    # /usr/local/lib/public-guard that install.sh --system uses, or the user config dir
+    # ~/.config/public-guard), so a real hook run can never be downgraded just
+    # by setting environment variables.
+    if _TEST_NO_SYSTEM and os.environ.get("PUBLIC_GUARD_TEST_NO_SYSTEM") == "1":
+        guard_file = os.path.realpath(__file__)
+        trusted = False
+        try:
+            st = os.stat(guard_file)
+            if st.st_uid == _TRUSTED_UID_DEFAULT:
+                trusted = True
+            sys_root = os.path.realpath(_SYSTEM_DIR_DEFAULT)
+            if guard_file == sys_root or guard_file.startswith(sys_root + os.sep):
+                trusted = True
+            lib_root = os.path.realpath(_SYSTEM_LIB_DIR_DEFAULT)
+            if guard_file == lib_root or guard_file.startswith(lib_root + os.sep):
+                trusted = True
+            user_conf = os.path.realpath(
+                os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".config", "public-guard")
+            )
+            if guard_file == user_conf or guard_file.startswith(user_conf + os.sep):
+                trusted = True
+            # Also treat any realpath with a /.config/public-guard/ parent segment as
+            # installed (covers symlinked/forged $HOME).
+            if "/.config/public-guard/" in guard_file or guard_file.endswith(
+                "/.config/public-guard"
+            ):
+                trusted = True
+        except OSError:
+            pass
+        if not trusted:
+            return False
     try:
         st = os.stat(SYSTEM_DIR)
     except OSError:
@@ -372,6 +425,29 @@ def git_blob(rev_path: str, cwd=None):
 # --------------------------------------------------------------------------- denylist + rules
 
 
+def _pattern_matches_empty(pattern: str, flags: int) -> bool:
+    """True if `pattern` can match the empty string (minimum width == 0).
+
+    Such an entry would splice "[redacted]" at every position and can never be
+    bounded, so redact refuses it at load time (fail closed). Checked only in
+    cmd_redact; load_denylist() itself is unchanged so pre-push/pre-commit/audit
+    keep scanning with the original matcher set.
+    """
+    try:
+        parser = re._parser  # Python 3.11+
+    except AttributeError:
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                import sre_parse as parser
+        except Exception:
+            return True  # cannot determine width: fail closed
+    try:
+        return parser.parse(pattern, flags).getwidth()[0] == 0
+    except Exception:
+        return True  # cannot determine width: fail closed
+
+
 def load_denylist():
     path = os.path.join(conf_dir(), "denylist.txt")
     try:
@@ -413,6 +489,170 @@ def private_path_hits(text: str):
             if m.group(1).lower() in PLACEHOLDER_NAMES:
                 continue
             yield m.group(0)
+
+
+MAX_INPUT = 50 * 1024 * 1024  # bytes: refuse to redact larger input, fail closed
+
+
+def home_form(hit: str) -> str:
+    """Home-relative form of a PRIVATE_PATH_RES match: home dir, drive, or slug -> ~/ (or ~).
+
+    The hit already includes the username and its trailing separator, so the result never
+    carries the username; anything this cannot classify yields [redacted], never the raw hit.
+    """
+    norm = hit.replace("\\", "/")
+    segs = [s for s in norm.split("/") if s]
+    if segs and re.fullmatch(r"[A-Za-z]:", segs[0]):
+        segs.pop(0)  # drop a drive letter; what remains is a home/users path
+    if segs and segs[0].lower() in ("home", "users"):
+        return "~/"
+    if re.fullmatch(r"-home-[A-Za-z0-9_]+-", hit):
+        return "~"
+    return "[redacted]"
+
+
+# Line break regex mirroring str.splitlines(): \r\n is one break, then \n \r \v \f
+# \x1c-\x1e \x85 \u2028 \u2029. Diff/audit scanning splits on "\n" only; commit-message
+# scanning uses splitlines(). redact_text covers both models.
+_LINE_BREAK_RE = re.compile(r"\r\n|[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]")
+
+
+def _splitlines_positions(s: str):
+    """Yield (start, end) of each str.splitlines() segment of `s`."""
+    start = 0
+    for m in _LINE_BREAK_RE.finditer(s):
+        yield (start, m.start())
+        start = m.end()
+    yield (start, len(s))
+
+
+def redact_text(text: str, deny) -> str:
+    """Redact every denylist match (scan semantics) and every private path in `text`.
+
+    Splits on "\n" only (like diff/audit scanning), keeps the terminator, and matches
+    each body with a trailing "\r" stripped (re-appended in output). Denylist spans are
+    collected per "\n"-line body (diff/audit model), per the unstripped part (so matches
+    crossing "\r", e.g. re:acme\\s / re:\\bjane\\W, are not leaked) and per splitlines()
+    segment of each body (commit-message model), mapped back to line coordinates and
+    merged, so a hit under any line model is redacted. All spans are collected against
+    the original line and merged, so an earlier entry cannot partially rewrite a later
+    entry's match and leak its tail.
+    """
+    parts = text.split("\n")
+    out = []
+    for i, part in enumerate(parts):
+        term = "\n" if i < len(parts) - 1 else ""
+        cr = ""
+        body = part
+        if body.endswith("\r"):
+            body = body[:-1]
+            cr = "\r"
+        spans = []
+        # Diff/audit model: match against the "\n"-line body (trailing \r stripped).
+        for rx in deny:
+            for m in rx.finditer(body):
+                spans.append((m.start(), m.end(), True))
+        # CRLF fail-open pass: match against the unstripped "\n"-line part (keeps "\r"),
+        # clipping each span end to len(body) so the "\r" terminator is re-appended
+        # unchanged. Entries like re:acme\s / re:\bjane\W match the scan but are leaked
+        # when matching only the stripped body.
+        for rx in deny:
+            for m in rx.finditer(part):
+                start, end = m.start(), min(m.end(), len(body))
+                if end > start:
+                    spans.append((start, end, True))
+        # Commit-message model: match per splitlines() segment, offsets mapped back.
+        for seg_start, seg_end in _splitlines_positions(body):
+            for rx in deny:
+                for m in rx.finditer(body[seg_start:seg_end]):
+                    spans.append((seg_start + m.start(), seg_start + m.end(), True))
+        for start, end, hit in private_path_spans(body):
+            spans.append((start, end, False))
+        merged = _merge_spans(spans)
+        if not merged:
+            out.append(body + cr + term)
+            continue
+        pieces = []
+        prev = 0
+        for start, end, any_deny in merged:
+            pieces.append(body[prev:start])
+            pieces.append("[redacted]" if any_deny else home_form(body[start:end]))
+            prev = end
+        pieces.append(body[prev:])
+        out.append("".join(pieces) + cr + term)
+    return "".join(out)
+
+
+def _merge_spans(spans):
+    """Merge overlapping or adjacent spans.
+
+    Each span is (start, end, is_denylist). Returns [(start, end, any_denylist)].
+    """
+    if not spans:
+        return []
+    spans = sorted(spans, key=lambda s: (s[0], s[1]))
+    merged = []
+    cur_start, cur_end, cur_deny = spans[0]
+    for start, end, is_deny in spans[1:]:
+        if start <= cur_end:  # overlapping or adjacent
+            if end > cur_end:
+                cur_end = end
+            cur_deny = cur_deny or is_deny
+        else:
+            merged.append((cur_start, cur_end, cur_deny))
+            cur_start, cur_end, cur_deny = start, end, is_deny
+    merged.append((cur_start, cur_end, cur_deny))
+    return merged
+
+
+def private_path_spans(text: str):
+    """Yield (start, end, text) for every non-placeholder PRIVATE_PATH_RES hit."""
+    for rx in PRIVATE_PATH_RES:
+        for m in rx.finditer(text):
+            if m.group(1).lower() in PLACEHOLDER_NAMES:
+                continue
+            yield (m.start(), m.end(), m.group(0))
+
+
+_REDACTED_TOKEN = "[redacted]"
+
+
+def _line_has_leak(line: str, deny) -> bool:
+    """True if any denylist entry matches `line` anywhere.
+
+    No exemption for matches landing on a [redacted] token boundary: a zero-width
+    lookahead such as re:(?=hunter2) can match right after an inserted token, so any
+    re-scan hit means redaction failed.
+    """
+    for rx in deny:
+        for m in rx.finditer(line):
+            return True
+    return False
+
+
+def _self_check_has_leak(text: str, deny) -> bool:
+    """Re-scan redacted `text` with exactly the scan's matchers under both line models.
+
+    Diff/audit model: split on "\n", keep any trailing "\r". Commit-message model:
+    str.splitlines(). Also re-scan for raw private paths with the scan's own
+    private_path_hits. Any remaining denylist hit (even zero-width), or any raw
+    private-path hit, means redaction failed → leak. Rare inputs such as a nested
+    home path can produce a residual hit; callers must treat any non-zero exit from
+    cmd_redact as "no redacted text".
+    """
+    # Diff/audit model: "\n"-split lines, "\r" kept.
+    for part in text.split("\n"):
+        if _line_has_leak(part, deny):
+            return True
+        if any(True for _ in private_path_hits(part)):
+            return True
+    # Commit-message model: splitlines().
+    for seg in text.splitlines():
+        if _line_has_leak(seg, deny):
+            return True
+        if any(True for _ in private_path_hits(seg)):
+            return True
+    return False
 
 
 def forbidden_match(path: str):
@@ -1060,6 +1300,55 @@ def cmd_is_public(args: list[str]) -> int:
     return 0
 
 
+def cmd_redact(args: list[str]) -> int:
+    """redact: stdin (UTF-8, errors=replace) -> redacted stdout, exit 0.
+
+    Fail closed: on any denylist error (missing, unreadable, untrusted system-mode
+    config, bad regex) or input over 50 MB, write nothing to stdout, a one-line
+    reason to stderr, exit 2. Denylist entries never appear on stdout or stderr.
+    """
+    if args:
+        sys.stderr.write("PUBLIC-GUARD: redact: takes no arguments\n")
+        return 2
+    try:
+        # Read only one byte past the cap so a huge stdin is never fully allocated.
+        data = sys.stdin.buffer.read(MAX_INPUT + 1)
+    except OSError:
+        sys.stderr.write("PUBLIC-GUARD: redact: cannot read stdin (fail closed)\n")
+        return 2
+    if len(data) > MAX_INPUT:
+        sys.stderr.write("PUBLIC-GUARD: redact: input over 50 MB; refusing (fail closed)\n")
+        return 2
+    try:
+        # load_denylist() and redact_text() are fail-closed: any error (bad denylist, a
+        # pathological entry, a decode/redaction problem) blocks with nothing on stdout.
+        deny = load_denylist()
+        # Fail closed at load: any entry that can match its own "[redacted]" output
+        # token (search, not fullmatch: covers substrings, lookarounds) can never be
+        # fully removed, so refuse outright instead of looping.
+        if any(rx.search(_REDACTED_TOKEN) for rx in deny):
+            sys.stderr.write("PUBLIC-GUARD: redact: denylist unavailable (fail closed)\n")
+            return 2
+        # Fail closed at load: refuse any entry that can match an empty string — such an
+        # entry would splice "[redacted]" at every position and can never be bounded.
+        if any(_pattern_matches_empty(rx.pattern, rx.flags) for rx in deny):
+            sys.stderr.write("PUBLIC-GUARD: redact: denylist unavailable (fail closed)\n")
+            return 2
+        text = redact_text(data.decode("utf-8", "replace"), deny)
+        # Fail-closed self-check: re-scan the redacted output with exactly the scan's
+        # matchers under both line models. Any remaining hit means redaction failed.
+        if _self_check_has_leak(text, deny):
+            sys.stderr.write("PUBLIC-GUARD: redact: redaction failed (fail closed)\n")
+            return 2
+    except Exception:  # noqa: BLE001 - fail closed on any denylist/redaction/self-check error
+        # denylist path/entries never appear on stderr: reason is generic and path-free
+        sys.stderr.write("PUBLIC-GUARD: redact: denylist unavailable (fail closed)\n")
+        return 2
+    sys.stdout.buffer.write(text.encode("utf-8"))
+    sys.stdout.buffer.flush()
+    return 0
+
+
 def main(argv: list[str]) -> int:
     if not argv or argv[0] in ("-h", "--help"):
         sys.stdout.write(__doc__ or "")
@@ -1076,6 +1365,8 @@ def main(argv: list[str]) -> int:
             return cmd_audit(rest)
         if cmd == "is-public":
             return cmd_is_public(rest)
+        if cmd == "redact":
+            return cmd_redact(rest)
         sys.stderr.write(f"unknown command {cmd}\n")
         return 2
     except GuardError as exc:

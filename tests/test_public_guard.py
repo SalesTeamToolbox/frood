@@ -11,6 +11,7 @@ for guard.py's private-path scan.
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 import pty
@@ -65,11 +66,15 @@ class Env:
             GIT_COMMITTER_EMAIL="t@example.com",
             PATH=f"{self.stub}:{os.environ['PATH']}",
             PUBLIC_GUARD_FORCE_PUBLIC="1",
+            PUBLIC_GUARD_TEST_NO_SYSTEM="1",
         )
         self.guard_dir = self.home / ".config" / "public-guard"
         # Run a copy of ops/public-guard whose SYSTEM_DIR does not exist, so these user-mode tests keep
-        # working on a machine that has the real root-owned system install. (Deliberately not an env
-        # var: anything that forces user mode at runtime would be a bypass.)
+        # working on a machine that has the real root-owned system install. The suite sets the test-only
+        # switch PUBLIC_GUARD_TEST_NO_SYSTEM=1 so system_mode() never reads the real system config dir;
+        # the installed copy ignores the switch (its guard.py is uid-0-owned or lies under SYSTEM_DIR,
+        # the system lib dir or the user config dir), so a real hook run can never be downgraded by env
+        # vars alone.
         self.src = tmp / "pg-src"
         shutil.copytree(GUARD_DIR, self.src)
         code = GUARD.read_text()
@@ -80,7 +85,7 @@ class Env:
         self.guard = self.src / "guard.py"
         self.install_sh = self.src / "install.sh"
 
-    def run(self, cmd, cwd=None, env_extra=None, drop=(), input_=None, check=False):
+    def run(self, cmd, cwd=None, env_extra=None, drop=(), input_=None, check=False, timeout=None):
         env = dict(self.base)
         for k in drop:
             env.pop(k, None)
@@ -93,6 +98,7 @@ class Env:
             text=True,
             input=input_,
             start_new_session=True,  # no controlling tty: agent-shell conditions
+            timeout=timeout,
         )
         if check:
             assert res.returncode == 0, f"{cmd} failed: {res.stdout}\n{res.stderr}"
@@ -351,6 +357,14 @@ def load_guard():
     return mod
 
 
+def load_guard_from(path: Path):
+    """Load a copy of guard.py from an arbitrary path (its __file__ is `path`)."""
+    spec = importlib.util.spec_from_file_location("pg_guard_copy_under_test", str(path))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 @pytest.fixture
 def inproc(env, monkeypatch):
     """guard.py imported in-process, pointed at the temp HOME, stubs allowed under /tmp."""
@@ -359,6 +373,9 @@ def inproc(env, monkeypatch):
     for k in list(os.environ):
         if k.startswith("PUBLIC_GUARD_"):
             monkeypatch.delenv(k)
+    # Re-set the test-only no-system switch (deleted above): it forces system_mode()
+    # to False under pytest so the suite never touches the real system config dir.
+    monkeypatch.setenv("PUBLIC_GUARD_TEST_NO_SYSTEM", "1")
     monkeypatch.setattr(g, "UNTRUSTED_PREFIXES", ())
     # user mode even when this machine has the real system install (the sysmode fixture re-points it)
     nosys = env.home.parent / "no-system-install"
@@ -1057,11 +1074,16 @@ def test_failing_gh_is_unknown_and_failing_gitleaks_blocks(env, inproc):
         inproc.run_gitleaks(["git"], ".", None, cwd=str(env.work))
 
 
-def test_real_usr_bin_binaries_pass_the_real_policy(env):
-    """No monkeypatching: root-owned /usr/bin/gitleaks is accepted by the shipped policy."""
+def test_real_usr_bin_binaries_pass_the_real_policy(env, monkeypatch):
+    """No monkeypatching: root-owned /usr/bin/gitleaks is accepted by the shipped policy.
+
+    Runs with the test-only no-system switch so it never reads the real system config
+    dir (the box may have a root-owned system install).
+    """
     g = load_guard()
     if not os.path.exists("/usr/bin/gitleaks"):
         pytest.skip("no /usr/bin/gitleaks")
+    monkeypatch.setenv("PUBLIC_GUARD_TEST_NO_SYSTEM", "1")
     old = os.environ["HOME"]
     os.environ["HOME"] = str(env.home)
     try:
@@ -1072,6 +1094,9 @@ def test_real_usr_bin_binaries_pass_the_real_policy(env):
 
 @pytest.fixture
 def sysmode(env, inproc, monkeypatch):
+    # Clear the test-only no-system switch: this fixture deliberately exercises
+    # real system mode against a fake SYSTEM_DIR.
+    monkeypatch.delenv("PUBLIC_GUARD_TEST_NO_SYSTEM", raising=False)
     sysdir = env.home.parent / "etc-public-guard"
     sysdir.mkdir()
     sysdir.chmod(0o755)
@@ -1128,6 +1153,9 @@ def test_user_mode_warns_on_every_run_and_system_mode_does_not(env, inproc, monk
     sysdir = env.home.parent / "sysd"
     sysdir.mkdir()
     sysdir.chmod(0o755)
+    # This part exercises real system mode against a fake SYSTEM_DIR: clear the
+    # test-only no-system switch so system_mode() is not forced to user mode.
+    monkeypatch.delenv("PUBLIC_GUARD_TEST_NO_SYSTEM", raising=False)
     monkeypatch.setattr(inproc, "SYSTEM_DIR", str(sysdir))
     assert inproc.main(["pre-push", "origin", "/srv/local.git"]) == 0
     assert "USER mode" not in capsys.readouterr().err
@@ -1266,3 +1294,615 @@ def test_readme_states_the_limits_plainly():
     for phrase in ("string tripwire", "printf --no-ver", "passwordless sudo", "push protection"):
         assert phrase in text, phrase
     assert len(text.splitlines()) <= 40
+
+
+# ------------------------------------------------------------------------------ redact
+
+
+def run_redact(env, text: str = "", timeout: float = 30):
+    return env.run([PYTHON, str(env.guard), "redact"], input_=text, timeout=timeout)
+
+
+def test_redact_literal_entry(env):
+    res = run_redact(env, f"contact {DENY_EMAIL} now\n")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == "contact [redacted] now\n"
+    assert DENY_EMAIL not in res.stdout and DENY_EMAIL not in res.stderr
+
+
+def test_redact_re_entry(env):
+    env.write_denylist("re:sk-or-v1-[0-9a-f]+")
+    res = run_redact(env, f"key {OR_KEY} done\n")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == "key [redacted] done\n"
+    assert OR_KEY not in res.stdout and OR_KEY not in res.stderr
+
+
+def test_redact_literal_is_case_insensitive(env):
+    res = run_redact(env, f"Contact {DENY_EMAIL.upper()} Now\n")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == "Contact [redacted] Now\n"
+    assert DENY_EMAIL.upper() not in res.stdout
+
+
+def test_redact_home_path(env):
+    res = run_redact(env, f"path={HOME_PATH}\n")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == "path=~/projects/x\n"
+
+
+def test_redact_windows_and_slug_paths(env):
+    # Assemble the private paths at runtime so no contiguous private-path pattern
+    # appears in this committed source (guard.py's own scan runs on the staged diff).
+    hit = "C:" + "\\Users\\" + "zed42\\notes.txt and build/" + "-home-" + "zed42-out/log\n"
+    res = run_redact(env, hit)
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == "~" + "/notes.txt and build/" + "~out/log\n"
+
+
+def test_redact_windows_case_variants(env):
+    # Assembled at runtime: no contiguous private-path pattern in committed source.
+    u = "zed42"
+    variants = [
+        "c:" + "\\users\\" + u + "\\notes.txt",
+        "C:/" + "users/" + u + "/x",
+        "/Users/" + u + "/z",
+    ]
+    inp = " ".join(variants) + "\n"
+    res = run_redact(env, inp)
+    assert res.returncode == 0, res.stderr
+    # every home path collapses to ~/... and no private segment leaks
+    assert res.stdout == "~/notes.txt ~/x ~/z\n"
+    for needle in (u, "Users", "users", "\\", "C:"):
+        assert needle not in res.stdout, (needle, res.stdout)
+
+
+def test_redact_non_utf8_stdin_decodes_replace(inproc, monkeypatch):
+    g = inproc
+    monkeypatch.setattr(sys, "stdin", _Stdin(b"caf\xff\xfe\n"))
+    captured = _BufOut()
+    monkeypatch.setattr(sys, "stdout", captured)
+    assert g.cmd_redact([]) == 0
+    assert captured.buffer.getvalue() == b"caf" + "\ufffd\ufffd".encode("utf-8") + b"\n"
+
+
+def test_redact_exit_2_keeps_stdout_empty_when_input_has_hit(env):
+    (env.guard_dir / "denylist.txt").unlink()
+    res = run_redact(env, f"contact {DENY_EMAIL}\n")
+    assert res.returncode == 2, res.stderr
+    assert res.stdout == ""
+    assert res.stderr.strip()
+    assert DENY_EMAIL not in res.stdout + res.stderr
+
+
+def test_redact_idempotent(env):
+    text = f"contact {DENY_EMAIL} at {HOME_PATH}; see {HOME_PATH}\n"
+    once = run_redact(env, text).stdout
+    assert once == "contact [redacted] at ~/projects/x; see ~/projects/x\n"
+    twice = run_redact(env, once).stdout
+    assert twice == once
+
+
+def test_redact_missing_denylist_exits_2(env):
+    (env.guard_dir / "denylist.txt").unlink()
+    res = run_redact(env, "hello\n")
+    assert res.returncode == 2
+    assert res.stdout == ""
+    assert res.stderr.strip()
+    assert DENY_EMAIL not in res.stdout + res.stderr
+
+
+def test_redact_bad_regex_exits_2_and_never_echoes_entry(env):
+    env.write_denylist("re:([")
+    res = run_redact(env, "hello\n")
+    assert res.returncode == 2, res.stderr
+    assert res.stdout == ""
+    assert res.stderr.strip()
+    assert "re:([" not in res.stderr
+
+
+def test_redact_empty_denylist_paths_still_redacted(env):
+    env.write_denylist()
+    res = run_redact(env, f"path={HOME_PATH}\n")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == "path=~/projects/x\n"
+
+
+def test_redact_no_hits_is_byte_identical(env):
+    text = "nothing secret here\njust normal text, line 3\n"
+    res = run_redact(env, text)
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == text
+
+
+def test_redact_input_over_50mb_exits_2(env):
+    big = "x" * (50 * 1024 * 1024 + 1)
+    res = run_redact(env, big, timeout=60)
+    assert res.returncode == 2, res.stderr
+    assert res.stdout == ""
+
+
+def test_redact_system_mode_untrusted_denylist_exits_2(sysmode, monkeypatch, capsys):
+    g, sysdir = sysmode
+    (sysdir / "denylist.txt").chmod(0o666)  # untrusted config in system mode
+    monkeypatch.setattr(sys, "stdin", _Stdin(b"hello\n"))
+    assert g.cmd_redact([]) == 2
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert out.err.strip()
+    assert DENY_EMAIL not in out.out + out.err
+
+
+def test_redact_catches_unexpected_error_exits_2(inproc, monkeypatch, capsys):
+    # cmd_redact must fail closed on ANY error from the denylist/redaction path, not just
+    # GuardError: a monkeypatched loader raising RuntimeError still yields exit 2, empty stdout.
+    g = inproc
+    monkeypatch.setattr(g, "load_denylist", lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+    monkeypatch.setattr(sys, "stdin", _Stdin(b"hello\n"))
+    captured = _BufOut()
+    monkeypatch.setattr(sys, "stdout", captured)
+    assert g.cmd_redact([]) == 2
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert captured.buffer.getvalue() == b""
+    assert out.err.strip()
+    assert DENY_EMAIL not in out.out + out.err
+
+
+def test_redact_selfcheck_forced_mismatch_exits_2(inproc, monkeypatch, capsys):
+    # Self-check must reject output that still contains a denylist hit: force
+    # redact_text to pass input through unchanged → exit 2, empty stdout.
+    g = inproc
+    monkeypatch.setattr(g, "redact_text", lambda text, deny: text)
+    monkeypatch.setattr(sys, "stdin", _Stdin(f"keep {DENY_EMAIL}\n".encode()))
+    captured = _BufOut()
+    monkeypatch.setattr(sys, "stdout", captured)
+    assert g.cmd_redact([]) == 2
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert captured.buffer.getvalue() == b""
+    assert out.err.strip()
+    assert DENY_EMAIL not in out.out + out.err
+
+
+def test_redact_selfcheck_redacted_token_entry_exits_2(env, monkeypatch, capsys):
+    # An entry that matches the "[redacted]" token itself (as a whole) is refused
+    # at load: it can never be fully removed → exit 2, empty stdout.
+    env.write_denylist("[redacted]")
+    res = run_redact(env, "hello\n")
+    assert res.returncode == 2, res.stderr
+    assert res.stdout == ""
+    assert res.stderr.strip()
+    assert DENY_EMAIL not in res.stdout + res.stderr
+
+
+def test_redact_selfcheck_zerowidth_lookahead_not_exempted(env, monkeypatch, capsys):
+    # re:(?=hunter2) matches at a token boundary and is NOT exempted: any re-scan
+    # hit (even zero-width) → exit 2, empty stdout.
+    env.write_denylist("re:(?=hunter2)")
+    res = run_redact(env, "pw hunter2 end\n")
+    assert res.returncode == 2, res.stderr
+    assert res.stdout == ""
+    assert res.stderr.strip()
+    assert "hunter2" not in res.stdout + res.stderr
+
+
+def test_redact_selfcheck_substring_entry_refused_at_load(env, monkeypatch, capsys):
+    # A substring entry ("red" matches inside "[redacted]") is refused at load via
+    # search (not fullmatch) → exit 2, empty stdout.
+    env.write_denylist("red")
+    res = run_redact(env, "pw hunter2 end\n")
+    assert res.returncode == 2, res.stderr
+    assert res.stdout == ""
+    assert res.stderr.strip()
+    assert "hunter2" not in res.stdout + res.stderr
+    assert DENY_EMAIL not in res.stdout + res.stderr
+
+
+def test_redact_selfcheck_selfcheck_raises_exits_2(inproc, monkeypatch, capsys):
+    # Self-check itself failing (RuntimeError) → exit 2, empty stdout, generic stderr.
+    g = inproc
+    monkeypatch.setattr(
+        g, "_self_check_has_leak", lambda text, deny: (_ for _ in ()).throw(RuntimeError("boom"))
+    )
+    monkeypatch.setattr(sys, "stdin", _Stdin(b"hello\n"))
+    captured = _BufOut()
+    monkeypatch.setattr(sys, "stdout", captured)
+    assert g.cmd_redact([]) == 2
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert captured.buffer.getvalue() == b""
+    assert out.err.strip()
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "(?=x)",
+        "a|",
+        "x*",
+        r"\b",
+        "(?<=a)",
+        "^",
+        "$",
+    ],
+    ids=["lookahead", "alt-empty", "star", "word-boundary", "lookbehind", "caret", "dollar"],
+)
+def test_redact_empty_matching_entry_refused_at_load(env, inproc, pattern):
+    # Any entry that can match the empty string is refused at denylist load:
+    # exit 2, empty stdout, generic stderr (no entry text).
+    env.write_denylist(f"re:{pattern}")
+    res = run_redact(env, "pw hunter2 end\n")
+    assert res.returncode == 2, (pattern, res.stderr)
+    assert res.stdout == ""
+    assert res.stderr.strip()
+    assert "hunter2" not in res.stdout + res.stderr
+    assert DENY_EMAIL not in res.stdout + res.stderr
+    # Directly confirm the regex matches empty string at load time.
+    assert inproc._pattern_matches_empty(pattern, 0) is True
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    ["x+", "abc", "[a-z]", "re:abc", "a(?=b)", "(?=x)x"],
+    ids=["plus", "literal", "charclass", "composite", "char-then-lookahead", "lookahead-then-char"],
+)
+def test_redact_empty_matching_entry_refused_at_load_negative(inproc, pattern):
+    # Non-empty-matching entries must NOT be flagged by _pattern_matches_empty.
+    g = inproc
+    assert g._pattern_matches_empty(pattern, 0) is False
+
+
+def test_pattern_matches_empty_fallback(inproc, monkeypatch):
+    # Without re._parser (Python < 3.11) the width check falls back to sre_parse;
+    # if neither parser is usable it fails closed (True).
+    g = inproc
+    monkeypatch.delattr(g.re, "_parser", raising=False)
+    assert g._pattern_matches_empty("(?=x)", 0) is True
+    assert g._pattern_matches_empty("x+", 0) is False
+    monkeypatch.setitem(sys.modules, "sre_parse", None)  # import sre_parse -> ImportError
+    assert g._pattern_matches_empty("x+", 0) is True
+
+
+def test_redact_non_empty_entry_still_redacts(env):
+    # Control: a non-empty-matching entry loads and redacts normally.
+    env.write_denylist("re:x+")
+    res = run_redact(env, "x xxxx end\n")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == "[redacted] [redacted] end\n"
+    assert "x" not in res.stdout
+
+
+def test_redact_pre_commit_zero_width_entry_loads(env):
+    # A zero-width denylist entry still loads and scans normally in pre-commit:
+    # the denylist is loadable (not refused), and a staged line containing the
+    # secret is flagged as a denylist hit (not redacted, since pre-commit doesn't
+    # redact — it only scans).
+    env.write_denylist("re:(?=hunter2)")
+    repo, remote = env.make_repo()
+    env.commit_raw(repo, {"notes.txt": "initial\n"}, "plant")
+    (repo / "notes.txt").write_text("pw hunter2 end\n")
+    res = env.git("add", "notes.txt", cwd=repo)
+    assert res.returncode == 0, res.stderr
+    res = env.git("commit", "-m", "add secret", cwd=repo)
+    assert res.returncode != 0, res.stderr
+    # A denylist HIT (finding header), not a denylist LOAD error (fail-closed ERROR line).
+    assert "PUBLIC-GUARD: commit in PUBLIC repo" in res.stderr, res.stderr
+    assert "PUBLIC-GUARD: ERROR" not in res.stderr, res.stderr
+    assert "hunter2" not in res.stderr, res.stderr
+
+
+def test_redact_anchored_re_entry_redacts_every_line(inproc):
+    # Scanner.text is fed one line at a time: an anchored re: entry must match per
+    # line, not just at the very start of the whole stream.
+    g = inproc
+    deny = [g.re.compile(r"^SECRET=.*")]
+    text = "keep\nSECRET=leak me\nkeep2\nSECRET=also\n"
+    assert g.redact_text(text, deny) == "keep\n[redacted]\nkeep2\n[redacted]\n"
+
+
+def test_redact_merges_overlapping_spans_no_tail_leak(env):
+    # An earlier entry must not partially rewrite a later entry's match and leak its tail.
+    # File order: literal first, then the overlapping re: entry.
+    env.write_denylist("zed", "re:\\w+@zedmail\\.test")
+    res = run_redact(env, "zed@zedmail.test\n")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == "[redacted]\n"
+    for needle in ("zed", "zedmail", "@zedmail.test"):
+        assert needle not in res.stdout, (needle, res.stdout)
+
+
+def test_redact_merges_overlapping_spans_reverse_order(env):
+    env.write_denylist("re:\\w+@zedmail\\.test", "zed")
+    res = run_redact(env, "zed@zedmail.test\n")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == "[redacted]\n"
+    for needle in ("zed", "zedmail", "@zedmail.test"):
+        assert needle not in res.stdout, (needle, res.stdout)
+
+
+def test_redact_merges_adjacent_hits(env):
+    env.write_denylist("re:x", "re:y")
+    res = run_redact(env, "xy\n")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == "[redacted]\n"
+
+
+def test_redact_prefix_entry_over_home_path_does_not_leak_user(env):
+    # Denylist entry covering a home-path prefix must not leave the username behind.
+    env.write_denylist("/home/")
+    # Assembled at runtime: no contiguous private-path pattern in committed source.
+    hit = "p=" + "/home/" + "zed42" + "/projects/x\n"
+    res = run_redact(env, hit)
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == "p=[redacted]projects/x\n"
+    assert "zed42" not in res.stdout
+
+
+def test_redact_split_on_newline_only_across_lone_cr(inproc):
+    # splitlines() would split "acme\rcorp" and leak it; split on "\n" only keeps it one body.
+    g = inproc
+    deny = [g.re.compile(r"acme\s+corp")]
+    assert g.redact_text("x acme\rcorp y\n", deny) == "x [redacted] y\n"
+
+
+def test_redact_split_on_newline_only_across_x85(inproc):
+    g = inproc
+    deny = [g.re.compile(r"acme\s+corp")]
+    assert g.redact_text("x acme\x85corp y\n", deny) == "x [redacted] y\n"
+
+
+def test_redact_split_on_newline_only_across_u2028(inproc):
+    g = inproc
+    deny = [g.re.compile(r"acme\s+corp")]
+    assert g.redact_text("x acme\u2028corp y\n", deny) == "x [redacted] y\n"
+
+
+def test_redact_dollar_anchor_with_crlf(inproc):
+    # The commit-message model strips "\r" per segment before matching, so $ matches
+    # end of body ("SECRET="); the terminator "\r\n" is preserved.
+    g = inproc
+    deny = [g.re.compile(r"^SECRET=$")]
+    assert g.redact_text("keep\nSECRET=\r\nend\n", deny) == "keep\n[redacted]\r\nend\n"
+
+
+def test_redact_crlf_terminators_preserved(inproc):
+    g = inproc
+    deny = [g.re.compile(r"acme\s+corp")]
+    assert g.redact_text("x acme\rcorp y\r\nz\n", deny) == "x [redacted] y\r\nz\n"
+
+
+def test_redact_idempotent_crlf(inproc):
+    g = inproc
+    deny = [g.re.compile(r"SECRET")]
+    text = "SECRET\r\nSECRET\n"
+    once = g.redact_text(text, deny)
+    assert once == "[redacted]\r\n[redacted]\n"
+    assert g.redact_text(once, deny) == once
+
+
+def test_redact_crlf_failopen_entries_match_scan(inproc):
+    # Scan keeps the trailing "\r"; redact must match on the unstripped line too, so
+    # these entries are redacted instead of leaking across the "\r".
+    g = inproc
+    cases = [
+        (r"\bjane\W", "name: jane\r\n", "name: [redacted]\r\n"),
+        (r"acme\s", "x acme\r\ny\n", "x [redacted]\r\ny\n"),
+        (r"acme.", "x acme\r\ny\n", "x [redacted]\r\ny\n"),
+        (r"acme(?=\s)", "x acme\r\ny\n", "x [redacted]\r\ny\n"),
+    ]
+    for rx, inp, want in cases:
+        deny = [g.re.compile(rx)]
+        assert g.redact_text(inp, deny) == want, (rx, inp)
+
+
+def test_redact_crlf_double_cr_and_idempotent(inproc):
+    g = inproc
+    deny = [g.re.compile(r"SECRET")]
+    assert g.redact_text("SECRET\r\r\nSECRET\n", deny) == "[redacted]\r\r\n[redacted]\n"
+    once = g.redact_text("a SECRET b\r\nc\r\n", deny)
+    assert once == "a [redacted] b\r\nc\r\n"
+    assert g.redact_text(once, deny) == once
+
+
+def test_redact_switch_positive(inproc, monkeypatch, tmp_path):
+    # User-owned tmp SYSTEM_DIR, TRUSTED_UID=getuid, copy NOT trusted (_TRUSTED_UID_DEFAULT=0).
+    g = inproc
+    sysdir = tmp_path / "sys"
+    sysdir.mkdir()
+    monkeypatch.setattr(g, "TRUSTED_UID", os.getuid())
+    monkeypatch.setattr(g, "_TRUSTED_UID_DEFAULT", 0)
+    monkeypatch.setattr(g, "SYSTEM_DIR", str(sysdir))
+    monkeypatch.setattr(g, "PRIVATE_REMOTES_FILE", str(sysdir / "private-remotes.txt"))
+    monkeypatch.delenv("PUBLIC_GUARD_TEST_NO_SYSTEM", raising=False)
+    # Switch unset: real system mode applies (dir owned by TRUSTED_UID).
+    assert g.system_mode() is True
+    # Switch set under the pytest marker: forces user mode (copy not trusted).
+    monkeypatch.setenv("PUBLIC_GUARD_TEST_NO_SYSTEM", "1")
+    assert g.system_mode() is False
+
+
+def test_redact_switch_ignored_when_marker_absent(inproc, monkeypatch, tmp_path):
+    # The switch is honoured only under pytest (marker captured as _TEST_NO_SYSTEM).
+    g = inproc
+    sysdir = tmp_path / "sys"
+    sysdir.mkdir()
+    monkeypatch.setattr(g, "TRUSTED_UID", os.getuid())
+    monkeypatch.setattr(g, "_TRUSTED_UID_DEFAULT", 0)
+    monkeypatch.setattr(g, "SYSTEM_DIR", str(sysdir))
+    monkeypatch.setattr(g, "PRIVATE_REMOTES_FILE", str(sysdir / "private-remotes.txt"))
+    monkeypatch.setattr(g, "_TEST_NO_SYSTEM", False)  # marker absent
+    monkeypatch.setenv("PUBLIC_GUARD_TEST_NO_SYSTEM", "1")
+    # Switch ignored: real system mode applies.
+    assert g.system_mode() is True
+
+
+def test_redact_switch_immune_uid_rule(inproc, monkeypatch, tmp_path):
+    # Installed copy trusted by uid: switch set but system mode stays on.
+    g = inproc
+    sysdir = tmp_path / "sys"
+    sysdir.mkdir()
+    monkeypatch.setattr(g, "TRUSTED_UID", os.getuid())
+    monkeypatch.setattr(g, "_TRUSTED_UID_DEFAULT", os.getuid())  # copy trusted by uid
+    monkeypatch.setattr(g, "SYSTEM_DIR", str(sysdir))
+    monkeypatch.setattr(g, "PRIVATE_REMOTES_FILE", str(sysdir / "private-remotes.txt"))
+    monkeypatch.setenv("PUBLIC_GUARD_TEST_NO_SYSTEM", "1")
+    assert g.system_mode() is True
+
+
+def test_redact_switch_immune_dir_rule(inproc, monkeypatch, tmp_path):
+    # Installed copy trusted by dir (guard file lives under _SYSTEM_DIR_DEFAULT).
+    g = inproc
+    sysdir = tmp_path / "sys"
+    sysdir.mkdir()
+    monkeypatch.setattr(g, "TRUSTED_UID", os.getuid())
+    monkeypatch.setattr(g, "_TRUSTED_UID_DEFAULT", 0)  # not trusted by uid
+    monkeypatch.setattr(g, "_SYSTEM_DIR_DEFAULT", os.path.dirname(os.path.realpath(g.__file__)))
+    monkeypatch.setattr(g, "SYSTEM_DIR", str(sysdir))
+    monkeypatch.setattr(g, "PRIVATE_REMOTES_FILE", str(sysdir / "private-remotes.txt"))
+    monkeypatch.setenv("PUBLIC_GUARD_TEST_NO_SYSTEM", "1")
+    # Trusted via dir rule -> escape hatch skipped -> real system mode (dir owned by getuid).
+    assert g.system_mode() is True
+
+
+def test_redact_switch_immune_lib_dir_rule(inproc, monkeypatch, tmp_path):
+    # A copy living under the system lib dir (/usr/local/lib/public-guard) is trusted:
+    # patching _SYSTEM_LIB_DIR_DEFAULT to the copy's directory must keep system mode on.
+    g = inproc
+    sysdir = tmp_path / "sys"
+    sysdir.mkdir()
+    monkeypatch.setattr(g, "TRUSTED_UID", os.getuid())
+    monkeypatch.setattr(g, "_TRUSTED_UID_DEFAULT", 0)  # not trusted by uid
+    monkeypatch.setattr(g, "_SYSTEM_LIB_DIR_DEFAULT", os.path.dirname(os.path.realpath(g.__file__)))
+    monkeypatch.setattr(g, "SYSTEM_DIR", str(sysdir))
+    monkeypatch.setattr(g, "PRIVATE_REMOTES_FILE", str(sysdir / "private-remotes.txt"))
+    monkeypatch.setenv("PUBLIC_GUARD_TEST_NO_SYSTEM", "1")
+    # Trusted via lib-dir rule -> escape hatch skipped -> real system mode.
+    assert g.system_mode() is True
+
+
+def test_redact_switch_ignored_user_config_dir(inproc, env, monkeypatch, tmp_path):
+    # A user-level install puts guard.py under home()/.config/public-guard; the switch
+    # must be ignored there (file lies under the user config dir), so system mode stays on.
+    copy = env.home / ".config" / "public-guard" / "guard_copy.py"
+    copy.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(GUARD, copy)
+    g = load_guard_from(copy)
+    sysdir = tmp_path / "sys"
+    sysdir.mkdir()
+    monkeypatch.setattr(g, "TRUSTED_UID", os.getuid())
+    monkeypatch.setattr(g, "_TRUSTED_UID_DEFAULT", 0)  # not trusted by uid
+    monkeypatch.setattr(g, "SYSTEM_DIR", str(sysdir))
+    monkeypatch.setattr(g, "PRIVATE_REMOTES_FILE", str(sysdir / "private-remotes.txt"))
+    monkeypatch.setenv("PUBLIC_GUARD_TEST_NO_SYSTEM", "1")
+    # File under the user config dir -> hatch skipped -> real system mode (dir owned by getuid).
+    assert g.system_mode() is True
+
+
+def test_redact_switch_ignored_symlinked_home(inproc, monkeypatch, tmp_path):
+    # A copy under a symlinked fake home's .config/public-guard is still immune:
+    # realpath resolves the symlink to a path with a /.config/public-guard/ segment.
+    real_home = tmp_path / "real_home"
+    real_home.mkdir()
+    link_home = tmp_path / "link_home"
+    link_home.symlink_to(real_home)
+    copy = link_home / ".config" / "public-guard" / "guard_copy.py"
+    copy.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(GUARD, copy)
+    g = load_guard_from(copy)
+    sysdir = tmp_path / "sys"
+    sysdir.mkdir()
+    monkeypatch.setattr(g, "TRUSTED_UID", os.getuid())
+    monkeypatch.setattr(g, "_TRUSTED_UID_DEFAULT", 0)  # not trusted by uid
+    monkeypatch.setattr(g, "SYSTEM_DIR", str(sysdir))
+    monkeypatch.setattr(g, "PRIVATE_REMOTES_FILE", str(sysdir / "private-remotes.txt"))
+    monkeypatch.setenv("PUBLIC_GUARD_TEST_NO_SYSTEM", "1")
+    # Symlinked home resolved via passwd + segment check -> hatch skipped.
+    assert g.system_mode() is True
+
+
+def test_redact_switch_immune_forged_home(inproc, monkeypatch, tmp_path):
+    # A forged HOME cannot defeat immunity: the user config dir is resolved from the
+    # passwd entry. Monkeypatch pwd.getpwuid to point at a tmp dir, place the copy
+    # under its .config/public-guard, then set HOME elsewhere -> still immune.
+    passwd_home = tmp_path / "passwd_home"
+    passwd_home.mkdir()
+
+    class _Pw:
+        pw_dir = str(passwd_home)
+
+    class _PwdModule:
+        @staticmethod
+        def getpwuid(uid):
+            return _Pw()
+
+    # Patch the pwd name in the loaded guard module (system_mode reads module-global pwd).
+    copy = passwd_home / ".config" / "public-guard" / "guard_copy.py"
+    copy.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(GUARD, copy)
+    g = load_guard_from(copy)
+    monkeypatch.setattr(g, "pwd", _PwdModule())
+    sysdir = tmp_path / "sys"
+    sysdir.mkdir()
+    monkeypatch.setattr(g, "TRUSTED_UID", os.getuid())
+    monkeypatch.setattr(g, "_TRUSTED_UID_DEFAULT", 0)  # not trusted by uid
+    monkeypatch.setattr(g, "SYSTEM_DIR", str(sysdir))
+    monkeypatch.setattr(g, "PRIVATE_REMOTES_FILE", str(sysdir / "private-remotes.txt"))
+    monkeypatch.setenv("HOME", str(tmp_path / "elsewhere"))  # forged HOME
+    monkeypatch.setenv("PUBLIC_GUARD_TEST_NO_SYSTEM", "1")
+    # Passwd-home config dir + forged HOME -> hatch skipped -> real system mode.
+    assert g.system_mode() is True
+
+
+def test_redact_switch_honoured_elsewhere(inproc, monkeypatch, tmp_path):
+    # A guard copy nowhere near a trusted dir honours the switch: system mode forced off.
+    copy = tmp_path / "elsewhere" / "guard_copy.py"
+    copy.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(GUARD, copy)
+    g = load_guard_from(copy)
+    sysdir = tmp_path / "sys"
+    sysdir.mkdir()
+    monkeypatch.setattr(g, "TRUSTED_UID", os.getuid())
+    monkeypatch.setattr(g, "_TRUSTED_UID_DEFAULT", 0)  # not trusted by uid
+    monkeypatch.setattr(g, "SYSTEM_DIR", str(sysdir))
+    monkeypatch.setattr(g, "PRIVATE_REMOTES_FILE", str(sysdir / "private-remotes.txt"))
+    monkeypatch.delenv("PUBLIC_GUARD_TEST_NO_SYSTEM", raising=False)
+    assert g.system_mode() is True  # real system mode without the switch
+    monkeypatch.setenv("PUBLIC_GUARD_TEST_NO_SYSTEM", "1")
+    assert g.system_mode() is False  # switch honoured -> user mode
+
+
+def test_redact_conf_dir_stays_under_fake_home(inproc, monkeypatch, tmp_path):
+    # Discriminating: user-owned tmp SYSTEM_DIR, copy not trusted by uid.
+    # With the switch, conf_dir() is under the fake HOME; without it, conf_dir() == SYSTEM_DIR.
+    g = inproc
+    sysdir = tmp_path / "sys"
+    sysdir.mkdir()
+    monkeypatch.setattr(g, "TRUSTED_UID", os.getuid())
+    monkeypatch.setattr(g, "_TRUSTED_UID_DEFAULT", 0)
+    monkeypatch.setattr(g, "SYSTEM_DIR", str(sysdir))
+    monkeypatch.setattr(g, "PRIVATE_REMOTES_FILE", str(sysdir / "private-remotes.txt"))
+    fake_home_conf = os.path.join(os.path.expanduser("~"), ".config", "public-guard")
+    monkeypatch.setenv("PUBLIC_GUARD_TEST_NO_SYSTEM", "1")
+    assert g.conf_dir() == fake_home_conf
+    # Switch absent: real system mode (dir owned by TRUSTED_UID=getuid) -> conf_dir == SYSTEM_DIR.
+    monkeypatch.delenv("PUBLIC_GUARD_TEST_NO_SYSTEM", raising=False)
+    assert g.system_mode() is True
+    assert g.conf_dir() == str(sysdir)
+
+
+class _Stdin:
+    """Fake stdin exposing .buffer, as cmd_redact reads sys.stdin.buffer."""
+
+    def __init__(self, data: bytes):
+        self.buffer = io.BytesIO(data)
+
+
+class _BufOut:
+    """stdout stand-in whose .buffer captures the bytes cmd_redact writes."""
+
+    def __init__(self):
+        self.buffer = io.BytesIO()
+
+    def flush(self):
+        pass
