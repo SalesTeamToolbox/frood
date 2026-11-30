@@ -1738,7 +1738,7 @@ function truncateTo(s, maxLen) {
 // Pure text assembly for the resume message: the loop supplies the git snapshots and the
 // pre-computed log section, and this function assembles the message so a test can check the
 // text without spawning opencode. Never throws and never blocks a resume on git.
-export function resumeMessage({ why, status, diffStat, log, hungToolChild, idleMin, truncated }) {
+export function resumeMessage({ why, status, diffStat, log, hungToolChild, idleMin, truncated, readOnly }) {
   const out = [];
   out.push(`The previous run was interrupted (${why}). Continue the task from where you stopped. The Mandate is unchanged.`);
   out.push(`Before continuing, check the worktree state below and verify any half-finished edit or command.`);
@@ -1754,7 +1754,10 @@ export function resumeMessage({ why, status, diffStat, log, hungToolChild, idleM
     out.push(`(no commits yet)`);
   }
   out.push(``);
-  out.push(`Continue from the last commit and the uncommitted diff above; do not re-read files you already read earlier in this session — they are still in your context; read a file again only if the diff shows it changed or you need a part you have not seen; commit each coherent piece as soon as its tests pass.`);
+  out.push(`Continue from the last commit and the uncommitted diff above; do not re-read files you already read earlier in this session — they are still in your context; read a file again only if the diff shows it changed or you need a part you have not seen.`);
+  // Read-only agents (critic/senior/scout/explorer, cc-* too) cannot commit: they only review, so do not
+  // tell them to commit each coherent piece. Writer agents keep the commit-as-you-go clause.
+  if (!readOnly) out.push(`Commit each coherent piece as soon as its tests pass — a run that times out keeps its commits.`);
   if (hungToolChild) out.push(`\nA tool command ran over ${idleMin} min and was stopped: ${hungToolChild.cmd}`);
   if (truncated) out.push("\nYour last response was cut off at the output token limit; split the remaining edit into smaller pieces, one function or section at a time, and never write more than about 150 lines in one tool call.");
   out.push(FOOTER);
@@ -2351,6 +2354,7 @@ export async function runWorker(a) {
         hungToolChild: r.hungToolChild,
         idleMin,
         truncated: resumeReason === "truncated",
+        readOnly: isReadOnly,
       });
       cli = cliFor(sum.session, msg);
     }

@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { summarize, acquireSlot, slotDir, prio, args, FOOTER, sleepGapMs, sleepExtensionMs, resumableReason, resumeMessage } from "../bin/oc-worker.mjs";
+import { summarize, acquireSlot, slotDir, prio, args, FOOTER, sleepGapMs, sleepExtensionMs, resumableReason, resumeMessage, READONLY_AGENT_RE } from "../bin/oc-worker.mjs";
 import { workerOutcome } from "../bin/outcome.mjs";
 import { CHAINS } from "../bin/chains.mjs";
 import { installFixtureGuard, fixtureChildren, reapFixtureChildren } from "./fixtures/fixture-guard.mjs";
@@ -2117,7 +2117,7 @@ test("resumeMessage: non-empty log shows the git log header and lines; empty log
   assert.ok(withLog.includes("git log --oneline"), "message carries the log header: " + withLog);
   assert.ok(withLog.includes("abc1234 commit as you go"), "message carries the log lines: " + withLog);
   assert.ok(withLog.includes("do not re-read files you already read earlier in this session"), "no-re-read line present: " + withLog);
-  assert.ok(withLog.includes("commit each coherent piece as soon as its tests pass"), "commit-as-you-go line present: " + withLog);
+  assert.ok(withLog.includes("Commit each coherent piece as soon as its tests pass"), "commit-as-you-go line present: " + withLog);
   assert.ok(!withLog.includes("(no commits yet)"), "no '(no commits yet)' when there are commits: " + withLog);
 
   const withoutLog = resumeMessage({
@@ -2132,6 +2132,34 @@ test("resumeMessage: non-empty log shows the git log header and lines; empty log
   assert.ok(withoutLog.includes("(no commits yet)"), "empty log prints '(no commits yet)': " + withoutLog);
   assert.ok(!withoutLog.includes("git log --oneline"), "no log header when there are no commits: " + withoutLog);
   assert.ok(withoutLog.includes("do not re-read files you already read earlier in this session"), "no-re-read line present even with no commits: " + withoutLog);
+});
+
+test("resumeMessage: writer agents keep the commit-as-you-go clause; read-only agents do not", () => {
+  const base = {
+    why: "dropped",
+    status: "(clean)",
+    diffStat: "",
+    log: null,
+    hungToolChild: null,
+    idleMin: 20,
+    truncated: false,
+  };
+  // Writer agent: full clause present, including the commit line.
+  const writer = resumeMessage({ ...base, readOnly: false });
+  assert.ok(writer.includes("do not re-read files you already read earlier in this session"), "no-re-read line present for writer: " + writer);
+  assert.ok(writer.includes("Commit each coherent piece as soon as its tests pass"), "commit-as-you-go line present for writer: " + writer);
+
+  // Read-only agents (cc- and plain variants): no commit line, but keep no-re-read.
+  for (const agent of ["critic", "senior", "scout", "explorer", "cc-critic", "cc-senior"]) {
+    const readOnly = READONLY_AGENT_RE.test(agent);
+    assert.ok(readOnly, `${agent} must match READONLY_AGENT_RE`);
+    const msg = resumeMessage({ ...base, readOnly });
+    assert.ok(msg.includes("do not re-read files you already read earlier in this session"), `${agent}: no-re-read line kept: ` + msg);
+    assert.ok(!msg.includes("Commit each coherent piece as soon as its tests pass"), `${agent}: commit line must be absent: ` + msg);
+  }
+  // A non-read-only worker variant keeps the commit line.
+  const workerMsg = resumeMessage({ ...base, readOnly: false });
+  assert.ok(workerMsg.includes("Commit each coherent piece as soon as its tests pass"), "worker keeps commit line: " + workerMsg);
 });
 
 test("resume message shows commits since base and tells the worker not to re-read", () => {
@@ -2176,7 +2204,7 @@ test("resume message shows commits since base and tells the worker not to re-rea
   const msg = calls[1].at(-1);
   assert.ok(msg.includes(subject), `resumed message contains the commit subject '${subject}':\n${msg}`);
   assert.ok(msg.includes("do not re-read files you already read"), "resumed message carries the no-re-read line:\n" + msg);
-  assert.ok(msg.includes("commit each coherent piece as soon as its tests pass"), "resumed message carries the commit-as-you-go line:\n" + msg);
+  assert.ok(msg.includes("Commit each coherent piece as soon as its tests pass"), "resumed message carries the commit-as-you-go line:\n" + msg);
   assert.ok(msg.includes("git log --oneline"), "resumed message carries the git log header:\n" + msg);
 });
 
