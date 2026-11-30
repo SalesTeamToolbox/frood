@@ -599,10 +599,12 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
           }
         }
         // Mode `shadow`: record `would use` for each role whose `would_chain` head differs from `r.use`,
-        // independent of the `on` rewrite above.
+        // independent of the `on` rewrite above. A `cc-*` head (Go never moves cc heads) keeps today's line,
+        // matching what `on` would do (no `would use` printed).
         if (goMode === "shadow" && route.would_chain) {
           const resolvedWouldHead = route.would_chain.find((a) => healthy.has(a));
-          if (resolvedWouldHead && resolvedWouldHead !== rUse) {
+          const isCcHead = typeof route.would_chain[0] === "string" && route.would_chain[0].startsWith("cc-");
+          if (resolvedWouldHead && !isCcHead && resolvedWouldHead !== rUse) {
             shadowWouldUse.push(`go pace (shadow): would use ${resolvedWouldHead} for ${role}`);
           }
         }

@@ -283,6 +283,26 @@ test("router-health on golden go-on.txt", () => {
   assert.equal(r.stdout, GO_ON, "on golden matches");
 });
 
+test("router-health: cc pace UNDER + Go UNDER shadow prints no would-use (cc-head guard), on keeps today's line", () => {
+  // cc pace UNDER → cc-worker is the cc-pace head; Go UNDER would move Go agents to the front
+  // of the tail, but the head is cc-* so neither shadow would-use nor on rewrites it.
+  const h = rhHomeGo(tmp());
+  paceHome("under", h);
+  // shadow
+  goStateHome(h, "under", "shadow");
+  const rShadow = rhGo(h, {});
+  assert.equal(rShadow.status, 0, rShadow.stderr);
+  assert.ok(!rShadow.stdout.includes("would use"), "shadow must not print would-use for a cc head: " + rShadow.stdout);
+  assert.match(rShadow.stdout, /^worker\s+use cc-worker \(pace UNDER\), fallback worker-nvidia 👁/m);
+  // on → same today's line, no rewrite
+  goStateHome(h, "under", "on");
+  const rOn = rhGo(h, {});
+  assert.equal(rOn.status, 0, rOn.stderr);
+  assert.ok(!rOn.stdout.includes("would use"), "on must not print would-use at all");
+  assert.match(rOn.stdout, /^worker\s+use cc-worker \(pace UNDER\), fallback worker-nvidia 👁/m);
+  assert.ok(!rOn.stdout.includes("(go pace"), "on keeps today's cc-pace line, no Go rewrite for cc head");
+});
+
 test("router-health: down Go pool is still skipped (mode on, state under -> today's line)", () => {
   const h = rhHomeGo(tmp());
   const rec = { state: "under", reason: "proj 10", line: "go pace: UNDER mo 10%", at: iso(Date.now()), mode: "on" };
