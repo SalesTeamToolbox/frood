@@ -1676,6 +1676,61 @@ function unresolvableReceipt(a) {
   return { agent: a.agent, model: null, session: null, exit: "model-unresolvable", seconds: 0, tokens: null, cost: 0, first_line: "", verdict: null, out: null, partial: false, errors: [`model unresolvable for agent ${a.agent}: pin a model in its agent file`], status: 8 };
 }
 
+// Default title for a headless run when --title is absent. Used at runWorker's title line
+// (oc-worker.mjs:1690); an explicit --title (a.title) always wins and is unchanged.
+//
+// With --stream: `<stream>/<ticket>/<label> (<agent>)`, capped at 120 chars. The ticket comes from
+// ticketIdOf(out) (reused directly, never re-derived); the label comes from --role when set
+// (<role>-r<N>, N from the first r<digits> in the --out basename, else <role>) or, without --role,
+// from the --out basename mapping (worker-r<N> → worker-r<N>; findings-r<N>|-alt → critic-r<N>;
+// anything else → the basename as is). The `findings-senior…`/`senior…` rules are dropped: senior
+// runs are named via --role. The ticket part is truncated first (ending in … when cut), then the
+// stream part if still over 120. Claude Code runs are out of scope for this naming: the cc argv
+// (oc-worker.mjs:1940) has no title field; this ticket only shapes the OpenCode --title (:1947),
+// the slot owner files and `oc-worker active`.
+//
+// Without --stream: today's `orch <agent> <dir basename>` exactly (backward compatible).
+export function defaultTitle({ stream, out, agent, role, dir }) {
+  const label = labelOf(out, role);
+  const agentPart = ` (${agent})`;
+  if (!stream) return `orch ${agent} ${path.basename(path.resolve(dir))}`;
+  const ticket = ticketIdOf(out);
+  const maxTicket = 120 - agentPart.length - `/${label}`.length - `${stream}/`.length;
+  let ticketRendered = truncateTo(ticket, maxTicket);
+  let title = `${stream}/${ticketRendered}/${label} (${agent})`;
+  if (title.length > 120) {
+    const maxStream = 120 - 1 - ticketRendered.length - `/${label}`.length - agentPart.length;
+    const streamRendered = truncateTo(stream, maxStream);
+    title = `${streamRendered}/${ticketRendered}/${label} (${agent})`;
+  }
+  if (!(title.length <= 120)) throw new Error(`defaultTitle over 120 chars: ${title}`);
+  if (!title.endsWith(`/${label} (${agent})`)) throw new Error(`defaultTitle missing label/agent suffix: ${title}`);
+  return title;
+}
+
+// Label for a run: <role>-r<N> when --role is set (N from the first r<digits> in the basename,
+// else <role>); otherwise the --out basename mapping. The basename mapping is the fallback only.
+function labelOf(out, role) {
+  const base = path.basename(out, path.extname(out));
+  if (role) {
+    const m = base.match(/r(\d+)/);
+    return m ? `${role}-r${m[1]}` : role;
+  }
+  let m = base.match(/^worker-r(\d+)$/);
+  if (m) return `worker-r${m[1]}`;
+  m = base.match(/^findings-r(\d+)(-alt)?$/);
+  if (m) return `critic-r${m[1]}`;
+  return base;
+}
+
+// Truncate s to at most maxLen chars, ending in … when cut (so the rendered result is ≤ maxLen).
+function truncateTo(s, maxLen) {
+  if (s.length <= maxLen) return s;
+  if (maxLen <= 0) return "";
+  if (maxLen === 1) return "…";
+  return s.slice(0, maxLen - 1) + "…";
+}
+
 export async function runWorker(a) {
   const dir = path.resolve(a.dir);
   if (!fs.existsSync(dir)) throw new Error(`--dir does not exist: ${dir}`);
@@ -1687,7 +1742,7 @@ export async function runWorker(a) {
   const isCc = isCcAgent(a.agent);
   const model = isCc ? wanted : wanted || "(agent default)";
   const bin = isCc ? claudeBin() : opencodeBin();
-  const title = a.title || `orch ${a.agent} ${path.basename(dir)}`;
+  const title = a.title || defaultTitle({ stream: a.stream, out: a.out, agent: a.agent, role: a.role, dir });
   // A message that starts with "-" (YAML front-matter) would be parsed by `opencode run` as a flag.
   const safe = (m) => (m.startsWith("-") ? "\n" + m : m);
 
