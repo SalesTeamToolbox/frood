@@ -106,6 +106,52 @@ test("goPaceNow: ORCH_NO_GO_PACE=1 and go.pace.enabled=false => off; throwing de
   assert.equal(typeof boom.at, "string");
 });
 
+// bar 5-add: an explicit ledger: null stays null and never reads the DB
+test("goPaceNow: ledger: null stays null and does not read the opencode DB", () => {
+  const h = home();
+  const now = Date.parse("2026-12-03T12:00:00.000Z");
+  // a real db that HAS a Go row - if ledger: null were ignored and the DB read, p_wk would be > 0.
+  const db = path.join(h, "opencode.db");
+  const conn = new DatabaseSync(db);
+  conn.exec("CREATE TABLE session_message (type TEXT, data TEXT, time_created INTEGER)");
+  conn.prepare(
+    "INSERT INTO session_message VALUES ('assistant', ?, ?)",
+  ).run(
+    JSON.stringify({ model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" }, time: { completed: now }, tokens: { input: 10000000 } }),
+    now,
+  );
+  conn.close();
+  fs.writeFileSync(
+    path.join(h, ".config", "orchestrator", "usage-limits.json"),
+    JSON.stringify({ go: { period_anchor: "2026-11-01T00:00:00.000Z" } }),
+  );
+  const envDb = env(h, { OPENCODE_DB: db });
+  inHome(h, () => {
+    const saved = process.env.OPENCODE_DB;
+    process.env.OPENCODE_DB = db;
+    try {
+      const r = goPaceNow({
+        now,
+        limits: { go: { plan: "go" } },
+        ledger: null, // explicit null must stay null: do not read the DB above
+        snapshots: [],
+        health: {},
+        prev: null,
+      });
+      assert.equal(r.state, "unknown", "no ledger => unknown");
+      assert.match(r.reason, /no ledger/);
+      assert.equal(r.p_wk, 0, "p_wk 0: the DB row was not consulted (no spend counted)");
+    } finally {
+      if (saved === undefined) delete process.env.OPENCODE_DB;
+      else process.env.OPENCODE_DB = saved;
+    }
+  });
+  // prev: null also stays null (does not read the real state file)
+  const r2 = goPaceNow({ now, limits: { go: { plan: "go" } }, ledger: { rows: [] }, snapshots: [], health: {}, prev: null });
+  assert.equal(r2.state, "unknown", "prev: null does not read go-pace-state.json");
+  assert.match(r2.reason, /no ledger|no period/);
+});
+
 // ---- bar 3: CLI status ----
 test("CLI status: one line <= 100 chars, exit 0, for no db, a temp db with Go rows, and ORCH_NO_GO_PACE=1; --json parses and has line", () => {
   // no db: OPENCODE_DB -> missing temp path
@@ -121,17 +167,30 @@ test("CLI status: one line <= 100 chars, exit 0, for no db, a temp db with Go ro
   assert.ok(typeof j1.line === "string" && j1.line.length <= 100, "--json has line");
   assert.ok(typeof j1.state === "string" && typeof j1.at === "string");
 
-  // a temp db with Go rows
+  // a temp db with Go rows: numeric time.completed so goLedger keeps the row, plus a period anchor so
+  // the pace resolves past "no period"; --json must show the row's pct (not the no-ledger path).
   const h2 = home();
   const db = path.join(h2, "opencode.db");
+  fs.writeFileSync(
+    path.join(h2, ".config", "orchestrator", "usage-limits.json"),
+    JSON.stringify({ go: { period_anchor: "2026-11-01T00:00:00.000Z" } }),
+  );
   const conn = new DatabaseSync(db);
-  conn.exec("CREATE TABLE session_message (type TEXT, data TEXT)");
-  conn.exec("INSERT INTO session_message VALUES ('assistant', ?)", [JSON.stringify({ model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" }, time: { completed: String(Date.now()) }, tokens: { input: 1000000 } })]);
+  conn.exec("CREATE TABLE session_message (type TEXT, data TEXT, time_created INTEGER)");
+  conn.prepare(
+    "INSERT INTO session_message VALUES ('assistant', ?, ?)",
+  ).run(
+    JSON.stringify({ model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" }, time: { completed: Date.now() }, tokens: { input: 10000000 } }),
+    Date.now(),
+  );
   conn.close();
-  const r2 = spawnSync(process.execPath, [GO_PACE_RUN, "status"], { env: env(h2, { OPENCODE_DB: db }), encoding: "utf8", timeout: 20000 });
+  const r2 = spawnSync(process.execPath, [GO_PACE_RUN, "status", "--json"], { env: env(h2, { OPENCODE_DB: db }), encoding: "utf8", timeout: 20000 });
   assert.equal(r2.status, 0, r2.stderr);
-  assert.equal(r2.stdout.split("\n").filter(Boolean).length, 1);
-  assert.ok(r2.stdout.trim().length <= 100);
+  const j2 = JSON.parse(r2.stdout);
+  assert.ok(typeof j2.line === "string" && j2.line.length <= 100);
+  assert.ok(typeof j2.state === "string" && typeof j2.at === "string");
+  assert.notEqual(j2.state, "unknown", "the Go row must reach the ledger, not the no-ledger path");
+  assert.ok(Number.isFinite(j2.p_wk) && j2.p_wk > 0, `deepseek-v4.1-flash row must count pct, got p_wk ${j2.p_wk}`);
 
   // ORCH_NO_GO_PACE=1 => off
   const r3 = spawnSync(process.execPath, [GO_PACE_RUN, "status"], { env: env(h1, { OPENCODE_DB: missingDb, ORCH_NO_GO_PACE: "1" }), encoding: "utf8", timeout: 20000 });

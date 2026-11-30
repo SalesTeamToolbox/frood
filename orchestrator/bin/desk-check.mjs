@@ -13,8 +13,10 @@
 //
 //   Per-tick extras (each silent, each in its own try/catch, none changes output or exit code):
 //   goResetProbeTick (G1: one detached `router-health --probe` on the first tick after a Go
-//   reset; spawn errors swallowed) and goUsageTick (G3b: one throttled Go usage snapshot per
-//   tick, at most every `go.snapshot.min_interval_min`, default 15, bounded at 12 s).
+//   reset; spawn errors swallowed), goUsageTick (G3b: one throttled Go usage snapshot per
+//   tick, at most every `go.snapshot.min_interval_min`, default 15, bounded at 12 s), and
+//   goPaceTick (G4b: computes the Go pace once per tick and writes go-pace-state.json
+//   atomically; silent, never changes output or exit code).
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import fs from "node:fs";

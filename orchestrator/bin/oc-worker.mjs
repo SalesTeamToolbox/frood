@@ -171,9 +171,10 @@
 //   start with `ses_` is a Claude session: the chain becomes [<r's cc agent>, <today's chain>] so the resume goes
 //   to that cc agent, in every pace state, without a pace decision; a `ses_` id keeps today's chain.
 //   With --vision (or an image Mandate) cc-worker counts as vision-capable; a first hop that is not the agent
-//   `a` books (the vision filter dropped it) runs fresh on its own pinned model. Every receipt
-//   gets cc_pace {state, weekly, projected, at, prepended, role, shadow} (role: the --role, null for --agent). A
-//   detached child takes the launcher's read and chain (env ORCH_PACE_DECISION) and never reads again.
+//   gets cc_pace {state, weekly, projected, at, prepended, role, shadow} (role: the --role, null for --agent) and
+//   go_pace {state, mode, line, at, reason} (go-pacing G4b shadow: read once per launch from go-pace-state.json,
+//   never fails the run; `ORCH_NO_GO_PACE=1` → `off`; no state file → `unknown`). Shadow only: never routes.
+//   A detached child takes the launcher's read and chain (env ORCH_PACE_DECISION) and never reads again.
 //   ORCH_PACE_BIN overrides the cc-pace.mjs path (tests).
 // Exit: 0 finished, 3 no final text, 4 timeout, 5 opencode error, 6 every pool in the chain known-down, 7 board
 // attach refused (--ticket), 8 model not allowed by provider policy (`ignored`; unreadable providers.json; model unresolvable while any provider is restricted; `free-only`

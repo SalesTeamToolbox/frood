@@ -25,6 +25,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { goPaceState, statusLine, weekBounds, fiveHourWindow, sumUsd, goConfig } from "./go-pace.mjs";
 import { goLedger, loadLimits, orchDir, GO_MODEL_LIMITS } from "./usage.mjs";
 import { readHistory } from "./go-usage.mjs";
@@ -84,10 +85,10 @@ export function goPaceNow(deps = {}) {
   let result;
   try {
     const limits = deps.limits ?? loadLimits();
-    const ledger = deps.ledger != null ? toPctRows(deps.ledger, limits) : toPctRows(goLedger(), limits);
-    const snapshots = deps.snapshots != null ? deps.snapshots : readHistory({ since: now - HISTORY_DAYS * DAY });
-    const health = deps.health != null ? deps.health : readHealth();
-    const prev = deps.prev != null ? deps.prev : readGoPaceFile({ path: deps.path });
+    const ledger = "ledger" in deps ? toPctRows(deps.ledger, limits) : toPctRows(goLedger(), limits);
+    const snapshots = "snapshots" in deps ? deps.snapshots : readHistory({ since: now - HISTORY_DAYS * DAY });
+    const health = "health" in deps ? deps.health : readHealth();
+    const prev = "prev" in deps ? deps.prev : readGoPaceFile({ path: deps.path });
     const noPace =
       deps.noPace ?? (process.env.ORCH_NO_GO_PACE === "1" || (limits.go?.pace?.enabled === false));
     const cfg = { ...goConfig(limits), monthly_usd: 100 };
@@ -156,7 +157,7 @@ export function backtest({ now = Date.now(), limits = loadLimits(), ledger } = {
 }
 
 function isCli() {
-  return process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname);
+  return process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 }
 
 if (isCli()) {
