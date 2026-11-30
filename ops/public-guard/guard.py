@@ -428,7 +428,9 @@ def _pattern_matches_empty(pattern: str, flags: int) -> bool:
     """True if `pattern` can match the empty string (minimum width == 0).
 
     Such an entry would splice "[redacted]" at every position and can never be
-    bounded, so it is refused at denylist load time (fail closed).
+    bounded, so redact refuses it at load time (fail closed). Checked only in
+    cmd_redact; load_denylist() itself is unchanged so pre-push/pre-commit/audit
+    keep scanning with the original matcher set.
     """
     try:
         return re._parser.parse(pattern, flags).getwidth()[0] == 0
@@ -451,16 +453,9 @@ def load_denylist():
             continue
         try:
             if ln.startswith("re:"):
-                pattern = ln[3:]
-                flags = 0
+                entries.append(re.compile(ln[3:]))
             else:
-                pattern = re.escape(ln)
-                flags = re.I
-            rx = re.compile(pattern, flags)
-            # Fail closed: refuse any entry that can match an empty string.
-            if _pattern_matches_empty(pattern, flags):
-                raise GuardError(f"empty-matching entry in denylist; fix {path}")
-            entries.append(rx)
+                entries.append(re.compile(re.escape(ln), re.I))
         except re.error as exc:
             raise GuardError(f"invalid regex in denylist ({exc}); fix {path}") from exc
     return entries
@@ -1323,6 +1318,11 @@ def cmd_redact(args: list[str]) -> int:
         # token (search, not fullmatch: covers substrings, lookarounds) can never be
         # fully removed, so refuse outright instead of looping.
         if any(rx.search(_REDACTED_TOKEN) for rx in deny):
+            sys.stderr.write("PUBLIC-GUARD: redact: denylist unavailable (fail closed)\n")
+            return 2
+        # Fail closed at load: refuse any entry that can match an empty string — such an
+        # entry would splice "[redacted]" at every position and can never be bounded.
+        if any(_pattern_matches_empty(rx.pattern, rx.flags) for rx in deny):
             sys.stderr.write("PUBLIC-GUARD: redact: denylist unavailable (fail closed)\n")
             return 2
         text = redact_text(data.decode("utf-8", "replace"), deny)

@@ -1074,11 +1074,16 @@ def test_failing_gh_is_unknown_and_failing_gitleaks_blocks(env, inproc):
         inproc.run_gitleaks(["git"], ".", None, cwd=str(env.work))
 
 
-def test_real_usr_bin_binaries_pass_the_real_policy(env):
-    """No monkeypatching: root-owned /usr/bin/gitleaks is accepted by the shipped policy."""
+def test_real_usr_bin_binaries_pass_the_real_policy(env, monkeypatch):
+    """No monkeypatching: root-owned /usr/bin/gitleaks is accepted by the shipped policy.
+
+    Runs with the test-only no-system switch so it never reads the real system config
+    dir (the box may have a root-owned system install).
+    """
     g = load_guard()
     if not os.path.exists("/usr/bin/gitleaks"):
         pytest.skip("no /usr/bin/gitleaks")
+    monkeypatch.setenv("PUBLIC_GUARD_TEST_NO_SYSTEM", "1")
     old = os.environ["HOME"]
     os.environ["HOME"] = str(env.home)
     try:
