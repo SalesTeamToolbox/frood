@@ -163,6 +163,83 @@ test("mailClass: digest allow-list (EGM B)", () => {
   for (const r of now) assert.equal(mailClass(r), "now", r);
 });
 
+// ---------------------------------------------------------------- EGM I: ORCH_DIGEST_MIN parsing
+
+test("digest min: ORCH_DIGEST_MIN=0 flushes every tick (no age gate)", async () => {
+  const h = home();
+  mkStream(h);
+  mkMailbox(h);
+  const saved = { ...process.env };
+  try {
+    Object.assign(process.env, { ORCH_DIGEST_MIN: "0", ORCH_NO_NOTIFY: "1" });
+    setDigestEnabled(true);
+    await inHome(h, Date.now(), () => dpage("m6a", `run:m6a/worker-r1:done`, `ESCALATE worker-timeout /x/out.md`));
+    assert.equal(readQueue(h).length, 1, "one item queued");
+    await inHome(h, Date.now(), () => flushDigestQueue());
+    const mail = mailTo(mailboxPath(h), "ses_holder");
+    assert.equal(mail.length, 1, "flushed at once when ORCH_DIGEST_MIN=0");
+    assert.match(mail[0].subject, /^desk: digest — 1 escalation\(s\) on m6a$/);
+    assert.equal(readQueue(h).length, 0, "queue drained");
+  } finally {
+    setDigestEnabled(false);
+    restoreEnv(saved);
+  }
+});
+
+test("digest min: an invalid ORCH_DIGEST_MIN falls back to 15", async () => {
+  const h = home();
+  mkStream(h);
+  mkMailbox(h);
+  const base = Date.now();
+  const saved = { ...process.env };
+  try {
+    Object.assign(process.env, { ORCH_DIGEST_MIN: "not-a-number", ORCH_NO_NOTIFY: "1" });
+    setDigestEnabled(true);
+    for (let i = 0; i < 6; i++) {
+      await inHome(h, base + i * 60_000, () => dpage("m6a", `run:m6a/worker-r${i + 1}:done`, `ESCALATE worker-timeout /x/out${i}.md`));
+    }
+    assert.equal(readQueue(h).length, 6, "six items queued");
+    // Same moment as the oldest item: age 0 < 15 → nothing flushed.
+    await inHome(h, base, () => flushDigestQueue());
+    assert.equal(mailTo(mailboxPath(h), "ses_holder").length, 0, "nothing flushed before 15 min with the fallback");
+    assert.equal(readQueue(h).length, 6, "queue still holds all 6");
+  } finally {
+    setDigestEnabled(false);
+    restoreEnv(saved);
+  }
+});
+
+// ---------------------------------------------------------------- regression: a notice mail never drains the queue
+
+test("notice mail does not drain the queued digest (EGM item 3, now-only)", async () => {
+  const h = home();
+  mkStream(h, "m6a", "cc", "ses_holder");
+  mkMailbox(h);
+  const sha = "0123456789abcdef0123456789abcdef01234567";
+  const saved = { ...process.env };
+  try {
+    Object.assign(process.env, { ORCH_DIGEST_MIN: "15", ORCH_NO_NOTIFY: "1" });
+    setDigestEnabled(true);
+    // Two digest-class escalations are queued, not mailed.
+    await inHome(h, Date.now(), () => dpage("m6a", `run:m6a/worker-r1:done`, `ESCALATE worker-timeout /x/out.md`));
+    await inHome(h, Date.now() + 60_000, () => dpage("m6a", `run:m6a/worker-r2:done`, `ESCALATE run-dead /x/out.md`));
+    assert.equal(readQueue(h).length, 2, "two digest items queued");
+    assert.equal(mailTo(mailboxPath(h), "ses_holder").length, 0, "nothing mailed yet");
+    // A desk-finished merge on the same stream is a notice; it must NOT drain the queue.
+    await inHome(h, undefined, () => wakeHolder("m6a", "verdict:m6a/worker-r1", `ESCALATE merge /x/t.json ${sha}`, { outcome: "merged", line: `merged ${sha}` }));
+    const mail = mailTo(mailboxPath(h), "ses_holder");
+    assert.equal(mail.length, 1, "exactly one notice mail");
+    assert.match(mail[0].subject, /^notice: desk: /, "the merged completion is a notice");
+    assert.equal(readQueue(h).length, 2, "the queue is untouched by a notice mail");
+    assert.ok(readQueue(h).some((i) => i.reason.includes("worker-timeout")), "worker-timeout still queued");
+    assert.ok(readQueue(h).some((i) => i.reason.includes("run-dead")), "run-dead still queued");
+    assert.ok(!mail[0].body.includes("worker-timeout"), "no digest lines leaked into the notice body");
+  } finally {
+    setDigestEnabled(false);
+    restoreEnv(saved);
+  }
+});
+
 // ---------------------------------------------------------------- pass bar 1: 6 digest items -> 1 mail after 15 min
 
 test("digest: six escalations within 10 min give 0 mails, then exactly 1 mail listing all 6", async () => {
