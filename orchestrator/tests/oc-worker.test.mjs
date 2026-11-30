@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { summarize, acquireSlot, slotDir, prio, args, FOOTER, sleepGapMs, sleepExtensionMs, resumableReason } from "../bin/oc-worker.mjs";
+import { summarize, acquireSlot, slotDir, prio, args, FOOTER, sleepGapMs, sleepExtensionMs, resumableReason, resumeMessage } from "../bin/oc-worker.mjs";
 import { workerOutcome } from "../bin/outcome.mjs";
 import { CHAINS } from "../bin/chains.mjs";
 import { installFixtureGuard, fixtureChildren, reapFixtureChildren } from "./fixtures/fixture-guard.mjs";
@@ -2100,6 +2100,84 @@ test("truncation resume: the resume message tells the worker to split edits; ECO
   const droppedMsg = calls2[calls2.length - 1].argv[calls2[calls2.length - 1].argv.length - 1];
   assert.ok(!droppedMsg.includes("split the remaining edit into smaller pieces"), "ECONNRESET resume must not carry the split line: " + droppedMsg);
   assert.ok(!droppedMsg.includes("output token limit"), "ECONNRESET resume must not mention the output cap: " + droppedMsg);
+});
+
+// ---------------------------------------------------------------- resume message contents
+
+test("resumeMessage: non-empty log shows the git log header and lines; empty log shows (no commits yet)", () => {
+  const withLog = resumeMessage({
+    why: "read ECONNRESET",
+    status: "M  a.txt\n?? b.txt",
+    diffStat: " a.txt | 2 +-\n1 file changed, 1 insertion(+), 1 deletion(-)",
+    log: "git log --oneline a1b2c3d..HEAD:\nabc1234 commit as you go\n",
+    hungToolChild: null,
+    idleMin: 20,
+    truncated: false,
+  });
+  assert.ok(withLog.includes("git log --oneline"), "message carries the log header: " + withLog);
+  assert.ok(withLog.includes("abc1234 commit as you go"), "message carries the log lines: " + withLog);
+  assert.ok(withLog.includes("do not re-read files you already read earlier in this session"), "no-re-read line present: " + withLog);
+  assert.ok(withLog.includes("commit each coherent piece as soon as its tests pass"), "commit-as-you-go line present: " + withLog);
+  assert.ok(!withLog.includes("(no commits yet)"), "no '(no commits yet)' when there are commits: " + withLog);
+
+  const withoutLog = resumeMessage({
+    why: "dropped",
+    status: "(clean)",
+    diffStat: "",
+    log: null,
+    hungToolChild: null,
+    idleMin: 20,
+    truncated: false,
+  });
+  assert.ok(withoutLog.includes("(no commits yet)"), "empty log prints '(no commits yet)': " + withoutLog);
+  assert.ok(!withoutLog.includes("git log --oneline"), "no log header when there are no commits: " + withoutLog);
+  assert.ok(withoutLog.includes("do not re-read files you already read earlier in this session"), "no-re-read line present even with no commits: " + withoutLog);
+});
+
+test("resume message shows commits since base and tells the worker not to re-read", () => {
+  const { h, sd } = streamHome();
+  const workdir = tmp(); CLEAN.push(workdir);
+  const git = (...args) => spawnSync("git", ["-C", workdir, ...args], { encoding: "utf8" });
+  const ran = (...args) => { const r = git(...args); assert.equal(r.status, 0, `git ${args.join(" ")}: ${r.stderr}`); return r.stdout.trim(); };
+  assert.equal(ran("init", "-b", "main").length > 0, true, "git init");
+  ran("config", "user.email", "t@t");
+  ran("config", "user.name", "t");
+  fs.writeFileSync(path.join(workdir, ".gitignore"), "run/\n"); // the run dir (ticket.json, out) is not part of the tree
+  fs.writeFileSync(path.join(workdir, "a.txt"), "a\n");
+  ran("add", ".gitignore", "a.txt");
+  ran("commit", "-m", "base");
+  const base = ran("rev-parse", "HEAD");
+  fs.writeFileSync(path.join(workdir, "b.txt"), "b\n");
+  ran("add", "b.txt");
+  ran("commit", "-m", "commit as you go: the second commit");
+  const subject = ran("log", "-1", "--format=%s");
+
+  const state = tmp(); CLEAN.push(state);
+  const prompt = path.join(workdir, "mandate.md");
+  fs.writeFileSync(prompt, "Do the thing.");
+  ran("add", prompt);
+  ran("commit", "-m", "prompt");
+  const runDir = path.join(workdir, "run");
+  fs.mkdirSync(runDir, { recursive: true });
+  fs.writeFileSync(path.join(runDir, "ticket.json"), JSON.stringify({ ticket: "m6a", worktree: runDir, base }));
+  const out = path.join(runDir, "worker-r1.md");
+  const argsFile = path.join(workdir, "args.json");
+  const r = spawnSync(process.execPath, [BIN, "--agent", "worker", "--dir", workdir, "--prompt", prompt, "--out", out, "--stream", "m6a", "--resume", "1"], {
+    env: { ...process.env, OPENCODE_BIN: FAKE, ORCH_NO_PROCTREE: "1", ORCH_HOME: h, FAKE_OC_MODE: "drop-once", FAKE_OC_STATE_DIR: state, FAKE_OC_ARGS_FILE: argsFile, ORCH_RESUME_WAIT_MS: "0" },
+    encoding: "utf8",
+    timeout: 60000,
+  });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const receipt = JSON.parse(r.stdout.trim());
+  assert.equal(receipt.resumed.length, 1, `expected one resume, got ${JSON.stringify(receipt.resumed)}`);
+  assert.equal(receipt.attempts, 2);
+  const calls = fs.readFileSync(path.join(state, "calls.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(calls.length, 2, "first (dropped) call plus one resumed call");
+  const msg = calls[1].at(-1);
+  assert.ok(msg.includes(subject), `resumed message contains the commit subject '${subject}':\n${msg}`);
+  assert.ok(msg.includes("do not re-read files you already read"), "resumed message carries the no-re-read line:\n" + msg);
+  assert.ok(msg.includes("commit each coherent piece as soon as its tests pass"), "resumed message carries the commit-as-you-go line:\n" + msg);
+  assert.ok(msg.includes("git log --oneline"), "resumed message carries the git log header:\n" + msg);
 });
 
 test("--stream queued event carries slots (queue-time snapshot)", () => {
