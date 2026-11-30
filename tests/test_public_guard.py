@@ -1471,6 +1471,45 @@ def test_redact_selfcheck_redacted_token_entry_exits_2(env, monkeypatch, capsys)
     assert DENY_EMAIL not in res.stdout + res.stderr
 
 
+def test_redact_selfcheck_zerowidth_lookahead_not_exempted(env, monkeypatch, capsys):
+    # re:(?=hunter2) matches at a token boundary and is NOT exempted: any re-scan
+    # hit (even zero-width) → exit 2, empty stdout.
+    env.write_denylist("re:(?=hunter2)")
+    res = run_redact(env, "pw hunter2 end\n")
+    assert res.returncode == 2, res.stderr
+    assert res.stdout == ""
+    assert res.stderr.strip()
+    assert "hunter2" not in res.stdout + res.stderr
+
+
+def test_redact_selfcheck_substring_entry_refused_at_load(env, monkeypatch, capsys):
+    # A substring entry ("red" matches inside "[redacted]") is refused at load via
+    # search (not fullmatch) → exit 2, empty stdout.
+    env.write_denylist("red")
+    res = run_redact(env, "pw hunter2 end\n")
+    assert res.returncode == 2, res.stderr
+    assert res.stdout == ""
+    assert res.stderr.strip()
+    assert "hunter2" not in res.stdout + res.stderr
+    assert DENY_EMAIL not in res.stdout + res.stderr
+
+
+def test_redact_selfcheck_selfcheck_raises_exits_2(inproc, monkeypatch, capsys):
+    # Self-check itself failing (RuntimeError) → exit 2, empty stdout, generic stderr.
+    g = inproc
+    monkeypatch.setattr(
+        g, "_self_check_has_leak", lambda text, deny: (_ for _ in ()).throw(RuntimeError("boom"))
+    )
+    monkeypatch.setattr(sys, "stdin", _Stdin(b"hello\n"))
+    captured = _BufOut()
+    monkeypatch.setattr(sys, "stdout", captured)
+    assert g.cmd_redact([]) == 2
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert captured.buffer.getvalue() == b""
+    assert out.err.strip()
+
+
 def test_redact_anchored_re_entry_redacts_every_line(inproc):
     # Scanner.text is fed one line at a time: an anchored re: entry must match per
     # line, not just at the very start of the whole stream.
@@ -1501,8 +1540,8 @@ def test_redact_merges_overlapping_spans_reverse_order(env):
 
 
 def test_redact_merges_adjacent_hits(env):
-    env.write_denylist("re:a", "re:b")
-    res = run_redact(env, "ab\n")
+    env.write_denylist("re:x", "re:y")
+    res = run_redact(env, "xy\n")
     assert res.returncode == 0, res.stderr
     assert res.stdout == "[redacted]\n"
 
@@ -1644,6 +1683,22 @@ def test_redact_switch_immune_dir_rule(inproc, monkeypatch, tmp_path):
     assert g.system_mode() is True
 
 
+def test_redact_switch_immune_lib_dir_rule(inproc, monkeypatch, tmp_path):
+    # A copy living under the system lib dir (/usr/local/lib/public-guard) is trusted:
+    # patching _SYSTEM_LIB_DIR_DEFAULT to the copy's directory must keep system mode on.
+    g = inproc
+    sysdir = tmp_path / "sys"
+    sysdir.mkdir()
+    monkeypatch.setattr(g, "TRUSTED_UID", os.getuid())
+    monkeypatch.setattr(g, "_TRUSTED_UID_DEFAULT", 0)  # not trusted by uid
+    monkeypatch.setattr(g, "_SYSTEM_LIB_DIR_DEFAULT", os.path.dirname(os.path.realpath(g.__file__)))
+    monkeypatch.setattr(g, "SYSTEM_DIR", str(sysdir))
+    monkeypatch.setattr(g, "PRIVATE_REMOTES_FILE", str(sysdir / "private-remotes.txt"))
+    monkeypatch.setenv("PUBLIC_GUARD_TEST_NO_SYSTEM", "1")
+    # Trusted via lib-dir rule -> escape hatch skipped -> real system mode.
+    assert g.system_mode() is True
+
+
 def test_redact_switch_ignored_user_config_dir(inproc, env, monkeypatch, tmp_path):
     # A user-level install puts guard.py under home()/.config/public-guard; the switch
     # must be ignored there (file lies under the user config dir), so system mode stays on.
@@ -1659,6 +1714,61 @@ def test_redact_switch_ignored_user_config_dir(inproc, env, monkeypatch, tmp_pat
     monkeypatch.setattr(g, "PRIVATE_REMOTES_FILE", str(sysdir / "private-remotes.txt"))
     monkeypatch.setenv("PUBLIC_GUARD_TEST_NO_SYSTEM", "1")
     # File under the user config dir -> hatch skipped -> real system mode (dir owned by getuid).
+    assert g.system_mode() is True
+
+
+def test_redact_switch_ignored_symlinked_home(inproc, monkeypatch, tmp_path):
+    # A copy under a symlinked fake home's .config/public-guard is still immune:
+    # realpath resolves the symlink to a path with a /.config/public-guard/ segment.
+    real_home = tmp_path / "real_home"
+    real_home.mkdir()
+    link_home = tmp_path / "link_home"
+    link_home.symlink_to(real_home)
+    copy = link_home / ".config" / "public-guard" / "guard_copy.py"
+    copy.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(GUARD, copy)
+    g = load_guard_from(copy)
+    sysdir = tmp_path / "sys"
+    sysdir.mkdir()
+    monkeypatch.setattr(g, "TRUSTED_UID", os.getuid())
+    monkeypatch.setattr(g, "_TRUSTED_UID_DEFAULT", 0)  # not trusted by uid
+    monkeypatch.setattr(g, "SYSTEM_DIR", str(sysdir))
+    monkeypatch.setattr(g, "PRIVATE_REMOTES_FILE", str(sysdir / "private-remotes.txt"))
+    monkeypatch.setenv("PUBLIC_GUARD_TEST_NO_SYSTEM", "1")
+    # Symlinked home resolved via passwd + segment check -> hatch skipped.
+    assert g.system_mode() is True
+
+
+def test_redact_switch_immune_forged_home(inproc, monkeypatch, tmp_path):
+    # A forged HOME cannot defeat immunity: the user config dir is resolved from the
+    # passwd entry. Monkeypatch pwd.getpwuid to point at a tmp dir, place the copy
+    # under its .config/public-guard, then set HOME elsewhere -> still immune.
+    passwd_home = tmp_path / "passwd_home"
+    passwd_home.mkdir()
+
+    class _Pw:
+        pw_dir = str(passwd_home)
+
+    class _PwdModule:
+        @staticmethod
+        def getpwuid(uid):
+            return _Pw()
+
+    # Patch the pwd name in the loaded guard module (system_mode reads module-global pwd).
+    copy = passwd_home / ".config" / "public-guard" / "guard_copy.py"
+    copy.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(GUARD, copy)
+    g = load_guard_from(copy)
+    monkeypatch.setattr(g, "pwd", _PwdModule())
+    sysdir = tmp_path / "sys"
+    sysdir.mkdir()
+    monkeypatch.setattr(g, "TRUSTED_UID", os.getuid())
+    monkeypatch.setattr(g, "_TRUSTED_UID_DEFAULT", 0)  # not trusted by uid
+    monkeypatch.setattr(g, "SYSTEM_DIR", str(sysdir))
+    monkeypatch.setattr(g, "PRIVATE_REMOTES_FILE", str(sysdir / "private-remotes.txt"))
+    monkeypatch.setenv("HOME", str(tmp_path / "elsewhere"))  # forged HOME
+    monkeypatch.setenv("PUBLIC_GUARD_TEST_NO_SYSTEM", "1")
+    # Passwd-home config dir + forged HOME -> hatch skipped -> real system mode.
     assert g.system_mode() is True
 
 

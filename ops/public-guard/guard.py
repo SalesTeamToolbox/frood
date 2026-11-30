@@ -19,6 +19,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import os
+import pwd
 import re
 import select
 import shutil
@@ -47,8 +48,10 @@ TRUST_ROOT = "/"
 # ignores the switch when its own file is owned by uid 0 (TRUSTED_UID) or lies under
 # SYSTEM_DIR (/etc/public-guard), the system lib dir install.sh uses
 # (/usr/local/lib/public-guard) or the user config dir (~/.config/public-guard). The
-# defaults below are captured at import so test monkeypatching of TRUSTED_UID/SYSTEM_DIR
-# cannot accidentally make a test copy immune.
+# user config dir is resolved from the passwd entry (not forgeable $HOME) and any
+# realpath with a /.config/public-guard/ segment also counts as installed. The defaults
+# below are captured at import so test monkeypatching of TRUSTED_UID/SYSTEM_DIR cannot
+# accidentally make a test copy immune.
 _TEST_NO_SYSTEM = "PYTEST_CURRENT_TEST" in os.environ
 _SYSTEM_DIR_DEFAULT = SYSTEM_DIR
 _SYSTEM_LIB_DIR_DEFAULT = "/usr/local/lib/public-guard"
@@ -136,8 +139,16 @@ def system_mode() -> bool:
             lib_root = os.path.realpath(_SYSTEM_LIB_DIR_DEFAULT)
             if guard_file == lib_root or guard_file.startswith(lib_root + os.sep):
                 trusted = True
-            user_conf = os.path.join(home(), ".config", "public-guard")
+            user_conf = os.path.realpath(
+                os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".config", "public-guard")
+            )
             if guard_file == user_conf or guard_file.startswith(user_conf + os.sep):
+                trusted = True
+            # Also treat any realpath with a /.config/public-guard/ parent segment as
+            # installed (covers symlinked/forged $HOME).
+            if "/.config/public-guard/" in guard_file or guard_file.endswith(
+                "/.config/public-guard"
+            ):
                 trusted = True
         except OSError:
             pass
@@ -580,26 +591,18 @@ def private_path_spans(text: str):
 
 
 _REDACTED_TOKEN = "[redacted]"
-_REDACTED_TOKEN_RE = re.compile(r"\[redacted\]")
-
-
-def _token_spans(line: str):
-    """Spans of [redacted] tokens in `line` (the redaction output marker)."""
-    return [(m.start(), m.end()) for m in _REDACTED_TOKEN_RE.finditer(line)]
-
-
-def _match_inside_token(m, spans):
-    """True if match `m` lies entirely within one [redacted] token span."""
-    return any(s <= m.start() and m.end() <= e for s, e in spans)
 
 
 def _line_has_leak(line: str, deny) -> bool:
-    """True if any denylist entry matches `line` outside a [redacted] token."""
-    token_spans = _token_spans(line)
+    """True if any denylist entry matches `line` anywhere.
+
+    No exemption for matches landing on a [redacted] token boundary: a zero-width
+    lookahead such as re:(?=hunter2) can match right after an inserted token, so any
+    re-scan hit means redaction failed.
+    """
     for rx in deny:
         for m in rx.finditer(line):
-            if not _match_inside_token(m, token_spans):
-                return True
+            return True
     return False
 
 
@@ -608,8 +611,10 @@ def _self_check_has_leak(text: str, deny) -> bool:
 
     Diff/audit model: split on "\n", keep any trailing "\r". Commit-message model:
     str.splitlines(). Also re-scan for raw private paths with the scan's own
-    private_path_hits. Any remaining denylist hit outside a [redacted] token, or any
-    raw private-path hit, means redaction failed → leak.
+    private_path_hits. Any remaining denylist hit (even zero-width), or any raw
+    private-path hit, means redaction failed → leak. Rare inputs such as a nested
+    home path can produce a residual hit; callers must treat any non-zero exit from
+    cmd_redact as "no redacted text".
     """
     # Diff/audit model: "\n"-split lines, "\r" kept.
     for part in text.split("\n"):
@@ -1294,20 +1299,21 @@ def cmd_redact(args: list[str]) -> int:
         # load_denylist() and redact_text() are fail-closed: any error (bad denylist, a
         # pathological entry, a decode/redaction problem) blocks with nothing on stdout.
         deny = load_denylist()
-        # Fail closed at load: an entry that matches its own "[redacted]" output token
-        # (as a whole) can never be fully removed, so refuse outright instead of looping.
-        if any(rx.fullmatch(_REDACTED_TOKEN) for rx in deny):
+        # Fail closed at load: any entry that can match its own "[redacted]" output
+        # token (search, not fullmatch: covers substrings, lookarounds) can never be
+        # fully removed, so refuse outright instead of looping.
+        if any(rx.search(_REDACTED_TOKEN) for rx in deny):
             sys.stderr.write("PUBLIC-GUARD: redact: denylist unavailable (fail closed)\n")
             return 2
         text = redact_text(data.decode("utf-8", "replace"), deny)
-    except Exception:  # noqa: BLE001 - fail closed on any denylist/redaction error
+        # Fail-closed self-check: re-scan the redacted output with exactly the scan's
+        # matchers under both line models. Any remaining hit means redaction failed.
+        if _self_check_has_leak(text, deny):
+            sys.stderr.write("PUBLIC-GUARD: redact: redaction failed (fail closed)\n")
+            return 2
+    except Exception:  # noqa: BLE001 - fail closed on any denylist/redaction/self-check error
         # denylist path/entries never appear on stderr: reason is generic and path-free
         sys.stderr.write("PUBLIC-GUARD: redact: denylist unavailable (fail closed)\n")
-        return 2
-    # Fail-closed self-check: re-scan the redacted output with exactly the scan's
-    # matchers under both line models. Any remaining hit means redaction failed.
-    if _self_check_has_leak(text, deny):
-        sys.stderr.write("PUBLIC-GUARD: redact: redaction failed (fail closed)\n")
         return 2
     sys.stdout.buffer.write(text.encode("utf-8"))
     sys.stdout.buffer.flush()
