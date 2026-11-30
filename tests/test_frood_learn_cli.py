@@ -7,6 +7,7 @@ import re
 import shutil
 import socket
 import subprocess
+import uuid
 from pathlib import Path
 
 import pytest
@@ -586,6 +587,16 @@ def test_wrapper_works_through_symlink(tmp_path):
 
 FIXTURES = REPO / "tests" / "fixtures" / "frood_learn"
 GOLDEN = FIXTURES.parent / "learn" / "golden-children.json"
+
+# Synthetic fixture tree for the M1c-ii sweep CLI: a fake HOME carrying every
+# learn source (CC transcripts incl. a subagent and a custom-title line,
+# opencode.db and mailbox.db built by the test, stream events/acks, escalations,
+# one board ticket, one receipt, plus a Vault/ dir and a scratch project).
+SWEEP_FIXTURE = REPO / "tests" / "fixtures" / "learn" / "sweep"
+SWEEP_GOLDEN = REPO / "tests" / "fixtures" / "learn" / "sweep-golden.json"
+SWEEP_SINCE = "2026-01-01T00:00:00Z"
+SWEEP_UNTIL = "2026-01-02T00:00:00Z"
+SWEEP_SOURCES = {"cc", "oc", "peer", "stream", "desk", "board", "receipt"}
 
 # Volatile report fields -> stable tokens, so the golden is regression-stable.
 ISO_TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?")
@@ -1259,8 +1270,6 @@ def test_claimant_plus_child_same_id_one_child_role_nested(tmp_path):
 def test_handoff_claim_appends_claim_event(tmp_path):
     """A.1: `claim --session X` appends one claim event; `--takeover` appends
     another; claim without `--session` appends none."""
-    import subprocess
-
     home = tmp_path / "home"
     home.mkdir(parents=True)
     try:
@@ -2199,3 +2208,157 @@ def test_cc_child_image_only_stays_user(tmp_path):
     ss = next(f for f in child["findings"] if f["lens"] == "session-summary")
     assert "1 user prompts" in ss["detail"], ss["detail"]
     assert not any(f["lens"] == "iteration-patterns" for f in child["findings"]), child["findings"]
+
+
+# ------------------------------------------------------------------ sweep CLI
+
+
+def _build_sqlite_db(db_path, statements):
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    result = subprocess.run(
+        ["sqlite3", str(db_path)],
+        input="\n".join(statements) + "\n",
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, f"sqlite3 build failed: {result.stderr}"
+
+
+@pytest.fixture
+def sweep_home(tmp_path):
+    """A fake HOME carrying every learn source (CC transcripts incl. a
+    subagent and a custom-title line, opencode.db and mailbox.db, stream
+    events/acks, escalations, one board ticket, one receipt, plus a Vault/
+    dir and a scratch project). Lives under the real HOME (not /tmp) because
+    bin/learn/timeline.mjs treats /tmp/ paths as scratch and excludes them."""
+    home = Path.home() / f".learn-sweep-fixture-{uuid.uuid4().hex}"
+    try:
+        shutil.copytree(SWEEP_FIXTURE, home)
+        _build_sqlite_db(
+            home / ".local" / "share" / "opencode" / "opencode.db",
+            [
+                "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, title TEXT, time_created INTEGER, time_updated INTEGER, directory TEXT);",
+                "CREATE TABLE session_message (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, type TEXT, data TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER);",
+                "CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, call_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT, PRIMARY KEY(message_id, ordinal));",
+                "INSERT INTO session_v2 VALUES ('ses_oc','OC session',1767225690000,1767225690000,'/srv/demo-user/projects/frood');",
+                "INSERT INTO session_message(session_id, type, data, seq, time_created, time_updated) VALUES('ses_oc','user','{\"text\":\"oc prompt\"}',1,1767225690000,1767225690000);",
+                'INSERT INTO session_part(message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) VALUES(\'m1\',\'ses_oc\',1,\'tool\',\'c1\',1767225700000,1767225700000,\'{"type":"tool","id":"call-2","name":"peer_send","state":{}}\');',
+            ],
+        )
+        _build_sqlite_db(
+            home / ".local" / "share" / "opencode-peer-mail" / "mailbox.db",
+            [
+                "CREATE TABLE messages (id TEXT PRIMARY KEY, ts INTEGER NOT NULL, from_session TEXT NOT NULL, from_title TEXT NOT NULL DEFAULT '', from_branch TEXT NOT NULL DEFAULT '', to_session TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'unread', expires_at INTEGER NOT NULL);",
+                "CREATE TABLE peers (session_id TEXT PRIMARY KEY, harness TEXT NOT NULL DEFAULT 'claude', title TEXT NOT NULL DEFAULT '', directory TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '', first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL);",
+                "INSERT INTO peers VALUES ('ses_a','claude','A','/d','b',1,2),('ses_b','opencode','B','/d','b',1,2);",
+                "INSERT INTO messages VALUES ('msg-peer',1767225710000,'ses_a','t','br','ses_b','subj','body','unread',0);",
+            ],
+        )
+        # Transcript mtime at the window start: cc events() keeps files whose
+        # mtime is >= since, and coverage's oldest-surviving check then sees a
+        # transcript not ahead of the window -> "ok" not "partial".
+        old = (1767225600, 1767225600)
+        os.utime(home / ".claude" / "projects" / "frood" / "sess-main.jsonl", old)
+        os.utime(
+            home / ".claude" / "projects" / "scratchpad-project" / "sess-scratch.jsonl",
+            old,
+        )
+        yield home
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def _run_sweep(home, extra=()):
+    return run(
+        [
+            "--since",
+            SWEEP_SINCE,
+            "--until",
+            SWEEP_UNTIL,
+            "--dump-timeline",
+            "--format",
+            "json",
+            *extra,
+        ],
+        home,
+    )
+
+
+def _normalise_home(obj, home):
+    """Recursively replace the fixture HOME path with "<HOME>" so golden
+    output is stable across runs (each run mktemp's a new dir)."""
+    marker = str(home)
+    if isinstance(obj, str):
+        return obj.replace(marker, "<HOME>")
+    if isinstance(obj, dict):
+        return {k: _normalise_home(v, home) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_normalise_home(v, home) for v in obj]
+    return obj
+
+
+def test_sweep_flags_require_dump_timeline(sweep_home):
+    """New sweep flags without --dump-timeline print the one-line hint and
+    exit 2; the old code paths are untouched."""
+    home = sweep_home
+    for args in (
+        ["--since", "24h"],
+        ["--since", "24h", "--until", "48h"],
+        ["--include-scratch"],
+        ["--format", "json"],
+    ):
+        r = run(args, home)
+        assert r.returncode == 2, (args, r.stdout, r.stderr)
+        assert "sweep detectors land in M2; use --dump-timeline" in r.stdout, r.stdout
+
+
+def test_sweep_dump_timeline_without_since(sweep_home):
+    """--dump-timeline alone runs a full-window sweep and prints JSON."""
+    home = sweep_home
+    r = run(["--dump-timeline", "--format", "json"], home)
+    assert r.returncode == 0, r.stderr
+    d = json.loads(r.stdout)
+    assert set(d) == {"schema", "window", "timeline", "graph", "coverage"}
+    assert d["schema"] == 1
+
+
+def test_sweep_dump_timeline_golden(sweep_home):
+    """Golden regression of `frood-learn --since ... --dump-timeline` output:
+    timeline + graph + coverage for a fixture covering every source. The
+    Vault and scratch files contribute nothing; every source appears with
+    status ok; the same window twice yields identical output.
+    Set LEARN_GOLDEN_UPDATE=1 to rewrite tests/fixtures/learn/sweep-golden.json.
+    """
+    r = _run_sweep(sweep_home)
+    assert r.returncode == 0, r.stderr
+    # Normalise the per-run fixture HOME path so the golden is stable across
+    # runs (each run mktemp's a new dir under the real HOME).
+    actual = _normalise_home(json.loads(r.stdout), sweep_home)
+    assert actual["schema"] == 1
+    assert actual["window"] == {
+        "since": "2026-01-01T00:00:00.000Z",
+        "until": "2026-01-02T00:00:00.000Z",
+    }
+    by_source = {c["source"]: c for c in actual["coverage"]}
+    assert set(by_source) == SWEEP_SOURCES
+    assert all(c["status"] == "ok" for c in by_source.values()), by_source
+    # The Vault and the scratch project contribute nothing to the timeline.
+    vault_prefix = "<HOME>/Vault"
+    sessions = {row["session"] for row in actual["timeline"] if row.get("session")}
+    assert "ses_scratch" not in sessions, sessions
+    assert not any(
+        isinstance(row.get("ref"), dict)
+        and str(row["ref"].get("file", "")).startswith(vault_prefix)
+        for row in actual["timeline"]
+    )
+    # Idempotent: same window twice -> identical output.
+    r2 = _run_sweep(sweep_home)
+    assert _normalise_home(json.loads(r2.stdout), sweep_home) == actual
+
+    if os.environ.get("LEARN_GOLDEN_UPDATE") == "1":
+        SWEEP_GOLDEN.write_text(json.dumps(actual, indent=2) + "\n")
+        pytest.skip("golden rewritten; re-run without LEARN_GOLDEN_UPDATE=1")
+
+    golden = json.loads(SWEEP_GOLDEN.read_text())
+    assert actual == golden, f"{SWEEP_GOLDEN} is out of date (run with LEARN_GOLDEN_UPDATE=1)"

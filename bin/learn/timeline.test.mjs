@@ -3,7 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, homedir } from "node:os";
 import path from "node:path";
 
 import {
@@ -343,6 +343,52 @@ test("timeline: cc events() never opens a Vault transcript file (skip before ope
       // Vault transcript excluded -> not yielded, never opened
       assert.deepEqual(rows, []);
       assert.ok(!opened.some((f) => f === vaultFile), `Vault file was opened: ${opened.join(",")}`);
+    } finally {
+      fs.readFileSync = realReadFileSync;
+    }
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+// The fixture home must live outside /tmp (isExcluded treats /tmp/ paths as
+// scratch) and must not sit inside the real ~/.claude (cc would scan real
+// transcripts). An isolated dir under HOME with a non-scratch name satisfies
+// both; it is removed in the finally block.
+test("timeline: forwards skip to cc events() (fs stubbed, skipped path never opened)", () => {
+  const home = mkdtempSync(path.join(homedir(), ".learn-timeline-test-"));
+  try {
+    const proj = path.join(home, ".claude", "projects", "keep");
+    fs.mkdirSync(proj, { recursive: true });
+    fs.writeFileSync(
+      path.join(proj, "sess-keep.jsonl"),
+      '{"type":"user","message":{"content":"keep me"},"timestamp":"2026-01-01T00:01:00Z","sessionId":"ses_keep"}',
+    );
+    const keepFile = path.join(proj, "sess-keep.jsonl");
+    // A second transcript that skip() must exclude before it is opened.
+    const skipProj = path.join(home, ".claude", "projects", "skip-me");
+    fs.mkdirSync(skipProj, { recursive: true });
+    fs.writeFileSync(
+      path.join(skipProj, "sess-skip.jsonl"),
+      '{"type":"user","message":{"content":"skip me"},"timestamp":"2026-01-01T00:02:00Z","sessionId":"ses_skip"}',
+    );
+    const skipFile = path.join(skipProj, "sess-skip.jsonl");
+
+    const opened = [];
+    const realReadFileSync = fs.readFileSync;
+    fs.readFileSync = function (file) {
+      opened.push(String(file));
+      return realReadFileSync.apply(this, arguments);
+    };
+    try {
+      const rows = withEnv("HOME", home, () =>
+        timeline({
+          sources: [ccEvents],
+          skip: (p) => p === skipFile || String(p).endsWith("/skip-me"),
+        }),
+      );
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].session, "ses_keep");
+      assert.ok(!opened.includes(skipFile), `skipped transcript was opened: ${opened.join(",")}`);
+      assert.ok(opened.includes(keepFile), `kept transcript was not opened: ${opened.join(",")}`);
     } finally {
       fs.readFileSync = realReadFileSync;
     }

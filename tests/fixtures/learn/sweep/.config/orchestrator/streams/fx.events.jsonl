@@ -1,0 +1,5 @@
+{"key":"claim:fx:ses_a","event":"claim","session":"ses_a","by":"cc","at":"2026-01-01T00:01:00Z"}
+{"key":"claim:fx:ses_b","event":"claim","session":"ses_b","at":"2026-01-01T00:02:00Z"}
+{"key":"child:fx:sess_c","event":"child","session":"sess_c","role":"nested","at":"2026-01-01T00:03:00Z"}
+{"key":"run:fx/r1:queued","kind":"queued","at":"2026-01-01T00:04:00Z","session":"ses_1","run":"fx/r1"}
+{"key":"run:fx/r1:done","kind":"run-done","at":"2026-01-01T00:05:00Z","session":"ses_1","outcome":"done","exit":0,"agent":"worker","run":"fx/r1","out":"runs/fx/worker-r1.md"}

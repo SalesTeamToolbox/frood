@@ -190,6 +190,23 @@ test("oc events() parts query survives a malformed data row (good rows still ret
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
+test("oc events() skips the db before querying it (skip predicate)", () => {
+  const home = makeTmpHome();
+  try {
+    const db = writeOcDb(home, [
+      "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, title TEXT, time_created INTEGER, time_updated INTEGER, directory TEXT);",
+      "CREATE TABLE session_message (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, type TEXT, data TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER);",
+      "INSERT INTO session_v2 VALUES ('ses_7','t',1700000000000,1700000300000,'/r');",
+      sessionMessageSql("ses_7", [["m1", "user", { text: "p" }, 1700000100000]]),
+    ]);
+    const all = withEnv("HOME", home, () => Array.from(events()));
+    assert.equal(all.length, 1);
+    // A valid db yields rows, but skip(dbPath) gates before any query is run.
+    const skipped = withEnv("HOME", home, () => Array.from(events({ skip: (p) => p === db })));
+    assert.deepEqual(skipped, []);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
 test("oc events() window filter and missing source", () => {
   const home = makeTmpHome();
   try {

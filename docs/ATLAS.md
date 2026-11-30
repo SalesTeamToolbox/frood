@@ -530,6 +530,11 @@ decides: whether a user line is a typed prompt (text present) or tool_result-onl
 sibling traps: frood-learn per-run opencode join
 trap: a `user` line holding only tool_results is not a prompt
 
+### frood-learn sweep dump
+handler: bin/learn/sweep.mjs (runSweep: sources → timeline → buildGraph + coverage)
+decides: timeline/graph/coverage JSON for a --since/--until window, emitted by `frood-learn --dump-timeline --format json`
+sibling traps: frood-learn Claude Code child review
+
 ### orchestrator handoff write
 handler: orchestrator/bin/handoff.mjs writeStream
 decides: a write by the claim holder keeps the claim (refreshing claim.at, keeping consumed_at) unless `--release`; every other write clears claim and consumed_at; lease keys (held_by, …) always untouched; with `--status done` the follow-ups gate runs on the plan's Handoff section and refuses with exit 5 (`handoff: <n> open follow-ups in <plan> — ticket or defer them ...`) while open follow-ups remain, unless `--followups-deferred "<reason>"` is passed, which stores `followups_deferred: {reason, open, at}` on the stream (writeStream/noteStream/markDone preserve an existing `followups_deferred` key).

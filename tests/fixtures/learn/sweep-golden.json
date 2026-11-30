@@ -1,0 +1,406 @@
+{
+  "schema": 1,
+  "window": {
+    "since": "2026-01-01T00:00:00.000Z",
+    "until": "2026-01-02T00:00:00.000Z"
+  },
+  "timeline": [
+    {
+      "at": "2026-01-01T00:00:30.000Z",
+      "source": "cc",
+      "session": "ses_main",
+      "harness": "claude-code",
+      "repo": null,
+      "stream": null,
+      "kind": "title",
+      "data": {
+        "title": "Main session"
+      },
+      "ref": {
+        "file": "<HOME>/.claude/projects/frood/sess-main.jsonl",
+        "line": 1
+      }
+    },
+    {
+      "at": "2026-01-01T00:01:00.000Z",
+      "source": "board",
+      "session": "ses_board",
+      "harness": "train",
+      "repo": "<HOME>/repo",
+      "stream": null,
+      "kind": "board_step",
+      "data": {
+        "id": "h1",
+        "cmd": "claim",
+        "from": "queued",
+        "to": "working"
+      },
+      "ref": {
+        "file": "<HOME>/repo/.opencode/board/tickets/t1.json",
+        "path": "history[0]"
+      }
+    },
+    {
+      "at": "2026-01-01T00:01:00.000Z",
+      "source": "cc",
+      "session": "ses_main",
+      "harness": "claude-code",
+      "repo": "/srv/demo-user/projects/frood",
+      "stream": null,
+      "kind": "prompt",
+      "data": {},
+      "ref": {
+        "file": "<HOME>/.claude/projects/frood/sess-main.jsonl",
+        "line": 2
+      }
+    },
+    {
+      "at": "2026-01-01T00:01:00.000Z",
+      "source": "desk",
+      "session": null,
+      "harness": "desk",
+      "repo": null,
+      "stream": "fx",
+      "kind": "escalation",
+      "data": {
+        "key": "k1"
+      },
+      "ref": {
+        "file": "<HOME>/.config/orchestrator/desk-daemon/escalations.jsonl",
+        "line": 1
+      }
+    },
+    {
+      "at": "2026-01-01T00:01:00.000Z",
+      "source": "stream",
+      "session": "ses_a",
+      "harness": "desk",
+      "repo": null,
+      "stream": "fx",
+      "kind": "claim",
+      "data": {},
+      "ref": {
+        "file": "<HOME>/.config/orchestrator/streams/fx.events.jsonl",
+        "line": 1
+      }
+    },
+    {
+      "at": "2026-01-01T00:01:30.000Z",
+      "source": "cc",
+      "session": "agent-worker",
+      "harness": "claude-code",
+      "repo": null,
+      "stream": null,
+      "kind": "prompt",
+      "data": {},
+      "ref": {
+        "file": "<HOME>/.claude/projects/frood/sess-main/subagents/agent-worker.jsonl",
+        "line": 1
+      }
+    },
+    {
+      "at": "2026-01-01T00:01:30.000Z",
+      "source": "oc",
+      "session": "ses_oc",
+      "harness": "opencode",
+      "repo": "/srv/demo-user/projects/frood",
+      "stream": null,
+      "kind": "prompt",
+      "data": {},
+      "ref": {
+        "db": "<HOME>/.local/share/opencode/opencode.db",
+        "table": "session_message",
+        "id": "1"
+      }
+    },
+    {
+      "at": "2026-01-01T00:01:40.000Z",
+      "source": "oc",
+      "session": "ses_oc",
+      "harness": "opencode",
+      "repo": "/srv/demo-user/projects/frood",
+      "stream": null,
+      "kind": "peer_send",
+      "data": {
+        "name": "peer_send"
+      },
+      "ref": {
+        "db": "<HOME>/.local/share/opencode/opencode.db",
+        "table": "session_part",
+        "id": "m1:1"
+      }
+    },
+    {
+      "at": "2026-01-01T00:01:50.000Z",
+      "source": "peer",
+      "session": "ses_a",
+      "harness": "claude-code",
+      "repo": null,
+      "stream": null,
+      "kind": "peer_send",
+      "data": {
+        "to": "ses_b",
+        "status": "unread"
+      },
+      "ref": {
+        "db": "<HOME>/.local/share/opencode-peer-mail/mailbox.db",
+        "table": "messages",
+        "id": "msg-peer"
+      }
+    },
+    {
+      "at": "2026-01-01T00:02:00.000Z",
+      "source": "stream",
+      "session": "ses_b",
+      "harness": "desk",
+      "repo": null,
+      "stream": "fx",
+      "kind": "claim",
+      "data": {},
+      "ref": {
+        "file": "<HOME>/.config/orchestrator/streams/fx.events.jsonl",
+        "line": 2
+      }
+    },
+    {
+      "at": "2026-01-01T00:02:30.000Z",
+      "source": "desk",
+      "session": "ses_a",
+      "harness": "desk",
+      "repo": null,
+      "stream": "fx",
+      "kind": "resolve",
+      "data": {
+        "key": "k1"
+      },
+      "ref": {
+        "file": "<HOME>/.config/orchestrator/streams/fx.acks.jsonl",
+        "line": 1
+      }
+    },
+    {
+      "at": "2026-01-01T00:03:00.000Z",
+      "source": "stream",
+      "session": "sess_c",
+      "harness": "desk",
+      "repo": null,
+      "stream": "fx",
+      "kind": "child",
+      "data": {},
+      "ref": {
+        "file": "<HOME>/.config/orchestrator/streams/fx.events.jsonl",
+        "line": 3
+      }
+    },
+    {
+      "at": "2026-01-01T00:04:00.000Z",
+      "source": "stream",
+      "session": "ses_1",
+      "harness": "desk",
+      "repo": null,
+      "stream": "fx",
+      "kind": "run_start",
+      "data": {},
+      "ref": {
+        "file": "<HOME>/.config/orchestrator/streams/fx.events.jsonl",
+        "line": 4
+      }
+    },
+    {
+      "at": "2026-01-01T00:05:00.000Z",
+      "source": "receipt",
+      "session": "ses_1",
+      "harness": null,
+      "repo": null,
+      "stream": "fx",
+      "kind": "run_done",
+      "data": {
+        "agent": "worker",
+        "model": "m",
+        "exit": 0,
+        "verdict": "APPROVED",
+        "seconds": 42,
+        "ticket": "fx"
+      },
+      "ref": {
+        "file": "runs/fx/worker-r1.md.receipt.json"
+      }
+    },
+    {
+      "at": "2026-01-01T00:05:00.000Z",
+      "source": "stream",
+      "session": "ses_1",
+      "harness": "desk",
+      "repo": null,
+      "stream": "fx",
+      "kind": "run_done",
+      "data": {
+        "outcome": "done",
+        "exit": 0,
+        "agent": "worker"
+      },
+      "ref": {
+        "file": "<HOME>/.config/orchestrator/streams/fx.events.jsonl",
+        "line": 5
+      }
+    }
+  ],
+  "graph": {
+    "nodes": [
+      {
+        "id": "agent-worker",
+        "harness": "claude-code",
+        "repo": null,
+        "title": null,
+        "first_at": "2026-01-01T00:01:30.000Z",
+        "last_at": "2026-01-01T00:01:30.000Z",
+        "parent": null,
+        "resolved": false
+      },
+      {
+        "id": "ses_1",
+        "harness": "desk",
+        "repo": null,
+        "title": null,
+        "first_at": "2026-01-01T00:04:00.000Z",
+        "last_at": "2026-01-01T00:05:00.000Z",
+        "parent": null,
+        "resolved": false
+      },
+      {
+        "id": "ses_a",
+        "harness": "desk",
+        "repo": null,
+        "title": null,
+        "first_at": "2026-01-01T00:01:00.000Z",
+        "last_at": "2026-01-01T00:02:30.000Z",
+        "parent": null,
+        "resolved": true
+      },
+      {
+        "id": "ses_b",
+        "harness": "desk",
+        "repo": null,
+        "title": null,
+        "first_at": "2026-01-01T00:02:00.000Z",
+        "last_at": "2026-01-01T00:02:00.000Z",
+        "parent": null,
+        "resolved": true
+      },
+      {
+        "id": "ses_board",
+        "harness": "train",
+        "repo": "<HOME>/repo",
+        "title": null,
+        "first_at": "2026-01-01T00:01:00.000Z",
+        "last_at": "2026-01-01T00:01:00.000Z",
+        "parent": null,
+        "resolved": false
+      },
+      {
+        "id": "ses_main",
+        "harness": "claude-code",
+        "repo": "/srv/demo-user/projects/frood",
+        "title": "Main session",
+        "first_at": "2026-01-01T00:00:30.000Z",
+        "last_at": "2026-01-01T00:01:00.000Z",
+        "parent": null,
+        "resolved": false
+      },
+      {
+        "id": "ses_oc",
+        "harness": "opencode",
+        "repo": "/srv/demo-user/projects/frood",
+        "title": null,
+        "first_at": "2026-01-01T00:01:30.000Z",
+        "last_at": "2026-01-01T00:01:40.000Z",
+        "parent": null,
+        "resolved": false
+      },
+      {
+        "id": "sess_c",
+        "harness": "desk",
+        "repo": null,
+        "title": null,
+        "first_at": "2026-01-01T00:03:00.000Z",
+        "last_at": "2026-01-01T00:03:00.000Z",
+        "parent": null,
+        "resolved": false
+      }
+    ],
+    "edges": [
+      {
+        "from": "ses_a",
+        "to": "ses_b",
+        "kind": "peer_mail",
+        "at": "2026-01-01T00:01:50.000Z",
+        "ref": {
+          "db": "<HOME>/.local/share/opencode-peer-mail/mailbox.db",
+          "table": "messages",
+          "id": "msg-peer"
+        }
+      },
+      {
+        "from": "ses_a",
+        "to": "ses_b",
+        "kind": "claim_handover",
+        "at": "2026-01-01T00:02:00.000Z",
+        "ref": {
+          "file": "<HOME>/.config/orchestrator/streams/fx.events.jsonl",
+          "line": 2
+        }
+      }
+    ]
+  },
+  "coverage": [
+    {
+      "source": "board",
+      "status": "ok",
+      "from": "2026-01-01T00:01:00.000Z",
+      "to": "2026-01-01T00:01:00.000Z",
+      "note": ""
+    },
+    {
+      "source": "cc",
+      "status": "ok",
+      "from": "2026-01-01T00:00:30.000Z",
+      "to": "2026-01-01T00:01:30.000Z",
+      "note": ""
+    },
+    {
+      "source": "desk",
+      "status": "ok",
+      "from": "2026-01-01T00:01:00.000Z",
+      "to": "2026-01-01T00:02:30.000Z",
+      "note": ""
+    },
+    {
+      "source": "oc",
+      "status": "ok",
+      "from": "2026-01-01T00:01:30.000Z",
+      "to": "2026-01-01T00:01:40.000Z",
+      "note": ""
+    },
+    {
+      "source": "peer",
+      "status": "ok",
+      "from": "2026-01-01T00:01:50.000Z",
+      "to": "2026-01-01T00:01:50.000Z",
+      "note": ""
+    },
+    {
+      "source": "receipt",
+      "status": "ok",
+      "from": "2026-01-01T00:05:00.000Z",
+      "to": "2026-01-01T00:05:00.000Z",
+      "note": ""
+    },
+    {
+      "source": "stream",
+      "status": "ok",
+      "from": "2026-01-01T00:01:00.000Z",
+      "to": "2026-01-01T00:05:00.000Z",
+      "note": ""
+    }
+  ]
+}

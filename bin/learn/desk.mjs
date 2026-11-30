@@ -13,10 +13,6 @@ function deskDaemonDir() {
   return path.join(orchRoot(), "desk-daemon");
 }
 
-function streamsDir() {
-  return path.join(orchRoot(), "streams");
-}
-
 export function readDeskDaemonLogs() {
   const logPath = path.join(deskDaemonDir(), "daemon.log");
   if (!fs.existsSync(logPath)) return [];
@@ -43,33 +39,37 @@ export function* events({ since = null, until = null, orch = orchRoot(), skip = 
   const sinceMs = msBound(since);
   const untilMs = msBound(until);
   // Escalations: one row per line in desk-daemon/escalations.jsonl.
+  // `skip` guards only this read: a `metaExclusions` entry that names the
+  // escalations file must not also suppress the per-stream ack resolutions
+  // below (each ack file is individually skip-guarded at its own read).
   const escalations = path.join(orch, "desk-daemon", "escalations.jsonl");
   try {
-    if (skip(escalations)) return;
-    const content = fs.readFileSync(escalations, "utf8");
-    let lineNo = 0;
-    for (const line of content.split("\n")) {
-      lineNo += 1;
-      if (!line.trim()) continue;
-      let e;
-      try { e = JSON.parse(line); } catch { continue; }
-      if (!e || typeof e !== "object") continue;
-      const atMs = isoToMs(e.at);
-      if (!atMs) continue;
-      const at = new Date(atMs).toISOString();
-      if (sinceMs != null && atMs < sinceMs) continue;
-      if (untilMs != null && atMs > untilMs) continue;
-      yield {
-        at,
-        source: "desk",
-        session: e.session || null,
-        harness: "desk",
-        repo: null,
-        stream: e.stream || null,
-        kind: "escalation",
-        data: { key: e.key || null },
-        ref: { file: escalations, line: lineNo },
-      };
+    if (!skip(escalations)) {
+      const content = fs.readFileSync(escalations, "utf8");
+      let lineNo = 0;
+      for (const line of content.split("\n")) {
+        lineNo += 1;
+        if (!line.trim()) continue;
+        let e;
+        try { e = JSON.parse(line); } catch { continue; }
+        if (!e || typeof e !== "object") continue;
+        const atMs = isoToMs(e.at);
+        if (!atMs) continue;
+        const at = new Date(atMs).toISOString();
+        if (sinceMs != null && atMs < sinceMs) continue;
+        if (untilMs != null && atMs > untilMs) continue;
+        yield {
+          at,
+          source: "desk",
+          session: e.session || null,
+          harness: "desk",
+          repo: null,
+          stream: e.stream || null,
+          kind: "escalation",
+          data: { key: e.key || null },
+          ref: { file: escalations, line: lineNo },
+        };
+      }
     }
   } catch {}
 

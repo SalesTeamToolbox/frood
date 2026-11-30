@@ -112,11 +112,27 @@ export function buildIdentity({
     return key;
   }
 
-  return { canonical, nodes };
+  // Desktop `parentSessionId` links: each desktop metadata file may name the
+  // session that started it (the desktop app's `parentSessionId`). Links are
+  // between canonical ids so aliases collapse; buildGraph turns them into
+  // `parent` edges (child -> parent) and sets each child node's `parent`.
+  const parents = [];
+  for (const d of desktopMeta) {
+    if (!d.parentSessionId) continue;
+    const child = canonical(d.cliSessionId || d.localId);
+    const parent = canonical(d.parentSessionId);
+    if (child && parent && child !== parent) parents.push({ child, parent, ref: d.ref });
+  }
+
+  return { canonical, nodes, parents };
 }
 
 // Read-only listing of `local_*.json` desktop session metadata files under
 // desktopSessionsDir(), bound at call time (no import-time constant).
+// Each entry carries `localId`, `cliSessionId` (the transcript id the desktop
+// app maps it to), `title`, `parentSessionId` (the session that started it,
+// when the desktop metadata records one) and `ref` ({file} of the metadata
+// file). `parentSessionId` feeds the graph's `parent` edges (see graph.mjs).
 export function desktopAliases() {
   const root = desktopSessionsDir();
   const out = [];
@@ -154,6 +170,8 @@ export function desktopAliases() {
           localId,
           cliSessionId: meta && typeof meta.cliSessionId === "string" ? meta.cliSessionId : null,
           title: meta && typeof meta.title === "string" ? meta.title : null,
+          parentSessionId: meta && typeof meta.parentSessionId === "string" ? meta.parentSessionId : null,
+          ref: { file: filePath },
         });
       }
     }
@@ -164,6 +182,10 @@ export function desktopAliases() {
 // True for any ref (string or {file, ...} object) under ~/Vault, ~/.vault,
 // a Claude project dir whose slug marks scratch/tmp (`-tmp-`, `/tmp/`,
 // `scratchpad`) unless includeScratch, plus anything in metaExclusions (default []).
+// `metaExclusions` must hold full paths: membership is an exact `includes`
+// match on the ref's file/path/db string. sweep.mjs maps the basenames in
+// META_REVIEW_EXCLUSION to full paths before passing them in, so nothing is
+// excluded by a bare basename.
 export function isExcluded(ref, { includeScratch = false, metaExclusions = [] } = {}) {
   if (ref == null) return false;
   let p;
@@ -185,10 +207,16 @@ export function isExcluded(ref, { includeScratch = false, metaExclusions = [] } 
   return false;
 }
 
-// The ref path carried by a row: row.ref.file or row.ref.path.
+// The ref path carried by a row: row.ref.file, row.ref.path or row.ref.db.
+// `ref.db` is included so rows from db sources (oc, peer: ref {db, table, id})
+// are re-checked by timeline's exclusion post-filter too; their own `skip`
+// predicate already guards them before open, this is belt and braces.
 function refPath(row) {
   if (!row || !row.ref || typeof row.ref !== "object") return null;
-  return row.ref.file != null ? String(row.ref.file) : row.ref.path != null ? String(row.ref.path) : null;
+  return row.ref.file != null ? String(row.ref.file)
+    : row.ref.path != null ? String(row.ref.path)
+    : row.ref.db != null ? String(row.ref.db)
+    : null;
 }
 
 // Merge the given generators' rows into one timeline, sorted by

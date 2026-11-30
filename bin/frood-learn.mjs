@@ -124,6 +124,11 @@ function parseArgs(argv) {
     sessionId: null,
     noChildren: false,
     quick: false, // -a / --auto flag
+    since: null,
+    until: null,
+    dumpTimeline: false,
+    format: null,
+    includeScratch: false,
   };
 
   for (let i = 0; i < argv.length; i++) {
@@ -139,6 +144,11 @@ function parseArgs(argv) {
     else if (k === "--auto-detect") args.autoDetect = true;
     else if (k === "--session") args.sessionId = v();
     else if (k === "--no-children") args.noChildren = true;
+    else if (k === "--since") args.since = v();
+    else if (k === "--until") args.until = v();
+    else if (k === "--dump-timeline") args.dumpTimeline = true;
+    else if (k === "--format") args.format = v();
+    else if (k === "--include-scratch") args.includeScratch = true;
     else if (k === "--help" || k === "-h") { printUsage(); process.exit(0); }
     else if (!args.stream && !k.startsWith("--")) args.stream = k;
     else if (k.startsWith("--")) { console.error(`frood-learn: unknown flag ${k}`); process.exit(2); }
@@ -2404,6 +2414,34 @@ function printUsage() {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
+
+  // Sweep mode (M1c-ii): --since/--until/--dump-timeline/--format/--include-scratch
+  // route to bin/learn/sweep.mjs (timeline -> graph + coverage). With none of
+  // these flags the rest of main() is unchanged (M0 golden, byte-identical).
+  const sweepRequested =
+    args.since != null ||
+    args.until != null ||
+    args.dumpTimeline ||
+    args.format != null ||
+    args.includeScratch;
+  if (sweepRequested) {
+    if (!args.dumpTimeline) {
+      console.log("sweep detectors land in M2; use --dump-timeline");
+      process.exit(2);
+    }
+    const { runSweep } = await import("./learn/sweep.mjs");
+    const result = runSweep({
+      since: args.since,
+      until: args.until,
+      includeScratch: !!args.includeScratch,
+      metaExclusions: META_REVIEW_EXCLUSION.map((name) => path.join(orchRoot(), name)),
+    });
+    console.log(JSON.stringify(result, null, 2));
+    // Return instead of process.exit(0): a forced exit can drop the tail of
+    // large stdout when it is piped (short writes to a pipe are not retried);
+    // letting main() return lets Node flush stdout on normal exit.
+    return;
+  }
 
   // Quick mode (-a/--auto): phase 5 + apply + no-mcp (MUST BE FIRST)
   if (args.quick) {

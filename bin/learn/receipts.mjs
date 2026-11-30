@@ -10,10 +10,6 @@ import { orchRoot } from "./paths.mjs";
 import { streamRunDirs, isoToMs, msBound } from "./util.mjs";
 import { readStreamEvents } from "./stream.mjs";
 
-function streamsDir() {
-  return path.join(orchRoot(), "streams");
-}
-
 export function readWorkerReceipts(streamName) {
   const receipts = [];
   for (const dir of streamRunDirs(readStreamEvents(streamName))) {
