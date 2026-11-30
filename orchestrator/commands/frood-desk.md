@@ -118,8 +118,13 @@ likewise) — a run id carries its ticket: `m6a-desk-minors/worker-r1`.
     byte-for-byte identical (`git patch-id --stable` of both diff ranges match, both non-empty, reviewed sha still a
     commit) it prints `OK` plus a stderr note `desk: HEAD <h8> is a rebase of reviewed <r8> (same patch-id)`.
     Otherwise a moved HEAD still prints `FAIL head-moved`.
-  - On `OK`, read the ticket's `repo` and `merge` fields. Only `merge: "ff"` means an ff-merge:
-    `git -C <repo> merge --ff-only <branch>`. Then — only when `<repo>` is
+  - On `OK`, read the ticket's `repo` and `merge` fields. Only `merge: "ff"` means an ff-merge.
+    A ticket with a board file must first pass `board.mjs verify <id> --sha <sha>` (stage `ready`,
+    live signoff at that exact sha); otherwise stop and run signoff → gates → ready first, never
+    `git merge --ff-only`:
+    `board.mjs signoff <id> --by critic --owner <owner>`, `board.mjs gates <id> --owner <owner>`,
+    `board.mjs ready <id> --owner <owner>` — the desk never runs `board gates` itself.
+    Then `git -C <repo> merge --ff-only <branch>`. Then — only when `<repo>` is
     `{{ORCH_REPO}}` — run `node {{ORCH_REPO}}/bin/install.mjs` and
     `node {{ORCH_REPO}}/bin/install.mjs --check`, then remove the merged ticket worktree with
     `node {{ORCH_REPO}}/bin/wt-finish.mjs <worktree> --delete-branch` (it refuses — exit 4/5 — rather than
