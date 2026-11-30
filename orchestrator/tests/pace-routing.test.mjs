@@ -289,7 +289,7 @@ test("oc-worker: under + --session → today's chain (no read); under + worker-s
 
 test("paceDecision: the detached child's decision round-trips; junk → null", () => {
   const d = paceDecision(JSON.stringify({ cc_pace: { state: "under", weekly: 10, projected: 30, at: "t", prepended: true }, chain: ["cc-worker", "worker"] }));
-  assert.deepEqual(d, { cc_pace: { state: "under", weekly: 10, projected: 30, at: "t", prepended: true, role: null, shadow: null }, chain: ["cc-worker", "worker"] });
+  assert.deepEqual(d, { cc_pace: { state: "under", weekly: 10, projected: 30, at: "t", prepended: true, role: null, shadow: null }, go_pace: { state: "unknown", mode: null, line: null, at: null, reason: null }, chain: ["cc-worker", "worker"] });
   const withRole = paceDecision(JSON.stringify({ cc_pace: { state: "under", prepended: true, role: "critic" }, chain: ["cc-critic", "critic"] }));
   assert.equal(withRole.cc_pace.role, "critic", "a detached child keeps the launcher's role");
   assert.equal(paceDecision("nope"), null);
@@ -403,6 +403,50 @@ test("oc-worker: the detached child strips ORCH_PACE_DECISION and ORCH_DETACHED_
   assert.equal(r.receipt.cc_pace.prepended, true, "the child used the launcher's decision");
   const seen = JSON.parse(fs.readFileSync(envFile, "utf8"));
   assert.deepEqual(seen, { decision: null, detached: null }, "a nested oc-worker inside the run must not inherit either variable");
+});
+
+// ---- go-pacing G4b: go_pace on receipts ----
+test("oc-worker go_pace: foreground and detached child receipts carry the same go_pace", () => {
+  const h = paceHome("under");
+  const stateFile = path.join(h, ".config", "orchestrator", "go-pace-state.json");
+  const rec = { state: "under", reason: "projected", line: "go pace (shadow): UNDER wk 10% 5h 0% src ledger", at: iso(Date.now()), mode: "shadow" };
+  fs.writeFileSync(stateFile, JSON.stringify(rec) + "\n");
+  const c = countingBin(h);
+  const r = ocw(h, ["--role", "worker"], { ORCH_PACE_BIN: c.bin });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.receipt.agent, "cc-worker");
+  assert.deepEqual(r.receipt.go_pace, r.fileReceipt.go_pace, "foreground and detached-child receipts match");
+  assert.equal(r.receipt.go_pace.state, "under");
+  assert.equal(r.receipt.go_pace.line, rec.line);
+});
+
+test("oc-worker go_pace: no state file => go_pace.state unknown, chain unchanged", () => {
+  const h = paceHome("off"); // cc pace off: nothing prepended, so any change to the head would be go_pace
+  const r = ocw(h, ["--role", "worker"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.receipt.agent, "worker-nvidia", "go_pace unknown does not reorder the chain");
+  assert.equal(r.receipt.go_pace.state, "unknown");
+  assert.equal(r.receipt.go_pace.reason, "go pace: no state");
+});
+
+test("oc-worker go_pace: ORCH_NO_GO_PACE=1 => off", () => {
+  const h = paceHome("off");
+  const r = ocw(h, ["--role", "worker"], { ORCH_NO_GO_PACE: "1" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.receipt.go_pace.state, "off");
+  assert.equal(r.receipt.agent, "worker-nvidia");
+});
+
+test("paceDecision go_pace: an old decision without go_pace stays valid with state unknown", () => {
+  const d = paceDecision(JSON.stringify({ cc_pace: { state: "under", prepended: true }, chain: ["cc-worker", "worker"] }));
+  assert.ok(d, "valid decision");
+  assert.deepEqual(d.chain, ["cc-worker", "worker"]);
+  assert.equal(d.cc_pace.state, "under");
+  assert.equal(d.go_pace.state, "unknown", "old decision without go_pace => unknown");
+  assert.deepEqual(d.go_pace, { state: "unknown", mode: null, line: null, at: null, reason: null });
+  const withGo = paceDecision(JSON.stringify({ cc_pace: { state: "on" }, go_pace: { state: "off", reason: "disabled", line: "go pace: OFF (disabled)", mode: "shadow", at: "t" }, chain: ["cc-worker", "worker"] }));
+  assert.equal(withGo.go_pace.state, "off");
+  assert.equal(withGo.go_pace.reason, "disabled");
 });
 
 // ---- senior finding 1: the vision filter vs the first hop ----

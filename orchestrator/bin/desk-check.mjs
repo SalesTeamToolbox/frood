@@ -28,6 +28,7 @@ import { scan as ledgerScan } from "./cc-ledger.mjs";
 import { weekBounds, periodBounds, goConfig } from "./go-pace.mjs";
 import { loadLimits, orchDir } from "./usage.mjs";
 import { snapshot as goUsageSnapshot, appendSnapshot as goUsageAppendSnapshot } from "./go-usage.mjs";
+import { goPaceNow, writeGoPace } from "./go-pace-run.mjs";
 import { measure, level, readState, writeState, shouldRunNotify, notifyNow, notifyParts } from "./session-pressure.mjs";
 
 function notify(text) {
@@ -230,6 +231,21 @@ export async function goUsageTick(deps = {}) {
   }
 }
 
+/**
+ * One Go pace tick (go-pacing G4b): compute the pace once and write go-pace-state.json (atomic). Silent;
+ * returns { written: bool }. A throwing compute or write => { written: false }, no file. desk-check's output
+ * and exit code never change.
+ */
+export function goPaceTick(deps = {}) {
+  try {
+    const rec = goPaceNow(deps);
+    writeGoPace(rec, { path: deps.path });
+    return { written: true };
+  } catch {
+    return { written: false };
+  }
+}
+
 export function check(now = Date.now()) {
   const rows = statusRows(now);
   const pending = rows.filter((s) => s.unhandled > 0);
@@ -277,6 +293,8 @@ export async function main(argv) {
     try {
       await Promise.race([goUsageTick(), new Promise((r) => setTimeout(r, 12000).unref())]);
     } catch {}
+    // Go pace: computed once per tick into go-pace-state.json (G4b); silent, never changes output or exit code.
+    try { goPaceTick(); } catch {}
     const r = check();
     let code = r.code;
     if (r.code === 1) {

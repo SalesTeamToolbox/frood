@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { goUsageTick } from "../bin/desk-check.mjs";
+import { goUsageTick, goPaceTick } from "../bin/desk-check.mjs";
 import { snapshot } from "../bin/go-usage.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -280,5 +280,29 @@ test("missing state is due; junk state is due and ends valid", async () => {
     }
   } finally {
     s.restore();
+  }
+});
+
+test("goPaceTick writes go-pace-state.json (atomic) with state, line, at; throwing write => {written: false}, no file", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gpt-"));
+  try {
+    const statePath = path.join(dir, "go-pace-state.json");
+    const now = Date.parse("2026-12-03T12:00:00.000Z");
+    const deps = { now, limits: { go: { plan: "go" } }, ledger: { rows: [] }, snapshots: [], health: {}, prev: null, path: statePath };
+    const r1 = goPaceTick(deps);
+    assert.equal(r1.written, true);
+    const written = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    assert.ok(typeof written.state === "string" && written.state.length > 0);
+    assert.ok(typeof written.line === "string" && written.line.length <= 100);
+    assert.ok(typeof written.at === "string");
+    // a write target that cannot be created => written false, no file
+    const blocker = path.join(dir, "afile");
+    fs.writeFileSync(blocker, "x");
+    const bad = { ...deps, path: path.join(blocker, "nested", "go-pace-state.json") };
+    const r2 = goPaceTick(bad);
+    assert.equal(r2.written, false);
+    assert.equal(fs.existsSync(bad.path), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
