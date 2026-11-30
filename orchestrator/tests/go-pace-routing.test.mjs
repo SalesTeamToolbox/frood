@@ -278,18 +278,18 @@ test("router-health on golden go-on.txt", () => {
   assert.equal(r.stdout, GO_ON, "on golden matches");
 });
 
-test("router-health: down Go pool is still skipped", () => {
+test("router-health: down Go pool is still skipped (mode on, state under -> today's line)", () => {
   const h = rhHomeGo(tmp());
-  const rec = { state: "over", reason: "proj 96", line: "go pace: OVER mo 96%", at: iso(Date.now()), mode: "on" };
+  const rec = { state: "under", reason: "proj 10", line: "go pace: UNDER mo 10%", at: iso(Date.now()), mode: "on" };
   const d = path.join(h, ".config", "orchestrator");
   fs.mkdirSync(d, { recursive: true });
   fs.writeFileSync(path.join(d, "go-pace-state.json"), JSON.stringify(rec) + "\n");
-  // mark the Go worker pool down
+  // mark the Go worker pool down; head would be mimo (Go) but it's down, so resolved head falls back to r.use
   withEnv({ ORCH_HOME: h }, () => markDown("opencode-go/mimo-v2.6-flash", { reason: "quota", ms: H, detail: "test" }));
   const r = rhGo(h, {});
   assert.equal(r.status, 0, r.stderr);
-  // worker-nvidia should still be used (Go pool down, so it's skipped; worker-nvidia is Nvidia not Go)
-  assert.match(r.stdout, /^worker\s+use worker-nvidia/m);
+  // a down head must never be printed as `use`: today's line (worker-nvidia first, mimo down is skipped)
+  assert.match(r.stdout, /^worker\s+use worker-nvidia 👁/m);
 });
 
 // ---- bar 5: no state / stale / off / json ----
