@@ -23,6 +23,35 @@ const CLEAN = [];
 const SAVED_NO_INHIBIT = process.env.ORCH_NO_INHIBIT;
 const SAVED_INHIBIT_BIN = process.env.ORCH_INHIBIT_BIN;
 after(() => {
+  // Reap any fake-inhibit still alive from this suite's ledger, then assert none survives.
+  // One pid at a time, never by name pattern (a pattern also matches oc-worker / this shell).
+  let pids = [];
+  try {
+    pids = fs.readFileSync(FAKE_INHIBIT_LEDGER, "utf8").split(/\s+/).filter(Boolean).map(Number).filter(Number.isFinite);
+  } catch {}
+  const isFakeInhibit = (pid) => {
+    try { return fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").includes("fake-inhibit.mjs"); } catch { return false; }
+  };
+  const stillAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code !== "ESRCH"; } };
+  for (const pid of pids) {
+    if (!stillAlive(pid)) continue;
+    if (isFakeInhibit(pid)) { try { process.kill(pid, "SIGKILL"); } catch {} }
+  }
+  // Poll for at most 3 s: none of the ledger pids that name fake-inhibit.mjs may survive.
+  // Re-apply the cmdline predicate so a recycled pid (now held by an unrelated process) does not fail the suite spuriously.
+  const deadline = Date.now() + 3000;
+  let survivor = null;
+  while (Date.now() < deadline) {
+    survivor = null;
+    for (const pid of pids) {
+      if (!stillAlive(pid)) continue;
+      if (isFakeInhibit(pid)) { survivor = pid; break; }
+    }
+    if (survivor === null) break;
+    const start = Date.now();
+    while (Date.now() - start < 50) {}
+  }
+  assert.equal(survivor, null, `fake-inhibit pid(s) still alive after reaping: ${survivor}`);
   for (const d of CLEAN) fs.rmSync(d, { recursive: true, force: true, maxRetries: 10 });
   if (SAVED_NO_INHIBIT === undefined) delete process.env.ORCH_NO_INHIBIT;
   else process.env.ORCH_NO_INHIBIT = SAVED_NO_INHIBIT;
@@ -33,6 +62,15 @@ after(() => {
 function tmp() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "orch-ocw-"));
 }
+// Suite-level ledger of every fake-inhibit pid started by this suite. The fixture appends its pid here;
+// the after() hook reaps anything still alive. Truncated at suite load so a previous run's strays never
+// get reaped under this suite's cmdline check (that check names fake-inhibit.mjs anyway, so only this
+// suite's fates match).
+const LEDGER_DIR = tmp();
+CLEAN.push(LEDGER_DIR);
+const FAKE_INHIBIT_LEDGER = path.join(LEDGER_DIR, "fake-inhibit-ledger.jsonl");
+try { fs.writeFileSync(FAKE_INHIBIT_LEDGER, ""); } catch {}
+process.env.FAKE_INHIBIT_LEDGER = FAKE_INHIBIT_LEDGER;
 function run(extraEnv, ...flags) {
   const dir = tmp();
   CLEAN.push(dir);
@@ -2963,16 +3001,31 @@ test("frood-ticket.md and frood-orchestrator.md carry the installer sentence", (
 
 // ---------------------------------------------------------------- sleep inhibitor (worker-prompts-keep-awake)
 
-// A fake `systemd-inhibit`: records argv + pid to INHIBIT_RECORD_FILE, then stays alive until killed.
+// A fake `systemd-inhibit`: records argv + pid to INHIBIT_RECORD_FILE, appends its pid to the suite
+// ledger (FAKE_INHIBIT_LEDGER), then stays alive until killed — but never longer than min(sleep N, 60)
+// s (60 s when N is absent or not a number). Exits 0 at once on SIGTERM / SIGINT / SIGHUP. A hand copy
+// of this fixture can therefore never outlive a minute.
 function fakeInhibit(dir) {
   const fake = path.join(dir, "fake-inhibit.mjs");
   fs.writeFileSync(
     fake,
     `#!/usr/bin/env node\n` +
     `import fs from "node:fs";\n` +
-    `const file = process.env.INHIBIT_RECORD_FILE;\n` +
-    `try { if (file) fs.writeFileSync(file, JSON.stringify({ argv: process.argv.slice(2), pid: String(process.pid) })); } catch {}\n` +
-    `setInterval(() => {}, 3600000);\n`,
+    `const recordFile = process.env.INHIBIT_RECORD_FILE;\n` +
+    `const ledger = process.env.FAKE_INHIBIT_LEDGER;\n` +
+    `const argv = process.argv.slice(2);\n` +
+    `// Bounded life: exit after min(sleep N, 60) s, or 60 s when N is absent / not a number.\n` +
+    `let bound = 60;\n` +
+    `const sleepIdx = argv.lastIndexOf("sleep");\n` +
+    `if (sleepIdx >= 0 && Number(argv[sleepIdx + 1])) bound = Math.min(Number(argv[sleepIdx + 1]), 60);\n` +
+    `try { if (recordFile) fs.writeFileSync(recordFile, JSON.stringify({ argv: argv, pid: String(process.pid) })); } catch {}\n` +
+    `try { if (ledger) fs.appendFileSync(ledger, String(process.pid) + "\\n"); } catch {}\n` +
+    `const exit = () => process.exit(0);\n` +
+    `process.on("SIGTERM", exit);\n` +
+    `process.on("SIGINT", exit);\n` +
+    `process.on("SIGHUP", exit);\n` +
+    `setInterval(() => {}, 3600000);\n` +
+    `setTimeout(exit, bound * 1000);\n`,
   );
   fs.chmodSync(fake, 0o755);
   return fake;
@@ -3105,12 +3158,37 @@ test("inhibitor: a throw in the setup gap releases the inhibitor and the slots (
   // D1 core: release() runs in the finally, so the machine slot is freed even though setup threw.
   // clear-state.json appears only when the live /proc sample is clear (this test does not pin ORCH_PROC_ROOT), so ignore it.
   assert.deepEqual(fs.readdirSync(slotDir_(dir)).filter((n) => !n.startsWith("clear-state.json")), [], "no slot dir left after the setup throw");
-  // If the fake inhibitor managed to record before oc-worker exited, its pid must be gone now.
+  // Whether or not the record appeared, the ledger reaping covers that fake. Wait for the record with a
+  // bound instead of a bare conditional so an oc-worker exit before the record can no longer hide a leak.
   let logged;
-  try { logged = JSON.parse(fs.readFileSync(record, "utf8")); } catch { logged = null; }
+  logged = waitForRecord(record, 3000);
   if (logged) assert.ok(pidGone(Number(logged.pid)), `inhibitor pid ${logged.pid} still alive after the setup throw`);
   // restore perms so CLEAN can remove the dir
   try { fs.chmodSync(outDir, 0o755); } catch {}
+});
+
+test("inhibitor: the fake systemd-inhibit exits by itself after its sleep bound and on SIGTERM", { skip: process.platform === "win32" }, async () => {
+  const dir = tmp();
+  CLEAN.push(dir);
+  const fake = fakeInhibit(dir);
+  // sleep 1: bounds its own life to min(1, 60) = 1 s and exits 0 by itself. Timeout on the spawn.
+  const a = spawnSync(process.execPath, [fake, "sleep", "1"], { encoding: "utf8", timeout: 5000 });
+  assert.equal(a.status, 0, `sleep-1 fake did not exit 0: status=${a.status} signal=${a.signal} stderr=${a.stderr}`);
+  // sleep 1260: bound to 60 s; SIGTERM it and assert it exits within 3 s. Hard SIGKILL timer as backstop.
+  // We await the exit event (yielding to the event loop) so libuv reaps the child; a busy-wait here would
+  // leave it a zombie and kill(pid, 0) would never report ESRCH.
+  const b = spawn(process.execPath, [fake, "sleep", "1260"], { stdio: "ignore" });
+  b.unref(); // don't pin the test process if SIGTERM fails and this child outlives the assertions
+  const hard = setTimeout(() => { try { b.kill("SIGKILL"); } catch {} }, 5000);
+  b.kill("SIGTERM");
+  let exited = false;
+  await Promise.race([
+    new Promise((res) => b.once("exit", () => { exited = true; res(); })),
+    new Promise((res) => setTimeout(res, 3000)),
+  ]);
+  assert.ok(exited, `fake pid ${b.pid} did not exit within 3 s after SIGTERM`);
+  assert.ok(pidGone(b.pid, 1000), `fake pid ${b.pid} still present after exit`);
+  clearTimeout(hard);
 });
 
 test("inhibitor: ORCH_NO_INHIBIT=1 spawns nothing and the run succeeds", { skip: process.platform === "win32" }, () => {
