@@ -670,16 +670,16 @@ decides: install.mjs fills @PATH@ at install time (node's directory first, then 
 ## Claude Code launcher
 
 ### /frood-cc launcher (frood-cc-launcher.py)
-handler: frood-cc-launcher.py main / build_env / preflight / ensure_token / run_handover
-decides: which mode (go | nvidia | cc | status | handover); go/nvidia set ANTHROPIC_BASE_URL=http://127.0.0.1:8000/gw, pass the gateway token as ANTHROPIC_AUTH_TOKEN, set the per-tier ANTHROPIC_DEFAULT_OPUS_MODEL / ANTHROPIC_DEFAULT_SONNET_MODEL / ANTHROPIC_DEFAULT_HAIKU_MODEL ids, and strip the desktop CLAUDE_CODE_* host-auth and ANTHROPIC_* variables for a clean environment; cc runs the normal subscription; status prints health, gateway reachability/auth and tier ids; handover delegates to cc-handover pick with the same --mode/--dry-run/--yes/--force flags; --check runs the token + preflight check and exits 0 when healthy
+handler: frood-cc-launcher.py main / build_env / preflight / ensure_token / run_handover / _ensure_frood
+decides: which mode (go | nvidia | cc | status | handover); go/nvidia set ANTHROPIC_BASE_URL=http://127.0.0.1:8000/gw, pass the gateway token as ANTHROPIC_AUTH_TOKEN, set the per-tier ANTHROPIC_DEFAULT_OPUS_MODEL / ANTHROPIC_DEFAULT_SONNET_MODEL / ANTHROPIC_DEFAULT_HAIKU_MODEL ids, and strip the desktop CLAUDE_CODE_* host-auth and ANTHROPIC_* variables for a clean environment; cc runs the normal subscription; handover delegates to cc-handover pick with the same --mode/--dry-run/--yes/--force flags; --check runs the token + preflight check and exits 0 when healthy; a failed health check auto-starts Frood (systemctl --user start frood.service, or a systemd-run frood-adhoc unit when the service is missing) and waits up to 60 s instead of exiting at once, and a newly generated gateway token restarts it first (--no-check skips the start, restart and polling); handover off a TTY with a display opens the picker in a new terminal, with no display it prints the by-hand command and exits 1
 sibling traps: cc-handover (desktop → terminal move)
 trap: the command doc is .claude/commands/frood-cc.md, installed by ops/install.mjs --global
 
 ### cc-handover (desktop → terminal move)
 handler: orchestrator/bin/cc-handover.mjs discover (list), runPicker (pick), runMove (move)
-decides: which live desktop sessions (from ~/.claude/sessions/<pid>.json, pid liveness checked against /proc start time) move to gateway terminals, the launch argv per case (stream / fork / fresh over 2 MB), and the claim-then-spawn-then-mail order (claim only after --check passes, spawn before mail, one jsonl line per row)
+decides: which live desktop sessions (from ~/.claude/sessions/<pid>.json, pid liveness checked against /proc start time) move to gateway terminals, the launch argv per case (stream / fork / fresh over 25 MB, env CC_HANDOVER_FRESH_MB), the default ticks (active within 2 h, not nested under a parent stream, not busy), and the claim-then-spawn-then-mail order (claim only after --check passes, spawn before mail, one jsonl line per row); no display skips every row with one line (exit 3) before any claim, and a row with no cwd is skipped per row with its --here command printed (ok:false)
 sibling traps: /frood-cc launcher (frood-cc-launcher.py)
-trap: the session id comes from ~/.claude/sessions/<pid>.json (checked against procStart), the claim happens only after --check passes, a stream held by another session is never taken without --force, and the old session is mailed, never killed
+trap: the session id comes from ~/.claude/sessions/<pid>.json (checked against procStart), the claim happens only after --check passes, a stream held by another session is never taken without --force, the old session is mailed, never killed, runMove's preflight shells to `python3 frood-cc-launcher.py <mode> --check` (which may start Frood and poll up to 60 s, so PREFLIGHT_TIMEOUT_MS covers that window), and the OpenCode /frood-cc copy is installed by ops/install.mjs --global, not orchestrator/bin/install.mjs
 
 ## Release train
 

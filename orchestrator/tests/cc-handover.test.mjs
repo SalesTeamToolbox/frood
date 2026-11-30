@@ -22,7 +22,11 @@ import {
   jsonlPath,
   resolveOnPath,
   defaultDeps,
+  rowKind,
+  PREFLIGHT_TIMEOUT_MS,
   FRESH_BYTES,
+  FRESH_MB_DEFAULT,
+  freshBytes,
 } from "../bin/cc-handover.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -210,6 +214,7 @@ function tickRow(over = {}) {
     repo: "/home/user/frood",
     worktree: false,
     stream: null,
+    nested: false,
     held_by: null,
     last_activity: NOW - 1000,
     transcript_bytes: 10,
@@ -218,10 +223,24 @@ function tickRow(over = {}) {
   };
 }
 
-test("default ticks: stream or recent activity; held rows stay unticked", () => {
-  assert.equal(defaultTicked(tickRow({ stream: "s", last_activity: NOW - 10 * 3600_000 }), NOW), true);
+// A move env with a display (the guard reads WAYLAND_DISPLAY/DISPLAY).
+const displayEnv = () => ({ ...process.env, WAYLAND_DISPLAY: "", DISPLAY: ":0" });
+
+test("default ticks: active, non-nested, non-busy rows only", () => {
+  // Stale stream: idle longer than 2 h, shown unticked with its stream named.
+  assert.equal(defaultTicked(tickRow({ stream: "s", last_activity: NOW - 10 * 3600_000 }), NOW), false);
+  // Active stream: ticked.
+  assert.equal(defaultTicked(tickRow({ stream: "s", last_activity: NOW - 1000 }), NOW), true);
+  // Idle non-stream row within 2 h: ticked, whether or not it holds a stream.
   assert.equal(defaultTicked(tickRow({ last_activity: NOW - 1000 }), NOW), true);
   assert.equal(defaultTicked(tickRow({ last_activity: NOW - 3 * 3600_000 }), NOW), false);
+  // Nested (held under a parent stream): unticked, even with --force.
+  assert.equal(defaultTicked(tickRow({ stream: "s", nested: true, last_activity: NOW }), NOW), false);
+  assert.equal(defaultTicked(tickRow({ stream: "s", nested: true, last_activity: NOW }), NOW, true), false);
+  // Busy session file: unticked by default, even with --force (hand-tickable).
+  assert.equal(defaultTicked(tickRow({ status: "busy", last_activity: NOW }), NOW), false);
+  assert.equal(defaultTicked(tickRow({ status: "busy", last_activity: NOW }), NOW, true), false);
+  // Held rows stay unticked without --force, tick when forced (and active).
   assert.equal(defaultTicked(tickRow({ stream: "s", held_by: "other", last_activity: NOW }), NOW), false);
   assert.equal(defaultTicked(tickRow({ stream: "s", held_by: "other", last_activity: NOW }), NOW, true), true);
 });
@@ -265,7 +284,7 @@ test("runPicker: bad input reprints the list with one error line", async () => {
 
 // --- argv per case ---
 
-test("buildLaunch argv per case: stream, fork, fresh over 2 MB", () => {
+test("buildLaunch argv per case: stream, fork, fresh over 25 MB", () => {
   const root = "/frood";
   const streamRow = tickRow({ stream: "cc-handover", repo: "/home/user/frood", cwd: "/home/user/frood", name: "x" });
   const s = buildLaunch(streamRow, "new-id", { mode: "go", root });
@@ -293,6 +312,67 @@ test("buildLaunch argv per case: stream, fork, fresh over 2 MB", () => {
   assert.ok(!b.argv.includes("--resume"));
   assert.ok(b.argv.includes("--title=frood: n"));
   assert.ok(b.argv.includes("--dir=/home/user/frood"));
+});
+
+test("fresh threshold: 25 MB default, CC_HANDOVER_FRESH_MB override, fork boundary", () => {
+  assert.equal(FRESH_BYTES, 25 * 1024 * 1024);
+  assert.equal(freshBytes({}), 25 * 1024 * 1024);
+  assert.equal(freshBytes({ CC_HANDOVER_FRESH_MB: "50" }), 50 * 1024 * 1024);
+  for (const bad of ["abc", "", "0", "-3"]) {
+    assert.equal(freshBytes({ CC_HANDOVER_FRESH_MB: bad }), 25 * 1024 * 1024, bad);
+  }
+  const at = tickRow({ transcript_bytes: 25 * 1024 * 1024 });
+  const over = tickRow({ transcript_bytes: 25 * 1024 * 1024 + 1 });
+  assert.equal(rowKind(at), "fork"); // at the threshold: still a fork
+  assert.equal(rowKind(over), "fresh");
+  assert.equal(rowKind(tickRow({ transcript_bytes: 2 * 1024 * 1024 }), 1 * 1024 * 1024), "fresh");
+  assert.equal(rowKind(tickRow({ transcript_bytes: 2 * 1024 * 1024 - 1 }), 2 * 1024 * 1024), "fork");
+});
+
+test("discovery carries nested from the stream held_parent join", () => {
+  const t = mktree();
+  const parented = liveSession(t, 601, { cwd: "/home/user/frood", updatedAt: Date.now() - 60_000 });
+  const plain = liveSession(t, 602, { cwd: "/home/user/frood", updatedAt: Date.now() - 60_000 });
+  const rows = discover({
+    env: envFor(t),
+    streams: streamsOf([
+      { ...streamRow("p1", parented), held_parent: "parent-session-9" },
+      streamRow("p2", plain),
+    ]),
+    runGit: noGit,
+    now: Date.now(),
+  });
+  assert.equal(rows.length, 2);
+  const byId = Object.fromEntries(rows.map((r) => [r.session_id, r]));
+  assert.equal(byId[parented].stream, "p1");
+  assert.equal(byId[parented].nested, true);
+  assert.equal(byId[plain].stream, "p2");
+  assert.equal(byId[plain].nested, false);
+});
+
+test("discovery excludes the caller's own session id", () => {
+  const t = mktree();
+  const own = liveSession(t, 701, { updatedAt: Date.now() - 1000 });
+  const other = liveSession(t, 702, { updatedAt: Date.now() - 1000 });
+  writeTranscript(t, "/home/user/frood", other, 10, Date.now());
+  const rows = discover({
+    env: envFor(t, { CLAUDE_CODE_SESSION_ID: own }),
+    streams: [],
+    runGit: noGit,
+    now: Date.now(),
+  });
+  assert.deepEqual(rows.map((r) => r.session_id), [other]);
+});
+
+test("formatRow shows nested, busy and idle tags", () => {
+  const nested = formatRow(1, tickRow({ stream: "s", nested: true, name: "hi" }), false, { now: NOW, home: "/home/user" });
+  assert.ok(nested.includes("nested"));
+  assert.ok(nested.includes("[s]"));
+  const busy = formatRow(2, tickRow({ status: "busy", name: "hi" }), false, { now: NOW, home: "/home/user" });
+  assert.ok(busy.includes("busy"));
+  assert.ok(!busy.includes("idle"));
+  const idle = formatRow(3, tickRow({ last_activity: NOW - 30 * 60_000, name: "hi" }), true, { now: NOW, home: "/home/user" });
+  assert.ok(idle.includes("idle 30m"));
 });
 
 test("formatRow shows titles, --dir target and fresh marker", () => {
@@ -374,7 +454,7 @@ test("move: stream row claims, spawns, mails, appends jsonl", async () => {
   const printed = [];
   const row = tickRow({ stream: "s1", session_id: "old-11111111" });
   const { code, rec, lockGone } = await withOrch(h, async () => {
-    const c = await runMove([row], { mode: "go", deps: depsFrom(f), print: (l) => printed.push(l), now: () => NOW });
+    const c = await runMove([row], { mode: "go", deps: depsFrom(f), print: (l) => printed.push(l), now: () => NOW, env: displayEnv() });
     const r = JSON.parse(fs.readFileSync(jsonlPath(), "utf8").trim().split("\n")[0]);
     return { code: c, rec: r, lockGone: !fs.existsSync(lockPath()) };
   });
@@ -401,7 +481,7 @@ test("move: preflight failure claims, spawns and mails nothing (exit 3)", async 
   const f = fakeDeps({ preflightCode: 1 });
   const printed = [];
   const code = await withOrch(h, () =>
-    runMove([tickRow({ stream: "s1" })], { deps: depsFrom(f), print: (l) => printed.push(l), now: () => NOW }),
+    runMove([tickRow({ stream: "s1" })], { deps: depsFrom(f), print: (l) => printed.push(l), now: () => NOW, env: displayEnv() }),
   );
   assert.equal(code, 3);
   assert.deepEqual(printed, ["gateway down"]);
@@ -415,7 +495,7 @@ test("move: claim exit 4 skips the row (no spawn, no mail)", async () => {
   const f = fakeDeps({ claimCode: 4, claimErr: "handoff: stream s1 claimed by a live session" });
   const printed = [];
   const code = await withOrch(h, () =>
-    runMove([tickRow({ stream: "s1" })], { deps: depsFrom(f), print: (l) => printed.push(l), now: () => NOW }),
+    runMove([tickRow({ stream: "s1" })], { deps: depsFrom(f), print: (l) => printed.push(l), now: () => NOW, env: displayEnv() }),
   );
   assert.equal(code, 0);
   assert.equal(f.spawned.length, 0);
@@ -428,7 +508,7 @@ test("move: spawn error on a stream row rolls back to the old id, no mail", asyn
   const f = fakeDeps({ spawnError: new Error("no display") });
   const printed = [];
   const row = tickRow({ stream: "s1", session_id: "old-1" });
-  await withOrch(h, () => runMove([row], { deps: depsFrom(f), print: (l) => printed.push(l), now: () => NOW }));
+  await withOrch(h, () => runMove([row], { deps: depsFrom(f), print: (l) => printed.push(l), now: () => NOW, env: displayEnv() }));
   assert.equal(f.spawned.length, 0);
   assert.equal(f.claims.length, 2); // claim new, rollback to old
   assert.deepEqual(f.claims[1], ["claim", "--stream", "s1", "--by", "cc", "--session", "old-1", "--takeover"]);
@@ -442,7 +522,7 @@ test("move: async spawn rejection rolls back to the old id, no mail", async () =
   const printed = [];
   const row = tickRow({ stream: "s1", session_id: "old-2" });
   const rec = await withOrch(h, async () => {
-    await runMove([row], { deps: depsFrom(f), print: (l) => printed.push(l), now: () => NOW });
+    await runMove([row], { deps: depsFrom(f), print: (l) => printed.push(l), now: () => NOW, env: displayEnv() });
     return JSON.parse(fs.readFileSync(jsonlPath(), "utf8").trim());
   });
   assert.equal(f.spawned.length, 0);
@@ -460,7 +540,7 @@ test("move: missing terminal launcher claims nothing, prints --here commands", a
   const f = fakeDeps({ noTerminal: true });
   const printed = [];
   const rec = await withOrch(h, async () => {
-    const code = await runMove([tickRow({ stream: "s1" })], { deps: depsFrom(f), print: (l) => printed.push(l), now: () => NOW });
+    const code = await runMove([tickRow({ stream: "s1" })], { deps: depsFrom(f), print: (l) => printed.push(l), now: () => NOW, env: displayEnv() });
     assert.equal(code, 0);
     return JSON.parse(fs.readFileSync(jsonlPath(), "utf8").trim());
   });
@@ -473,13 +553,85 @@ test("move: missing terminal launcher claims nothing, prints --here commands", a
   assert.equal(rec.ok, false);
 });
 
+test("move: no display skips every row with one line (exit 3), claims nothing", async () => {
+  const h = fs.mkdtempSync(path.join(os.tmpdir(), "orch-ch-nodisp-"));
+  const f = fakeDeps();
+  const printed = [];
+  const code = await withOrch(h, () =>
+    runMove([tickRow({ stream: "s1" }), tickRow({ session_id: "sid-2" })], {
+      deps: depsFrom(f),
+      print: (l) => printed.push(l),
+      now: () => NOW,
+      env: { ...process.env, WAYLAND_DISPLAY: "", DISPLAY: "" },
+    }),
+  );
+  assert.equal(code, 3);
+  assert.equal(printed.length, 1);
+  assert.ok(printed[0].includes("no display"));
+  assert.deepEqual(f.preflights, []); // before preflight, so Frood is never started
+  assert.deepEqual(f.claims, []);
+  assert.deepEqual(f.spawned, []);
+  assert.deepEqual(f.mails, []);
+});
+
+test("move: empty-cwd row is skipped per row (no claim, --here printed, ok:false)", async () => {
+  const h = fs.mkdtempSync(path.join(os.tmpdir(), "orch-ch-nocwd-"));
+  const f = fakeDeps();
+  const printed = [];
+  const rec = await withOrch(h, async () => {
+    const code = await runMove([tickRow({ stream: "s1", cwd: "", session_id: "old-nocwd" })], {
+      mode: "go",
+      deps: depsFrom(f),
+      print: (l) => printed.push(l),
+      now: () => NOW,
+      env: displayEnv(),
+    });
+    assert.equal(code, 0);
+    return JSON.parse(fs.readFileSync(jsonlPath(), "utf8").trim());
+  });
+  assert.deepEqual(f.claims, []);
+  assert.deepEqual(f.spawned, []);
+  assert.deepEqual(f.mails, []);
+  assert.ok(printed.some((l) => l.includes("no cwd") && l.includes("to run by hand") && l.includes("--here")));
+  assert.equal(rec.ok, false);
+  assert.equal(rec.cwd, "");
+});
+
+test("move: fork and fresh rows claim nothing and still spawn and mail", async () => {
+  const h = fs.mkdtempSync(path.join(os.tmpdir(), "orch-ch-forkfresh-"));
+  const f = fakeDeps();
+  const printed = [];
+  const rows = [
+    tickRow({ session_id: "fork-1", transcript_bytes: 100 }),
+    tickRow({ session_id: "fresh-1", transcript_bytes: FRESH_BYTES + 1, transcript_path: "/tp/fresh-1.jsonl" }),
+  ];
+  const recs = await withOrch(h, async () => {
+    const code = await runMove(rows, {
+      mode: "go",
+      deps: depsFrom(f),
+      print: (l) => printed.push(l),
+      now: () => NOW,
+      env: displayEnv(),
+    });
+    assert.equal(code, 0);
+    return fs.readFileSync(jsonlPath(), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  });
+  assert.deepEqual(f.claims, []); // no stream: no claim at all
+  assert.equal(f.spawned.length, 2);
+  assert.equal(f.mails.length, 2);
+  assert.deepEqual(f.mails.map((m) => m.to), ["fork-1", "fresh-1"]);
+  assert.deepEqual(recs.map((r) => r.how), ["fork", "fresh"]);
+  assert.ok(recs.every((r) => r.ok === true));
+  assert.ok(f.spawned[0].join(" ").includes("--resume"));
+  assert.ok(!f.spawned[1].join(" ").includes("--resume")); // fresh starts clean
+});
 test("move: held row without force is skipped, with force it moves", async () => {
   const h = fs.mkdtempSync(path.join(os.tmpdir(), "orch-ch-held-"));
   const row = () => tickRow({ stream: "s1", held_by: "other-session-1" });
   const f1 = fakeDeps();
   const p1 = [];
   const code = await withOrch(h, async () =>
-    runMove([row()], { deps: depsFrom(f1), print: (l) => p1.push(l), now: () => NOW }),
+    runMove([row()], { deps: depsFrom(f1), print: (l) => p1.push(l), now: () => NOW, env: displayEnv() }),
   );
   assert.equal(code, 0);
   assert.deepEqual(f1.claims, []);
@@ -489,7 +641,7 @@ test("move: held row without force is skipped, with force it moves", async () =>
   const f2 = fakeDeps();
   const p2 = [];
   await withOrch(h, async () => {
-    const c = await runMove([row()], { force: true, deps: depsFrom(f2), print: (l) => p2.push(l), now: () => NOW });
+    const c = await runMove([row()], { force: true, deps: depsFrom(f2), print: (l) => p2.push(l), now: () => NOW, env: displayEnv() });
     assert.equal(c, 0);
   });
   assert.equal(f2.claims.length, 1);
@@ -508,7 +660,7 @@ test("move: mail false shows mail not sent but keeps the lease", async () => {
   const f = fakeDeps({ mailOk: false });
   const printed = [];
   const rec = await withOrch(h, async () => {
-    await runMove([tickRow({ stream: "s1" })], { deps: depsFrom(f), print: (l) => printed.push(l), now: () => NOW });
+    await runMove([tickRow({ stream: "s1" })], { deps: depsFrom(f), print: (l) => printed.push(l), now: () => NOW, env: displayEnv() });
     return JSON.parse(fs.readFileSync(jsonlPath(), "utf8").trim());
   });
   assert.equal(f.mails.length, 1);
@@ -522,7 +674,7 @@ test("move dry-run writes, spawns, claims and mails nothing", async () => {
   const f = fakeDeps();
   const printed = [];
   const code = await withOrch(h, () =>
-    runMove([tickRow({ stream: "s1" })], { mode: "nvidia", dryRun: true, deps: depsFrom(f), print: (l) => printed.push(l), now: () => NOW }),
+    runMove([tickRow({ stream: "s1" })], { mode: "nvidia", dryRun: true, deps: depsFrom(f), print: (l) => printed.push(l), now: () => NOW, env: displayEnv() }),
   );
   assert.equal(code, 0);
   assert.deepEqual(f.preflights, []);
@@ -543,7 +695,7 @@ test("move: lock held by a live pid exits 5 with one line", async () => {
     fs.mkdirSync(path.dirname(lockPath()), { recursive: true });
     fs.writeFileSync(lockPath(), JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
     const printed = [];
-    const code = await runMove([tickRow()], { deps: depsFrom(fakeDeps()), print: (l) => printed.push(l), now: () => NOW });
+    const code = await runMove([tickRow()], { deps: depsFrom(fakeDeps()), print: (l) => printed.push(l), now: () => NOW, env: displayEnv() });
     assert.equal(code, 5);
     assert.equal(printed.length, 1);
   });
@@ -555,7 +707,7 @@ test("move: stale lock (dead pid) is replaced", async () => {
   await withOrch(h, async () => {
     fs.mkdirSync(path.dirname(lockPath()), { recursive: true });
     fs.writeFileSync(lockPath(), JSON.stringify({ pid: 987654321, at: new Date().toISOString() }));
-    const code = await runMove([tickRow()], { deps: depsFrom(f), print: () => {}, now: () => NOW });
+    const code = await runMove([tickRow()], { deps: depsFrom(f), print: () => {}, now: () => NOW, env: displayEnv() });
     assert.equal(code, 0);
     assert.equal(f.spawned.length, 1);
   });
@@ -570,7 +722,7 @@ test("the gateway token never appears in argv, stdout or the jsonl", async () =>
     const printed = [];
     const row = tickRow({ stream: "s1" });
     const res = await withOrch(h, async () => {
-      await runMove([row], { deps: depsFrom(f), print: (l) => printed.push(l), now: () => NOW });
+      await runMove([row], { deps: depsFrom(f), print: (l) => printed.push(l), now: () => NOW, env: displayEnv() });
       return { spawned: f.spawned, mails: f.mails, jsonl: fs.readFileSync(jsonlPath(), "utf8") };
     });
     const { spawned, mails, jsonl } = res;
@@ -588,13 +740,90 @@ test("loadStreams returns [] when handoff fails", () => {
   assert.deepEqual(loadStreams(() => ({ code: 0, stdout: "not json", stderr: "" })), []);
 });
 
+test("preflight timeout covers the launcher start window", () => {
+  // The picker preflight shells to the launcher's --check, which may start
+  // Frood (15 s start call + 60 s poll); the timeout must not kill it first.
+  assert.ok(PREFLIGHT_TIMEOUT_MS >= 75_000, PREFLIGHT_TIMEOUT_MS);
+});
+
+test("no Claude dependency: pick --dry-run succeeds with Anthropic/Claude env unset", () => {
+  const t = mktree();
+  const fresh = Date.now() - 60_000;
+  const sid = liveSession(t, 801, { cwd: "/home/user/frood", updatedAt: fresh });
+  writeTranscript(t, "/home/user/frood", sid, 10, Date.now());
+  const e = {
+    ...process.env,
+    ...envFor(t, { CLAUDE_CODE_SESSION_ID: "" }),
+    ORCH_HOME: t.h,
+    CC_HANDOVER_PROJECTS: t.projects,
+    ANTHROPIC_API_KEY: undefined,
+    ANTHROPIC_BASE_URL: undefined,
+    ANTHROPIC_AUTH_TOKEN: undefined,
+    CLAUDE_CODE_OAUTH_TOKEN: undefined,
+    CLAUDE_CODE_ENTRYPOINT: undefined,
+  };
+  delete e.ANTHROPIC_API_KEY;
+  delete e.ANTHROPIC_BASE_URL;
+  delete e.ANTHROPIC_AUTH_TOKEN;
+  delete e.CLAUDE_CODE_OAUTH_TOKEN;
+  delete e.CLAUDE_CODE_ENTRYPOINT;
+  for (const k of Object.keys(e)) {
+    if (k.startsWith("CLAUDE_CODE_")) delete e[k];
+  }
+  const dry = spawnSync(process.execPath, [BIN, "pick", "--dry-run", "--yes"], { env: e, encoding: "utf8", timeout: 15000 });
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.ok(dry.stdout.includes("would spawn"));
+});
+
+test("no Claude dependency: runMove with fake deps succeeds with Anthropic/Claude env unset", async () => {
+  const saved = {};
+  for (const k of Object.keys(process.env)) {
+    if (k.startsWith("ANTHROPIC_") || k.startsWith("CLAUDE_CODE_")) {
+      saved[k] = process.env[k];
+      delete process.env[k];
+    }
+  }
+  try {
+    const h = fs.mkdtempSync(path.join(os.tmpdir(), "orch-ch-noclaude-"));
+    const f = fakeDeps();
+    const printed = [];
+    const code = await withOrch(h, () =>
+      runMove([tickRow({ stream: "s1" })], {
+        deps: depsFrom(f),
+        print: (l) => printed.push(l),
+        now: () => NOW,
+        env: displayEnv(),
+      }),
+    );
+    assert.equal(code, 0);
+    assert.equal(f.claims.length, 1);
+    assert.equal(f.spawned.length, 1);
+  } finally {
+    Object.assign(process.env, saved);
+  }
+});
+
+test("no Claude dependency: no anthropic calls; claude only in launch argv", () => {
+  const text = fs.readFileSync(BIN, "utf8");
+  assert.ok(!text.includes("anthropic.com"));
+  assert.ok(!text.includes("ANTHROPIC_API_KEY"));
+  for (const [i, line] of text.split("\n").entries()) {
+    if (!/claude/i.test(line)) continue;
+    assert.ok(
+      /claudeArgs|claude-desktop|CLAUDE_CODE_SESSION_ID|\.claude|Claude Code/.test(line),
+      `line ${i + 1} mentions claude outside the allowlist: ${line}`,
+    );
+  }
+});
+
 // --- CLI ---
 
 test("CLI list --json prints rows; pick --dry-run --yes prints the plan", () => {
   const t = mktree();
-  const sid = liveSession(t, 501, { cwd: "/home/user/frood" });
-  writeTranscript(t, "/home/user/frood", sid, 10);
-  // A stream held by this session: always default-ticked (no wall-clock reliance).
+  const fresh = Date.now() - 60_000;
+  const sid = liveSession(t, 501, { cwd: "/home/user/frood", updatedAt: fresh });
+  writeTranscript(t, "/home/user/frood", sid, 10, Date.now());
+  // A stream held by this session, active now: always default-ticked.
   const sdir = path.join(t.h, ".config", "orchestrator", "streams");
   fs.mkdirSync(sdir, { recursive: true });
   fs.writeFileSync(

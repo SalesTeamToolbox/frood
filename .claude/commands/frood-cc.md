@@ -1,9 +1,12 @@
 ---
-description: Run terminal Claude Code on OpenCode Go or Nvidia through the Frood gateway (go, nvidia, cc, status)
-argument-hint: "[mode]"  # go, nvidia, cc, status
+description: Run terminal Claude Code on OpenCode Go or Nvidia through the Frood gateway (go, nvidia, cc, status, handover)
+argument-hint: "[mode]"  # go, nvidia, cc, status, handover
 ---
 
 Run terminal Claude Code through Frood's gateway at `http://127.0.0.1:8000/gw`.
+Works the same from a Claude Code terminal and from an OpenCode terminal: both
+run the launcher below, so this command is the backup path when the CC
+subscription is already at 100%.
 
 **Modes:**
 - `go` — Claude Code using OpenCode Go models (kimi-k3 / glm-5.3-flash / deepseek-v4.1-flash)
@@ -13,6 +16,7 @@ Run terminal Claude Code through Frood's gateway at `http://127.0.0.1:8000/gw`.
 - `cc` — Claude Code on the owner's normal Anthropic subscription (no gateway, no tier vars).
 - `status` — Print one-line Frood health, gateway reachability/auth, the go and nvidia tier
   ids, and the current mode (`FROOD_CC_MODE`, or "subscription").
+- `handover` — Move live desktop sessions to gateway terminals (one picker, no ids).
 
 **Usage:**
 ```
@@ -20,20 +24,22 @@ Run terminal Claude Code through Frood's gateway at `http://127.0.0.1:8000/gw`.
 /frood-cc nvidia
 /frood-cc cc
 /frood-cc status
+/frood-cc handover [--mode go|nvidia] [--dry-run] [--yes] [--force]
 ```
 
 This runs `python3 frood-cc-launcher.py $ARGUMENTS` from the Frood repo root, which:
 
-1. Reads `FROOD_GATEWAY_TOKEN` from the repo `.env`, generating it there if missing (a
-   one-time step: after generation, restart Frood with `python frood.py` so the gateway
-   picks it up).
-2. Checks Frood is running and that `/gw/v1/models` lists the mode's tier ids (unless
-   `--no-check` is passed).
-3. Builds a clean environment: the desktop app's `CLAUDE_CODE_*` host-auth and
-   `ANTHROPIC_BASE_URL` are dropped, the gateway token is passed only through the child
-   process environment (never in argv, never printed), and `claude` is launched against
-   the gateway.
-4. Opens a new terminal when `WAYLAND_DISPLAY` or `DISPLAY` is set (and
+1. Reads `FROOD_GATEWAY_TOKEN` from the repo `.env`, generating it there if missing.
+   A newly generated token restarts Frood so the gateway picks it up.
+2. Starts Frood when the health check fails (`frood.service`, or a `frood-adhoc`
+   unit when the service is missing) and waits up to 60 s, instead of exiting at
+   once (unless `--no-check` is passed).
+3. Checks that `/gw/v1/models` lists the mode's tier ids (unless `--no-check`).
+4. Builds a clean environment: the desktop app's `CLAUDE_CODE_*` host-auth and
+   `ANTHROPIC_BASE_URL` are dropped, the gateway token is passed only through the
+   child process environment (never in argv, never printed), and `claude` is launched
+   against the gateway.
+5. Opens a new terminal when `WAYLAND_DISPLAY` or `DISPLAY` is set (and
    `xdg-terminal-exec` is on PATH); otherwise prints the one-line command to run. Use
    `--here` to run in the current terminal, `--print-cmd` to print the command only,
    `--isolated` for an isolated `CLAUDE_CONFIG_DIR`.
@@ -53,14 +59,23 @@ app-managed. This launcher only drives terminal Claude Code.
 ```
 frood-cc-launcher.py handover [--mode go|nvidia] [--dry-run] [--yes] [--force]
 ```
+
 Lists live desktop sessions grouped by repo in one picker, so no session ids need
 tracking down, then moves the ticked rows: claims the stream lease for the new
 session id, opens one terminal per session via `xdg-terminal-exec`, and mails the
-old session to stand down (the old session is never killed). A row with no stream
-resumes with `--resume <old> --fork-session` under a new id; when its transcript
-is over 2 MB it starts fresh with a prompt naming the old id and transcript path
-instead. `--dry-run` prints the plan and moves nothing; `--yes` takes the default
-ticks; `--force` also allows rows whose stream is held by another session.
-`--check` (`go`/`nvidia`) runs the gateway check and exits 0 when healthy.
+old session to stand down (the old session is never killed). From an OpenCode
+terminal (no TTY) the picker opens in a new terminal when a display is available,
+otherwise the launcher prints the `python3 <launcher> handover …` line to run by
+hand. A row with no stream resumes with `--resume <old> --fork-session` under a new
+id; when its transcript is over 25 MB (env `CC_HANDOVER_FRESH_MB` overrides) it
+starts fresh with a prompt naming the old id and transcript path instead. Rows are
+ticked by default only when active within the last 2 h, not nested under a parent
+stream, and not `busy`; the picker row shows the stream name (or `--`), the
+`nested` / `busy` / `idle <age>` state, and the transcript size. `--dry-run` prints
+the plan and moves nothing; `--yes` takes the default ticks; `--force` also allows
+rows whose stream is held by another session. A row whose session-file `status` is
+`busy` stays unticked unless ticked by hand. `--check` (`go`/`nvidia`) runs the
+gateway check and exits 0 when healthy.
 
-The previous provider-switching modes are retired; use `go`, `nvidia`, `cc` or `status`.
+The previous provider-switching modes are retired; use `go`, `nvidia`, `cc`,
+`status` or `handover`.
