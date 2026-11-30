@@ -2603,6 +2603,10 @@ test("desk scope fence: out-of-scope worker sha writes synthetic CHANGES_REQUEST
   const findings = fs.readFileSync(path.join(runDir, "findings-r1.md"), "utf8");
   assert.match(findings, /VERDICT: CHANGES_REQUESTED/);
   assert.match(findings, /out of scope: README.md/);
+  // The synthetic verdict event carries fenced_paths: sorted, de-duplicated named paths.
+  const verdicts = eventsOf(h, name).filter((e) => e.kind === "verdict");
+  assert.equal(verdicts.length, 1);
+  assert.deepEqual(verdicts[0].fenced_paths, ["README.md"]);
   // The synthetic verdict is the existing CHANGES_REQUESTED path: the next step resumes the worker.
   const next = await inHome(h, undefined, async () => cli(h, ["step", name, "verdict:worker-r1"]));
   assert.match(next.stdout, /ACTION resume-worker/);

@@ -57,8 +57,9 @@
 //   the detection rules (`resolvePeerSession`, `parentSession`) and `pageOrphanOrParent` for the fork.
 //   That same wake-up also fires when a
 //   ticket reaches a terminal state the owner should hear about through that session — `ESCALATE merge`
-//   (ready, or merged by the daemon itself), `ESCALATE senior`, `ESCALATE owner-signoff` — so the owner never
-//   has to watch `status` for a merge. Quiet for `ACTION resume-worker`, critic dispatches and retries, and
+//   (ready, or merged by the daemon itself), `ESCALATE senior`, `ESCALATE owner-signoff` and `ESCALATE scope-loop`
+//   (the fence rejects the same path set twice in a row for one ticket — fence verdicts are uncounted, so
+//   ROUND_CAP never bounds them) — so the owner never has to watch `status` for a merge. Quiet for `ACTION resume-worker`, critic dispatches and retries, and
 //   held streams only (it reaches a session, never the desktop). Once-only is the one ledger in
 //   state.json, shared with dpage and keyed by stream+event (`pagedIds`), so one stream's escalation can
 //   never suppress another's same-named event; ORCH_DAEMON_DRY_RUN=1 keeps a wake-up out of the file so a
@@ -1551,6 +1552,23 @@ export function decideStep(stream, key, events, lines) {
     const findingsRound = /^findings-r(\d+)(-alt)?\.md$/.exec(path.basename(String(ev.findings ?? "")));
     const verdictRound = Math.max(roundOf(lines, slug), findingsRound ? Number(findingsRound[1]) : 0);
     if (ev.effective === "CHANGES_REQUESTED") {
+      // Scope-loop: two consecutive fence verdicts on one ticket naming the same path set never resume —
+      // the desk escalates instead of spinning. Fence verdicts are uncounted, so ROUND_CAP never bounds them.
+      // A critic verdict (no fenced_paths) between two fence verdicts breaks the run; different path sets never
+      // match; a first fence rejection always resumes as today. Older fence verdicts without fenced_paths
+      // (so-desk-1b's) are never treated as a loop.
+      if (Array.isArray(ev.fenced_paths) && ev.fenced_paths.length > 0) {
+        let prev = null;
+        for (const [k, e] of events) {
+          if (k === key) break; // only events before this one, in the stream's event order
+          if (e.kind === "verdict" && typeof e.findings === "string" && path.dirname(e.findings) === runDir) prev = e;
+        }
+        if (prev && Array.isArray(prev.fenced_paths) && prev.fenced_paths.length > 0 &&
+            prev.fenced_paths.length === ev.fenced_paths.length &&
+            prev.fenced_paths.every((p, i) => p === ev.fenced_paths[i])) {
+          return { action: `ESCALATE scope-loop ${ev.fenced_paths.join(",")} ${findings}`, ticket: slug };
+        }
+      }
       // The resume always targets the reviewed WORKER run, never the critic: a verdict may key on
       // either (daemon verdicts key on the critic run, sessions and step tests on the worker run).
       let wrun = run;
@@ -2395,6 +2413,9 @@ async function doCritic(stream, key, events, ticketPath, out, findings, round) {
     if (head) {
       const fence = checkScope({ repo: ticket.worktree, base: fenceIn.base, sha: head, scope: fenceIn.scope, baseRef: fenceIn.baseRef ?? undefined });
       const from = fence.from || fenceIn.base;
+      // The verdict event carries every out-of-scope and denied path it named, sorted and de-duplicated,
+      // so decideStep can spot the fence rejecting the same path set twice in a row (a scope-loop).
+      const fenced_paths = [...new Set([...fence.outOfScope, ...fence.denied])].sort();
       const reasons = [];
       for (const p of fence.outOfScope) reasons.push(`out of scope: ${p} — revert this file to ${from}`);
       for (const p of fence.denied) reasons.push(`denied path: ${p} — revert this file to ${from}`);
@@ -2421,7 +2442,7 @@ async function doCritic(stream, key, events, ticketPath, out, findings, round) {
         }
         // Record the verdict so the existing CHANGES_REQUESTED path resumes the worker on the next poll.
         try {
-          appendEvent(stream, { key: `verdict:${runOfKey(key)}`, kind: "verdict", run: runOfKey(key), effective: "CHANGES_REQUESTED", findings, reviewed_sha: head, at: new Date().toISOString() });
+          appendEvent(stream, { key: `verdict:${runOfKey(key)}`, kind: "verdict", run: runOfKey(key), effective: "CHANGES_REQUESTED", findings, reviewed_sha: head, fenced_paths, at: new Date().toISOString() });
         } catch {}
         return { stream, key, line: `critic r${round}`, outcome: "critic" };
       }
