@@ -363,6 +363,67 @@ test("daemon _run without --wait-lock still exits 3 on a live owner", { skip: pr
   }
 });
 
+// `daemon start --wait-lock` against a live dummy owner: the child waits behind it and the parent
+// reports the owner pid at the timeout, exiting 0 without taking the lock.
+test("daemon start --wait-lock waits behind a live owner and names it", { skip: process.platform === "win32" ? "POSIX sleep stub" : false, timeout: 30000 }, () => {
+  const h = home();
+  mkStream(h);
+  const dummy = spawn("sleep", ["120"]);
+  const dummyPid = dummy.pid;
+  try {
+    fs.mkdirSync(lockDirOf(h), { recursive: true });
+    fs.writeFileSync(path.join(lockDirOf(h), "owner"), JSON.stringify({ pid: dummyPid, pid_start: processStart(dummyPid), at: at(), token: "live", by: "oc" }));
+    const r = cli(h, ["daemon", "start", "--interval", "1", "--wait-lock"], { ...DRY, ORCH_DAEMON_START_WAIT_MS: "300", ORCH_DAEMON_WAIT_POLL_S: "1" });
+    assert.equal(r.status, 0, r.stderr);
+    const m = r.stdout.match(/daemon waiting for lock pid=(\d+) owner=(\d+) log=/);
+    assert.ok(m, `expected "daemon waiting for lock pid=<child> owner=<pid> log=..." got: ${r.stdout}`);
+    assert.equal(m[2], String(dummyPid), "owner is the dummy pid");
+    const childPid = Number(m[1]);
+    assert.ok(childPid > 0 && childPid !== dummyPid, "names a distinct child pid");
+    // the waiter is still up; stop it (its pid only, never by name)
+    try { process.kill(childPid, "SIGKILL"); } catch {}
+  } finally {
+    try { dummy.kill("SIGKILL"); } catch {}
+  }
+});
+
+// A child that is alive at the timeout but has not logged the waiting line (still slow to boot)
+// is reported as "daemon still starting" with a log tail, exit 0 — distinct from waiting for a lock.
+test("daemon start --wait-lock reports a slow-to-boot child as still starting", { skip: process.platform === "win32" ? "POSIX sleep stub" : false, timeout: 30000 }, () => {
+  const h = home();
+  mkStream(h);
+  // Busy-loop at node startup so the child is still booting when the parent's timeout fires.
+  const slowBoot = path.join(os.tmpdir(), `orch-slow-boot-${process.pid}-${Date.now()}.mjs`);
+  fs.writeFileSync(slowBoot, "const s=Date.now();while(Date.now()-s<350){}\n");
+  try {
+    const r = cli(h, ["daemon", "start", "--interval", "1", "--wait-lock"], { ...DRY, ORCH_DAEMON_START_WAIT_MS: "50", ORCH_DAEMON_WAIT_POLL_S: "1", NODE_OPTIONS: `--require ${slowBoot}` });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /daemon still starting pid=(\d+) log=/);
+    const childPid = Number(r.stdout.match(/daemon still starting pid=(\d+) log=/)[1]);
+    assert.ok(childPid > 0, "names the child pid");
+    try { process.kill(childPid, "SIGKILL"); } catch {}
+  } finally {
+    try { fs.unlinkSync(slowBoot); } catch {}
+  }
+});
+
+// Without --wait-lock, `daemon start` keeps today's output and exit code against a live owner.
+test("daemon start without --wait-lock against a live owner keeps exit 3", { skip: process.platform === "win32" ? "POSIX sleep stub" : false }, () => {
+  const h = home();
+  mkStream(h);
+  const dummy = spawn("sleep", ["120"]);
+  const dummyPid = dummy.pid;
+  try {
+    fs.mkdirSync(lockDirOf(h), { recursive: true });
+    fs.writeFileSync(path.join(lockDirOf(h), "owner"), JSON.stringify({ pid: dummyPid, pid_start: processStart(dummyPid), at: at(), token: "live", by: "oc" }));
+    const r = cli(h, ["daemon", "start", "--interval", "1"], DRY);
+    assert.equal(r.status, 3, r.stderr);
+    assert.match(r.stderr, /desk-watch: running as pid/);
+  } finally {
+    try { dummy.kill("SIGKILL"); } catch {}
+  }
+});
+
 test("daemon status names a daemon owner and pending escalations", () => {
   const h = home();
   mkStream(h);
