@@ -1499,21 +1499,43 @@ export function decideStep(stream, key, events, lines) {
     // handles repeated Nvidia stalls (2 stalled/timeout receipts leave worker-nvidia
     // out). Paid workers and runs without a session are escalated with their
     // original outcome; paid-worker errors keep escalating as today.
+    //
+    // Timeout resume: a first timeout resumes once on the same session with
+    // --timeout-min 60 (doubled from oc-worker's 30 default); a second timeout
+    // (any earlier run-done event for this ticket exited timeout/stalled)
+    // escalates worker-timeout. Non-timeout worker errors keep today's behaviour.
     const m = run.match(/worker-r(\d+)$/);
     const workerRound = m ? Number(m[1]) : round;
     const wagent = ev.agent;
     const wsession = done?.session ?? null;
     let canResume = false;
     if ((wagent === "worker-nvidia" || wagent === "worker-free") && wsession) canResume = true;
-    if (canResume) {
+    const isTimeout = ev.exit === "timeout" || ev.exit === "stalled" || ev.outcome === "timeout";
+    if (canResume && isTimeout) {
+      // Second timeout: an earlier run-done event for this ticket (a lower worker-r<N>) already timed out.
+      const thisN = workerRound;
+      const earlierTimeout = [...events.values()].some((e) => {
+        if (e.kind !== "run-done") return false;
+        const ei = e.exit === "timeout" || e.exit === "stalled" || e.outcome === "timeout";
+        if (!ei) return false;
+        const er = runOfKey(e.key) ?? e.run;
+        if (typeof er !== "string" || !er.startsWith(`${slug}/`)) return false;
+        const erN = Number(er.match(/worker-r(\d+)$/)?.[1]);
+        return erN !== null && erN < thisN;
+      });
+      if (earlierTimeout) {
+        return { action: `ESCALATE worker-timeout ${out}`, ticket: slug };
+      }
+      // First timeout: resume once on the same session with doubled --timeout-min.
       let nr = workerRound;
       while (nr < max && nextOutTaken(runDir, nr, events, run)) nr++;
       if (nr < max && !nextOutTaken(runDir, nr, events, run)) {
         // nextOutTaken(nr) checks worker-r<nr+1>.md, so the fresh slot is r<nr+1> (never the timed-out run's own out).
         // The prompt is the Mandate: it always exists, and step stays pure (an interactive desk runs this verbatim).
+        // --timeout-min 60 goes at the END (after --stream) so doResume's `--out … --session ` parse keeps working.
         const next = path.join(runDir, `worker-r${nr + 1}.md`);
         const prompt = ticket.mandate;
-        const cmd = `node ${OC_WORKER} --role worker --dir ${ticket.worktree} --prompt ${prompt} --report ${ticket.report} --out ${next} --session ${wsession} --stream ${stream}`;
+        const cmd = `node ${OC_WORKER} --role worker --dir ${ticket.worktree} --prompt ${prompt} --report ${ticket.report} --out ${next} --session ${wsession} --stream ${stream} --timeout-min 60`;
         return { action: `ACTION resume-worker ${cmd}`, ticket: slug };
       }
     }
@@ -2511,22 +2533,74 @@ function doMerge(stream, key, ticketPath, sha) {
     dpage(stream, key, `merge-train ${ticket?.branch ?? ticketPath} (${ticket?.repo ?? "unknown repo"})`);
     return { stream, key, line: "", outcome: "paged" };
   }
-  const step2 = (cmd, args, what) => {
-    const r = spawnSync(cmd, args, { encoding: "utf8" });
+  const step2 = (cmd, args, what, timeoutMs) => {
+    const r = spawnSync(cmd, args, { encoding: "utf8", timeout: timeoutMs });
     if (r.status !== 0) {
       dpage(stream, key, `${what}-failed ${(String(r.stderr ?? r.stdout ?? "").trim().split(/\r?\n/)[0] ?? "").slice(0, 160)}`);
       return false;
     }
     return true;
   };
-  if (!step2("git", ["-C", ticket.repo, "merge", "--ff-only", ticket.branch], "merge")) return { stream, key, line: "", outcome: "paged" };
-  if (!step2(process.execPath, [path.join(REPO_ROOT, "bin", "install.mjs")], "install")) return { stream, key, line: "", outcome: "paged" };
-  if (!step2(process.execPath, [path.join(REPO_ROOT, "bin", "install.mjs"), "--check"], "install-check")) return { stream, key, line: "", outcome: "paged" };
-  if (!step2(process.execPath, [path.join(REPO_ROOT, "bin", "wt-finish.mjs"), ticket.worktree, "--delete-branch"], "wt-finish")) return { stream, key, line: "", outcome: "paged" };
+  if (!step2("git", ["-C", ticket.repo, "merge", "--ff-only", ticket.branch], "merge", 120000)) return { stream, key, line: "", outcome: "paged" };
+  if (!step2(process.execPath, [path.join(REPO_ROOT, "bin", "install.mjs")], "install", 300000)) return { stream, key, line: "", outcome: "paged" };
+  if (!step2(process.execPath, [path.join(REPO_ROOT, "bin", "install.mjs"), "--check"], "install-check", 300000)) return { stream, key, line: "", outcome: "paged" };
+  if (!step2(process.execPath, [path.join(REPO_ROOT, "bin", "wt-finish.mjs"), ticket.worktree, "--delete-branch"], "wt-finish", 120000)) return { stream, key, line: "", outcome: "paged" };
+  // Record the merged ack BEFORE ship and push, so a later poll never re-enters doMerge.
   try {
     appendAck(stream, key, `merged ${sha}`, { resolved: true, ticket: ticket.ticket });
     noteStream(stream, { next: `daemon: merged ${ticket.branch} as ${sha}` });
   } catch {}
+  return shipAndPush(ticket, sha, stream, key);
+}
+
+// Ship the merged sha on the board, then push under auto_push. Ship/push results go in noteStream;
+// a failure pages once (dpage is once per key) and is never retried. The merge itself is never undone.
+export function shipAndPush(ticket, sha, stream, key) {
+  const boardT = boardTicketFor(ticket);
+  const stage = boardT && typeof boardT.stage === "string" ? boardT.stage : null;
+  if (stage !== "ready") {
+    try { noteStream(stream, { next: `daemon: not shipped: board stage ${stage ?? "unknown"}` }); } catch {}
+    return { stream, key, line: `merged ${sha}`, outcome: "merged" };
+  }
+  const boardBin = process.env.ORCH_BOARD_BIN || path.join(REPO_ROOT, "bin", "board.mjs");
+  const boardId = typeof boardT.id === "string" && boardT.id ? boardT.id : (typeof ticket.ticket === "string" ? ticket.ticket : "");
+  const ship = spawnSync(process.execPath, [boardBin, "shipped", boardId, "--sha", sha], {
+    encoding: "utf8", timeout: 120000, cwd: ticket.repo,
+  });
+  if (ship.status !== 0) {
+    const firstLine = String(ship.stderr ?? ship.stdout ?? ship.error?.message ?? "").split(/\r?\n/).find((l) => l.trim()) ?? `exit ${ship.status}`;
+    dpage(stream, key, `shipped-failed ${firstLine}`);
+    return { stream, key, line: `merged ${sha}`, outcome: "merged" };
+  }
+  try { noteStream(stream, { next: `daemon: shipped ${ticket.branch} as ${sha}` }); } catch {}
+  // auto_push: anything but "false" is on; unreadable is on.
+  let autoPush = true;
+  try {
+    const s = spawnSync(process.execPath, [path.join(REPO_ROOT, "bin", "settings.mjs"), "get", "auto_push"], { encoding: "utf8", timeout: 10000 });
+    autoPush = String(s.stdout ?? "").trim() !== "false";
+  } catch {}
+  if (!autoPush) {
+    try { noteStream(stream, { next: `daemon: merged ${sha} (not pushed: auto_push false)` }); } catch {}
+    return { stream, key, line: `merged ${sha} (not pushed: auto_push false)`, outcome: "merged" };
+  }
+  // Push guard: only push when HEAD's branch is the adapter base's last segment.
+  let branch = null;
+  try { branch = String(execFileSync("git", ["-C", ticket.repo, "rev-parse", "--abbrev-ref", "HEAD"], { encoding: "utf8", timeout: 10000 })).trim(); } catch {}
+  let baseLast = null;
+  try {
+    const adapter = JSON.parse(fs.readFileSync(path.join(ticket.repo, ".opencode", "board", "adapter.json"), "utf8"));
+    if (typeof adapter.base === "string" && adapter.base) baseLast = adapter.base.split("/").pop();
+  } catch {}
+  if (branch === null || branch !== baseLast) {
+    dpage(stream, key, `push-skipped-branch ${branch ?? "unknown"}`);
+    return { stream, key, line: `merged ${sha}`, outcome: "merged" };
+  }
+  const push = spawnSync("git", ["-C", ticket.repo, "push"], { encoding: "utf8", timeout: 120000 });
+  if (push.status !== 0) {
+    const first300 = String(push.stderr ?? push.stdout ?? push.error?.message ?? "").slice(0, 300);
+    dpage(stream, key, `push-failed ${first300}`);
+    return { stream, key, line: `merged ${sha}`, outcome: "merged" };
+  }
   return { stream, key, line: `merged ${sha}`, outcome: "merged" };
 }
 

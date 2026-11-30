@@ -36,9 +36,16 @@ const fmtIdle = (ms) => {
 export function noticeText(stream, escalations, holder) {
   const reasons = escalations.slice(0, 2).map((e) => String(e.reason).split(/\r?\n/)[0].slice(0, 110)).join("; ");
   const more = escalations.length > 2 ? `; +${escalations.length - 2} more` : "";
-  const head = holder
-    ? `${stream}: ${escalations.length} escalation(s) waiting on you — session "${holder.title || idPrefix(holder.id)}" idle ${fmtIdle(holder.idleMs)}`
-    : `${stream}: ${escalations.length} escalation(s), no live session`;
+  const s = readStream(stream);
+  const heldSession = typeof s?.held_session === "string" && s.held_session ? s.held_session : null;
+  let head;
+  if (holder) {
+    head = `${stream}: ${escalations.length} escalation(s) waiting on you — session "${holder.title || idPrefix(holder.id)}" idle ${fmtIdle(holder.idleMs)}`;
+  } else if (heldSession) {
+    head = `${stream}: ${escalations.length} escalation(s), orchestrator ${heldSession} is gone`;
+  } else {
+    head = `${stream}: ${escalations.length} escalation(s), unknown session`;
+  }
   return `${head} — ${reasons || "see desk status"}${more}`;
 }
 

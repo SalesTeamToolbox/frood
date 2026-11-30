@@ -948,6 +948,16 @@ function cmdClaim(ctx, id) {
   }
   const base = tryGit(ctx.root, ["rev-parse", ctx.adapter.base]);
   if (!base) throw new Refuse(`adapter.base does not resolve: ${ctx.adapter.base}`);
+  // base_sha keep rule: read the current base_sha outside the global lock so the git
+  // ancestor check never holds it; apply the decision inside write() below.
+  let keepBase = base;
+  try {
+    const cur = readTicket(ctx.root, id);
+    const oldBase = typeof cur.base_sha === "string" && cur.base_sha ? cur.base_sha : null;
+    keepBase = oldBase && isAncestor(wt, oldBase, "HEAD") ? oldBase : base;
+  } catch {
+    keepBase = base;
+  }
   return write(ctx, id, o, "claim", (t) => {
     assertFrom("claim", t);
     if (t.egm.status === "pending") {
@@ -956,7 +966,8 @@ function cmdClaim(ctx, id) {
     takeTicketLock(ctx, id, owner, harness);
     t.stage = STAGE.claim.to;
     t.worktree = wt;
-    t.base_sha = base;
+    // Keep an ancestor base_sha; otherwise replace from adapter.base (first claims unchanged).
+    t.base_sha = keepBase;
     t.assignment = { owner, harness, since: now(), missed_sweeps: 0, worker: null, ...keepSession(t) };
   });
 }

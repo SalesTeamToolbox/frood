@@ -305,7 +305,7 @@ test("notice helper: choosing the action launches the command in the stream's re
   const r = runNotice(h, st);
   assert.equal(r.status, 0);
   const said = fs.readFileSync(st.log, "utf8");
-  assert.match(said, /-u critical -A resolve=Resolve in new session --wait orchestrator desk hs: 1 escalation\(s\), no live session/);
+  assert.match(said, /-u critical -A resolve=Resolve in new session --wait orchestrator desk hs: 1 escalation\(s\), unknown session/);
   await waitFor(st.out);
   assert.equal(fs.readFileSync(st.out, "utf8").trim(), `cwd=${repo} args=hs oc`);
 });
