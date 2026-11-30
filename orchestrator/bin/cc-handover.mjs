@@ -225,13 +225,11 @@ export function discover({ env = process.env, streams = null, runGit = defaultRu
     const updated = Number(data.updatedAt) || 0;
     const git = runGit(cwd);
     let stream = null;
-    let heldBy = null;
     for (const s of list) {
       if (!s || typeof s !== "object") continue;
       if (s.state === "done" || s.state === "parked") continue;
-      if (s.held_session !== sid && s.claim?.session !== sid) continue;
+      if (s.held_session !== sid) continue;
       stream = typeof s.name === "string" ? s.name : null;
-      if (s.held_session && s.held_session !== sid) heldBy = s.held_session;
       break;
     }
     rows.push({
@@ -244,7 +242,11 @@ export function discover({ env = process.env, streams = null, runGit = defaultRu
       repo: git.repo,
       worktree: git.worktree,
       stream,
-      held_by: heldBy,
+      // Never set by the held_session-only join above, but the picker and
+      // the move both gate on it: a row whose stream is held by another
+      // session is unticked/untickable without --force and skipped by
+      // runMove without force. Kept as the enforcement point for that rule.
+      held_by: null,
       last_activity: Math.max(updated, tmtime),
       transcript_bytes: tbytes,
       transcript_path: transcript,
@@ -481,12 +483,46 @@ export function acquireLock() {
   };
 }
 
+// Resolve a command against PATH (null when not executable). Used to check
+// the terminal launcher before any stream lease is claimed.
+export function resolveOnPath(cmd) {
+  try {
+    if (cmd.includes(path.sep)) {
+      fs.accessSync(cmd, fs.constants.X_OK);
+      return cmd;
+    }
+    for (const dir of String(process.env.PATH || "").split(path.delimiter)) {
+      if (!dir) continue;
+      const candidate = path.join(dir, cmd);
+      try {
+        fs.accessSync(candidate, fs.constants.X_OK);
+        return candidate;
+      } catch {
+        // not here; keep looking
+      }
+    }
+  } catch {
+    // Unreadable PATH or command: not resolvable.
+  }
+  return null;
+}
+
 // Default side effects (replaced by fakes in tests).
 export const defaultDeps = {
+  // Promise settled by the child's spawn/error events: Node reports ENOENT
+  // and friends asynchronously, so a fire-and-forget spawn can never observe
+  // a failed exec. The detached child is unref'd; only the spawn event is awaited.
   spawnTerminal(argv) {
-    const child = spawn(argv[0], argv.slice(1), { detached: true, stdio: "ignore" });
-    child.unref();
+    return new Promise((resolve, reject) => {
+      const child = spawn(argv[0], argv.slice(1), { detached: true, stdio: "ignore" });
+      child.once("error", reject);
+      child.once("spawn", () => {
+        child.unref();
+        resolve();
+      });
+    });
   },
+  resolveTerminal: (cmd) => resolveOnPath(cmd),
   runHandoff: defaultRunHandoff,
   sendMail: (to, subject, body) => sendDeskMail(to, subject, body),
   preflight(mode) {
@@ -543,10 +579,30 @@ export async function runMove(selected, { mode = "go", dryRun = false, force = f
       print(pre.lastLine);
       return 3;
     }
+    // The terminal launcher must resolve before any lease is claimed: a
+    // missing xdg-terminal-exec (no display, ssh) would otherwise move the
+    // stream lease to a session that never starts. Fall back to printing the
+    // --here command for every row instead.
+    if (!d.resolveTerminal("xdg-terminal-exec")) {
+      print("xdg-terminal-exec is not on PATH: no terminal can be opened; printing --here commands to run by hand");
+      for (const row of selected) {
+        const newId = d.uuid();
+        const { argv, kind } = buildLaunch(row, newId, { mode, root });
+        const tag = row.stream ? `[${row.stream}]` : "[--]";
+        print(`${tag} ${cut8(row.session_id)} skipped: no terminal launcher on PATH`);
+        print(`to run by hand in ${row.cwd}: ${argv.slice(argv.indexOf("python3")).join(" ")}`);
+        appendRecord({ row, newId, stream: row.stream, mode, how: kind, mailed: false, ok: false, now: clock });
+      }
+      return 0;
+    }
     for (const row of selected) {
       const newId = d.uuid();
       const { argv, kind } = buildLaunch(row, newId, { mode, root });
       const tag = row.stream ? `[${row.stream}]` : "[--]";
+      if (row.held_by && !force) {
+        print(`${tag} ${cut8(row.session_id)} skipped: held by ${cut8(row.held_by)} (use --force to take it)`);
+        continue;
+      }
       if (row.stream) {
         const claim = d.runHandoff(["claim", "--stream", row.stream, "--by", "cc", "--session", newId, "--takeover"]);
         if (!claim || claim.code !== 0) {
@@ -555,7 +611,7 @@ export async function runMove(selected, { mode = "go", dryRun = false, force = f
         }
       }
       try {
-        d.spawnTerminal(argv);
+        await d.spawnTerminal(argv);
       } catch (e) {
         if (row.stream) {
           d.runHandoff(["claim", "--stream", row.stream, "--by", "cc", "--session", row.session_id, "--takeover"]);

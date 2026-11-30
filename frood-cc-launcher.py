@@ -463,9 +463,7 @@ def run_handover(handover_mode: str, dry_run: bool, yes: bool, force: bool) -> i
     except FileNotFoundError:
         print("node is not on PATH: install node and try again")
         return 1
-    except subprocess.TimeoutExpired:
-        print("handover timed out")
-        return 1
+    # No timeout: the interactive picker must not be killed mid-prompt.
 
 
 # --- status --------------------------------------------------------------------

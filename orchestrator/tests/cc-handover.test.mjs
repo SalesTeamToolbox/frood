@@ -18,9 +18,10 @@ import {
   discover,
   runMove,
   loadStreams,
-  acquireLock,
   lockPath,
   jsonlPath,
+  resolveOnPath,
+  defaultDeps,
   FRESH_BYTES,
 } from "../bin/cc-handover.mjs";
 
@@ -143,7 +144,7 @@ test("discovery slug rule matches real project dir names", () => {
 
 test("discovery stream join: held_session mismatch means no stream", () => {
   const t = mktree();
-  const sid = liveSession(t, 401);
+  liveSession(t, 401);
   const rows = discover({
     env: envFor(t),
     streams: streamsOf([streamRow("s1", "someone-else")]),
@@ -152,6 +153,20 @@ test("discovery stream join: held_session mismatch means no stream", () => {
   });
   assert.equal(rows.length, 1);
   assert.equal(rows[0].stream, null);
+});
+
+test("discovery stream join: a claim-only link means no stream", () => {
+  const t = mktree();
+  const sid = liveSession(t, 405);
+  const rows = discover({
+    env: envFor(t),
+    streams: streamsOf([streamRow("s1", "someone-else", { claim: { session: sid, at: new Date().toISOString() } })]),
+    runGit: noGit,
+    now: NOW,
+  });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].stream, null);
+  assert.equal(rows[0].held_by, null);
 });
 
 test("discovery skips done and parked streams", () => {
@@ -266,6 +281,8 @@ test("buildLaunch argv per case: stream, fork, fresh over 2 MB", () => {
   assert.ok(f.argv.includes("--resume"));
   assert.ok(f.argv.includes("--fork-session"));
   assert.ok(f.argv.includes("sid-1"));
+  assert.ok(f.argv.includes("--title=frood: n"));
+  assert.ok(f.argv.includes("--dir=/home/user/frood"));
 
   const bigRow = tickRow({ transcript_bytes: FRESH_BYTES + 1, transcript_path: "/tp/sid.jsonl" });
   const b = buildLaunch(bigRow, "new-id", { mode: "go", root });
@@ -274,6 +291,8 @@ test("buildLaunch argv per case: stream, fork, fresh over 2 MB", () => {
   assert.ok(prompt.includes("sid-1"));
   assert.ok(prompt.includes("/tp/sid.jsonl"));
   assert.ok(!b.argv.includes("--resume"));
+  assert.ok(b.argv.includes("--title=frood: n"));
+  assert.ok(b.argv.includes("--dir=/home/user/frood"));
 });
 
 test("formatRow shows titles, --dir target and fresh marker", () => {
@@ -308,8 +327,11 @@ function depsFrom(f) {
   return {
     spawnTerminal: (argv) => {
       if (f.spawnError) throw f.spawnError;
+      if (f.spawnReject) return Promise.reject(f.spawnReject);
       f.spawned.push(argv);
     },
+    // Hermetic terminal resolution unless the test overrides it.
+    resolveTerminal: () => (f.noTerminal ? null : "/usr/bin/xdg-terminal-exec"),
     runHandoff: (args) => {
       f.claims.push(args);
       return { code: f.claimCode, stdout: "", stderr: f.claimErr };
@@ -412,6 +434,73 @@ test("move: spawn error on a stream row rolls back to the old id, no mail", asyn
   assert.deepEqual(f.claims[1], ["claim", "--stream", "s1", "--by", "cc", "--session", "old-1", "--takeover"]);
   assert.deepEqual(f.mails, []);
   assert.ok(printed.some((l) => l.includes("to run by hand") && l.includes("--here")));
+});
+
+test("move: async spawn rejection rolls back to the old id, no mail", async () => {
+  const h = fs.mkdtempSync(path.join(os.tmpdir(), "orch-ch-rej-"));
+  const f = fakeDeps({ spawnReject: new Error("spawn xdg-terminal-exec ENOENT") });
+  const printed = [];
+  const row = tickRow({ stream: "s1", session_id: "old-2" });
+  const rec = await withOrch(h, async () => {
+    await runMove([row], { deps: depsFrom(f), print: (l) => printed.push(l), now: () => NOW });
+    return JSON.parse(fs.readFileSync(jsonlPath(), "utf8").trim());
+  });
+  assert.equal(f.spawned.length, 0);
+  assert.equal(f.claims.length, 2); // claim new, rollback to old
+  assert.deepEqual(f.claims[1], ["claim", "--stream", "s1", "--by", "cc", "--session", "old-2", "--takeover"]);
+  assert.deepEqual(f.mails, []);
+  assert.ok(printed.some((l) => l.includes("spawn failed, rolled back claim")));
+  assert.ok(printed.some((l) => l.includes("to run by hand") && l.includes("--here")));
+  assert.equal(rec.ok, false);
+  assert.equal(rec.mailed, false);
+});
+
+test("move: missing terminal launcher claims nothing, prints --here commands", async () => {
+  const h = fs.mkdtempSync(path.join(os.tmpdir(), "orch-ch-noterm-"));
+  const f = fakeDeps({ noTerminal: true });
+  const printed = [];
+  const rec = await withOrch(h, async () => {
+    const code = await runMove([tickRow({ stream: "s1" })], { deps: depsFrom(f), print: (l) => printed.push(l), now: () => NOW });
+    assert.equal(code, 0);
+    return JSON.parse(fs.readFileSync(jsonlPath(), "utf8").trim());
+  });
+  assert.deepEqual(f.claims, []);
+  assert.deepEqual(f.spawned, []);
+  assert.deepEqual(f.mails, []);
+  assert.ok(printed.some((l) => l.includes("xdg-terminal-exec is not on PATH")));
+  assert.ok(printed.some((l) => l.includes("skipped: no terminal launcher on PATH")));
+  assert.ok(printed.some((l) => l.includes("to run by hand") && l.includes("python3")));
+  assert.equal(rec.ok, false);
+});
+
+test("move: held row without force is skipped, with force it moves", async () => {
+  const h = fs.mkdtempSync(path.join(os.tmpdir(), "orch-ch-held-"));
+  const row = () => tickRow({ stream: "s1", held_by: "other-session-1" });
+  const f1 = fakeDeps();
+  const p1 = [];
+  const code = await withOrch(h, async () =>
+    runMove([row()], { deps: depsFrom(f1), print: (l) => p1.push(l), now: () => NOW }),
+  );
+  assert.equal(code, 0);
+  assert.deepEqual(f1.claims, []);
+  assert.deepEqual(f1.spawned, []);
+  assert.deepEqual(f1.mails, []);
+  assert.ok(p1.some((l) => l.includes("held by other-se") && l.includes("--force")));
+  const f2 = fakeDeps();
+  const p2 = [];
+  await withOrch(h, async () => {
+    const c = await runMove([row()], { force: true, deps: depsFrom(f2), print: (l) => p2.push(l), now: () => NOW });
+    assert.equal(c, 0);
+  });
+  assert.equal(f2.claims.length, 1);
+  assert.equal(f2.spawned.length, 1);
+  assert.equal(f2.mails.length, 1);
+});
+
+test("real spawnTerminal rejects on a nonexistent binary; resolveOnPath finds only PATH", async () => {
+  await assert.rejects(defaultDeps.spawnTerminal(["definitely-not-a-real-binary-xyz", "--x"]), /ENOENT/);
+  assert.equal(resolveOnPath("definitely-not-a-real-binary-xyz"), null);
+  assert.equal(resolveOnPath(process.execPath), process.execPath);
 });
 
 test("move: mail false shows mail not sent but keeps the lease", async () => {
