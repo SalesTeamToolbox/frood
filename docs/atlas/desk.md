@@ -145,3 +145,40 @@ had already handled: the escalation stayed open because nothing resolved the des
 
 `streamOrphaned`'s result shape is unchanged; `step` stays pure (file reads only, no git, no spawn —
 `ticketResolved` is a file read). `handoff.mjs` append/read semantics are unchanged.
+
+## session-driven wake-up (desk-driven-wake)
+
+Ticket `desk-driven-wake`. On 2026-11-30 a session-driven run sat done for 35 minutes with no
+signal: `actOn` returned `session-driven` for its `ACTION critic` (correct — the desk must not run
+a second critic), but nothing mailed the holder session, whose own wait had ended. The decision
+stayed open and the board read "working" with no live run.
+
+- **`desk.mjs wakeDrivenHolder(stream, key, line, events)`** (called from `handleEvent` when `actOn`
+  returns `session-driven` for an `ACTION critic` / `ACTION resume-worker` line): mails the holder
+  (and the nested parent, like every other wake-up) once per key, class `now`, through
+  `notifyHeldSession` with a subject/body override — subject `desk: <run> finished — your move`,
+  body with the exact ACTION line to run, the worker's RESULT line (first `RESULT: …` line of the
+  run's out file, else the run-done outcome) and the report path. The `ESCALATE merge`
+  session-driven case already wakes through `COMPLETION_RE` and is unchanged (never double-mailed).
+  Once-only is the same `wasPaged`/`markPaged` ledger, plus a `driven` timer entry
+  (`{ wake, nudge, orphan }` ms) in `state.json` that survives a daemon restart. The desk still
+  never spawns or acks on this path.
+- **`desk.mjs sweepDriven()`** (every daemon tick from `driveOnce`): an unresolved session-driven
+  ACTION decision with no timer entry anchors one silently at the decision ack's time; a decision
+  whose ack resolved or that gained a newer queued run drops its entry (the session acted).
+  `ORCH_DRIVEN_NUDGE_MIN` (default 10) after the wake with the decision still open: re-mail once
+  (`still waiting: …`), holder + nested parent, class `now`. `ORCH_DRIVEN_ORPHAN_MIN` (default 30)
+  after the wake and still open: when the holder session is not live, or is live but has not
+  touched the stream since the wake, record `driven-stall <run> idle <age> — /frood-next <stream>`
+  in `escalations.jsonl` (so `desk resolve` can close it and the desktop notice names the stream,
+  the run, the idle time and the one resume command) and page through `pageOrphanOrParent`
+  (once per claim, like any other orphan page).
+- **`dispatch.mjs status`** (`drivenStallFor` + the `ALIVE`/`OUT_AGE` columns): a ticket with no live
+  run whose newest unresolved `ACTION critic` / `ACTION resume-worker` ack belongs to a
+  session-driven run (`sessionDriven` from `desk.mjs`) shows `waiting-session <age>` in `ALIVE`
+  (and the stall age in `OUT_AGE`) instead of `-`, plus a `waiting_session: { run, key, age_s }`
+  field in `--json`; a newer queued run clears it.
+- **`notifyHeldSession(..., extra)`**: the optional 6th arg `{ subject, body }` replaces the
+  `desk: <reason>` subject and the reason/Stream/Event body (the nested-parent copy keeps the
+  override subject with a `[nested <stream>]` marker); digest queueing, the `Also pending:` drain
+  and the once-only ledger are unchanged.
