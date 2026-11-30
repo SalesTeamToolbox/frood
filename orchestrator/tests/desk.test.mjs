@@ -1394,7 +1394,7 @@ const mailTo = (file, to) => {
   const { DatabaseSync } = require("node:sqlite");
   const db = new DatabaseSync(file, { readOnly: true });
   try {
-    return db.prepare("SELECT subject, body FROM messages WHERE to_session = ? ORDER BY ts, id").all(to);
+    return db.prepare("SELECT subject, body FROM messages WHERE to_session = ? ORDER BY ts, rowid").all(to);
   } finally {
     db.close();
   }
