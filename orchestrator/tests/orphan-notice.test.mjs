@@ -64,9 +64,9 @@ test("noticeText: holder session, no title -> uses id prefix", () => {
   const t = noticeText("s1", [{ reason: "r" }], { id: "ses_abc123def456", title: null, idleMs: 900_000 });
   assert.equal(t, 's1: 1 escalation(s) waiting on you — session "ses_abc1" idle 15m — r');
 });
-test("noticeText: no holder -> unchanged 'no live session'", () => {
+test("noticeText: no holder -> 'unknown session' when no held_session", () => {
   const t = noticeText("s1", [{ reason: "r" }]);
-  assert.equal(t, 's1: 1 escalation(s), no live session — r');
+  assert.equal(t, 's1: 1 escalation(s), unknown session — r');
 });
 test("noticeText: multiple escalations, truncated reasons", () => {
   const esc = [{ reason: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, { reason: "b" }, { reason: "c" }];
@@ -188,5 +188,5 @@ test("main: no holder session -> button 'Resolve in new session', today's text",
   assert.equal(r.status, 0);
   const said = fs.readFileSync(st.log, "utf8");
   assert.match(said, /-A resolve=Resolve in new session/);
-  assert.match(said, /no live session/);
+  assert.match(said, /unknown session/);
 });

@@ -7,7 +7,7 @@ import path from "path";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
-import { orchRoot, appendAck } from "../bin/handoff.mjs";
+import { orchRoot, appendAck, appendEvent } from "../bin/handoff.mjs";
 
 // desk.mjs reads ORCH_OC_WORKER once, at module load. Point it at a script that does not exist so an
 // in-process test that regresses into a real spawn fails locally instead of launching a real oc-worker.
@@ -40,7 +40,7 @@ function mkStream(h, name = "s1") {
   );
 }
 function inHome(h, now, fn) {
-  const saved = { ORCH_HOME: process.env.ORCH_HOME, ORCH_NOW_MS: process.env.ORCH_NOW_MS, ORCH_BOARD_BIN: process.env.ORCH_BOARD_BIN };
+  const saved = { ORCH_HOME: process.env.ORCH_HOME, ORCH_NOW_MS: process.env.ORCH_NOW_MS, ORCH_BOARD_BIN: process.env.ORCH_BOARD_BIN, ORCH_DAEMON_DRY_RUN: process.env.ORCH_DAEMON_DRY_RUN, ORCH_NO_NOTIFY: process.env.ORCH_NO_NOTIFY };
   process.env.ORCH_HOME = h;
   if (now !== undefined) process.env.ORCH_NOW_MS = String(now);
   const restore = () => {
@@ -328,6 +328,7 @@ test("shipAndPush: push fails (origin removed) -> page push-failed, main keeps t
   await inHome(h, undefined, () => {
     process.env.ORCH_BOARD_BIN = stub;
     writeAutoPush(h, true);
+    process.env.ORCH_NO_NOTIFY = "1";
     return shipAndPush({ ticket: f.slug, repo: f.repo, branch: "main" }, f.head, stream, `run:${f.slug}/worker-r1:done`);
   });
   const escFile = path.join(h, ".config", "orchestrator", "desk-daemon", "escalations.jsonl");
@@ -347,6 +348,7 @@ test("shipAndPush: HEAD on another branch -> push-skipped-branch, origin unchang
   await inHome(h, undefined, () => {
     process.env.ORCH_BOARD_BIN = stub;
     writeAutoPush(h, true);
+    process.env.ORCH_NO_NOTIFY = "1";
     return shipAndPush({ ticket: f.slug, repo: f.repo, branch: "feat/ship" }, f.head, stream, `run:${f.slug}/worker-r1:done`);
   });
   const escFile = path.join(h, ".config", "orchestrator", "desk-daemon", "escalations.jsonl");
@@ -384,7 +386,7 @@ test("shipAndPush: board ticket not ready -> skipped without a page", async () =
 
 // ---------------------------------------------------------------- pass bar 3: degraded mode
 
-test("degraded mode: orphaned stream with APPROVED daemon ticket still gives merge action, page names held session", async () => {
+test("degraded mode: driveOnce on orphaned stream runs APPROVED daemon merge action", async () => {
   const h = home();
   const stream = "s1";
   mkStream(h, stream);
@@ -392,12 +394,16 @@ test("degraded mode: orphaned stream with APPROVED daemon ticket still gives mer
   const slug = "t9";
   const board = boardRoot({ slug, baseSha: repo.base, stage: "working" });
   const { runDir, ticketPath } = deskTicket(h, stream, slug, { worktree: repo.dir, repo: board, base: "main" });
+  // driver=daemon ticket: the desk must still act on it while the stream is orphaned.
+  const t = JSON.parse(fs.readFileSync(ticketPath, "utf8"));
+  t.driver = "daemon";
+  fs.writeFileSync(ticketPath, JSON.stringify(t));
   const out = path.join(runDir, "worker-r1.md");
   fs.writeFileSync(out, "done\n");
   const head = repo.head();
   const findings = path.join(runDir, "findings-r1.md");
   fs.writeFileSync(findings, `VERDICT: APPROVED\nTESTS: ok\nBLAST RADIUS:\nTOKEN SURFACE:\n- ok\n`);
-  // Mark the stream as orphaned: held session silent past the threshold (ORCH_ORPHAN_MIN default 60 min).
+  // orphan the stream: held_session silent past ORCH_ORPHAN_MIN (default 60 min).
   const heldSessionId = "ses_gone0000000000000001";
   const now = Date.now();
   const ptrPath = path.join(sdir(h), `${stream}.json`);
@@ -408,35 +414,29 @@ test("degraded mode: orphaned stream with APPROVED daemon ticket still gives mer
     held_at: new Date(now - 90 * 60_000).toISOString(),
   });
   fs.writeFileSync(ptrPath, JSON.stringify(ptr));
-  // Create an opencode.db so holderSession can resolve but the session is old/silent.
-  const ocDbDir = path.join(h, ".local", "share", "opencode");
-  fs.mkdirSync(ocDbDir, { recursive: true });
-  const { DatabaseSync } = require("node:sqlite");
-  const db = new DatabaseSync(path.join(ocDbDir, "opencode.db"));
-  db.exec(`CREATE TABLE session (id TEXT PRIMARY KEY, time_updated INTEGER NOT NULL)`);
-  db.exec(`INSERT INTO session (id, time_updated) VALUES ('${heldSessionId}', ${now - 90 * 60_000})`);
-  db.close();
-
-  const events = new Map();
-  events.set(evQ(`${slug}/worker-r1`, out, ticketPath, "worker").key, evQ(`${slug}/worker-r1`, out, ticketPath, "worker"));
-  events.set(evD(`${slug}/worker-r1`, out, { agent: "worker" }).key, evD(`${slug}/worker-r1`, out, { agent: "worker" }));
-  events.set(`verdict:${slug}/worker-r1`, { key: `verdict:${slug}/worker-r1`, kind: "verdict", run: `${slug}/worker-r1`, effective: "APPROVED", findings, reviewed_sha: head, guardedCheck: "ok", guarded: null, guardedSigned: false });
-  // An open escalation is required for streamOrphaned to report orphaned.
+  // open escalation so the verdict event is unhandled and the stream counts as orphaned.
   inHome(h, undefined, () => {
+    appendEvent(stream, evQ(`${slug}/worker-r1`, out, ticketPath, "worker"));
+    appendEvent(stream, evD(`${slug}/worker-r1`, out, { agent: "worker" }));
+    appendEvent(stream, { key: `verdict:${slug}/worker-r1`, kind: "verdict", run: `${slug}/worker-r1`, effective: "APPROVED", findings, reviewed_sha: head, guardedCheck: "ok", guarded: null, guardedSigned: false });
     appendAck(stream, `run:${slug}/worker-r1:done`, `ESCALATE merge ${ticketPath} ${head}`, { ticket: slug });
   });
 
-  const lines = [];
-  const { action } = decideStep(stream, `verdict:${slug}/worker-r1`, events, lines);
-  assert.match(action, new RegExp(`^ESCALATE merge ${ticketPath} ${head}$`), "orphaned daemon ticket still gets merge action");
-
-  // streamOrphaned and noticeText must run with ORCH_HOME = h (inside inHome).
+  const { driveOnce } = await import("../bin/desk.mjs");
+  const ctx = { interval: 30, lastPoll: null, printed: new Set() };
   await inHome(h, now + 90 * 60_000, async () => {
-    const { streamOrphaned } = await import("../bin/orphan.mjs");
-    const orphaned = streamOrphaned(stream, now + 90 * 60_000);
-    assert.equal(orphaned.orphaned, true, "stream is orphaned past ORCH_ORPHAN_MIN");
+    process.env.ORCH_DAEMON_DRY_RUN = "1";
+    process.env.ORCH_NOW_MS = String(now + 90 * 60_000);
+    const handled = await driveOnce(ctx);
+    const merge = handled.find((x) => x.key === `verdict:${slug}/worker-r1`);
+    assert.ok(merge, "driveOnce handled the verdict event");
+    assert.equal(merge.outcome, "merge", "orphaned daemon ticket gets merge action (dry run), not paged");
+  });
+
+  // noticeText names the held session id from the real stream file (no store row -> holder null).
+  await inHome(h, now + 90 * 60_000, async () => {
     const { noticeText } = await import("../bin/orphan-notice.mjs");
-    const text = noticeText(stream, orphaned.escalations, { id: heldSessionId, title: null, idleMs: 90 * 60_000 });
-    assert.match(text, new RegExp(heldSessionId.slice(0, 8)), "page text names the held session id prefix");
+    const text = noticeText(stream, [{ key: `run:${slug}/worker-r1:done`, reason: "ESCALATE merge " + ticketPath }], null);
+    assert.match(text, new RegExp(`orchestrator ${heldSessionId} is gone`), "page text names the held session id when gone");
   });
 });

@@ -1512,12 +1512,16 @@ export function decideStep(stream, key, events, lines) {
     if ((wagent === "worker-nvidia" || wagent === "worker-free") && wsession) canResume = true;
     const isTimeout = ev.exit === "timeout" || ev.exit === "stalled" || ev.outcome === "timeout";
     if (canResume && isTimeout) {
-      // Second timeout: an earlier run-done event for this ticket already timed out.
+      // Second timeout: an earlier run-done event for this ticket (a lower worker-r<N>) already timed out.
+      const thisN = workerRound;
       const earlierTimeout = [...events.values()].some((e) => {
         if (e.kind !== "run-done") return false;
-        const er = runOfKey(e.key) ?? e.run;
         const ei = e.exit === "timeout" || e.exit === "stalled" || e.outcome === "timeout";
-        return typeof er === "string" && er.startsWith(`${slug}/`) && er !== run && ei;
+        if (!ei) return false;
+        const er = runOfKey(e.key) ?? e.run;
+        if (typeof er !== "string" || !er.startsWith(`${slug}/`)) return false;
+        const erN = Number(er.match(/worker-r(\d+)$/)?.[1]);
+        return erN !== null && erN < thisN;
       });
       if (earlierTimeout) {
         return { action: `ESCALATE worker-timeout ${out}`, ticket: slug };
@@ -2564,7 +2568,7 @@ export function shipAndPush(ticket, sha, stream, key) {
     encoding: "utf8", timeout: 120000, cwd: ticket.repo,
   });
   if (ship.status !== 0) {
-    const firstLine = String(ship.err || ship.out || "").split(/\r?\n/).find((l) => l.trim()) ?? `exit ${ship.status}`;
+    const firstLine = String(ship.stderr ?? ship.stdout ?? ship.error?.message ?? "").split(/\r?\n/).find((l) => l.trim()) ?? `exit ${ship.status}`;
     dpage(stream, key, `shipped-failed ${firstLine}`);
     return { stream, key, line: `merged ${sha}`, outcome: "merged" };
   }
@@ -2593,7 +2597,7 @@ export function shipAndPush(ticket, sha, stream, key) {
   }
   const push = spawnSync("git", ["-C", ticket.repo, "push"], { encoding: "utf8", timeout: 120000 });
   if (push.status !== 0) {
-    const first300 = String(push.stderr ?? "").slice(0, 300);
+    const first300 = String(push.stderr ?? push.stdout ?? push.error?.message ?? "").slice(0, 300);
     dpage(stream, key, `push-failed ${first300}`);
     return { stream, key, line: `merged ${sha}`, outcome: "merged" };
   }
