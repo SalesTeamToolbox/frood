@@ -660,7 +660,7 @@ sibling traps: the pane loads only when `CLAUDE_CODE_PLUGIN_DIRS` in `~/.claude/
 
 ### desk daemon systemd units
 handler: orchestrator/ops/systemd/orchestrator-desk-daemon.service; orchestrator/ops/systemd/orchestrator-desk-check.service; orchestrator/ops/systemd/install.mjs
-decides: install.mjs fills @PATH@ at install time (node's directory first, then opencode and claude directories when found, mise shims, then system dirs, de-duplicated and existing-only) and both service templates carry `Environment=PATH=@PATH@`, so the desk daemon and check launched by systemd --user can spawn opencode and claude despite systemd's default user PATH
+decides: install.mjs fills @PATH@ at install time (node's directory first, then opencode and claude directories when found, mise shims, then system dirs, de-duplicated and existing-only) and both service templates carry `Environment=PATH=@PATH@`, so the desk daemon and check launched by systemd --user can spawn opencode and claude despite systemd's default user PATH; the daemon unit runs `daemon _run --wait-lock`, so a live hand-started desk makes the unit wait (one log line per owner pid) and take over when that copy exits instead of failing with exit 3 for good; the unit never uses `--takeover`
 
 ## Claude Code launcher
 

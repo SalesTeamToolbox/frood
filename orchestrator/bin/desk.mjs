@@ -4,7 +4,7 @@
 //   node desk.mjs status [--json]
 //   node desk.mjs models
 //   node desk.mjs watch --events [--interval 30] [--once] [--takeover] [--until-event <sec>] [--by cc|oc]
-//   node desk.mjs daemon start [--interval 30] [--by cc|oc] [--takeover] | daemon _run (internal) | daemon stop | daemon status
+//   node desk.mjs daemon start [--interval 30] [--by cc|oc] [--takeover] | daemon _run (internal) [--wait-lock] | daemon stop | daemon status
 //   node desk.mjs step <stream> <key> [--by cc|oc]
 //   node desk.mjs resolve <stream> <key> --note "<what you did>" [--by cc|oc]
 //   node desk.mjs verdict <stream> <run> --findings <path>
@@ -40,7 +40,8 @@
 //   Without --by every stream is watched.
 // daemon: the same loop headless. `daemon start` double-forks `daemon _run` (internal: takes the lock with
 //   kind "daemon" and never returns until fenced or signalled); the parent exits 0 once the child owns the lock,
-//   or the child's code (3 when a live owner holds it). `daemon stop` SIGTERMs a live daemon (3 when a live
+//   or the child's code (3 when a live owner holds it; with --wait-lock the child waits instead and the parent
+//   exits 0 once the waiter is up). `daemon stop` SIGTERMs a live daemon (3 when a live
 //   session holds the lock instead), clears a stale one. `daemon status` prints the `watch` line plus pending
 //   escalations. The driver executes ACTION lines itself (critic prompt + headless oc-worker, detached resume,
 //   board-verified ff-merge path) and pages once per ESCALATE (escalations.jsonl + notify-send). ORCH_DAEMON_DRY_RUN=1 logs
@@ -648,7 +649,7 @@ const BY = new Set(["cc", "oc"]);
 
 const usage = () =>
   "usage: desk.mjs status [--json] | models | watch --events [--interval 30] [--once] [--takeover] [--until-event <sec>] [--by cc|oc]\n" +
-  "       desk.mjs daemon start [--interval 30] [--by cc|oc] [--takeover] | daemon stop | daemon status\n" +
+  "       desk.mjs daemon start [--interval 30] [--by cc|oc] [--takeover] | daemon _run [--wait-lock] | daemon stop | daemon status\n" +
   "       desk.mjs step <stream> <key> [--by cc|oc] (HELD <stream> <holder> when the other harness holds it) | verdict <stream> <worker-run> --findings <path>\n" +
   "       desk.mjs resolve <stream> <key> --note <text> [--by cc|oc] (close one open escalation; DONE <key> when already resolved)\n" +
   "       desk.mjs merge-check <stream> <worker-run>";
@@ -3057,6 +3058,51 @@ function pendingEscalations() {
   });
 }
 
+// ORCH_DAEMON_WAIT_POLL_S: how long a waiting `_run --wait-lock` sleeps between lock retries (default 60).
+const waitPollS = () => {
+  const n = Number(process.env.ORCH_DAEMON_WAIT_POLL_S);
+  return Number.isFinite(n) && n > 0 ? n : 60;
+};
+
+// Wait for a live owner's lock instead of exiting 3. Retries takeLock until it succeeds (the owner
+// is gone or stale by the existing stale-owner rules); any other refusal returns at once, so a
+// genuine refusal still exits non-zero and the unit's RestartPreventExitStatus=3 keeps working.
+// Logs one line per owner pid. SIGTERM/SIGINT exits 0 at once. Never passes --takeover: a live
+// hand-started desk is never fenced by the unit.
+async function waitForLock(interval, by) {
+  let stopping = false;
+  const onSig = () => {
+    stopping = true;
+  };
+  process.on("SIGTERM", onSig);
+  process.on("SIGINT", onSig);
+  try {
+    let loggedPid = null;
+    for (;;) {
+      const owner = readOwner();
+      const got = await takeLock(interval, false, by, { kind: "daemon", session: null, log: daemonLogFile() });
+      if (got.token) return got;
+      if (got.code !== 3) return got;
+      if (stopping) return { stopped: true };
+      const pid = owner?.pid ?? null;
+      if (pid !== null && pid !== loggedPid) {
+        loggedPid = pid;
+        const who = [owner?.by ? `by ${owner.by}` : null, owner?.session ? `session ${owner.session}` : null].filter(Boolean).join(", ");
+        console.error(`desk daemon: lock held by pid ${pid}${who ? ` (${who})` : ""} — waiting to take over`);
+      }
+      // Interruptible sleep: a stop signal exits 0 at once instead of sleeping out the poll.
+      const end = Date.now() + waitPollS() * 1000;
+      while (Date.now() < end) {
+        if (stopping) return { stopped: true };
+        await asleep(200);
+      }
+    }
+  } finally {
+    process.removeListener("SIGTERM", onSig);
+    process.removeListener("SIGINT", onSig);
+  }
+}
+
 async function cmdDaemon(opts) {
   const [sub2] = opts.args ?? [];
   if (opts.interval !== undefined && !(opts.interval > 0)) {
@@ -3070,7 +3116,14 @@ async function cmdDaemon(opts) {
   const interval = opts.interval ?? DEFAULT_INTERVAL_S;
   if (sub2 === "_run") {
     // Internal: the detached child. Takes the lock as a daemon and never returns until fenced or signalled.
-    const got = await takeLock(interval, opts.takeover, opts.by, { kind: "daemon", session: null, log: daemonLogFile() });
+    // With --wait-lock (the systemd unit) a live owner makes _run wait and retry instead of exiting 3, so
+    // the unit stays up and takes over when that owner exits. Never uses --takeover in the wait path.
+    let got = await takeLock(interval, opts.takeover, opts.by, { kind: "daemon", session: null, log: daemonLogFile() });
+    if (got.code === 3 && opts.waitLock) {
+      const waited = await waitForLock(interval, opts.by);
+      if (waited.stopped) return 0;
+      got = waited;
+    }
     if (got.code) {
       console.error(got.msg);
       return got.code;
@@ -3080,7 +3133,7 @@ async function cmdDaemon(opts) {
   if (sub2 === "start") {
     fs.mkdirSync(daemonDir(), { recursive: true });
     const logFd = fs.openSync(daemonLogFile(), "a");
-    const child = spawn(process.execPath, [SELF_BIN, "daemon", "_run", ...(opts.by ? ["--by", opts.by] : []), "--interval", String(interval), ...(opts.takeover ? ["--takeover"] : [])], {
+    const child = spawn(process.execPath, [SELF_BIN, "daemon", "_run", ...(opts.by ? ["--by", opts.by] : []), "--interval", String(interval), ...(opts.takeover ? ["--takeover"] : []), ...(opts.waitLock ? ["--wait-lock"] : [])], {
       detached: process.platform !== "win32",
       stdio: ["ignore", logFd, logFd],
       windowsHide: true,
@@ -3115,6 +3168,14 @@ async function cmdDaemon(opts) {
         return 2; // child died before taking the lock: the log tail names the reason
       }
       if (Date.now() > end) {
+        // With --wait-lock a live owner leaves the child waiting behind it (exit 0: the waiter is up).
+        if (opts.waitLock) {
+          try {
+            process.kill(child.pid, 0);
+            console.log(`daemon waiting for lock pid=${child.pid} log=${daemonLogFile()}`);
+            return 0;
+          } catch {}
+        }
         console.error(`desk: daemon did not take the lock in 10s (log: ${daemonLogFile()})`);
         return 2;
       }
@@ -3169,7 +3230,7 @@ async function cmdDaemon(opts) {
     for (const e of pending.slice(-5)) console.log(`  ${e.at} ${e.stream} ${e.key} ${e.reason}`);
     return 0;
   }
-  console.error("usage: desk.mjs daemon start [--interval 30] [--by cc|oc] [--takeover] | daemon stop | daemon status");
+  console.error("usage: desk.mjs daemon start [--interval 30] [--by cc|oc] [--takeover] [--wait-lock] | daemon _run [--wait-lock] | daemon stop | daemon status");
   return 2;
 }
 
@@ -3249,6 +3310,7 @@ function parse(argv, { allowArgs = false, cmd = null } = {}) {
     else if (k === "--events") opts.events = true;
     else if (k === "--once") opts.once = true;
     else if (k === "--takeover") opts.takeover = true;
+    else if (k === "--wait-lock") opts.waitLock = true;
     else if (k === "--interval") opts.interval = Number(argv[++i]);
     else if (k === "--by") opts.by = argv[++i];
     else if (k === "--until-event") opts.untilEvent = Number(argv[++i]);
