@@ -15,12 +15,14 @@ import {
   statusInfo,
   thresholds,
   formatResets,
+  windowKey,
   countOpenStreams,
   defaultListStreams,
   launcherArgv,
   launcherPath,
   statePath,
   logPath,
+  STREAMS_TIMEOUT_MS,
 } from "../bin/cc-handover-notify.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -145,6 +147,57 @@ test("a new weekly_resets_at re-arms both thresholds; old windows prune to one",
   assert.deepEqual(Object.keys(st), [W2, W3]);
   assert.equal(calls.length, 4);
 });
+test("sub-second resets jitter stays in one window; --resets keeps the real ISO", () => {
+  const h = home();
+  const { calls, fn } = collector();
+  const a = "2026-12-07T15:59:59.800Z";
+  const b = "2026-12-07T16:00:00.100Z";
+  const r1 = tick(h, { weekly: 96, resets: a, rows: rowsOf("pending"), spawn: fn });
+  assert.equal(r1.fired, 95);
+  assert.equal(calls.length, 1);
+  const r2 = tick(h, { weekly: 96, resets: b, rows: rowsOf("pending"), spawn: fn });
+  assert.equal(r2.fired, null);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(Object.keys(stateOf(h)), ["2026-12-07T16:00:00.000Z"]);
+  const i = calls[0].args.indexOf("--resets");
+  assert.ok(i >= 0);
+  assert.equal(calls[0].args[i + 1], a);
+  const s = withHome(h, undefined, () => statusInfo({ readPace: () => pace(96, b) }));
+  assert.ok(s.fired["95"], "status reads the same rounded window");
+});
+
+test("windowKey rounds to the minute; unparsable resets fires nothing", () => {
+  assert.equal(windowKey("2026-12-07T15:59:59.800Z"), "2026-12-07T16:00:00.000Z");
+  assert.equal(windowKey("2026-12-07T16:00:00.100Z"), "2026-12-07T16:00:00.000Z");
+  assert.equal(windowKey(W1), W1);
+  assert.ok(Number.isNaN(windowKey("not-a-date")));
+  const h = home();
+  const { calls, fn } = collector();
+  assert.deepEqual(tick(h, { weekly: 99, resets: "not-a-date", rows: [], spawn: fn }), { fired: null });
+  assert.equal(calls.length, 0);
+  assert.equal(stateExists(h), false);
+});
+
+test("the tick bounds its reads (5 s pace, 5 s handoff list)", () => {
+  const h = home();
+  let paceOpts;
+  let listTimeout;
+  const spawn = (cmd, args, opts) => {
+    if (args.some((x) => String(x).endsWith("handoff.mjs"))) {
+      listTimeout = opts.timeout;
+      return { stdout: "[]", status: 0 };
+    }
+    return { stdout: "", status: 0 };
+  };
+  const r = withHome(h, undefined, () =>
+    handoverNotifyTick({ readPace: (o) => (paceOpts = o, pace(96)), spawnSync: spawn, now: () => NOW }),
+  );
+  assert.equal(r.fired, 95);
+  assert.deepEqual(paceOpts, { timeoutMs: 5000 });
+  assert.equal(listTimeout, 5000);
+  assert.equal(STREAMS_TIMEOUT_MS, 5000);
+});
+
 test("env overrides thresholds, including invalid values", () => {
   const h = home();
   const { calls, fn } = collector();

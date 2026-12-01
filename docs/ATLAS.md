@@ -683,7 +683,7 @@ trap: the session id comes from ~/.claude/sessions/<pid>.json (checked against p
 
 ### cc-handover notify (95/99 warning)
 handler: orchestrator/bin/cc-handover-notify.mjs handoverNotifyTick (desk-check tick) / promptNotify (unit) / statusInfo (status)
-decides: whether this weekly window already fired warn (95%) / final (99%) and which threshold fires now (highest reached unfired; a jump straight to final marks warn fired too, so one notice, not two); the unit's prompt decides the action (`move` → launcher handover, anything else → nothing) or the no-actions fallback (plain notice naming the by-hand command)
+decides: whether this weekly window already fired warn (95%) / final (99%) and which threshold fires now (highest reached unfired; a jump straight to final marks warn fired too, so one notice, not two); the window key is `weekly_resets_at` rounded to the minute (cc-pace `roundMin`: sub-second snapshot jitter never re-arms it), while the unit's `--resets` still carries the real ISO; the unit's prompt decides the action (`move` → launcher handover, anything else → nothing) or the no-actions fallback (plain notice naming the by-hand command)
 sibling traps: cc-handover (desktop → terminal move)
 trap: state is written before the launch, the wait runs in its own unit, and the action calls the launcher, which hops to a terminal
 

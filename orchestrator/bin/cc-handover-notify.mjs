@@ -15,7 +15,9 @@
 // already fired in this window (read-only).
 //
 // State lives in `<orchDir()>/cc-handover-notify.json` as
-// `{ "<weekly_resets_at>": { "<threshold>": <iso> } }`, written atomically
+// `{ "<weekly_resets_at rounded to the minute>": { "<threshold>": <iso> } }`
+// (same minute-rounding cc-pace uses: sub-second snapshot jitter must not
+// re-arm the window), written atomically
 // (temp + rename) BEFORE the launch, so a failed launch can never re-fire
 // every 5 minutes. Only the current window's key and the one before it are
 // kept. ORCH_NO_NOTIFY=1 disables the tick (no state, no launch).
@@ -39,9 +41,11 @@ const THIS_FILE = fileURLToPath(import.meta.url);
 
 export const WARN_DEFAULT = 95;
 export const FINAL_DEFAULT = 99;
-export const STREAMS_TIMEOUT_MS = 10_000;
+export const STREAMS_TIMEOUT_MS = 5000;
+export const PACE_TIMEOUT_MS = 5000;
 export const CAPS_TIMEOUT_MS = 5000;
 export const UNIT_RUNTIME_MAX_SEC = 21600;
+export const MINUTE_MS = 60_000;
 
 export function statePath() {
   return path.join(orchDir(), "cc-handover-notify.json");
@@ -83,6 +87,18 @@ export function formatResets(iso) {
   const hh = String(d.getHours()).padStart(2, "0");
   const mm = String(d.getMinutes()).padStart(2, "0");
   return `${wd} ${hh}:${mm}`;
+}
+
+/**
+ * Window key: `weekly_resets_at` rounded to the minute, as an ISO string —
+ * the same normalisation cc-pace uses (`roundMin`), because snapshots of one
+ * weekly window carry sub-second jitter (…15:59:59.800Z vs …16:00:00.100Z).
+ * NaN when the instant does not parse.
+ */
+export function windowKey(resets) {
+  const t = Date.parse(resets);
+  if (!Number.isFinite(t)) return NaN;
+  return new Date(Math.round(t / MINUTE_MS) * MINUTE_MS).toISOString();
 }
 
 function readStateFile(F) {
@@ -138,7 +154,7 @@ export function handoverNotifyTick(deps = {}) {
     const nowMs = typeof deps.now === "function" ? deps.now() : (deps.now ?? Date.now());
     let pace = null;
     try {
-      pace = (deps.readPace ?? readPace)();
+      pace = (deps.readPace ?? readPace)({ timeoutMs: PACE_TIMEOUT_MS });
     } catch {
       return { fired: null };
     }
@@ -146,6 +162,8 @@ export function handoverNotifyTick(deps = {}) {
     const resets = pace?.weekly_resets_at;
     if (!Number.isFinite(weekly)) return { fired: null };
     if (typeof resets !== "string" || !resets) return { fired: null };
+    const key = windowKey(resets);
+    if (typeof key !== "string") return { fired: null };
     const { warn, final } = thresholds(env);
     let target = null;
     if (weekly >= final) target = final;
@@ -154,8 +172,8 @@ export function handoverNotifyTick(deps = {}) {
     const F = deps.fs ?? fs;
     const state = readStateFile(F);
     const win =
-      state[resets] && typeof state[resets] === "object" && !Array.isArray(state[resets])
-        ? state[resets]
+      state[key] && typeof state[key] === "object" && !Array.isArray(state[key])
+        ? state[key]
         : {};
     if (win[String(target)] != null) return { fired: null, weekly, resets };
     let rows = [];
@@ -170,10 +188,10 @@ export function handoverNotifyTick(deps = {}) {
     const entry = { ...win, [String(target)]: at };
     if (target === final && entry[String(warn)] == null) entry[String(warn)] = at;
     // Keep only this window and the one before it.
-    const prevKeys = Object.keys(state).filter((k) => k !== resets);
+    const prevKeys = Object.keys(state).filter((k) => k !== key);
     const next = {};
     if (prevKeys.length) next[prevKeys[prevKeys.length - 1]] = state[prevKeys[prevKeys.length - 1]];
-    next[resets] = entry;
+    next[key] = entry;
     writeStateFile(F, next);
     const epoch = Math.floor(nowMs / 1000);
     const args = [
@@ -297,18 +315,19 @@ export function statusInfo(deps = {}) {
   const { warn, final } = thresholds(env);
   let pace = null;
   try {
-    pace = (deps.readPace ?? readPace)();
+    pace = (deps.readPace ?? readPace)({ timeoutMs: PACE_TIMEOUT_MS });
   } catch {
     pace = null;
   }
   const weekly = Number(pace?.weekly);
   const resets = typeof pace?.weekly_resets_at === "string" ? pace.weekly_resets_at : null;
+  const key = typeof resets === "string" ? windowKey(resets) : NaN;
   let fired = {};
-  if (resets) {
+  if (typeof key === "string") {
     try {
       const F = deps.fs ?? fs;
       const state = JSON.parse(F.readFileSync(statePath(), "utf8"));
-      if (state && typeof state === "object" && state[resets] && typeof state[resets] === "object") fired = state[resets];
+      if (state && typeof state === "object" && state[key] && typeof state[key] === "object") fired = state[key];
     } catch {
       fired = {};
     }
