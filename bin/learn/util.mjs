@@ -30,3 +30,22 @@ export function streamRunDirs(events) {
   }
   return [...dirs];
 }
+
+// ---------------------------------------------------------------------------
+// Opt-in per-phase trace for sweep performance tuning.
+//
+// With LEARN_PERF_TRACE=1 each call prints one stderr line:
+//   perf: <phase> rss=<MB> heapUsed=<MB> rows=<n> ms=<n>
+// Numbers only, never row content. Off by default (no output change).
+// ms is relative to module load (process start for the CLI).
+// ---------------------------------------------------------------------------
+const SWEEP_TRACE = process.env.LEARN_PERF_TRACE === "1";
+const SWEEP_T0 = Date.now();
+
+export function sweepTrace(phase, rows) {
+  if (!SWEEP_TRACE) return;
+  const m = process.memoryUsage();
+  console.error(
+    `perf: ${phase} rss=${Math.round(m.rss / 1048576)} heapUsed=${Math.round(m.heapUsed / 1048576)} rows=${rows == null ? "-" : rows} ms=${Date.now() - SWEEP_T0}`
+  );
+}

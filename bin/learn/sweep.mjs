@@ -29,6 +29,7 @@ import { events as receiptsEvents } from "./receipts.mjs";
 import { buildIdentity, desktopAliases, isExcluded, timeline } from "./timeline.mjs";
 import { peers } from "./peer.mjs";
 import { buildGraph } from "./graph.mjs";
+import { sweepTrace } from "./util.mjs";
 
 // Coerce a window bound to epoch ms, or null for "no bound".
 // Accepts `Nh` / `Nd` / `Nw` (relative to now) or an ISO-8601 time.
@@ -55,7 +56,7 @@ function streamsDir() {
 // One coverage row per source. `skip` is the same bound predicate runSweep
 // binds to `isExcluded({file: p}, {includeScratch, metaExclusions})`, so
 // coverage and timeline agree on what is opened (and what is excluded).
-export function coverage(sources, { since = null, until = null, skip = () => false } = {}) {
+export function coverage(sources, { since = null, until = null, skip = () => false, fromTo = null } = {}) {
   const sinceMs = msBound(since);
   const untilMs = msBound(until);
   const out = [];
@@ -79,19 +80,29 @@ export function coverage(sources, { since = null, until = null, skip = () => fal
       status = "missing";
       note = `source not found: ${pathLabel != null ? pathLabel : source}`;
     } else {
-      // skip guards Vault/.vault/scratch refs before they are opened, same as
-      // timeline(); from/to are the oldest/newest event `at` in the window.
-      const ats = [];
-      try {
-        const iter = src.events ? src.events({ since, until, skip }) : src;
-        for (const row of iter) {
-          if (row && row.at) ats.push(String(row.at));
+      // from/to are the oldest/newest event `at` in the window. When runSweep
+      // supplies per-source bounds (observed by timeline() in one pass, no
+      // second source read) use them; otherwise fall back to re-reading the
+      // source so coverage() keeps working standalone for its own tests.
+      const bounds = fromTo && fromTo.has(source) ? fromTo.get(source) : null;
+      if (bounds) {
+        from = bounds.from;
+        to = bounds.to;
+      } else {
+        // skip guards Vault/.vault/scratch refs before they are opened, same as
+        // timeline(); from/to are the oldest/newest event `at` in the window.
+        const ats = [];
+        try {
+          const iter = src.events ? src.events({ since, until, skip }) : src;
+          for (const row of iter) {
+            if (row && row.at) ats.push(String(row.at));
+          }
+        } catch {}
+        ats.sort();
+        if (ats.length) {
+          from = ats[0];
+          to = ats[ats.length - 1];
         }
-      } catch {}
-      ats.sort();
-      if (ats.length) {
-        from = ats[0];
-        to = ats[ats.length - 1];
       }
       // A CC window that starts before the oldest surviving transcript is
       // partial: transcripts older than cleanupPeriodDays (from
@@ -222,6 +233,25 @@ export function runSweep({
   });
 
   const graph = buildGraph(rows, identity);
+  sweepTrace("buildGraph", rows.length);
+
+  // One pass over the already-built timeline: per-source min/max `at` so
+  // coverage() does not re-read every source a second time.
+  const fromTo = new Map();
+  for (const row of rows) {
+    const a = row.at;
+    if (a == null) continue;
+    const s = row.source;
+    const b = fromTo.get(s);
+    if (!b) fromTo.set(s, { from: a, to: a });
+    else {
+      if (a < b.from) b.from = a;
+      if (a > b.to) b.to = a;
+    }
+  }
+
+  const coverageRows = coverage(sources, { since: sinceMs, until: untilMs, skip, fromTo });
+  sweepTrace("coverage", rows.length);
 
   return {
     schema: 1,
@@ -231,6 +261,6 @@ export function runSweep({
     },
     timeline: rows,
     graph,
-    coverage: coverage(sources, { since: sinceMs, until: untilMs, skip }),
+    coverage: coverageRows,
   };
 }

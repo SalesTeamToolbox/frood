@@ -9,6 +9,14 @@ import { spawnSync } from "node:child_process";
 
 import { runSweep, parseWindow, coverage } from "./sweep.mjs";
 import { isExcluded } from "./timeline.mjs";
+import { events as ccEvents } from "./cc.mjs";
+import { events as ocEvents } from "./oc.mjs";
+import { events as peerEvents } from "./peer.mjs";
+import { events as streamEvents } from "./stream.mjs";
+import { events as deskEvents } from "./desk.mjs";
+import { events as boardEvents } from "./board.mjs";
+import { events as receiptsEvents } from "./receipts.mjs";
+import { claudeProjectsDir, opencodeDb, mailboxDb, orchRoot } from "./paths.mjs";
 
 // The fixture home must live outside /tmp: isExcluded treats /tmp/ paths as
 // scratch and would exclude every fixture file. An isolated dir under HOME
@@ -360,6 +368,47 @@ test("coverage: missing source without crash", () => {
   const got = coverage([{ source: "nope", events: null, path: path.join(homedir(), ".does-not-exist-xyz") }], { since: null, until: null });
   assert.equal(got[0].source, "nope");
   assert.equal(got[0].status, "missing");
+});
+
+// coverage: from/to computed from timeline bounds equal a full source re-read
+// (the old semantics) on the sweep fixture. This pins the change that stops
+// coverage() re-reading every source a second time.
+test("coverage: timeline-bounds from/to equal source re-read on sweep fixture", () => {
+  const { home } = makeSweepHome();
+  try {
+    const since = "2026-01-01T00:00:00Z";
+    const until = "2026-01-02T00:00:00Z";
+    const sinceMs = Date.parse(since);
+    const untilMs = Date.parse(until);
+    const repos = [path.join(home, "repo")];
+    const skip = (p) => isExcluded({ file: p }, { includeScratch: false, metaExclusions: [] });
+    const sources = [
+      { source: "cc", events: ccEvents, path: claudeProjectsDir() },
+      { source: "oc", events: ocEvents, path: opencodeDb() },
+      { source: "peer", events: peerEvents, path: mailboxDb() },
+      { source: "stream", events: streamEvents, path: path.join(orchRoot(), "streams") },
+      { source: "desk", events: deskEvents, path: path.join(orchRoot(), "desk-daemon", "escalations.jsonl") },
+      { source: "board", events: (opts) => boardEvents({ repos, ...opts }), path: path.join(repos[0], ".opencode", "board", "tickets") },
+      { source: "receipt", events: receiptsEvents, path: path.join(orchRoot(), "streams") },
+    ];
+    // New: runSweep computes from/to from the timeline it already built.
+    const out = withEnv("HOME", home, () => runSweep({ since, until }));
+    // Old: coverage re-reads every source (no fromTo -> re-read branch).
+    const oldCov = withEnv("HOME", home, () => coverage(sources, { since: sinceMs, until: untilMs, skip }));
+    const newCov = out.coverage;
+    assert.equal(oldCov.length, newCov.length, "coverage row count");
+    for (let i = 0; i < oldCov.length; i += 1) {
+      assert.equal(oldCov[i].source, newCov[i].source, `source order ${i}`);
+      assert.equal(oldCov[i].status, newCov[i].status, `${oldCov[i].source} status`);
+      if (oldCov[i].status === "ok") {
+        assert.equal(oldCov[i].from, newCov[i].from, `${oldCov[i].source} from`);
+        assert.equal(oldCov[i].to, newCov[i].to, `${oldCov[i].source} to`);
+      } else {
+        assert.equal(oldCov[i].from, null, `${oldCov[i].source} from`);
+        assert.equal(oldCov[i].to, null, `${oldCov[i].source} to`);
+      }
+    }
+  } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
 // Collect mtimeMs of every regular file under a dir (recursive), skipping the

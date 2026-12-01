@@ -25,6 +25,7 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import { desktopSessionsDir } from "./cc.mjs";
+import { sweepTrace } from "./util.mjs";
 
 // Coerce one timestamp to an ISO-8601 UTC string, or null.
 //
@@ -225,6 +226,12 @@ function refPath(row) {
     : null;
 }
 
+// Symbol key holding the precomputed JSON.stringify(ref) sort key for a row.
+// Symbol properties are not enumerable and are omitted by JSON.stringify, so
+// they never appear in the emitted timeline; they only let the sort comparator
+// compare precomputed keys instead of stringifying on every comparison.
+const REF_SORT_KEY = Symbol("ref.sortKey");
+
 // Merge the given generators' rows into one timeline, sorted by
 // (at, source, JSON of ref). Each source's events({since, until, skip}) is
 // called with a skip predicate; sources check it before opening any path.
@@ -245,7 +252,8 @@ export function timeline({
   const sourceSkip = skip != null ? skip : (p) => isExcluded({ file: p }, { includeScratch, metaExclusions });
   const rows = [];
 
-  for (const src of sources) {
+  for (let si = 0; si < sources.length; si += 1) {
+    const src = sources[si];
     const events = src && src.events ? src.events : src;
     let iter;
     try {
@@ -261,11 +269,17 @@ export function timeline({
       const at = normaliseAt(row.at);
       const session = iden.canonical(row.session);
       const out = { ...row, at, session };
+      // Precompute the ref sort key once per row (O(n) total) so the comparator
+      // below never calls JSON.stringify per comparison (O(n log n) avoided).
+      // The Symbol key never surfaces in output.
+      out[REF_SORT_KEY] = JSON.stringify(row.ref);
       if (row.session != null && session !== row.session) {
         out.data = { ...row.data, alias: row.session };
       }
       rows.push(out);
     }
+    const srcName = src && src.source != null ? String(src.source) : `source[${si}]`;
+    sweepTrace(`timeline:${srcName}`, rows.length);
   }
 
   rows.sort((a, b) => {
@@ -273,10 +287,13 @@ export function timeline({
     const bAt = b.at == null ? "" : b.at;
     if (aAt !== bAt) return aAt < bAt ? -1 : 1;
     if (a.source !== b.source) return a.source < b.source ? -1 : 1;
-    const aRef = JSON.stringify(a.ref);
-    const bRef = JSON.stringify(b.ref);
+    // Precomputed per-row sort key: identical order to JSON.stringify(ref)
+    // but stringified once per row instead of once per comparison.
+    const aRef = a[REF_SORT_KEY];
+    const bRef = b[REF_SORT_KEY];
     return aRef < bRef ? -1 : aRef > bRef ? 1 : 0;
   });
+  sweepTrace("timeline.sort", rows.length);
 
   return rows;
 }
