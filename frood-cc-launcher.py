@@ -299,6 +299,8 @@ def build_env(mode: str, token: str, base_env: dict, isolated: bool = False) -> 
             _int_env(COMPACT_WINDOW_ENV, COMPACT_WINDOW_DEFAULT)
         )
         env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+        # Fill /model from the gateway's /v1/models (the Nvidia nv-claude/* aliases).
+        env["CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"] = "1"
         env["DISABLE_TELEMETRY"] = "1"
         env["CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"] = "1"
         env["FROOD_CC_MODE"] = mode

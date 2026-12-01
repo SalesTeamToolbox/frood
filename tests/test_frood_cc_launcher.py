@@ -114,6 +114,7 @@ def test_build_env_go():
     assert env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "128000"
     assert env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "100000"
     assert env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"
+    assert env["CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"] == "1"
     assert env["DISABLE_TELEMETRY"] == "1"
     assert env["CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"] == "1"
     assert env["FROOD_CC_MODE"] == "go"
@@ -134,6 +135,7 @@ def test_build_env_cc_no_gateway_vars():
     assert not any(k.startswith("ANTHROPIC_") for k in env)
     assert not any(k.startswith("ANTHROPIC_DEFAULT_") for k in env)
     assert "FROOD_CC_MODE" not in env
+    assert "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY" not in env
 
 
 def test_build_env_isolated_sets_config_dir(tmp_path, monkeypatch):
