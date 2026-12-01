@@ -107,6 +107,13 @@ def _client_for(
     gw_module._go_key_cache.clear()
     gw_module._go_state_cache.clear()
     gw_module._crit_logged_hosts.clear()
+    # Clear dynamic model caches so tests don't leak fetched models between runs.
+    gw_module._GO_MODELS_CACHE = None
+    gw_module._GO_MODELS_CACHE_TIME = 0.0
+    gw_module._ZEN_MODELS_CACHE = None
+    gw_module._ZEN_MODELS_CACHE_TIME = 0.0
+    gw_module._NVIDIA_MODELS_CACHE = None
+    gw_module._NVIDIA_MODELS_CACHE_TIME = 0.0
     return TestClient(create_app())
 
 
@@ -122,6 +129,36 @@ def _msg_body(model="deepseek-v4.1-flash", stream=False, **extra):
     return body
 
 
+def _models_response_for(request: httpx.Request) -> httpx.Response | None:
+    """Return a JSON /models response for provider model-discovery URLs, or None.
+
+    Tests that exercise /gw/v1/models discovery need the mock upstream to
+    answer ``/models`` endpoints with proper JSON so the gateway's dynamic
+    model fetching can parse it. Returns None for non-/models requests.
+    """
+    path = request.url.path
+    host = request.url.host or ""
+    if not path.endswith("/models"):
+        return None
+
+    # Go models (MODELS setting) come from opencode.ai/zen/go/v1/models
+    if host == "opencode.ai" and path == "/zen/go/v1/models":
+        ids = [m.strip() for m in MODELS.split(",") if m.strip()]
+    # Zen models come from opencode.ai/zen/v1/models
+    elif host == "opencode.ai" and path == "/zen/v1/models":
+        ids = []
+    # Nvidia models come from integrate.api.nvidia.com/v1/models
+    elif "nvidia" in host:
+        ids = []
+    else:
+        ids = []
+    return httpx.Response(
+        200,
+        headers={"content-type": "application/json"},
+        content=json.dumps({"data": [{"id": mid} for mid in ids]}),
+    )
+
+
 def _streaming_handler(seen, chunks=SSE_CHUNKS):
     async def _achunks():
         for chunk in chunks:
@@ -129,6 +166,9 @@ def _streaming_handler(seen, chunks=SSE_CHUNKS):
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request)
+        models_resp = _models_response_for(request)
+        if models_resp is not None:
+            return models_resp
         return httpx.Response(
             200,
             headers={"content-type": "text/event-stream"},
@@ -299,7 +339,8 @@ def test_auth_bearer_and_key_ok(monkeypatch, tmp_path):
     assert client.post("/gw/v1/messages", json=_msg_body(), headers=AUTH_BEARER).status_code == 200
     assert client.post("/gw/v1/messages", json=_msg_body(), headers=AUTH_KEY).status_code == 200
     assert client.get("/gw/v1/models", headers=AUTH_KEY).status_code == 200
-    assert len(seen) == 2
+    # 2 messages requests + 1 dynamic /models discovery request
+    assert len(seen) == 3
 
 
 def test_auth_empty_configured_token_503(monkeypatch, tmp_path):
@@ -616,7 +657,9 @@ def test_models_list(monkeypatch, tmp_path):
     assert data["has_more"] is False
     assert data["first_id"] == "deepseek-v4.1-flash"
     assert data["last_id"] == "go-claude/glm-5.3-flash"
-    assert seen == []
+    # Discovery makes one upstream /models request per connected provider.
+    assert len(seen) >= 1
+    assert seen[0].url.path.endswith("/models")
 
 
 # -- bar 10: Go key source -------------------------------------------------------
@@ -648,7 +691,9 @@ def test_key_env_wins_over_db(monkeypatch, tmp_path):
     client = _client_for(monkeypatch, _settings(tmp_path), handler, go_key=GO_KEY, db_path=db)
     assert client.get("/gw/v1/models", headers=AUTH_BEARER).status_code == 200
     assert client.post("/gw/v1/messages", json=_msg_body(), headers=AUTH_BEARER).status_code == 200
-    assert seen[0].headers["x-api-key"] == GO_KEY
+    # seen[0] is the dynamic /models discovery request; seen[1] is the
+    # messages request that carries x-api-key.
+    assert seen[1].headers["x-api-key"] == GO_KEY
 
 
 def test_key_from_sqlite_db(monkeypatch, tmp_path):

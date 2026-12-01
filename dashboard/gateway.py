@@ -73,6 +73,16 @@ DEFAULT_GO_PACE_MAX_PCT = 90.0
 DEFAULT_GO_USAGE_PATH = "~/.config/orchestrator/go-usage.jsonl"
 GO_STATE_CACHE_TTL_S = 60.0
 GO_STATE_STALE_S = 6 * 3600.0
+
+# Dynamic model discovery caches (per provider, TTL-bounded).
+# Fallback to hardcoded DEFAULT_* lists when the provider API is unreachable.
+_GO_MODELS_CACHE: list[str] | None = None
+_GO_MODELS_CACHE_TIME: float = 0.0
+_ZEN_MODELS_CACHE: list[str] | None = None
+_ZEN_MODELS_CACHE_TIME: float = 0.0
+_NVIDIA_MODELS_CACHE: list[str] | None = None
+_NVIDIA_MODELS_CACHE_TIME: float = 0.0
+MODELS_CACHE_TTL_S = 300.0  # 5 minutes
 DEFAULT_TIMEOUT_S = 600.0
 CONNECT_TIMEOUT_S = 10.0
 
@@ -559,6 +569,92 @@ async def read_zen_key(db_path: str | Path | None = None) -> str | None:
 async def read_nvidia_key(db_path: str | Path | None = None) -> str | None:
     """Async wrapper: the (possibly blocking) sqlite read runs in a thread."""
     return await asyncio.to_thread(read_nvidia_key_sync, db_path)
+
+
+# --- Dynamic model discovery -------------------------------------------------
+
+
+async def _fetch_provider_models(
+    provider: str,
+    api_key: str,
+    base_url: str,
+    fallback: tuple[str, ...],
+) -> list[str]:
+    """Fetch model ids from a provider's OpenAI-compatible /models endpoint.
+
+    Uses a module-level cache with TTL; falls back to the hardcoded
+    ``fallback`` list when the API is unreachable or returns unexpected data.
+    Never logs key material.
+    """
+    global _GO_MODELS_CACHE, _GO_MODELS_CACHE_TIME
+    global _ZEN_MODELS_CACHE, _ZEN_MODELS_CACHE_TIME
+    global _NVIDIA_MODELS_CACHE, _NVIDIA_MODELS_CACHE_TIME
+
+    now = time.time()
+
+    # Select cache vars by provider.
+    if provider == "go":
+        cache_var = "_GO_MODELS_CACHE"
+        cache_time_var = "_GO_MODELS_CACHE_TIME"
+    elif provider == "zen":
+        cache_var = "_ZEN_MODELS_CACHE"
+        cache_time_var = "_ZEN_MODELS_CACHE_TIME"
+    else:
+        cache_var = "_NVIDIA_MODELS_CACHE"
+        cache_time_var = "_NVIDIA_MODELS_CACHE_TIME"
+
+    cache = globals().get(cache_var)
+    cache_time = globals().get(cache_time_var, 0.0)
+    if cache and (now - cache_time) < MODELS_CACHE_TTL_S:
+        return list(cache)
+
+    models_url = f"{base_url.rstrip('/')}/models"
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            headers = {"Authorization": f"Bearer {api_key}"}
+            resp = await client.get(models_url, headers=headers)
+            resp.raise_for_status()
+            data = resp.json()
+
+        raw = data.get("data", data) if isinstance(data, dict) else data
+        if not isinstance(raw, list):
+            raise ValueError(f"{provider}: /models did not return a list")
+
+        fetched: list[str] = []
+        for m in raw:
+            mid = m.get("id") if isinstance(m, dict) else str(m)
+            if isinstance(mid, str) and mid:
+                fetched.append(mid)
+
+        if fetched:
+            globals()[cache_var] = fetched
+            globals()[cache_time_var] = now
+            return fetched
+        raise ValueError(f"{provider}: /models returned no model ids")
+    except Exception as exc:
+        logger.warning(f"failed to fetch {provider} models, using defaults: {exc}")
+        # Fallback is a comma-separated string (or tuple of strings); split into ids.
+        if isinstance(fallback, str):
+            return [m.strip() for m in fallback.split(",") if m.strip()]
+        if isinstance(fallback, tuple):
+            out: list[str] = []
+            for part in fallback:
+                if isinstance(part, str):
+                    out.extend(m.strip() for m in part.split(",") if m.strip())
+            return out
+        return list(fallback)
+
+
+async def _fetch_go_models(api_key: str, base_url: str = DEFAULT_GO_BASE_URL) -> list[str]:
+    return await _fetch_provider_models("go", api_key, base_url, DEFAULT_GO_MODELS)
+
+
+async def _fetch_zen_models(api_key: str, base_url: str = DEFAULT_ZEN_BASE_URL) -> list[str]:
+    return await _fetch_provider_models("zen", api_key, base_url, DEFAULT_ZEN_MODELS)
+
+
+async def _fetch_nvidia_models(api_key: str, base_url: str = DEFAULT_NVIDIA_BASE_URL) -> list[str]:
+    return await _fetch_provider_models("nvidia", api_key, base_url, DEFAULT_NVIDIA_MODELS)
 
 
 def _upstream_host(base_url: str) -> str:
@@ -1174,44 +1270,47 @@ def build_gateway_router(
         denied = _preflight(request)
         if denied is not None:
             return denied
-        # Dynamic provider discovery: a provider's models (bare ids plus the
-        # ``<provider>-claude/`` picker aliases) are listed only when that
-        # provider has a key. What is connected in OpenCode is what can be
-        # picked in Claude Code; nothing lists a model it cannot serve.
+        # Dynamic provider discovery: fetch each connected provider's full model
+        # catalog from its API, so CC's /model picker shows every model OpenCode
+        # can serve — not just a hardcoded subset. Falls back to the DEFAULT_*
+        # lists when a provider API is unreachable. Route tables are updated so
+        # discovered models are routable (plan_route can find them).
         listed: list[str] = []
         names: dict[str, str] = {}
+
+        def _add_models(provider: str, model_ids: list[str], table: dict, prefix: str, label: str):
+            for model_id in model_ids:
+                if model_id not in listed:
+                    listed.append(model_id)
+                    names[model_id] = model_id
+                    table[model_id] = f"{provider}:{model_id}"
+            for alias in (f"{prefix}{mid}" for mid in model_ids):
+                if alias not in listed:
+                    listed.append(alias)
+                    names[alias] = f"{label} {alias.removeprefix(prefix)}"
+                    table[alias] = f"{provider}:{alias.removeprefix(prefix)}"
+
+        # --- Go (fail-closed: only list/fetch when routed_models is non-empty) ---
         go_key = await _read_go_key()
-        if go_key:
-            for model_id in routed_models:
-                listed.append(model_id)
-                names[model_id] = model_id
-            for alias in (f"{GO_PICKER_PREFIX}{mid}" for mid in routed_models):
-                listed.append(alias)
-                names[alias] = f"Go {alias.removeprefix(GO_PICKER_PREFIX)}"
+        if go_key and routed_models:
+            go_models = await _fetch_go_models(go_key)
+            _add_models("go", go_models, tables.go, GO_PICKER_PREFIX, "Go")
+
+        # --- Zen (fail-closed: only list/fetch when zen_routed is non-empty) ---
         zen_effective = tables.zen_key if isinstance(tables.zen_key, str) else ""
         if not zen_effective:
             zen_effective = await read_zen_key(db_path) or ""
-        if zen_effective:
-            for model_id in zen_routed:
-                if model_id not in listed:
-                    listed.append(model_id)
-                    names[model_id] = model_id
-            for alias in (f"{ZEN_PICKER_PREFIX}{mid}" for mid in zen_routed):
-                if alias not in listed:
-                    listed.append(alias)
-                    names[alias] = f"Zen {alias.removeprefix(ZEN_PICKER_PREFIX)}"
+        if zen_effective and zen_routed:
+            zen_models = await _fetch_zen_models(zen_effective)
+            _add_models("zen", zen_models, tables.zen, ZEN_PICKER_PREFIX, "Zen")
+
+        # --- Nvidia (fail-closed: only list/fetch when nvidia_routed is non-empty) ---
         nvidia_effective = tables.nvidia_key if isinstance(tables.nvidia_key, str) else ""
         if not nvidia_effective:
             nvidia_effective = await read_nvidia_key(db_path) or ""
-        if nvidia_effective:
-            for model_id in nvidia_routed:
-                if model_id not in listed:
-                    listed.append(model_id)
-                    names[model_id] = model_id
-            for alias in (f"{NVIDIA_PICKER_PREFIX}{mid}" for mid in nvidia_routed):
-                if alias not in listed:
-                    listed.append(alias)
-                    names[alias] = f"Nvidia {alias.removeprefix(NVIDIA_PICKER_PREFIX)}"
+        if nvidia_effective and nvidia_routed:
+            nvidia_models = await _fetch_nvidia_models(nvidia_effective)
+            _add_models("nvidia", nvidia_models, tables.nvidia, NVIDIA_PICKER_PREFIX, "Nvidia")
         data = [
             {
                 "type": "model",

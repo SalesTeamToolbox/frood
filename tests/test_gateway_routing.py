@@ -133,6 +133,13 @@ def _client_for(
     gw_module._go_key_cache.clear()
     gw_module._go_state_cache.clear()
     gw_module._crit_logged_hosts.clear()
+    # Clear dynamic model caches so tests don't leak fetched models between runs.
+    gw_module._GO_MODELS_CACHE = None
+    gw_module._GO_MODELS_CACHE_TIME = 0.0
+    gw_module._ZEN_MODELS_CACHE = None
+    gw_module._ZEN_MODELS_CACHE_TIME = 0.0
+    gw_module._NVIDIA_MODELS_CACHE = None
+    gw_module._NVIDIA_MODELS_CACHE_TIME = 0.0
     return TestClient(create_app())
 
 
@@ -245,6 +252,26 @@ def _nvidia_sse_chunks():
     ]
 
 
+def _models_response_for_path(path: str, host: str) -> httpx.Response | None:
+    """Return a JSON /models response for provider discovery URLs, or None."""
+    if not path.endswith("/models"):
+        return None
+    if host == "opencode.ai" and path == "/zen/go/v1/models":
+        ids = [m.strip() for m in GO_MODELS.split(",") if m.strip()]
+    elif host == "opencode.ai" and path == "/zen/v1/models":
+        ids = [m.strip() for m in ZEN_MODELS.split(",") if m.strip()]
+    elif "nvidia" in host:
+        nvidia_str = NVIDIA_MODELS if isinstance(NVIDIA_MODELS, str) else ",".join(NVIDIA_MODELS)
+        ids = [m.strip() for m in nvidia_str.split(",") if m.strip()]
+    else:
+        return None
+    return httpx.Response(
+        200,
+        headers={"content-type": "application/json"},
+        content=json.dumps({"data": [{"id": mid} for mid in ids]}),
+    )
+
+
 def _nvidia_stream_handler(seen):
     async def _achunks():
         for chunk in _nvidia_sse_chunks():
@@ -252,6 +279,9 @@ def _nvidia_stream_handler(seen):
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request)
+        models_resp = _models_response_for_path(request.url.path, request.url.host or "")
+        if models_resp is not None:
+            return models_resp
         return httpx.Response(
             200,
             headers={"content-type": "text/event-stream"},

@@ -1,6 +1,6 @@
 ---
-description: Run terminal Claude Code on OpenCode Go, Zen or Nvidia through the Frood gateway (go, zen, nvidia, cc, status, handover)
-argument-hint: "[mode]"  # go, zen, nvidia, cc, status, handover
+description: Run terminal Claude Code through the Frood gateway (all connected providers by default; go, zen, nvidia, cc, status, handover)
+argument-hint: "[mode]"  # all (default), go, zen, nvidia, cc, status, handover
 ---
 
 Run terminal Claude Code through Frood's gateway at `http://127.0.0.1:8000/gw`.
@@ -17,23 +17,18 @@ is connected in OpenCode is what can be picked in Claude Code. `/gw/v1/routes`
 shows the informational Go pace state (`go_state`).
 
 **Modes:**
-- `go` — Claude Code using OpenCode Go models (go-claude/kimi-k3 /
-  go-claude/glm-5.3-flash / go-claude/deepseek-v4.1-flash) through the
-  gateway. Go spends the same allowance as the oc-workers.
-- `zen` — Claude Code using OpenCode Zen free models
-  (zen-claude/nemotron-3-super-free / zen-claude/qwen3.6-plus-free /
-  zen-claude/minimax-m2.5-free) through the gateway.
-- `nvidia` — Claude Code using Nvidia models
-  (nv-claude/minimaxai/minimax-m3.1-flash /
-  nv-claude/nvidia/nemotron-3.5-lightning-30b-a3b) through the gateway.
+- `all` (default if omitted) — Claude Code through the gateway with **all connected providers/models** discoverable in `/model` (recommended). Tier defaults are auto-picked from available listed models.
+- `go` — Claude Code using OpenCode Go models (go-claude/kimi-k3 / go-claude/glm-5.3-flash / go-claude/deepseek-v4.1-flash) through the gateway.
+- `zen` — Claude Code using OpenCode Zen free models (zen-claude/nemotron-3-super-free / zen-claude/qwen3.6-plus-free / zen-claude/minimax-m2.5-free) through the gateway.
+- `nvidia` — Claude Code using Nvidia models (nv-claude/minimaxai/minimax-m3.1-flash / nv-claude/nvidia/nemotron-3.5-lightning-30b-a3b) through the gateway.
 - `cc` — Claude Code on the owner's normal Anthropic subscription (no gateway, no tier vars).
-- `status` — Print one-line Frood health, gateway reachability/auth, the tier
-  ids per mode, the live provider set from `/gw/v1/routes`, and the current
-  mode (`FROOD_CC_MODE`, or "subscription").
+- `status` — Print one-line Frood health, gateway reachability/auth, tier ids, live providers, current mode.
 - `handover` — Move live desktop sessions to gateway terminals (one picker, no ids).
 
 **Usage:**
 ```
+/frood-cc          # default: all connected providers (recommended)
+/frood-cc all
 /frood-cc go
 /frood-cc zen
 /frood-cc nvidia

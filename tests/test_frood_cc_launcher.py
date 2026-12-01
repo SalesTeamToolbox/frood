@@ -613,14 +613,23 @@ def test_old_modes_exit_2(monkeypatch, capsys, mode):
     with pytest.raises(SystemExit) as exc:
         launcher.main([mode])
     assert exc.value.code == 2
-    assert "go | zen | nvidia | cc | status" in capsys.readouterr().out
+    assert "all | go | zen | nvidia | cc | status" in capsys.readouterr().out
 
 
-def test_no_arg_usage(monkeypatch, capsys):
+def test_no_arg_defaults_to_all(monkeypatch, capsys):
+    # No args defaults to all mode.
     monkeypatch.setattr(launcher, "ensure_token", lambda p=None: "tok")
+    monkeypatch.setattr(
+        launcher,
+        "preflight",
+        lambda mode, token, no_check: {"go-claude/kimi-k3", "go-claude/glm-5.3-flash", "go-claude/deepseek-v4.1-flash"},
+    )
+    monkeypatch.setattr(launcher, "fetch_routes", lambda token: {})
+    monkeypatch.setattr(launcher, "find_claude", lambda env: "/usr/bin/claude")
+    monkeypatch.setattr(launcher, "launch_here", lambda *a, **k: (_ for _ in ()).throw(SystemExit(0)))
     with pytest.raises(SystemExit) as exc:
         launcher.main([])
-    assert exc.value.code == 2
+    assert exc.value.code == 0
 
 
 def test_unknown_mode(monkeypatch, capsys):

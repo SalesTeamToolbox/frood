@@ -169,9 +169,11 @@ python frood-cc-launcher.py cc
 
 **Slash command (in Claude Code):**
 ```
-/frood-cc go            # OpenCode Go
-/frood-cc zen           # OpenCode Zen (free)
-/frood-cc nvidia        # Nvidia (free)
+/frood-cc               # All connected providers (default, recommended)
+/frood-cc all           # Same as default
+/frood-cc go            # Force OpenCode Go tiers
+/frood-cc zen           # Force Zen tiers
+/frood-cc nvidia        # Force Nvidia tiers
 /frood-cc cc            # Switch back to CC subscription
 /frood-cc status        # Show current configuration
 ```
