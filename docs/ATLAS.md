@@ -632,7 +632,7 @@ trap: scan() throws TokenCheckError (exitCode 2); only the CLI exits — advice 
 ### Claude reset advisor (cc-pace advise)
 handler: orchestrator/bin/cc-pace.mjs (`adviseState` pure, `effectiveDeadline`, `dueNotifications`, `activeTickets`, `adviseTick`; CLI `advise [--json] [--notify]`, `reset-used full|fable|none`)
 decides: when to press the full / fable plan resets from `usage-limits.json` `cc.resets` (expiry warnings at 14 d / 72 h / 24 h / late against the effective deadline = the last weekly reset when the expiry falls < 24 h after it; `press-full` and `press-fable` on a fresh snapshot, fable only with a queued/working board ticket); a > 20-point weekly fall inside one window (`detectDrop`: the LAST fall, re-baselined after each) pauses `press-full` and asks until an ack clears it (`dropAcked`: any `reset-used` ack, including `none`, written at or after `drop.before_at`, the snapshot just before the fall, because the fall only shows in the snapshot after the press); notify memory (24 h per advice id via session-pressure `shouldNotify`) and the acks in `<orchDir()>/cc-advise-state.json`
-sibling traps: orchestrator/bin/desk-check.mjs (main runs `adviseTick`, `ledgerTick`, `goResetProbeTick` and `goUsageTick` in that order, each in its own try/catch), orchestrator/bin/session-pressure.mjs (`shouldNotify` 4th param `intervalMs`, default 60 min)
+sibling traps: orchestrator/bin/desk-check.mjs (main runs `adviseTick`, `handoverNotifyTick`, `ledgerTick`, `goResetProbeTick` and `goUsageTick` in that order, each in its own try/catch), orchestrator/bin/session-pressure.mjs (`shouldNotify` 4th param `intervalMs`, default 60 min)
 trap: advise only, Frood never presses a reset; `reset-used full|fable` is the one writer of `usage-limits.json` (first entry of the kind with count > 0 decremented, rest of the file kept, exit 2 and untouched when none has count > 0); `reset-used none` only appends an ack (a false alarm, no count spent); the tick walks the board only when a reset is live, writes cc-advise-state.json only when it changed, and re-reads `acks` before writing so a concurrent `reset-used` ack survives; `status` / no-arg never runs the advisor, so the workers-view `pace:` line is unchanged; snapshot `resets_at` carries ms jitter, so weekly windows are compared after rounding to the minute
 
 ### Go usage snapshots (go-usage)
@@ -641,8 +641,8 @@ decides: the key source order (`OPENCODE_GO_KEY`, then opencode's db `credential
 trap: the key never leaves the process (header only); tests must never read the real db or reach the network.
 
 ### desk-check Go ticks
-handler: orchestrator/bin/desk-check.mjs main() → `goResetProbeTick`, `goUsageTick`, `goPaceTick`
-decides: reset probe (one detached `router-health --probe` on the first tick after a Go weekly/period boundary; state `go-reset-probe.json`; first install never probes) and the usage tick (throttle `go.snapshot.min_interval_min`, default 15; state `go-usage-state.json` written before the call; one INFO line per reason per UTC day in `go-usage.log`; bounded 12 s in main) and the Go pace tick (writes `go-pace-state.json` once per tick via `goPaceNow`; state is `shadow` by default, so it records but never reorders)
+handler: orchestrator/bin/desk-check.mjs main() → `goResetProbeTick`, `goUsageTick`, `goPaceTick`, `handoverNotifyTick`
+decides: reset probe (one detached `router-health --probe` on the first tick after a Go weekly/period boundary; state `go-reset-probe.json`; first install never probes) and the usage tick (throttle `go.snapshot.min_interval_min`, default 15; state `go-usage-state.json` written before the call; one INFO line per reason per UTC day in `go-usage.log`; bounded 12 s in main) and the Go pace tick (writes `go-pace-state.json` once per tick via `goPaceNow`; state is `shadow` by default, so it records but never reorders) and the handover tick (weekly 95%/99% warning, right after `adviseTick`: fires the highest unfired threshold once per window into `cc-handover-notify.json`, state written before the `systemd-run` unit launch)
 trap: any test that spawns desk-check as a CLI must set `OPENCODE_DB` to a missing path and drop `OPENCODE_GO_KEY`, or the tick reads the owner's real key and calls the live endpoint; the `ORCH_NO_GO_PACE=1` env keeps all Go-pace output byte-identical to today
 
 ### Go ledger v2 (usage.mjs go_v2)
@@ -678,8 +678,14 @@ trap: the command doc is .claude/commands/frood-cc.md, installed by ops/install.
 ### cc-handover (desktop → terminal move)
 handler: orchestrator/bin/cc-handover.mjs discover (list), runPicker (pick), runMove (move)
 decides: which live desktop sessions (from ~/.claude/sessions/<pid>.json, pid liveness checked against /proc start time) move to gateway terminals, the launch argv per case (stream / fork / fresh over 25 MB, env CC_HANDOVER_FRESH_MB), the default ticks (active within 2 h, not nested under a parent stream, not busy), and the claim-then-spawn-then-mail order (claim only after --check passes, spawn before mail, one jsonl line per row); no display skips every row with one line (exit 3) before any claim, and a row with no cwd is skipped per row with its --here command printed (ok:false)
-sibling traps: /frood-cc launcher (frood-cc-launcher.py)
+sibling traps: /frood-cc launcher (frood-cc-launcher.py), cc-handover notify (95/99 warning)
 trap: the session id comes from ~/.claude/sessions/<pid>.json (checked against procStart), the claim happens only after --check passes, a stream held by another session is never taken without --force, the old session is mailed, never killed, runMove's preflight shells to `python3 frood-cc-launcher.py <mode> --check` (which may start Frood and poll up to 60 s, so PREFLIGHT_TIMEOUT_MS covers that window), and the OpenCode /frood-cc copy is installed by ops/install.mjs --global, not orchestrator/bin/install.mjs
+
+### cc-handover notify (95/99 warning)
+handler: orchestrator/bin/cc-handover-notify.mjs handoverNotifyTick (desk-check tick) / promptNotify (unit) / statusInfo (status)
+decides: whether this weekly window already fired warn (95%) / final (99%) and which threshold fires now (highest reached unfired; a jump straight to final marks warn fired too, so one notice, not two); the unit's prompt decides the action (`move` → launcher handover, anything else → nothing) or the no-actions fallback (plain notice naming the by-hand command)
+sibling traps: cc-handover (desktop → terminal move)
+trap: state is written before the launch, the wait runs in its own unit, and the action calls the launcher, which hops to a terminal
 
 ## Release train
 

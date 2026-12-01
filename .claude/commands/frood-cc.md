@@ -66,7 +66,10 @@ session id, opens one terminal per session via `xdg-terminal-exec`, and mails th
 old session to stand down (the old session is never killed). From an OpenCode
 terminal (no TTY) the picker opens in a new terminal when a display is available,
 otherwise the launcher prints the `python3 <launcher> handover …` line to run by
-hand. A row with no stream resumes with `--resume <old> --fork-session` under a new
+hand. At 95% and again at 99% weekly (once per threshold per week) the desk-check
+timer pops a desktop notice with a "Move sessions to terminal" button that runs
+this handover (`FROOD_CC_HANDOVER_WARN`/`FROOD_CC_HANDOVER_FINAL` override the
+thresholds; `orchestrator/bin/cc-handover-notify.mjs status` shows the state). A row with no stream resumes with `--resume <old> --fork-session` under a new
 id; when its transcript is over 25 MB (env `CC_HANDOVER_FRESH_MB` overrides) it
 starts fresh with a prompt naming the old id and transcript path instead. Rows are
 ticked by default only when active within the last 2 h, not nested under a parent
