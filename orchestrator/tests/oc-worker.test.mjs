@@ -1855,6 +1855,211 @@ test("landed: timeout with report not DONE -> no landed, outcome stays timeout",
   assert.equal(workerOutcome(receipt), "timeout");
 });
 
+// ── done-no-commit detection ─────────────────────────────────────────────
+
+// A fake opencode that finishes cleanly (exit 0), makes no commit and leaves the tree clean.
+// `text` is its final text (default `RESULT: DONE`); with `reportDone` it also writes `RESULT: DONE`
+// to FAKE_OC_REPORT while its final text carries no status line; with `commit` it commits in cwd.
+function doneFake(dir, { text = "RESULT: DONE\ndone work\n", reportDone = false, commit = false } = {}) {
+  const fake = path.join(dir, "fake-done-oc.mjs");
+  fs.writeFileSync(fake, `#!/usr/bin/env node
+import fs from "node:fs";
+import { spawnSync } from "node:child_process";
+const argv = process.argv.slice(2);
+if (process.env.FAKE_OC_ARGS_FILE) fs.writeFileSync(process.env.FAKE_OC_ARGS_FILE, JSON.stringify({ argv, cwd: process.cwd() }));
+const session = argv[argv.indexOf("--session") + 1] || "ses_done";
+const ev = (type, part) => process.stdout.write(JSON.stringify({ type, sessionID: session, part: { sessionID: session, messageID: "m", ...part } }) + "\\n");
+ev("text", { type: "text", text: ${JSON.stringify(text)} });
+${reportDone ? `const rp = process.env.FAKE_OC_REPORT; if (rp) fs.writeFileSync(rp, "RESULT: DONE\\nreport done\\n");` : ""}
+${commit ? `try { const cwd = process.cwd(); fs.writeFileSync(cwd + "/done-work.txt", "done\\n"); const a1 = spawnSync("git", ["-C", cwd, "add", "done-work.txt"], { stdio: "pipe", encoding: "utf8", timeout: 10000 }); const a2 = spawnSync("git", ["-C", cwd, "commit", "-m", "work by fake"], { stdio: "pipe", encoding: "utf8", timeout: 10000 }); fs.writeFileSync(cwd + "/commit-debug.txt", "cwd=" + cwd + "\\nadd=" + a1.status + "\\ncommit=" + a2.status + "\\nstderr=" + (a2.stderr||"") + "\\nstdout=" + (a2.stdout||"")); } catch (e) { fs.writeFileSync(process.cwd() + "/commit-debug.txt", "EXC " + e.message); }` : ""}
+ev("step_finish", { type: "step-finish", cost: 0.001 });
+process.exit(0);
+`);
+  return fake;
+}
+const streamEventsOf = (sd, name) => {
+  try {
+    return fs.readFileSync(path.join(sd, `${name}.events.jsonl`), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  } catch { return []; }
+};
+
+test("done-no-commit: worker clean DONE, no commit, clean tree -> exit/stall done-no-commit, status 5, run-done outcome error", () => {
+  const repo = tmp(); const artDir = tmp(); CLEAN.push(repo, artDir);
+  const head = gitRepo(repo);
+  const headBefore = head();
+  const mandate = path.join(artDir, "mandate.md");
+  fs.writeFileSync(mandate, "Do the work.");
+  const report = path.join(artDir, "report.md");
+  const runDir = path.join(artDir, "run");
+  fs.mkdirSync(runDir, { recursive: true });
+  fs.writeFileSync(path.join(runDir, "ticket.json"), JSON.stringify({ ticket: "m6a", worktree: runDir }));
+  // the stream must exist for --stream (exit 2 otherwise)
+  const sd = path.join(artDir, ".config", "orchestrator", "streams");
+  fs.mkdirSync(sd, { recursive: true });
+  fs.writeFileSync(path.join(sd, "m6a.json"), JSON.stringify({ name: "m6a", repo: "", plan: "", status: "active", next: "", done: "", waiting: "", written_at: new Date().toISOString(), written_by: "", consumed_at: null, done_at: null }));
+  const out = path.join(runDir, "worker-r1.md");
+  const argsFile = path.join(artDir, "args.json");
+  const fake = doneFake(artDir);
+  const r = spawnSync(process.execPath, [BIN, "--agent", "worker", "--dir", repo, "--prompt", mandate, "--out", out, "--report", report, "--stream", "m6a"], {
+    env: { ...process.env, OPENCODE_BIN: fake, ORCH_NO_PROCTREE: "1", ORCH_HOME: artDir, FAKE_OC_ARGS_FILE: argsFile, FAKE_OC_REPORT: report },
+    encoding: "utf8",
+    timeout: 30000,
+  });
+  assert.equal(r.status, 5, "process status 5: " + r.stdout + r.stderr);
+  const receipt = JSON.parse(r.stdout.trim());
+  assert.equal(receipt.exit, "done-no-commit", "exit: " + r.stdout);
+  assert.equal(receipt.stall, "done-no-commit", "stall: " + r.stdout);
+  assert.ok(receipt.errors.some((e) => /^done-no-commit:/.test(e)), "error line names it: " + JSON.stringify(receipt.errors));
+  assert.ok(receipt.errors.some((e) => e.includes(`HEAD unchanged (${headBefore})`)), "error line names the sha: " + JSON.stringify(receipt.errors));
+  assert.equal(workerOutcome(receipt), "error", "workerOutcome error: " + r.stdout);
+  // runChain does not fall back: no repooled_from on a clean finish
+  assert.equal(receipt.repooled_from, undefined, "no fallback hop recorded: " + JSON.stringify(receipt.repooled_from));
+  // the stream run-done outcome is error (not done)
+  const done = streamEventsOf(sd, "m6a").filter((e) => e.kind === "run-done");
+  assert.equal(done.length, 1, "exactly one run-done event");
+  assert.equal(done[0].outcome, "error", "run-done outcome error: " + JSON.stringify(done));
+  assert.equal(done[0].exit, "done-no-commit", "run-done exit: " + JSON.stringify(done));
+});
+
+test("done-no-commit: DONE from the --report file only (board-followups r3 shape) -> same result", () => {
+  const repo = tmp(); const artDir = tmp(); CLEAN.push(repo, artDir);
+  const head = gitRepo(repo);
+  const headBefore = head();
+  const mandate = path.join(artDir, "mandate.md");
+  fs.writeFileSync(mandate, "Do the work.");
+  const report = path.join(artDir, "report.md");
+  const out = path.join(artDir, "out", "worker-r1.md");
+  const argsFile = path.join(artDir, "args.json");
+  const fake = doneFake(artDir, { text: "findings only, no status line\n", reportDone: true });
+  const r = spawnSync(process.execPath, [BIN, "--agent", "worker", "--dir", repo, "--prompt", mandate, "--out", out, "--report", report], {
+    env: { ...process.env, OPENCODE_BIN: fake, ORCH_NO_PROCTREE: "1", ORCH_HOME: artDir, FAKE_OC_ARGS_FILE: argsFile, FAKE_OC_REPORT: report },
+    encoding: "utf8",
+    timeout: 30000,
+  });
+  assert.equal(r.status, 5, "process status 5: " + r.stdout + r.stderr);
+  const receipt = JSON.parse(r.stdout.trim());
+  assert.equal(receipt.exit, "done-no-commit", "exit: " + r.stdout);
+  assert.equal(receipt.stall, "done-no-commit", "stall: " + r.stdout);
+  assert.equal(receipt.verdict, "RESULT: DONE", "verdict read from --report: " + r.stdout);
+  assert.ok(receipt.errors.some((e) => /^done-no-commit:/.test(e)), "error line: " + JSON.stringify(receipt.errors));
+  assert.equal(workerOutcome(receipt), "error", "workerOutcome error: " + r.stdout);
+});
+
+test("done-no-commit (guard): worker that commits and ends DONE -> exit 0, no stall, outcome done", () => {
+  const repo = tmp(); const artDir = tmp(); CLEAN.push(repo, artDir);
+  const head = gitRepo(repo);
+  const headBefore = head();
+  const mandate = path.join(artDir, "mandate.md");
+  fs.writeFileSync(mandate, "Do the work.");
+  const report = path.join(artDir, "report.md");
+  const out = path.join(artDir, "out", "worker-r1.md");
+  const argsFile = path.join(artDir, "args.json");
+  const fake = doneFake(artDir, { commit: true });
+  const r = spawnSync(process.execPath, [BIN, "--agent", "worker", "--dir", repo, "--prompt", mandate, "--out", out, "--report", report], {
+    env: { ...process.env, OPENCODE_BIN: fake, ORCH_NO_PROCTREE: "1", ORCH_HOME: artDir, FAKE_OC_ARGS_FILE: argsFile, FAKE_OC_REPORT: report },
+    encoding: "utf8",
+    timeout: 30000,
+  });
+  const debug = fs.existsSync(path.join(repo, "commit-debug.txt")) ? fs.readFileSync(path.join(repo, "commit-debug.txt"), "utf8") : "(no debug file)";
+  assert.equal(r.status, 0, "clean commit finishes 0: " + r.stdout + r.stderr + "\nDEBUG:\n" + debug);
+  const receipt = JSON.parse(r.stdout.trim());
+  assert.equal(receipt.exit, 0, "exit unchanged on commit: " + r.stdout);
+  assert.equal(receipt.stall, undefined, "no stall on commit: " + r.stdout);
+  assert.notEqual(receipt.exit, "done-no-commit", "HEAD moved so done-no-commit must not fire");
+  assert.equal(workerOutcome(receipt), "done", "outcome done: " + r.stdout);
+});
+
+test("done-no-commit (guard): read-only agent (critic / scout) clean DONE, no commit -> no stall, exit unchanged", () => {
+  for (const agent of ["critic", "scout"]) {
+    const repo = tmp(); const artDir = tmp(); CLEAN.push(repo, artDir);
+    gitRepo(repo);
+    const mandate = path.join(artDir, "mandate.md");
+    fs.writeFileSync(mandate, "Do the work.");
+    const out = path.join(artDir, "out", "worker-r1.md");
+    const argsFile = path.join(artDir, "args.json");
+    const fake = doneFake(artDir);
+    const r = spawnSync(process.execPath, [BIN, "--agent", agent, "--dir", repo, "--prompt", mandate, "--out", out], {
+      env: { ...process.env, OPENCODE_BIN: fake, ORCH_NO_PROCTREE: "1", ORCH_HOME: artDir, FAKE_OC_ARGS_FILE: argsFile },
+      encoding: "utf8",
+      timeout: 30000,
+    });
+    assert.equal(r.status, 0, `${agent} clean finish 0: ` + r.stdout + r.stderr);
+    const receipt = JSON.parse(r.stdout.trim());
+    assert.equal(receipt.stall, undefined, `${agent} no stall: ` + r.stdout);
+    assert.equal(receipt.exit, 0, `${agent} exit unchanged: ` + r.stdout);
+  }
+});
+
+test("done-no-commit (guard): --role scout launch answered by worker-nvidia -> no stall, exit unchanged", () => {
+  const home = tmp(); CLEAN.push(home);
+  const agents = path.join(home, ".config", "opencode", "agents");
+  fs.mkdirSync(agents, { recursive: true });
+  // scout's model is absent from the listing, so the scout hop is skipped and the chain falls to worker-nvidia.
+  fs.writeFileSync(path.join(agents, "scout.md"), "---\nmodel: opencode/scout-model\n---\n");
+  fs.writeFileSync(path.join(agents, "worker-nvidia.md"), "---\nmodel: opencode-go/mimo-v2.6-flash\n---\n");
+  const models = path.join(home, ".config", "orchestrator", "opencode-models.json");
+  fs.mkdirSync(path.dirname(models), { recursive: true });
+  fs.writeFileSync(models, JSON.stringify({ at: new Date().toISOString(), models: ["opencode-go/mimo-v2.6-flash"] }));
+  const repo = tmp(); const artDir = tmp(); CLEAN.push(repo, artDir);
+  gitRepo(repo);
+  const mandate = path.join(artDir, "mandate.md");
+  fs.writeFileSync(mandate, "Do the work.");
+  const out = path.join(artDir, "out", "worker-r1.md");
+  const argsFile = path.join(artDir, "args.json");
+  const fake = doneFake(artDir);
+  const r = spawnSync(process.execPath, [BIN, "--role", "scout", "--dir", repo, "--prompt", mandate, "--out", out], {
+    env: { ...process.env, OPENCODE_BIN: fake, ORCH_NO_PROCTREE: "1", ORCH_HOME: home, FAKE_OC_ARGS_FILE: argsFile },
+    encoding: "utf8",
+    timeout: 30000,
+  });
+  assert.equal(r.status, 0, "scout-role via worker-nvidia finishes 0: " + r.stdout + r.stderr);
+  const receipt = JSON.parse(r.stdout.trim());
+  assert.equal(receipt.agent, "worker-nvidia", "the scout role fell to worker-nvidia: " + r.stdout);
+  assert.equal(receipt.stall, undefined, "read-only role scout: no stall even though worker-nvidia answered: " + r.stdout);
+  assert.equal(receipt.exit, 0, "read-only role scout: exit unchanged: " + r.stdout);
+});
+
+test("done-no-commit (guard): worker ending RESULT: BLOCKED, no commit -> exit unchanged, no stall", () => {
+  const repo = tmp(); const artDir = tmp(); CLEAN.push(repo, artDir);
+  gitRepo(repo);
+  const mandate = path.join(artDir, "mandate.md");
+  fs.writeFileSync(mandate, "Do the work.");
+  const out = path.join(artDir, "out", "worker-r1.md");
+  const argsFile = path.join(artDir, "args.json");
+  const fake = doneFake(artDir, { text: "RESULT: BLOCKED: cannot proceed\n" });
+  const r = spawnSync(process.execPath, [BIN, "--agent", "worker", "--dir", repo, "--prompt", mandate, "--out", out], {
+    env: { ...process.env, OPENCODE_BIN: fake, ORCH_NO_PROCTREE: "1", ORCH_HOME: artDir, FAKE_OC_ARGS_FILE: argsFile },
+    encoding: "utf8",
+    timeout: 30000,
+  });
+  assert.equal(r.status, 0, "BLOCKED clean finish 0: " + r.stdout + r.stderr);
+  const receipt = JSON.parse(r.stdout.trim());
+  assert.equal(receipt.exit, 0, "exit unchanged on BLOCKED: " + r.stdout);
+  assert.equal(receipt.stall, undefined, "no stall on BLOCKED: " + r.stdout);
+});
+
+test("done-no-commit (guard): worker DONE, HEAD unchanged, dirty tree -> exit unchanged, no stall", () => {
+  const repo = tmp(); const artDir = tmp(); CLEAN.push(repo, artDir);
+  const head = gitRepo(repo);
+  const headBefore = head();
+  // Leave the tree dirty: an untracked file after the run start.
+  fs.writeFileSync(path.join(repo, "scratch.txt"), "junk\n");
+  const mandate = path.join(artDir, "mandate.md");
+  fs.writeFileSync(mandate, "Do the work.");
+  const out = path.join(artDir, "out", "worker-r1.md");
+  const argsFile = path.join(artDir, "args.json");
+  const fake = doneFake(artDir);
+  const r = spawnSync(process.execPath, [BIN, "--agent", "worker", "--dir", repo, "--prompt", mandate, "--out", out], {
+    env: { ...process.env, OPENCODE_BIN: fake, ORCH_NO_PROCTREE: "1", ORCH_HOME: artDir, FAKE_OC_ARGS_FILE: argsFile },
+    encoding: "utf8",
+    timeout: 30000,
+  });
+  assert.equal(r.status, 0, "dirty tree clean finish 0: " + r.stdout + r.stderr);
+  const receipt = JSON.parse(r.stdout.trim());
+  assert.equal(receipt.exit, 0, "exit unchanged on dirty tree: " + r.stdout);
+  assert.equal(receipt.stall, undefined, "no stall on dirty tree: " + r.stdout);
+});
+
 // ── grace (worker-done-detection) ──────────────────────────────────────────
 
 test("grace: output in the last 5 minutes extends the deadline once and the run finishes", () => {
