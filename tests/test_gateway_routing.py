@@ -1471,3 +1471,41 @@ def test_no_fallback_log_when_last_candidate_fails(monkeypatch, tmp_path, caplog
     assert len(go_seen) == 1
     fallbacks = [r for r in caplog.records if "gateway fallback" in r.getMessage()]
     assert fallbacks == []
+
+
+# -- Nvidia /model picker aliases ---------------------------------------------------
+
+
+def test_models_lists_nvidia_picker_aliases(monkeypatch):
+    """Each Nvidia id is also listed as nv-claude/<id> (Claude Code's picker keeps
+    only ids containing "claude"), with an "Nvidia <id>" display name."""
+    client = _client_for(monkeypatch, _settings(), _nvidia_stream_handler([]))
+    data = client.get("/gw/v1/models", headers=AUTH).json()["data"]
+    names = {m["id"]: m["display_name"] for m in data}
+    for nid in (NV_UPSTREAM, LITE_UPSTREAM, SUPER_UPSTREAM):
+        assert nid in names
+        assert names[f"nv-claude/{nid}"] == f"Nvidia {nid}"
+    assert not any(i.startswith("nv-claude/") for i in names if "deepseek" in i or "kimi" in i)
+
+
+def test_nvidia_picker_alias_routes_to_nvidia_upstream(monkeypatch):
+    seen: list[httpx.Request] = []
+    client = _client_for(monkeypatch, _settings(), _nvidia_stream_handler(seen))
+    resp = client.post(
+        "/gw/v1/messages",
+        json=_msg_body(model=f"nv-claude/{NV_UPSTREAM}", stream=True),
+        headers=AUTH,
+    )
+    assert resp.status_code == 200
+    assert resp.headers["x-frood-route"] == f"nvidia:{NV_UPSTREAM}"
+    assert len(seen) == 1
+    assert json.loads(seen[0].content.decode())["model"] == NV_UPSTREAM
+
+
+def test_picker_alias_does_not_unblock_claude_ids(monkeypatch):
+    client = _client_for(monkeypatch, _settings(), _nvidia_stream_handler([]))
+    for model in ("nv-claude/claude-opus-5-5", "claude-nv/x", f"nv-claude/{NV_UPSTREAM}x"):
+        resp = client.post(
+            "/gw/v1/messages", json=_msg_body(model=model, stream=True), headers=AUTH
+        )
+        assert resp.status_code in (403, 404), model

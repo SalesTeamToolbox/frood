@@ -94,6 +94,19 @@ def _as_str(value: object, default: str = "") -> str:
     return value if isinstance(value, str) else default
 
 
+# Claude Code's /model picker keeps only gateway ids that contain "claude".
+# Each routed Nvidia id is also listed and routed as ``nv-claude/<id>`` so it
+# shows up there. No ``/`` segment starts with "claude", so is_claude_model
+# still refuses real claude-* ids first; an alias routes to Nvidia only (never
+# Go, never a fallback target).
+NVIDIA_PICKER_PREFIX = "nv-claude/"
+
+
+def nvidia_picker_aliases(nvidia_ids: list[str]) -> dict[str, str]:
+    """{alias: nvidia_id} for each routed Nvidia id, in order."""
+    return {f"{NVIDIA_PICKER_PREFIX}{nid}": nid for nid in nvidia_ids}
+
+
 def build_route_table(models_csv: str) -> dict[str, str]:
     """Parse the routed Go model list into {model_id: upstream_model_id}.
 
@@ -602,6 +615,9 @@ def build_gateway_router(
     if not nvidia_routed:
         logger.warning("gateway: no Nvidia models routed (GATEWAY_NVIDIA_MODELS is empty)")
     nvidia_table = build_route_table(",".join(nvidia_routed))
+    picker_aliases = nvidia_picker_aliases(nvidia_routed)
+    for alias, upstream in picker_aliases.items():
+        nvidia_table.setdefault(alias, upstream)
     fallback_map = parse_go_fallback(go_fallback)
     try:
         pace_max = float(go_pace_max_pct)  # type: ignore[arg-type]
@@ -1200,11 +1216,14 @@ def build_gateway_router(
             effective = await read_nvidia_key(db_path) or ""
         if effective:
             listed.extend(nvidia_id for nvidia_id in nvidia_routed if nvidia_id not in listed)
+            listed.extend(alias for alias in picker_aliases if alias not in listed)
         data = [
             {
                 "type": "model",
                 "id": model_id,
-                "display_name": model_id,
+                "display_name": (
+                    f"Nvidia {picker_aliases[model_id]}" if model_id in picker_aliases else model_id
+                ),
                 "created_at": "1970-01-01T00:00:00Z",
             }
             for model_id in listed

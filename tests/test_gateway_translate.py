@@ -714,3 +714,16 @@ def test_crlf_comment_matches_lf():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_every_event_data_carries_its_type():
+    """Anthropic SSE clients dispatch on data["type"]; it must match the event line."""
+    tr = StreamTranslator("m")
+    out = tr.feed(b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n') + tr.finish()
+    events = [b for b in out.decode().split("\n\n") if b.strip()]
+    assert events
+    for block in events:
+        ev_line, data_line = block.split("\n", 1)
+        assert json.loads(data_line.removeprefix("data: "))["type"] == ev_line.removeprefix(
+            "event: "
+        )

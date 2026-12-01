@@ -750,4 +750,9 @@ class StreamTranslator:
         self._last_output = self._clock()
 
     def _encode_event(self, event_type: str, data: Any) -> bytes:
+        # Anthropic SSE clients (Claude Code included) dispatch on data["type"],
+        # not on the "event:" line; without it every event is dropped and the
+        # client falls back to a slow non-streaming retry.
+        if isinstance(data, dict) and "type" not in data:
+            data = {"type": event_type, **data}
         return f"event: {event_type}\ndata: {_compact(data)}\n\n".encode()
