@@ -1,6 +1,6 @@
 ---
-description: Run terminal Claude Code on OpenCode Go or Nvidia through the Frood gateway (go, nvidia, cc, status, handover)
-argument-hint: "[mode]"  # go, nvidia, cc, status, handover
+description: Run terminal Claude Code on OpenCode Go, Zen or Nvidia through the Frood gateway (go, zen, nvidia, cc, status, handover)
+argument-hint: "[mode]"  # go, zen, nvidia, cc, status, handover
 ---
 
 Run terminal Claude Code through Frood's gateway at `http://127.0.0.1:8000/gw`.
@@ -8,23 +8,34 @@ Works the same from a Claude Code terminal and from an OpenCode terminal: both
 run the launcher below, so this command is the backup path when the CC
 subscription is already at 100%.
 
+**Strict routing:** the gateway serves the picked model exactly — never a
+silent substitution. When Go pace is over, Go requests are refused 429 (pick
+another `/model`); subagents run on another provider via
+`CLAUDE_CODE_SUBAGENT_MODEL`, never by quiet substitution. `/gw/v1/models`
+lists only providers that have keys, so what is connected in OpenCode is
+what can be picked in Claude Code.
+
 **Modes:**
 - `go` — Claude Code using OpenCode Go models (kimi-k3 / glm-5.3-flash / deepseek-v4.1-flash)
   through the gateway. Go spends the same allowance as the oc-workers.
+- `zen` — Claude Code using OpenCode Zen free models (nemotron-3-super-free /
+  qwen3.6-plus-free / minimax-m2.5-free) through the gateway.
 - `nvidia` — Claude Code using Nvidia models (minimax-m3.1-flash / nemotron-3.5-lightning)
   through the gateway.
 - `cc` — Claude Code on the owner's normal Anthropic subscription (no gateway, no tier vars).
-- `status` — Print one-line Frood health, gateway reachability/auth, the go and nvidia tier
-  ids, and the current mode (`FROOD_CC_MODE`, or "subscription").
+- `status` — Print one-line Frood health, gateway reachability/auth, the tier
+  ids per mode, the live provider set from `/gw/v1/routes`, and the current
+  mode (`FROOD_CC_MODE`, or "subscription").
 - `handover` — Move live desktop sessions to gateway terminals (one picker, no ids).
 
 **Usage:**
 ```
 /frood-cc go
+/frood-cc zen
 /frood-cc nvidia
 /frood-cc cc
 /frood-cc status
-/frood-cc handover [--mode go|nvidia] [--dry-run] [--yes] [--force]
+/frood-cc handover [--mode go|zen|nvidia] [--dry-run] [--yes] [--force]
 ```
 
 This runs `python3 frood-cc-launcher.py $ARGUMENTS` from the Frood repo root, which:
@@ -38,7 +49,9 @@ This runs `python3 frood-cc-launcher.py $ARGUMENTS` from the Frood repo root, wh
 4. Builds a clean environment: the desktop app's `CLAUDE_CODE_*` host-auth and
    `ANTHROPIC_BASE_URL` are dropped, the gateway token is passed only through the
    child process environment (never in argv, never printed), and `claude` is launched
-   against the gateway.
+   against the gateway. The top-level tiers point at the mode's provider; the
+   subagent model is resolved from the live `/gw/v1/routes` table to a *different*
+   provider (free first), so nested work never drains the picked subscription.
 5. Opens a new terminal when `WAYLAND_DISPLAY` or `DISPLAY` is set (and
    `xdg-terminal-exec` is on PATH); otherwise prints the one-line command to run. Use
    `--here` to run in the current terminal, `--print-cmd` to print the command only,
@@ -57,7 +70,7 @@ app-managed. This launcher only drives terminal Claude Code.
 
 **Move desktop sessions to terminals (`handover`):**
 ```
-frood-cc-launcher.py handover [--mode go|nvidia] [--dry-run] [--yes] [--force]
+frood-cc-launcher.py handover [--mode go|zen|nvidia] [--dry-run] [--yes] [--force]
 ```
 
 Lists live desktop sessions grouped by repo in one picker, so no session ids need
@@ -74,8 +87,8 @@ stream, and not `busy`; the picker row shows the stream name (or `--`), the
 `nested` / `busy` / `idle <age>` state, and the transcript size. `--dry-run` prints
 the plan and moves nothing; `--yes` takes the default ticks; `--force` also allows
 rows whose stream is held by another session. A row whose session-file `status` is
-`busy` stays unticked unless ticked by hand. `--check` (`go`/`nvidia`) runs the
+`busy` stays unticked unless ticked by hand. `--check` (`go`/`zen`/`nvidia`) runs the
 gateway check and exits 0 when healthy.
 
-The previous provider-switching modes are retired; use `go`, `nvidia`, `cc`,
+The previous provider-switching modes are retired; use `go`, `zen`, `nvidia`, `cc`,
 `status` or `handover`.

@@ -7,6 +7,7 @@ Usage:
 
 Modes:
     go        Claude Code via OpenCode Go models through the Frood gateway.
+    zen       Claude Code via OpenCode Zen (free) models through the gateway.
     nvidia    Claude Code via Nvidia models through the Frood gateway.
     cc        Claude Code on the owner's normal Anthropic subscription (no gateway).
     status    Print one-line health, gateway and tier status.
@@ -25,11 +26,11 @@ Flags:
     --force       Handover only: allow ticking streams held by another session.
 
 Handover usage:
-    python frood-cc-launcher.py handover [--mode go|nvidia] [--dry-run] [--yes] [--force]
+    python frood-cc-launcher.py handover [--mode go|zen|nvidia] [--dry-run] [--yes] [--force]
 
 Extra args after `--` are passed verbatim to `claude`.
 
-With no argument, prints usage and exits 2. The old modes zen/opencode/cmdcode/openrouter
+With no argument, prints usage and exits 2. The old modes opencode/cmdcode/openrouter
 exit 2 with a pointer to the new modes.
 
 The gateway token is read from FROOD_GATEWAY_TOKEN in the repo .env (next to this file),
@@ -56,6 +57,7 @@ GATEWAY_URL = os.getenv("FROOD_GATEWAY_URL", "http://127.0.0.1:8000/gw")
 _HEALTH_HOST = GATEWAY_URL.removesuffix("/gw")
 HEALTH_URL = f"{_HEALTH_HOST}/health"
 MODELS_URL = f"{GATEWAY_URL}/v1/models"
+ROUTES_URL = f"{GATEWAY_URL}/v1/routes"
 
 ENV_PATH = Path(__file__).resolve().parent / ".env"
 
@@ -63,6 +65,9 @@ ENV_PATH = Path(__file__).resolve().parent / ".env"
 GO_OPUS_DEFAULT = "kimi-k3"
 GO_SONNET_DEFAULT = "glm-5.3-flash"
 GO_HAIKU_DEFAULT = "deepseek-v4.1-flash"
+ZEN_OPUS_DEFAULT = "nemotron-3-super-free"
+ZEN_SONNET_DEFAULT = "qwen3.6-plus-free"
+ZEN_HAIKU_DEFAULT = "minimax-m2.5-free"
 NV_OPUS_DEFAULT = "minimaxai/minimax-m3.1-flash"
 NV_SONNET_DEFAULT = "minimaxai/minimax-m3.1-flash"
 NV_HAIKU_DEFAULT = "nvidia/nemotron-3.5-lightning-30b-a3b"
@@ -70,11 +75,14 @@ NV_HAIKU_DEFAULT = "nvidia/nemotron-3.5-lightning-30b-a3b"
 GO_OPUS_ENV = "FROOD_CC_GO_OPUS"
 GO_SONNET_ENV = "FROOD_CC_GO_SONNET"
 GO_HAIKU_ENV = "FROOD_CC_GO_HAIKU"
+ZEN_OPUS_ENV = "FROOD_CC_ZEN_OPUS"
+ZEN_SONNET_ENV = "FROOD_CC_ZEN_SONNET"
+ZEN_HAIKU_ENV = "FROOD_CC_ZEN_HAIKU"
 NV_OPUS_ENV = "FROOD_CC_NV_OPUS"
 NV_SONNET_ENV = "FROOD_CC_NV_SONNET"
 NV_HAIKU_ENV = "FROOD_CC_NV_HAIKU"
 
-MODE_LABELS = {"go": "Go", "nvidia": "Nvidia"}
+MODE_LABELS = {"go": "Go", "zen": "Zen", "nvidia": "Nvidia"}
 
 CONTEXT_TOKENS_DEFAULT = 128000
 COMPACT_WINDOW_DEFAULT = 100000
@@ -226,11 +234,61 @@ def _tier_ids(mode: str):
             os.getenv(GO_SONNET_ENV, GO_SONNET_DEFAULT),
             os.getenv(GO_HAIKU_ENV, GO_HAIKU_DEFAULT),
         )
+    if mode == "zen":
+        return (
+            os.getenv(ZEN_OPUS_ENV, ZEN_OPUS_DEFAULT),
+            os.getenv(ZEN_SONNET_ENV, ZEN_SONNET_DEFAULT),
+            os.getenv(ZEN_HAIKU_ENV, ZEN_HAIKU_DEFAULT),
+        )
     return (
         os.getenv(NV_OPUS_ENV, NV_OPUS_DEFAULT),
         os.getenv(NV_SONNET_ENV, NV_SONNET_DEFAULT),
         os.getenv(NV_HAIKU_ENV, NV_HAIKU_DEFAULT),
     )
+
+
+def _all_tier_ids() -> dict[str, tuple[str, str, str]]:
+    """Tier ids for every gateway mode (used for the subagent pick)."""
+    return {mode: _tier_ids(mode) for mode in ("go", "zen", "nvidia")}
+
+
+def pick_subagent_model(mode: str, routes: dict) -> str | None:
+    """Subagent model on another provider, or None when none is available.
+
+    Pure: ``routes`` is the ``routes`` map from GET /gw/v1/routes
+    (``{model_id: ["provider:upstream", ...]}``). The top-level session runs
+    the picked model strictly (the gateway never substitutes), so subagents
+    are pointed at a different provider's sonnet tier — free providers
+    first — and never drain the picked subscription. Returns None when no
+    other provider has a route (the caller then leaves
+    ``CLAUDE_CODE_SUBAGENT_MODEL`` unset).
+    """
+    if not isinstance(routes, dict):
+        return None
+    present = set()
+    for entries in routes.values():
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, str) and ":" in entry:
+                    present.add(entry.split(":", 1)[0])
+    tiers = _all_tier_ids()
+    for other in ("zen", "nvidia", "go"):
+        if other == mode or other not in present or other not in tiers:
+            continue
+        return tiers[other][1]
+    return None
+
+
+def fetch_routes(token: str) -> dict:
+    """GET the gateway route table; {} when unreachable (never throws)."""
+    try:
+        status, data, _ = _fetch_json(ROUTES_URL, {"Authorization": f"Bearer {token}"})
+    except Exception:
+        return {}
+    if status != 200 or not isinstance(data, dict):
+        return {}
+    routes = data.get("routes")
+    return routes if isinstance(routes, dict) else {}
 
 
 def _int_env(name: str, default: int) -> int:
@@ -265,11 +323,21 @@ def _isolated_config_dir() -> str:
     return str(Path(base) / "frood" / "cc-gateway")
 
 
-def build_env(mode: str, token: str, base_env: dict, isolated: bool = False) -> dict:
+def build_env(
+    mode: str,
+    token: str,
+    base_env: dict,
+    isolated: bool = False,
+    subagent_model: str | None = None,
+) -> dict:
     """Pure function: return the child process env for the given mode.
 
     Starts from an allowlist of base_env, applies the denylist, then adds the
-    gateway/tier variables for go/nvidia. Never prints or logs the token.
+    gateway/tier variables for go/zen/nvidia. Never prints or logs the token.
+
+    ``subagent_model`` points nested work at another provider so subagents
+    never drain the picked subscription; None (default) leaves
+    ``CLAUDE_CODE_SUBAGENT_MODEL`` unset, as before.
     """
     env = {}
     for key, value in base_env.items():
@@ -277,7 +345,7 @@ def build_env(mode: str, token: str, base_env: dict, isolated: bool = False) -> 
             env[key] = _clean_path(value) if key == "PATH" else value
 
     mode = mode.lower()
-    if mode in ("go", "nvidia"):
+    if mode in ("go", "zen", "nvidia"):
         env["ANTHROPIC_BASE_URL"] = GATEWAY_URL
         env["ANTHROPIC_AUTH_TOKEN"] = token
         opus, sonnet, haiku = _tier_ids(mode)
@@ -291,7 +359,10 @@ def build_env(mode: str, token: str, base_env: dict, isolated: bool = False) -> 
         env["ANTHROPIC_DEFAULT_OPUS_MODEL_SUPPORTED_CAPABILITIES"] = ""
         env["ANTHROPIC_DEFAULT_SONNET_MODEL_SUPPORTED_CAPABILITIES"] = ""
         env["ANTHROPIC_DEFAULT_HAIKU_MODEL_SUPPORTED_CAPABILITIES"] = ""
-        env.pop("CLAUDE_CODE_SUBAGENT_MODEL", None)
+        if subagent_model:
+            env["CLAUDE_CODE_SUBAGENT_MODEL"] = subagent_model
+        else:
+            env.pop("CLAUDE_CODE_SUBAGENT_MODEL", None)
         env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(
             _int_env(CONTEXT_TOKENS_ENV, CONTEXT_TOKENS_DEFAULT)
         )
@@ -299,7 +370,8 @@ def build_env(mode: str, token: str, base_env: dict, isolated: bool = False) -> 
             _int_env(COMPACT_WINDOW_ENV, COMPACT_WINDOW_DEFAULT)
         )
         env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
-        # Fill /model from the gateway's /v1/models (the Nvidia nv-claude/* aliases).
+        # Fill /model from the gateway's /v1/models (the per-provider
+        # *-claude/* aliases exist so routed ids show up in the picker).
         env["CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"] = "1"
         env["DISABLE_TELEMETRY"] = "1"
         env["CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"] = "1"
@@ -507,7 +579,7 @@ def _gateway_error_message(body: str, token: str, status: int | None = None) -> 
 
 
 def preflight(mode: str, token: str, no_check: bool) -> None:
-    """Run gateway preflight for go/nvidia. Exits on failure.
+    """Run gateway preflight for go/zen/nvidia. Exits on failure.
 
     Unless no_check, a failed health check starts Frood (frood.service, or a
     frood-adhoc unit when the service is missing) and waits up to 60 s, and a
@@ -547,13 +619,7 @@ def preflight(mode: str, token: str, no_check: bool) -> None:
     missing = [tid for tid in _tier_ids(mode) if tid not in listed]
     if missing and not no_check:
         names = ", ".join(missing)
-        if mode == "nvidia":
-            print(
-                f"gateway does not list tier model id(s): {names} "
-                "(Nvidia routing ships in T3; use --no-check to launch anyway)"
-            )
-        else:
-            print(f"gateway does not list tier model id(s): {names}")
+        print(f"gateway does not list tier model id(s): {names}")
         sys.exit(EXIT_PREFAIL)
 
 
@@ -615,7 +681,7 @@ def run_handover(handover_mode: str, dry_run: bool, yes: bool, force: bool) -> i
     with a display, the picker is re-spawned detached in a new terminal and this
     process exits 0; off a TTY with no display, the by-hand command is printed
     and this returns EXIT_PREFAIL (a handover that cannot open anything fails,
-    on purpose unlike the go/nvidia print path).
+    on purpose unlike the gateway print path).
     """
     launcher_path = str(Path(__file__).resolve())
     repo = str(Path(__file__).resolve().parent)
@@ -725,10 +791,26 @@ def status() -> None:
     print(f"gateway: {gateway}")
 
     # Tier ids.
-    go_ids = ", ".join(_tier_ids("go"))
-    nv_ids = ", ".join(_tier_ids("nvidia"))
-    print(f"go tier ids: {go_ids}")
-    print(f"nvidia tier ids: {nv_ids}")
+    for tier_mode in ("go", "zen", "nvidia"):
+        ids = ", ".join(_tier_ids(tier_mode))
+        print(f"{tier_mode} tier ids: {ids}")
+
+    # Providers the gateway can serve right now (dynamic discovery: only
+    # providers with keys are listed in /gw/v1/routes).
+    try:
+        routes = fetch_routes(token) if token else {}
+        providers = sorted(
+            {
+                entry.split(":", 1)[0]
+                for entries in routes.values()
+                if isinstance(entries, list)
+                for entry in entries
+                if isinstance(entry, str) and ":" in entry
+            }
+        )
+        print(f"gateway providers: {', '.join(providers) if providers else 'none'}")
+    except Exception:
+        print("gateway providers: unknown")
 
     # Current mode.
     mode = os.getenv("FROOD_CC_MODE")
@@ -746,7 +828,7 @@ def parse_args(argv: list):
     """Parse argv into (mode, flags, claude_args).
 
     flags: dict with here/print_cmd/isolated/no_check/check/dry_run/yes/force
-    booleans and handover_mode ("go" or "nvidia" after validation in main).
+    booleans and handover_mode ("go", "zen" or "nvidia" after validation in main).
     Returns (mode or None, flags, claude_args).
     """
     flags = {
@@ -808,7 +890,7 @@ def parse_args(argv: list):
     return mode, flags, claude_args
 
 
-OLD_MODES = {"zen", "opencode", "cmdcode", "openrouter"}
+OLD_MODES = {"opencode", "cmdcode", "openrouter"}
 
 
 def main(argv: list | None = None) -> int:
@@ -830,20 +912,20 @@ def main(argv: list | None = None) -> int:
     # Old modes: pointer to the new ones, exit 2.
     if mode_lower in OLD_MODES:
         print(
-            f"'{mode}' is retired. Use: go | nvidia | cc | status  "
+            f"'{mode}' is retired. Use: go | zen | nvidia | cc | status  "
             "(targets the Frood gateway at /gw). Run `python frood-cc-launcher.py` for usage."
         )
         sys.exit(EXIT_USAGE)
 
-    if mode_lower not in ("go", "nvidia", "cc", "status", "handover"):
+    if mode_lower not in ("go", "zen", "nvidia", "cc", "status", "handover"):
         print(f"unknown mode: {mode}")
         print(usage())
         sys.exit(EXIT_USAGE)
 
     if mode_lower == "handover":
         handover_mode = str(flags.get("handover_mode") or "")
-        if handover_mode not in ("go", "nvidia"):
-            print(f"handover --mode must be go or nvidia, not {handover_mode!r}")
+        if handover_mode not in ("go", "zen", "nvidia"):
+            print(f"handover --mode must be go, zen or nvidia, not {handover_mode!r}")
             print(usage())
             sys.exit(EXIT_USAGE)
         sys.exit(run_handover(handover_mode, flags["dry_run"], flags["yes"], flags["force"]))
@@ -859,7 +941,7 @@ def main(argv: list | None = None) -> int:
         sys.exit(0)
 
     # Models starting with claude never go through the gateway.
-    if mode_lower in ("go", "nvidia"):
+    if mode_lower in ("go", "zen", "nvidia"):
         for tid in _tier_ids(mode_lower):
             if tid.lower().startswith("claude"):
                 print(
@@ -868,10 +950,10 @@ def main(argv: list | None = None) -> int:
                 )
                 sys.exit(EXIT_USAGE)
 
-    # Token (read or generate) — needed only for gateway modes (go/nvidia).
+    # Token (read or generate) — needed only for gateway modes (go/zen/nvidia).
     # cc and status never touch the gateway, so they never create or read .env.
     token = None
-    if mode_lower in ("go", "nvidia"):
+    if mode_lower in ("go", "zen", "nvidia"):
         token = ensure_token(ENV_PATH)
 
     launcher_path = str(Path(__file__).resolve())
@@ -883,19 +965,25 @@ def main(argv: list | None = None) -> int:
     # Health check only: token + preflight, exit 0 when healthy, else
     # preflight's exit code. Prints nothing secret (preflight redacts).
     if flags["check"]:
-        if mode_lower not in ("go", "nvidia"):
-            print("--check needs go or nvidia")
+        if mode_lower not in ("go", "zen", "nvidia"):
+            print("--check needs go, zen or nvidia")
             sys.exit(EXIT_USAGE)
         preflight(mode_lower, token, flags["no_check"])
         sys.exit(0)
 
-    # Preflight for go/nvidia.
-    if mode_lower in ("go", "nvidia"):
+    # Preflight for go/zen/nvidia.
+    if mode_lower in ("go", "zen", "nvidia"):
         preflight(mode_lower, token, flags["no_check"])
 
-    # Build the clean child env.
+    # Build the clean child env. Subagents run on another provider (the
+    # gateway serves the picked model strictly, never substituting), resolved
+    # from the live route table; a failure to read it leaves the subagent
+    # model unset rather than blocking the launch.
+    subagent_model = pick_subagent_model(mode_lower, fetch_routes(token))
     base_env = dict(os.environ)
-    env = build_env(mode_lower, token, base_env, isolated=flags["isolated"])
+    env = build_env(
+        mode_lower, token, base_env, isolated=flags["isolated"], subagent_model=subagent_model
+    )
 
     claude = find_claude(env)
 

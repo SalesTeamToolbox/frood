@@ -21,13 +21,15 @@ Frood provides easy switching between Claude Code subscription and Zen API (free
 
 ### Usage
 
-```bash
-# Interactive menu (auto-detects Frood)
-python frood-cc-launcher.py
+Terminal Claude Code runs through Frood's gateway (`/frood-cc` slash command).
+Strict routing: the picked model is the served model.
 
-# Direct launch
-python frood-cc-launcher.py zen    # Zen API (free models)
-python frood-cc-launcher.py cc     # Claude Code subscription (default)
+```bash
+# Direct launch (from the Frood repo root)
+python frood-cc-launcher.py go      # OpenCode Go (same allowance as oc-workers)
+python frood-cc-launcher.py zen     # OpenCode Zen (free models)
+python frood-cc-launcher.py nvidia  # Nvidia (free models)
+python frood-cc-launcher.py cc      # Claude Code subscription (default)
 
 # Check status
 python frood-cc-launcher.py status

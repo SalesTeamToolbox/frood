@@ -99,6 +99,7 @@ def _client_for(
     else:
         monkeypatch.setenv("OPENCODE_GO_KEY", go_key)
     monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
+    monkeypatch.delenv("ZEN_API_KEY", raising=False)
     if db_path is None:
         monkeypatch.setenv("OPENCODE_DB", _MISSING_DB)
     else:
@@ -593,18 +594,29 @@ def test_non_streaming_json_passthrough(monkeypatch, tmp_path):
 
 
 def test_models_list(monkeypatch, tmp_path):
-    """GW-09: GET /gw/v1/models lists exactly the routed ids; auth required."""
+    """GW-09: GET /gw/v1/models lists exactly the routed ids; auth required.
+
+    Bare ids plus the go-claude/ picker aliases (Zen/Nvidia stay unlisted:
+    no key resolves in these tests).
+    """
     seen: list = []
     client = _client_for(monkeypatch, _settings(tmp_path), _streaming_handler(seen))
     assert client.get("/gw/v1/models").status_code == 401
     resp = client.get("/gw/v1/models", headers=AUTH_BEARER)
     assert resp.status_code == 200
     data = resp.json()
-    assert [m["id"] for m in data["data"]] == ["deepseek-v4.1-flash", "glm-5.3-flash"]
+    assert [m["id"] for m in data["data"]] == [
+        "deepseek-v4.1-flash",
+        "glm-5.3-flash",
+        "go-claude/deepseek-v4.1-flash",
+        "go-claude/glm-5.3-flash",
+    ]
     assert all(m["type"] == "model" for m in data["data"])
+    names = {m["id"]: m["display_name"] for m in data["data"]}
+    assert names["go-claude/deepseek-v4.1-flash"] == "Go deepseek-v4.1-flash"
     assert data["has_more"] is False
     assert data["first_id"] == "deepseek-v4.1-flash"
-    assert data["last_id"] == "glm-5.3-flash"
+    assert data["last_id"] == "go-claude/glm-5.3-flash"
     assert seen == []
 
 
@@ -824,26 +836,35 @@ def test_security_headers_same_on_gw(monkeypatch, tmp_path):
 
 
 def test_config_gateway_fields_from_env(monkeypatch, tmp_path):
-    """GW-13: the four gateway fields read from env; token never generated."""
+    """GW-13: the gateway fields read from env; token never generated."""
     monkeypatch.delenv("FROOD_GATEWAY_TOKEN", raising=False)
     monkeypatch.setenv("GATEWAY_GO_BASE_URL", "https://example.invalid/go/v1")
     monkeypatch.setenv("GATEWAY_GO_MODELS", "a,b")
+    monkeypatch.setenv("GATEWAY_ZEN_BASE_URL", "https://example.invalid/zen/v1")
+    monkeypatch.setenv("GATEWAY_ZEN_MODELS", "c,d")
     monkeypatch.setenv("GATEWAY_UPSTREAM_TIMEOUT_S", "42")
     settings_obj = Settings.from_env()
     assert settings_obj.frood_gateway_token == ""
     assert settings_obj.gateway_go_base_url == "https://example.invalid/go/v1"
     assert settings_obj.gateway_go_models == "a,b"
+    assert settings_obj.gateway_zen_base_url == "https://example.invalid/zen/v1"
+    assert settings_obj.gateway_zen_models == "c,d"
     assert settings_obj.gateway_upstream_timeout_s == 42.0
 
 
 def test_config_gateway_defaults():
-    """GW-13b: defaults match the mandate (fail-closed token, Go base/models)."""
+    """GW-13b: defaults match the mandate (fail-closed token, Go/Zen base/models)."""
     settings_obj = Settings()
     assert settings_obj.frood_gateway_token == ""
     assert settings_obj.gateway_go_base_url == "https://opencode.ai/zen/go/v1"
     assert (
         settings_obj.gateway_go_models == "deepseek-v4.1-flash,glm-5.3-flash,kimi-k3,minimax-m3,"
         "qwen3.8-flash,kimi-k2.7-code,glm-5.3"
+    )
+    assert settings_obj.gateway_zen_base_url == "https://opencode.ai/zen/v1"
+    assert (
+        settings_obj.gateway_zen_models
+        == "qwen3.6-plus-free,minimax-m2.5-free,nemotron-3-super-free,big-pickle"
     )
     assert settings_obj.gateway_upstream_timeout_s == 600
 

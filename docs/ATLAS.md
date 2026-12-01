@@ -180,23 +180,23 @@ decides: LLM proxy configuration (endpoint, default model, available models) (ga
 sibling traps: /llm/models, /llm/chat/completions
 topic: docs/atlas/routes.md
 
-## Claude Code gateway (/gw routes to OpenCode Go and Nvidia)
+## Claude Code gateway (/gw strict per-provider routing over Go, Zen and Nvidia)
 
 ### /gw/v1/messages
 handler: dashboard.gateway.build_gateway_router
-decides: requested id -> ordered candidates via dashboard.gateway.plan_route (Go skipped when the pace state is over via dashboard.gateway.read_go_state; Nvidia fallback per tier) or refused (auth dashboard.gateway.check_gateway_auth, claude-id block, loopback gates); Nvidia leg _attempt_nvidia translates Anthropic -> OpenAI through dashboard/gateway_translate.py, waiting-and-retrying on Nvidia 429 (<=3 retries, <=30 s)
+decides: requested id -> its single provider via dashboard.gateway.plan_route (strict: never substituted; Go pace over via dashboard.gateway.read_go_state refuses 429, missing keys refuse 503; claude-id block and loopback gates via dashboard.gateway.check_gateway_auth) or refused; Zen/Nvidia legs _attempt_openai translate Anthropic -> OpenAI through dashboard/gateway_translate.py, waiting-and-retrying on 429 (<=3 retries, <=30 s)
 sibling traps: /gw/v1/routes, /gw/v1/models, /gw/v1/messages/count_tokens, /llm/v1/messages, /v1/messages
 topic: docs/atlas/routes.md
 
 ### /gw/v1/models
 handler: dashboard.gateway.build_gateway_router
-decides: routed Go model ids, plus Nvidia-routed ids when an Nvidia key resolves (same route table and auth as /gw/v1/messages)
+decides: routed ids per provider with keys only (bare ids plus go-claude/, zen-claude/, nv-claude/ picker aliases; dynamic provider discovery from dashboard.gateway.read_go_key, dashboard.gateway.read_zen_key, dashboard.gateway.read_nvidia_key), same auth as /gw/v1/messages
 sibling traps: /gw/v1/messages, /gw/v1/routes, /gw/v1/messages/count_tokens, /llm/v1/messages, /v1/messages
 topic: docs/atlas/routes.md
 
 ### /gw/v1/routes
 handler: dashboard.gateway.build_gateway_router
-decides: static route table for GET /gw/v1/routes built by dashboard.gateway.build_route_view: model_id -> [go:upstream, nvidia:fallback] or [nvidia:upstream] (Go wins when an id is in both tables); the table itself carries no secrets and no go_state — the response envelope returns `go_state` alongside `routes`
+decides: static route table for GET /gw/v1/routes built by dashboard.gateway.build_route_view: model_id -> [provider:upstream] (strict single provider; Go wins overlaps, then Zen; provider sections appear only with keys); the table itself carries no secrets and no go_state — the response envelope returns `go_state` alongside `routes`
 sibling traps: /gw/v1/messages, /gw/v1/models, /gw/v1/messages/count_tokens, /llm/v1/messages, /v1/messages
 topic: docs/atlas/routes.md
 
@@ -671,7 +671,7 @@ decides: install.mjs fills @PATH@ at install time (node's directory first, then 
 
 ### /frood-cc launcher (frood-cc-launcher.py)
 handler: frood-cc-launcher.py main / build_env / preflight / ensure_token / run_handover / _ensure_frood
-decides: which mode (go | nvidia | cc | status | handover); go/nvidia set ANTHROPIC_BASE_URL=http://127.0.0.1:8000/gw, pass the gateway token as ANTHROPIC_AUTH_TOKEN, set the per-tier ANTHROPIC_DEFAULT_OPUS_MODEL / ANTHROPIC_DEFAULT_SONNET_MODEL / ANTHROPIC_DEFAULT_HAIKU_MODEL ids, and strip the desktop CLAUDE_CODE_* host-auth and ANTHROPIC_* variables for a clean environment; cc runs the normal subscription; handover delegates to cc-handover pick with the same --mode/--dry-run/--yes/--force flags; --check runs the token + preflight check and exits 0 when healthy; a failed health check auto-starts Frood (systemctl --user start frood.service, or a systemd-run frood-adhoc unit when the service is missing) and waits up to 60 s instead of exiting at once, and a newly generated gateway token restarts it first (--no-check skips the start, restart and polling); handover off a TTY with a display opens the picker in a new terminal, with no display it prints the by-hand command and exits 1
+decides: which mode (go | zen | nvidia | cc | status | handover); go/zen/nvidia set ANTHROPIC_BASE_URL=http://127.0.0.1:8000/gw, pass the gateway token as ANTHROPIC_AUTH_TOKEN, set the per-tier ANTHROPIC_DEFAULT_OPUS_MODEL / ANTHROPIC_DEFAULT_SONNET_MODEL / ANTHROPIC_DEFAULT_HAIKU_MODEL ids plus CLAUDE_CODE_SUBAGENT_MODEL on another provider (resolved from /gw/v1/routes), and strip the desktop CLAUDE_CODE_* host-auth and ANTHROPIC_* variables for a clean environment; cc runs the normal subscription; handover delegates to cc-handover pick with the same --mode/--dry-run/--yes/--force flags; --check runs the token + preflight check and exits 0 when healthy; a failed health check auto-starts Frood (systemctl --user start frood.service, or a systemd-run frood-adhoc unit when the service is missing) and waits up to 60 s instead of exiting at once, and a newly generated gateway token restarts it first (--no-check skips the start, restart and polling); handover off a TTY with a display opens the picker in a new terminal, with no display it prints the by-hand command and exits 1
 sibling traps: cc-handover (desktop → terminal move)
 trap: the command doc is .claude/commands/frood-cc.md, installed by ops/install.mjs --global
 

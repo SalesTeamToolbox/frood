@@ -126,6 +126,23 @@ def test_build_env_nvidia_ids():
     assert env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "minimaxai/minimax-m3.1-flash"
     assert env["ANTHROPIC_DEFAULT_SONNET_MODEL"] == "minimaxai/minimax-m3.1-flash"
     assert env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "nvidia/nemotron-3.5-lightning-30b-a3b"
+    assert "CLAUDE_CODE_SUBAGENT_MODEL" not in env
+
+
+def test_build_env_zen_ids():
+    env = launcher.build_env("zen", "t", {"HOME": "/h"})
+    assert env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "nemotron-3-super-free"
+    assert env["ANTHROPIC_DEFAULT_SONNET_MODEL"] == "qwen3.6-plus-free"
+    assert env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "minimax-m2.5-free"
+    assert env["ANTHROPIC_DEFAULT_OPUS_MODEL_NAME"] == "Zen nemotron-3-super-free"
+    assert env["FROOD_CC_MODE"] == "zen"
+    assert "CLAUDE_CODE_SUBAGENT_MODEL" not in env
+
+
+def test_build_env_subagent_model_set_when_given():
+    env = launcher.build_env("go", "t", {"HOME": "/h"}, subagent_model="qwen3.6-plus-free")
+    assert env["CLAUDE_CODE_SUBAGENT_MODEL"] == "qwen3.6-plus-free"
+    assert env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "kimi-k3"
 
 
 def test_build_env_cc_no_gateway_vars():
@@ -424,7 +441,7 @@ def test_preflight_no_check_skips_only_tier_list(monkeypatch, capsys):
 
 
 def test_no_check_skips_tier_list_for_nvidia(monkeypatch, capsys):
-    # Gateway lists only the Go ids (nvidia routing not shipped yet); --no-check
+    # Gateway lists only the Go ids (no Nvidia key); --no-check
     # skips the tier-id list check so nvidia can still launch.
     monkeypatch.setattr(launcher, "ensure_token", lambda p=None: "tok")
     _patch_fetch(monkeypatch, 200, 200, {"data": [{"id": "deepseek-v4.1-flash"}]})
@@ -457,7 +474,6 @@ def test_no_check_skips_tier_list_for_nvidia(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "minimaxai/minimax-m3.1-flash" in out
     assert "nvidia/nemotron-3.5-lightning-30b-a3b" in out
-    assert "--no-check to launch anyway" in out
 
 
 # --- launch --------------------------------------------------------------------
@@ -581,13 +597,13 @@ def test_claude_tier_id_refused(monkeypatch, capsys):
 # --- old modes -----------------------------------------------------------------
 
 
-@pytest.mark.parametrize("mode", ["zen", "opencode", "cmdcode", "openrouter"])
+@pytest.mark.parametrize("mode", ["opencode", "cmdcode", "openrouter"])
 def test_old_modes_exit_2(monkeypatch, capsys, mode):
     monkeypatch.setattr(launcher, "ensure_token", lambda p=None: "tok")
     with pytest.raises(SystemExit) as exc:
         launcher.main([mode])
     assert exc.value.code == 2
-    assert "go | nvidia | cc | status" in capsys.readouterr().out
+    assert "go | zen | nvidia | cc | status" in capsys.readouterr().out
 
 
 def test_no_arg_usage(monkeypatch, capsys):
@@ -623,8 +639,60 @@ def test_status(monkeypatch, capsys):
     assert "frood health:" in out
     assert "gateway:" in out
     assert "go tier ids:" in out
+    assert "zen tier ids:" in out
     assert "nvidia tier ids:" in out
+    assert "gateway providers:" in out
     assert "current mode: go" in out
+
+
+def test_status_lists_live_providers_from_routes(monkeypatch, capsys):
+    routes = {
+        "kimi-k3": ["go:kimi-k3"],
+        "qwen3.6-plus-free": ["zen:qwen3.6-plus-free"],
+    }
+
+    def fetch(url, headers, timeout=5.0):
+        if "/health" in url:
+            return (200, None, "")
+        if "/v1/routes" in url:
+            return (200, {"routes": routes}, "")
+        return (200, {"data": [{"id": "kimi-k3"}]}, "")
+
+    monkeypatch.setattr(launcher, "_fetch_json", fetch)
+    monkeypatch.setattr(launcher, "read_token", lambda p=None: "status-token-123")
+    with pytest.raises(SystemExit) as exc:
+        launcher.main(["status"])
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    assert "gateway providers: go, zen" in out
+
+
+def test_pick_subagent_model_prefers_free_other_provider():
+    routes = {
+        "kimi-k3": ["go:kimi-k3"],
+        "qwen3.6-plus-free": ["zen:qwen3.6-plus-free"],
+        "minimaxai/minimax-m3.1-flash": ["nvidia:minimaxai/minimax-m3.1-flash"],
+    }
+    assert launcher.pick_subagent_model("go", routes) == "qwen3.6-plus-free"
+    assert launcher.pick_subagent_model("zen", routes) == "minimaxai/minimax-m3.1-flash"
+    assert launcher.pick_subagent_model("nvidia", routes) == "qwen3.6-plus-free"
+
+
+def test_pick_subagent_model_none_when_alone():
+    assert launcher.pick_subagent_model("go", {"kimi-k3": ["go:kimi-k3"]}) is None
+    assert launcher.pick_subagent_model("go", {}) is None
+    assert launcher.pick_subagent_model("go", None) is None
+
+
+def test_fetch_routes_unreachable_is_empty(monkeypatch):
+    monkeypatch.setattr(
+        launcher, "_fetch_json", lambda *a, **k: (_ for _ in ()).throw(OSError("down"))
+    )
+    assert launcher.fetch_routes("tok") == {}
+    monkeypatch.setattr(launcher, "_fetch_json", lambda *a, **k: (500, None, ""))
+    assert launcher.fetch_routes("tok") == {}
+    monkeypatch.setattr(launcher, "_fetch_json", lambda *a, **k: (200, {"nope": 1}, ""))
+    assert launcher.fetch_routes("tok") == {}
 
 
 # --- handover ------------------------------------------------------------------
@@ -822,6 +890,20 @@ def test_check_healthy_exits_0(monkeypatch, capsys):
     assert exc.value.code == 0
 
 
+def test_zen_check_healthy_exits_0(monkeypatch, capsys):
+    monkeypatch.setattr(launcher, "ensure_token", lambda p=None: "tok")
+    zen_ids = ["nemotron-3-super-free", "qwen3.6-plus-free", "minimax-m2.5-free"]
+    _patch_fetch(monkeypatch, 200, 200, {"data": [{"id": m} for m in zen_ids]})
+    monkeypatch.setattr(
+        launcher,
+        "find_claude",
+        lambda env: (_ for _ in ()).throw(AssertionError("must not launch")),
+    )
+    with pytest.raises(SystemExit) as exc:
+        launcher.main(["zen", "--check"])
+    assert exc.value.code == 0
+
+
 def test_check_failure_exits_preflight_code(monkeypatch, capsys):
     monkeypatch.setattr(launcher, "ensure_token", lambda p=None: "tok")
     monkeypatch.setattr(launcher, "_fetch_json", lambda *a, **k: (None, None, ""))
@@ -861,8 +943,8 @@ def test_check_needs_gateway_mode(monkeypatch, capsys):
 def test_command_file_contents():
     cmd = ROOT / ".claude" / "commands" / "frood-cc.md"
     text = cmd.read_text(encoding="utf-8")
-    for token in ("go", "nvidia", "cc", "/gw"):
+    for token in ("go", "zen", "nvidia", "cc", "/gw"):
         assert token in text, token
-    for bad in ("zen", "takeover", "/llm/v1"):
+    for bad in ("takeover", "/llm/v1"):
         assert bad not in text, bad
     assert "frood-cc-launcher.py" in text

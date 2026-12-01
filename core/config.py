@@ -362,13 +362,10 @@ class Settings:
         "minimaxai/minimax-m3.1-flash,nvidia/nemotron-3.5-lightning-30b-a3b,"
         "nvidia/nemotron-3.5-super-vl-120b-a12b"
     )
-    gateway_go_fallback: str = (
-        "kimi-k3=minimaxai/minimax-m3.1-flash,"
-        "glm-5.3-flash=minimaxai/minimax-m3.1-flash,"
-        "deepseek-v4.1-flash=nvidia/nemotron-3.5-lightning-30b-a3b"
-    )
     gateway_go_pace_max_pct: float = 90
     gateway_go_usage_path: str = "~/.config/orchestrator/go-usage.jsonl"
+    gateway_zen_base_url: str = "https://opencode.ai/zen/v1"
+    gateway_zen_models: str = "qwen3.6-plus-free,minimax-m2.5-free,nemotron-3-super-free,big-pickle"
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -718,11 +715,10 @@ class Settings:
                 "minimaxai/minimax-m3.1-flash,nvidia/nemotron-3.5-lightning-30b-a3b,"
                 "nvidia/nemotron-3.5-super-vl-120b-a12b",
             ),
-            gateway_go_fallback=os.getenv(
-                "GATEWAY_GO_FALLBACK",
-                "kimi-k3=minimaxai/minimax-m3.1-flash,"
-                "glm-5.3-flash=minimaxai/minimax-m3.1-flash,"
-                "deepseek-v4.1-flash=nvidia/nemotron-3.5-lightning-30b-a3b",
+            gateway_zen_base_url=os.getenv("GATEWAY_ZEN_BASE_URL", "https://opencode.ai/zen/v1"),
+            gateway_zen_models=os.getenv(
+                "GATEWAY_ZEN_MODELS",
+                "qwen3.6-plus-free,minimax-m2.5-free,nemotron-3-super-free,big-pickle",
             ),
             gateway_go_pace_max_pct=float(os.getenv("GATEWAY_GO_PACE_MAX_PCT", "90")),
             gateway_go_usage_path=os.getenv(

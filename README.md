@@ -135,48 +135,43 @@ FROOD_WORKSPACE=/path/to/workspace python mcp_server.py
 
 #### 🎯 Claude Code Provider Switching (frood-cc-launcher.py)
 
-The `frood-cc-launcher.py` script lets you seamlessly switch between LLM providers **from within Claude Code** without restarting your session or manually editing config files.
+The `frood-cc-launcher.py` script launches terminal Claude Code through Frood's
+gateway at `http://127.0.0.1:8000/gw` — every provider connected in OpenCode
+(Go, Zen, Nvidia) is listed in `/gw/v1/models` and pickable via `/model`.
 
 ```bash
-# Interactive menu (shows all available models per provider)
-python frood-cc-launcher.py
-
-# Direct launch with specific provider
-python frood-cc-launcher.py zen         # Zen API (free: Qwen, MiniMax, Nemotron)
-python frood-cc-launcher.py opencode    # OpenCode Go ($10-40/mo)
-python frood-cc-launcher.py cmdcode     # CommandCode GOAT ($10/mo)
-python frood-cc-launcher.py nvidia      # Nvidia (free: Nemotron, Qwen, DeepSeek)
-python frood-cc-launcher.py openrouter  # OpenRouter (200+ models)
-python frood-cc-launcher.py cc          # Claude Code subscription (default)
-python frood-cc-launcher.py status      # Show current configuration
+# Direct launch with a specific provider
+python frood-cc-launcher.py go         # OpenCode Go (same allowance as oc-workers)
+python frood-cc-launcher.py zen        # OpenCode Zen (free)
+python frood-cc-launcher.py nvidia     # Nvidia (free)
+python frood-cc-launcher.py cc         # Claude Code subscription (default)
+python frood-cc-launcher.py status     # Health, tier ids, live providers
 ```
 
-**How it works:** The launcher sets `ANTHROPIC_BASE_URL` and `ANTHROPIC_API_KEY` environment variables before launching Claude Code, routing requests through Frood's unified proxy. Switching providers is instant — just re-run with a different flag.
+**Strict routing:** the gateway serves the picked model exactly — never a silent
+substitution. When Go pace is over, Go requests are refused 429 (pick another
+`/model`); subagents run on another provider via `CLAUDE_CODE_SUBAGENT_MODEL`,
+never by quiet substitution.
 
 **Available providers:**
 
-| Provider | Command | Cost | Models |
-|----------|---------|------|--------|
-| **Zen** | `zen` / `z` | Free | Qwen, MiniMax, Nemotron-3-Super |
-| **OpenCode Go** | `opencode` / `oc` | $10-40/mo | MiMo, Muse |
-| **CommandCode** | `cmdcode` / `cmd` | $10/mo | Haiku, Sonnet, Opus |
-| **Nvidia** | `nvidia` / `nv` | Free | Nemotron, Qwen, DeepSeek |
-| **OpenRouter** | `openrouter` / `or` | Pay | 200+ models |
-| **CC Subscription** | `cc` / `c` | Your plan | Opus 5.5, Sonnet 4.5, Haiku 4.5 |
+| Provider | Command | Cost | Tier models (opus / sonnet / haiku) |
+|----------|---------|------|--------------------------------------|
+| **OpenCode Go** | `go` | metered | kimi-k3 / glm-5.3-flash / deepseek-v4.1-flash |
+| **Zen** | `zen` | Free | nemotron-3-super-free / qwen3.6-plus-free / minimax-m2.5-free |
+| **Nvidia** | `nvidia` | Free | minimax-m3.1-flash / minimax-m3.1-flash / nemotron-3.5-lightning |
+| **CC Subscription** | `cc` | Your plan | native subscription models |
 
 **Switch back to CC subscription anytime:**
 ```bash
 python frood-cc-launcher.py cc
-# Or interactive menu > option 1
 ```
 
 **Slash command (in Claude Code):**
 ```
-/frood-cc zen           # Zen API (free)
-/frood-cc opencode      # OpenCode Go ($10-40/mo)
-/frood-cc cmdcode       # CommandCode GOAT ($10/mo)
+/frood-cc go            # OpenCode Go
+/frood-cc zen           # OpenCode Zen (free)
 /frood-cc nvidia        # Nvidia (free)
-/frood-cc openrouter    # OpenRouter (200+ models)
 /frood-cc cc            # Switch back to CC subscription
 /frood-cc status        # Show current configuration
 ```

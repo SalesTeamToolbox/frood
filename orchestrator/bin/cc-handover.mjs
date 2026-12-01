@@ -2,7 +2,7 @@
 // cc-handover.mjs — move desktop Claude Code sessions to gateway terminals.
 //
 //   node cc-handover.mjs list [--json]
-//   node cc-handover.mjs pick [--mode go|nvidia] [--dry-run] [--yes] [--force]
+//   node cc-handover.mjs pick [--mode go|zen|nvidia] [--dry-run] [--yes] [--force]
 //
 // Discovery reads every <pid>.json under CC_HANDOVER_SESSIONS (default
 // ~/.claude/sessions), keeps rows whose /proc/<pid>/stat field 22 equals the
@@ -690,7 +690,7 @@ function appendRecord({ row, newId, stream, mode, how, mailed, ok, now }) {
 function usageError(msg) {
   console.error(`cc-handover: ${msg}`);
   console.error("usage: cc-handover.mjs list [--json]");
-  console.error("       cc-handover.mjs pick [--mode go|nvidia] [--dry-run] [--yes] [--force]");
+  console.error("       cc-handover.mjs pick [--mode go|zen|nvidia] [--dry-run] [--yes] [--force]");
   return 2;
 }
 
@@ -729,7 +729,7 @@ async function cmdPick(rest) {
       return usageError(`unexpected argument ${JSON.stringify(a)}`);
     }
   }
-  if (mode !== "go" && mode !== "nvidia") return usageError("--mode must be go or nvidia");
+  if (mode !== "go" && mode !== "zen" && mode !== "nvidia") return usageError("--mode must be go, zen or nvidia");
   const rows = discover({ streams: loadStreams() });
   if (!rows.length) {
     console.log("(no live desktop sessions)");
