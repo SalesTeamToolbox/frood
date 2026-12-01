@@ -157,9 +157,9 @@ itself refuses (then pick another `/model`); subagents run on another provider v
 
 | Provider | Command | Cost | Tier models (opus / sonnet / haiku) |
 |----------|---------|------|--------------------------------------|
-| **OpenCode Go** | `go` | metered | kimi-k3 / glm-5.3-flash / deepseek-v4.1-flash |
-| **Zen** | `zen` | Free | nemotron-3-super-free / qwen3.6-plus-free / minimax-m2.5-free |
-| **Nvidia** | `nvidia` | Free | minimax-m3.1-flash / minimax-m3.1-flash / nemotron-3.5-lightning |
+| **OpenCode Go** | `go` | metered | go-claude/kimi-k3 / go-claude/glm-5.3-flash / go-claude/deepseek-v4.1-flash |
+| **Zen** | `zen` | Free | zen-claude/nemotron-3-super-free / zen-claude/qwen3.6-plus-free / zen-claude/minimax-m2.5-free |
+| **Nvidia** | `nvidia` | Free | nv-claude/minimax-m3.1-flash / nv-claude/minimax-m3.1-flash / nv-claude/nemotron-3.5-lightning |
 | **CC Subscription** | `cc` | Your plan | native subscription models |
 
 **Switch back to CC subscription anytime:**

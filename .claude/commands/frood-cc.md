@@ -17,12 +17,15 @@ is connected in OpenCode is what can be picked in Claude Code. `/gw/v1/routes`
 shows the informational Go pace state (`go_state`).
 
 **Modes:**
-- `go` — Claude Code using OpenCode Go models (kimi-k3 / glm-5.3-flash / deepseek-v4.1-flash)
-  through the gateway. Go spends the same allowance as the oc-workers.
-- `zen` — Claude Code using OpenCode Zen free models (nemotron-3-super-free /
-  qwen3.6-plus-free / minimax-m2.5-free) through the gateway.
-- `nvidia` — Claude Code using Nvidia models (minimax-m3.1-flash / nemotron-3.5-lightning)
-  through the gateway.
+- `go` — Claude Code using OpenCode Go models (go-claude/kimi-k3 /
+  go-claude/glm-5.3-flash / go-claude/deepseek-v4.1-flash) through the
+  gateway. Go spends the same allowance as the oc-workers.
+- `zen` — Claude Code using OpenCode Zen free models
+  (zen-claude/nemotron-3-super-free / zen-claude/qwen3.6-plus-free /
+  zen-claude/minimax-m2.5-free) through the gateway.
+- `nvidia` — Claude Code using Nvidia models
+  (nv-claude/minimaxai/minimax-m3.1-flash /
+  nv-claude/nvidia/nemotron-3.5-lightning-30b-a3b) through the gateway.
 - `cc` — Claude Code on the owner's normal Anthropic subscription (no gateway, no tier vars).
 - `status` — Print one-line Frood health, gateway reachability/auth, the tier
   ids per mode, the live provider set from `/gw/v1/routes`, and the current

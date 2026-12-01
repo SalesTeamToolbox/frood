@@ -61,16 +61,20 @@ ROUTES_URL = f"{GATEWAY_URL}/v1/routes"
 
 ENV_PATH = Path(__file__).resolve().parent / ".env"
 
-# Tier model ids, each overridable by its own env var.
-GO_OPUS_DEFAULT = "kimi-k3"
-GO_SONNET_DEFAULT = "glm-5.3-flash"
-GO_HAIKU_DEFAULT = "deepseek-v4.1-flash"
-ZEN_OPUS_DEFAULT = "nemotron-3-super-free"
-ZEN_SONNET_DEFAULT = "qwen3.6-plus-free"
-ZEN_HAIKU_DEFAULT = "minimax-m2.5-free"
-NV_OPUS_DEFAULT = "minimaxai/minimax-m3.1-flash"
-NV_SONNET_DEFAULT = "minimaxai/minimax-m3.1-flash"
-NV_HAIKU_DEFAULT = "nvidia/nemotron-3.5-lightning-30b-a3b"
+# Tier model ids, each overridable by its own env var. These use the
+# per-provider *-claude/ picker-alias form (not the bare upstream id) so the
+# Custom Opus/Sonnet/Haiku rows collapse into the matching discovered row in
+# Claude Code's /model picker instead of appearing twice under one label.
+# Bare upstream ids route identically; overrides may use either form.
+GO_OPUS_DEFAULT = "go-claude/kimi-k3"
+GO_SONNET_DEFAULT = "go-claude/glm-5.3-flash"
+GO_HAIKU_DEFAULT = "go-claude/deepseek-v4.1-flash"
+ZEN_OPUS_DEFAULT = "zen-claude/nemotron-3-super-free"
+ZEN_SONNET_DEFAULT = "zen-claude/qwen3.6-plus-free"
+ZEN_HAIKU_DEFAULT = "zen-claude/minimax-m2.5-free"
+NV_OPUS_DEFAULT = "nv-claude/minimaxai/minimax-m3.1-flash"
+NV_SONNET_DEFAULT = "nv-claude/minimaxai/minimax-m3.1-flash"
+NV_HAIKU_DEFAULT = "nv-claude/nvidia/nemotron-3.5-lightning-30b-a3b"
 
 GO_OPUS_ENV = "FROOD_CC_GO_OPUS"
 GO_SONNET_ENV = "FROOD_CC_GO_SONNET"
@@ -83,6 +87,19 @@ NV_SONNET_ENV = "FROOD_CC_NV_SONNET"
 NV_HAIKU_ENV = "FROOD_CC_NV_HAIKU"
 
 MODE_LABELS = {"go": "Go", "zen": "Zen", "nvidia": "Nvidia"}
+
+# Picker-alias prefixes (mirror dashboard/gateway.py). The tier NAME shown in
+# the picker strips these so a custom row and its discovered row read alike.
+ALIAS_PREFIXES = ("go-claude/", "zen-claude/", "nv-claude/")
+
+
+def _display_id(tier_id: str) -> str:
+    """Bare upstream id for the picker label (alias prefix stripped)."""
+    for prefix in ALIAS_PREFIXES:
+        if tier_id.startswith(prefix):
+            return tier_id[len(prefix) :]
+    return tier_id
+
 
 CONTEXT_TOKENS_DEFAULT = 128000
 COMPACT_WINDOW_DEFAULT = 100000
@@ -353,9 +370,9 @@ def build_env(
         env["ANTHROPIC_DEFAULT_OPUS_MODEL"] = opus
         env["ANTHROPIC_DEFAULT_SONNET_MODEL"] = sonnet
         env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = haiku
-        env["ANTHROPIC_DEFAULT_OPUS_MODEL_NAME"] = f"{label} {opus}"
-        env["ANTHROPIC_DEFAULT_SONNET_MODEL_NAME"] = f"{label} {sonnet}"
-        env["ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME"] = f"{label} {haiku}"
+        env["ANTHROPIC_DEFAULT_OPUS_MODEL_NAME"] = f"{label} {_display_id(opus)}"
+        env["ANTHROPIC_DEFAULT_SONNET_MODEL_NAME"] = f"{label} {_display_id(sonnet)}"
+        env["ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME"] = f"{label} {_display_id(haiku)}"
         env["ANTHROPIC_DEFAULT_OPUS_MODEL_SUPPORTED_CAPABILITIES"] = ""
         env["ANTHROPIC_DEFAULT_SONNET_MODEL_SUPPORTED_CAPABILITIES"] = ""
         env["ANTHROPIC_DEFAULT_HAIKU_MODEL_SUPPORTED_CAPABILITIES"] = ""

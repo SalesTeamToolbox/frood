@@ -21,6 +21,9 @@ launcher = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(launcher)
 
 GO_IDS = ["kimi-k3", "glm-5.3-flash", "deepseek-v4.1-flash"]
+# What the gateway's /v1/models actually returns for Go: bare ids plus the
+# go-claude/ picker aliases (preflight checks the alias-form tier ids).
+GO_LISTED = GO_IDS + [f"go-claude/{m}" for m in GO_IDS]
 NV_IDS = [
     "minimaxai/minimax-m3.1-flash",
     "minimaxai/minimax-m3.1-flash",
@@ -106,9 +109,9 @@ def test_build_env_go():
     # The copied base ANTHROPIC_BASE_URL is dropped (denylist) then re-set to /gw.
     assert env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8000/gw"
     assert env["ANTHROPIC_AUTH_TOKEN"] == "tok-abc"
-    assert env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "kimi-k3"
-    assert env["ANTHROPIC_DEFAULT_SONNET_MODEL"] == "glm-5.3-flash"
-    assert env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "deepseek-v4.1-flash"
+    assert env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "go-claude/kimi-k3"
+    assert env["ANTHROPIC_DEFAULT_SONNET_MODEL"] == "go-claude/glm-5.3-flash"
+    assert env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "go-claude/deepseek-v4.1-flash"
     assert env["ANTHROPIC_DEFAULT_OPUS_MODEL_NAME"] == "Go kimi-k3"
     assert env["ANTHROPIC_DEFAULT_OPUS_MODEL_SUPPORTED_CAPABILITIES"] == ""
     assert env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "128000"
@@ -123,26 +126,33 @@ def test_build_env_go():
 
 def test_build_env_nvidia_ids():
     env = launcher.build_env("nvidia", "t", {"HOME": "/h"})
-    assert env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "minimaxai/minimax-m3.1-flash"
-    assert env["ANTHROPIC_DEFAULT_SONNET_MODEL"] == "minimaxai/minimax-m3.1-flash"
-    assert env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "nvidia/nemotron-3.5-lightning-30b-a3b"
+    assert env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "nv-claude/minimaxai/minimax-m3.1-flash"
+    assert env["ANTHROPIC_DEFAULT_SONNET_MODEL"] == "nv-claude/minimaxai/minimax-m3.1-flash"
+    assert env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "nv-claude/nvidia/nemotron-3.5-lightning-30b-a3b"
     assert "CLAUDE_CODE_SUBAGENT_MODEL" not in env
 
 
 def test_build_env_zen_ids():
     env = launcher.build_env("zen", "t", {"HOME": "/h"})
-    assert env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "nemotron-3-super-free"
-    assert env["ANTHROPIC_DEFAULT_SONNET_MODEL"] == "qwen3.6-plus-free"
-    assert env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "minimax-m2.5-free"
+    assert env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "zen-claude/nemotron-3-super-free"
+    assert env["ANTHROPIC_DEFAULT_SONNET_MODEL"] == "zen-claude/qwen3.6-plus-free"
+    assert env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "zen-claude/minimax-m2.5-free"
     assert env["ANTHROPIC_DEFAULT_OPUS_MODEL_NAME"] == "Zen nemotron-3-super-free"
+    assert launcher._display_id("go-claude/kimi-k3") == "kimi-k3"
+    assert launcher._display_id("nv-claude/nvidia/nemotron-3.5-lightning-30b-a3b") == (
+        "nvidia/nemotron-3.5-lightning-30b-a3b"
+    )
+    assert launcher._display_id("kimi-k3") == "kimi-k3"
     assert env["FROOD_CC_MODE"] == "zen"
     assert "CLAUDE_CODE_SUBAGENT_MODEL" not in env
 
 
 def test_build_env_subagent_model_set_when_given():
-    env = launcher.build_env("go", "t", {"HOME": "/h"}, subagent_model="qwen3.6-plus-free")
-    assert env["CLAUDE_CODE_SUBAGENT_MODEL"] == "qwen3.6-plus-free"
-    assert env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "kimi-k3"
+    env = launcher.build_env(
+        "go", "t", {"HOME": "/h"}, subagent_model="zen-claude/qwen3.6-plus-free"
+    )
+    assert env["CLAUDE_CODE_SUBAGENT_MODEL"] == "zen-claude/qwen3.6-plus-free"
+    assert env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "go-claude/kimi-k3"
 
 
 def test_build_env_cc_no_gateway_vars():
@@ -272,7 +282,7 @@ def test_preflight_down_start_then_healthy_in_n_seconds(monkeypatch, capsys):
     def fetch(url, headers, timeout=5.0):
         if "/health" in url:
             return (next(states, 200), None, "")
-        return (200, {"data": [{"id": m} for m in GO_IDS]}, "")
+        return (200, {"data": [{"id": m} for m in GO_LISTED]}, "")
 
     monkeypatch.setattr(launcher, "_fetch_json", fetch)
     calls = []
@@ -291,7 +301,7 @@ def test_preflight_down_start_then_healthy_in_n_seconds(monkeypatch, capsys):
 def test_preflight_down_unit_missing_starts_adhoc(monkeypatch, capsys):
     # systemctl cat non-zero: systemd-run frood-adhoc, never a child process.
     monkeypatch.setattr(launcher, "ensure_token", lambda p=None: "tok")
-    _patch_fetch(monkeypatch, 200, 200, {"data": [{"id": m} for m in GO_IDS]})
+    _patch_fetch(monkeypatch, 200, 200, {"data": [{"id": m} for m in GO_LISTED]})
     calls = []
     _patch_systemctl(monkeypatch, calls, cat_code=1)
     sleeps = []
@@ -327,7 +337,7 @@ def test_preflight_new_token_restarts(monkeypatch, capsys):
     fake_token.just_generated = True
     monkeypatch.setattr(launcher, "ensure_token", fake_token)
     monkeypatch.setattr(launcher, "_health_ok", lambda: True)
-    _patch_fetch(monkeypatch, 200, 200, {"data": [{"id": m} for m in GO_IDS]})
+    _patch_fetch(monkeypatch, 200, 200, {"data": [{"id": m} for m in GO_LISTED]})
     calls = []
     _patch_systemctl(monkeypatch, calls, cat_code=0)
     with pytest.raises(SystemExit) as exc:
@@ -479,7 +489,7 @@ def test_no_check_skips_tier_list_for_nvidia(monkeypatch, capsys):
 # --- launch --------------------------------------------------------------------
 
 
-def _setup_launch_mocks(monkeypatch, models=GO_IDS):
+def _setup_launch_mocks(monkeypatch, models=GO_LISTED):
     monkeypatch.setattr(launcher, "ensure_token", lambda p=None: FAKE_TOKEN)
     _patch_fetch(monkeypatch, 200, 200, {"data": [{"id": m} for m in models]})
     monkeypatch.setattr(launcher, "find_claude", lambda env: "/usr/bin/claude")
@@ -673,13 +683,13 @@ def test_pick_subagent_model_prefers_free_other_provider():
         "qwen3.6-plus-free": ["zen:qwen3.6-plus-free"],
         "minimaxai/minimax-m3.1-flash": ["nvidia:minimaxai/minimax-m3.1-flash"],
     }
-    assert launcher.pick_subagent_model("go", routes) == "qwen3.6-plus-free"
-    assert launcher.pick_subagent_model("zen", routes) == "minimaxai/minimax-m3.1-flash"
-    assert launcher.pick_subagent_model("nvidia", routes) == "qwen3.6-plus-free"
+    assert launcher.pick_subagent_model("go", routes) == "zen-claude/qwen3.6-plus-free"
+    assert launcher.pick_subagent_model("zen", routes) == "nv-claude/minimaxai/minimax-m3.1-flash"
+    assert launcher.pick_subagent_model("nvidia", routes) == "zen-claude/qwen3.6-plus-free"
 
 
 def test_pick_subagent_model_none_when_alone():
-    assert launcher.pick_subagent_model("go", {"kimi-k3": ["go:kimi-k3"]}) is None
+    assert launcher.pick_subagent_model("go", {"go-claude/kimi-k3": ["go:kimi-k3"]}) is None
     assert launcher.pick_subagent_model("go", {}) is None
     assert launcher.pick_subagent_model("go", None) is None
 
@@ -879,7 +889,7 @@ def test_handover_node_missing(monkeypatch, capsys):
 
 def test_check_healthy_exits_0(monkeypatch, capsys):
     monkeypatch.setattr(launcher, "ensure_token", lambda p=None: "tok")
-    _patch_fetch(monkeypatch, 200, 200, {"data": [{"id": m} for m in GO_IDS]})
+    _patch_fetch(monkeypatch, 200, 200, {"data": [{"id": m} for m in GO_LISTED]})
     monkeypatch.setattr(
         launcher,
         "find_claude",
@@ -893,7 +903,8 @@ def test_check_healthy_exits_0(monkeypatch, capsys):
 def test_zen_check_healthy_exits_0(monkeypatch, capsys):
     monkeypatch.setattr(launcher, "ensure_token", lambda p=None: "tok")
     zen_ids = ["nemotron-3-super-free", "qwen3.6-plus-free", "minimax-m2.5-free"]
-    _patch_fetch(monkeypatch, 200, 200, {"data": [{"id": m} for m in zen_ids]})
+    zen_listed = zen_ids + [f"zen-claude/{m}" for m in zen_ids]
+    _patch_fetch(monkeypatch, 200, 200, {"data": [{"id": m} for m in zen_listed]})
     monkeypatch.setattr(
         launcher,
         "find_claude",
@@ -924,7 +935,7 @@ def test_check_healthy_with_claude_env_unset(monkeypatch, capsys):
             monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(launcher, "ensure_token", lambda p=None: "tok")
     monkeypatch.setattr(launcher, "_health_ok", lambda: True)
-    _patch_fetch(monkeypatch, 200, 200, {"data": [{"id": m} for m in GO_IDS]})
+    _patch_fetch(monkeypatch, 200, 200, {"data": [{"id": m} for m in GO_LISTED]})
     with pytest.raises(SystemExit) as exc:
         launcher.main(["go", "--check"])
     assert exc.value.code == 0
