@@ -70,6 +70,12 @@
 //   `handleEvent` for the same stream+key return `paged` before acting, and a later `dpage` for it silent.
 //   Safe because events are acked first — an entry suppresses only a second report of one event, never a
 //   distinct event — and because the ledger key carries the stream, so no other stream can match it.
+//   A session-driven `ACTION critic` / `ACTION resume-worker` decision (the desk returns
+//   `session-driven` and never acts) wakes the holder the same way — `desk: <run> finished —
+//   your move`, once per key, class `now`, with the ACTION line, the worker's RESULT line and the
+//   report path — then re-mails once `ORCH_DRIVEN_NUDGE_MIN` (default 10) minutes later while still
+//   open, and past `ORCH_DRIVEN_ORPHAN_MIN` (default 30) pages the owner through the orphan path.
+//   The desk still never runs the critic or the resume itself.
 // step: one line for one event. Already acked and its action's effect is present -> `DONE <key>` (nothing to do);
 //   acked without the effect -> the stored line again (retry after a crash or /clear); otherwise it decides, acks
 //   and prints exactly one line: `ACTION critic <ticket.json> <out> <findings-r<N>.md> <N>`,
@@ -104,7 +110,7 @@ import { appendAck, appendEvent, atomicWrite, listStreams, migrate, noteStream, 
 import { gate } from "./verdict-gate.mjs";
 import { checkScope, diffFrom, matchAny } from "./scope-check.mjs";
 import { workerOutcome } from "./outcome.mjs";
-import { openEscalations, orphanLedgerKey, parentSession, resolvePeerSession, streamOrphaned, ticketResolved } from "./orphan.mjs";
+import { holderSession, openEscalations, orphanLedgerKey, parentSession, resolvePeerSession, streamOrphaned, ticketResolved } from "./orphan.mjs";
 export { streamOrphaned } from "./orphan.mjs";
 import { killPid, processStart, isZombie, sameStart } from "./proc-tree.mjs";
 import { agentModel, isPolicyFree, isDown, modelAllowed, policyReason } from "./pool-health.mjs";
@@ -131,6 +137,19 @@ const isStr = (v) => typeof v === "string";
 const digestMin = () => {
   const n = Number(process.env.ORCH_DIGEST_MIN);
   return Number.isFinite(n) && n >= 0 ? n : 15;
+};
+
+// A session-driven decision the holder has not acted on is re-mailed `ORCH_DRIVEN_NUDGE_MIN`
+// (default 10) minutes after the first wake, and the owner is paged `ORCH_DRIVEN_ORPHAN_MIN`
+// (default 30) minutes after it when the holder is gone or has not touched the stream since.
+// Parsed like the other ORCH_* numbers at use time (honours a test's fake clock env).
+export const drivenNudgeMin = () => {
+  const n = Number(process.env.ORCH_DRIVEN_NUDGE_MIN);
+  return Number.isFinite(n) && n >= 0 ? n : 10;
+};
+export const drivenOrphanMin = () => {
+  const n = Number(process.env.ORCH_DRIVEN_ORPHAN_MIN);
+  return Number.isFinite(n) && n >= 0 ? n : 30;
 };
 
 // Only the daemon queues (EGM F): `daemonRun` flips this on, and the interactive
@@ -398,8 +417,11 @@ function noticeAllowed(id, s = null) {
 
 // `cls` is the mail class (mailClass's own answer when the caller passes nothing). `out.queued` is
 // set when the daemon queue took the mail instead of sending it, so dpage can treat it as mailed
-// without losing the distinction (EGM G).
-function notifyHeldSession(stream, key, reason, cls = mailClass(reason), out = {}) {
+// without losing the distinction (EGM G). `extra` is a session-driven wake-up override:
+// `{ subject, body }` replaces the `desk: <reason>` subject and the reason/Stream/Event body while
+// keeping the nested-parent copy, the digest drain and the once-only ledger behaviour. The nested
+// copy keeps the override subject with a `[nested <stream>]` marker after the `desk: ` prefix.
+function notifyHeldSession(stream, key, reason, cls = mailClass(reason), out = {}, extra = null) {
   const s = readStream(stream);
   const toSession = s?.held_session;
   if (typeof toSession !== "string" || !HELD_SESSION_RE.test(toSession)) return false;
@@ -408,6 +430,10 @@ function notifyHeldSession(stream, key, reason, cls = mailClass(reason), out = {
   // resolved at use time — never stored mapped — so a `local_…` host id still tracks its session.
   const rawParent = typeof s?.held_parent === "string" && s.held_parent ? s.held_parent : null;
   const parent = rawParent ? resolvePeerSession(rawParent) : null;
+  const overrideSubject = extra && typeof extra.subject === "string" ? extra.subject : null;
+  const overrideBody = extra && typeof extra.body === "string" ? extra.body : null;
+  const nestedSubject = (subject) =>
+    subject.startsWith("desk: ") ? `desk: [nested ${stream}] ${subject.slice("desk: ".length)}` : `desk: [nested ${stream}] ${subject}`;
 
   // The daemon queues digest-class mail (EGM F): a separate item for the child and for the parent,
   // each landing in that recipient's own digest. Queued counts as mailed (EGM G). The write is
@@ -427,11 +453,11 @@ function notifyHeldSession(stream, key, reason, cls = mailClass(reason), out = {
     cls = "now"; // fail open: mail at once; nothing was persisted (atomic write)
   }
   if (cls === "digest") cls = "now"; // interactive (flag off): mail at once, exactly as today
-  let body =
-    `${reason}\n\nStream: ${stream}\nEvent: ${key}\nResolve with:\n  node ${SELF_BIN} step ${stream} ${key} --by ${by}\n` +
-    `After you handle it: node ${SELF_BIN} resolve ${stream} ${key} --note "<what you did>"\n`;
+  let body = overrideBody ??
+    (`${reason}\n\nStream: ${stream}\nEvent: ${key}\nResolve with:\n  node ${SELF_BIN} step ${stream} ${key} --by ${by}\n` +
+    `After you handle it: node ${SELF_BIN} resolve ${stream} ${key} --note "<what you did>"\n`);
   // `notice:` subjects only reach Claude Code holders (D).
-  const childSubject = cls === "notice" && noticeAllowed(toSession, s) ? `notice: desk: ${reason}` : `desk: ${reason}`;
+  const childSubject = overrideSubject ?? (cls === "notice" && noticeAllowed(toSession, s) ? `notice: desk: ${reason}` : `desk: ${reason}`);
   // Mandate item 3: only a `now`-class reason flushes that recipient's queue under `Also pending:`
   // (a notice mail never drains it — peer-mail-wake.js relays only the subject, so queued
   // escalations would otherwise vanish from the orchestrator's context). An interactive
@@ -446,9 +472,9 @@ function notifyHeldSession(stream, key, reason, cls = mailClass(reason), out = {
     if (parent && parent !== toSession) {
       let pbody = body;
       if (parentP.lines) pbody += `\nAlso pending:\n${parentP.lines}\n`;
-      const parentSubject = cls === "notice" && noticeAllowed(parent)
+      const parentSubject = overrideSubject ? nestedSubject(overrideSubject) : (cls === "notice" && noticeAllowed(parent)
         ? `notice: desk: [nested ${stream}] ${reason}`
-        : `desk: [nested ${stream}] ${reason}`;
+        : `desk: [nested ${stream}] ${reason}`);
       parentMailed = sendDeskMail(parent, parentSubject, pbody);
     }
     // Drop an item only when its recipient's mail sent; a failed send keeps its items for the next tick.
@@ -964,7 +990,7 @@ export function readDaemonState() {
   try {
     const s = JSON.parse(fs.readFileSync(daemonStateFile(), "utf8"));
     if (s && typeof s === "object") {
-      const st = { retries: s.retries ?? {}, paged: Array.isArray(s.paged) ? s.paged : [], pagedIds: Array.isArray(s.pagedIds) ? s.pagedIds : [], errors: s.errors ?? {}, orphaned: Array.isArray(s.orphaned) ? s.orphaned : [] };
+      const st = { retries: s.retries ?? {}, paged: Array.isArray(s.paged) ? s.paged : [], pagedIds: Array.isArray(s.pagedIds) ? s.pagedIds : [], errors: s.errors ?? {}, orphaned: Array.isArray(s.orphaned) ? s.orphaned : [], driven: s.driven && typeof s.driven === "object" && !Array.isArray(s.driven) ? s.driven : {} };
       // Loop-stay ids sit in `paged` already stream-scoped. Adopt them on EVERY read, before the
       // pre-schema upgrade below: the two changes can board in either order, and the file dpage-scope
       // writes already has `pagedIds`, so the once-only upgrade would never run for it.
@@ -980,7 +1006,7 @@ export function readDaemonState() {
       return st;
     }
   } catch {}
-  return { retries: {}, paged: [], pagedIds: [], errors: {}, orphaned: [] };
+  return { retries: {}, paged: [], pagedIds: [], errors: {}, orphaned: [], driven: {} };
 }
 function writeDaemonState(s) {
   fs.mkdirSync(daemonDir(), { recursive: true });
@@ -2451,6 +2477,12 @@ export async function handleEvent(stream, key, by) {
   if (line.startsWith("DONE ") || line === "DONE" || line.startsWith("HELD ")) return { stream, key, line, outcome: "noop" };
   if (wasPaged(state, stream, key)) return { stream, key, line, outcome: "paged" }; // this stream already escalated it: never re-page
   const out = await actOn(stream, key, events, line);
+  // A session-driven ACTION is the holder's job, not the desk's — but the holder may be gone
+  // (its wait ended, the app restarted). Wake it once so the stall is visible; the desk still
+  // never runs the critic or the resume itself. ESCALATE merge is already woken below.
+  if (out.outcome === "session-driven" && (line.startsWith("ACTION critic ") || line.startsWith("ACTION resume-worker "))) {
+    wakeDrivenHolder(stream, key, line, events);
+  }
   wakeHolder(stream, key, line, out);
   return out;
 }
@@ -2571,6 +2603,281 @@ export function wakeHolder(stream, key, decision, result) {
   // Held streams only: with no held_session this returns without a word, and it is the one page the
   // Mandate left alone (the desktop fallback stays dpage's, on the paths dpage owns).
   notifyHeldSession(stream, key, reason, cls);
+}
+
+// ---------------------------------------------------------------- session-driven wake-up (desk-driven-wake)
+
+// A session-driven ACTION critic / resume-worker decision stays for the holder's own session to
+// run — but that session may be gone (its wait ended, a background task was lost, the app
+// restarted), and then nothing ever wakes it: the run sits done with an unresolved decision and
+// the board reads "working" with no live run. So the first time the desk sees the decision it
+// mails the holder (and the nested parent, like every other wake-up) once per key, class `now`:
+//   subject `desk: <run> finished — your move`
+//   body: the exact ACTION line to run, the worker's RESULT line, and the report path.
+// The existing `ESCALATE merge` session-driven case already wakes through COMPLETION_RE above and
+// is left unchanged — this never fires for it, so a merge decision is never mailed twice.
+// Ledger: the same once-only `wasPaged`/`markPaged` entry as every other wake-up, plus a
+// `driven` timer entry (`{ wake, nudge, orphan }` ms) in state.json that survives a daemon
+// restart and drives the nudge/orphan sweep below. The desk still never acts: no spawn, no ack.
+const DRIVEN_ACTION_RE = /^(ACTION critic|ACTION resume-worker)\b/;
+
+// The ticket.json an ACTION decision belongs to: ACTION critic names it directly, ACTION
+// resume-worker names an --out whose directory holds it (resumeTicketPath's derivation).
+function actionTicketPath(line) {
+  let m = /^ACTION critic (\S+) \S+ \S+ \d+$/.exec(line);
+  if (m) return m[1];
+  m = /^ACTION resume-worker (.+)$/.exec(line);
+  if (m) return resumeTicketPath(m[1]);
+  return null;
+}
+
+// The worker's RESULT line: the first `RESULT: …` line of the run's out file, else the run-done
+// event's own outcome. Never throws; a missing out file reads as an unknown outcome.
+function resultLineOf(key, line, events) {
+  let out = null;
+  let m = /^ACTION critic \S+ (\S+) \S+ \d+$/.exec(line);
+  if (m) out = m[1];
+  else if ((m = /--out ([\s\S]+) --session /.exec(line))) out = m[1];
+  if (out) {
+    try {
+      const rm = /^RESULT:.*$/m.exec(fs.readFileSync(out, "utf8"));
+      if (rm) return rm[0].trim();
+    } catch {}
+  }
+  const ev = events?.get(key);
+  const o = ev?.outcome ?? ev?.exit ?? ev?.effective;
+  return o == null ? "outcome: unknown" : `outcome: ${o}`;
+}
+
+// Subject + body for a session-driven wake-up mail. `head` (the nudge's "still waiting" line)
+// prefixes the body when given; the ACTION line, RESULT line and report path are always present.
+function drivenMail(stream, key, line, events, head = null) {
+  const run = runOfKey(key) ?? key;
+  const tp = actionTicketPath(line);
+  const ticket = tp ? readTicket(tp) : null;
+  const report = ticket && typeof ticket.report === "string" && ticket.report ? ticket.report : "(unknown)";
+  const result = resultLineOf(key, line, events);
+  const subject = `desk: ${run} finished — your move`;
+  const body =
+    `${head ? `${head}\n\n` : ""}Run ${run} on stream ${stream} finished and needs its session:\n\n` +
+    `${line}\n${result}\nReport: ${report}\n\nResolve with:\n  node ${SELF_BIN} step ${stream} ${key}\n` +
+    `After you handle it: node ${SELF_BIN} resolve ${stream} ${key} --note "<what you did>"\n`;
+  return { subject, body };
+}
+
+// Exported as the unit-test seam (like wakeHolder): no lock, no sleep. Returns true when the
+// wake-up mail was handed to the holder (or parent); the once-only ledger is marked beforehand,
+// so a failed send still counts as woken — exactly like dpage's once-only page.
+export function wakeDrivenHolder(stream, key, line, events) {
+  if (!DRIVEN_ACTION_RE.test(line ?? "")) return false;
+  const id = wakeId(stream, key);
+  const state = readDaemonState();
+  if (wasPaged(state, stream, key)) return false; // already woke the holder for this event
+  const { subject, body } = drivenMail(stream, key, line, events);
+  try {
+    markPaged(state, stream, key, id);
+    state.driven[id] = { wake: nowMs(), nudge: null, orphan: null };
+    writeDaemonState(state);
+  } catch (e) {
+    console.error(`daemon: cannot record driven wake-up: ${e.message}`);
+    return false;
+  }
+  console.log(`daemon: waking the holder: ${runOfKey(key) ?? key} finished — your move (${stream} ${key})`);
+  return notifyHeldSession(stream, key, line, "now", {}, { subject, body });
+}
+
+// True when the stream shows activity newer than `sinceMs`: a pointer write (claim, notes) or a
+// newer event or ack line. An ESCALATE ack is still stream activity here — unlike
+// orphan.mjs streamActivity, which excludes it as "the desk reporting its own dead end": for a
+// driven stall any desk or session write after the wake means someone is on it.
+function streamTouchedSince(stream, sinceMs) {
+  try {
+    const s = readStream(stream);
+    if (s) {
+      for (const t of [s.held_at, s.noted_at, s.written_at, s.consumed_at, s.claim?.at]) {
+        const ms = Date.parse(t ?? "");
+        if (Number.isFinite(ms) && ms > sinceMs) return true;
+      }
+    }
+  } catch {}
+  try {
+    for (const e of readEvents(stream)) {
+      const ms = Date.parse(e.at ?? "");
+      if (Number.isFinite(ms) && ms > sinceMs) return true;
+    }
+  } catch {}
+  try {
+    for (const a of readAckLines(stream)) {
+      const ms = Date.parse(a.at ?? "");
+      if (Number.isFinite(ms) && ms > sinceMs) return true;
+    }
+  } catch {}
+  return false;
+}
+
+// True when a run was queued after `sinceMs`: the session dispatched again, so the stall is over.
+function queuedSince(stream, sinceMs) {
+  try {
+    for (const e of readEvents(stream)) {
+      if (e.kind !== "queued") continue;
+      const ms = Date.parse(e.at ?? "");
+      if (Number.isFinite(ms) && ms > sinceMs) return true;
+    }
+  } catch {}
+  return false;
+}
+
+// The nudge/orphan sweep for still-open session-driven decisions. Runs every daemon tick from
+// driveOnce (and is the unit-test seam: no lock, no sleep, fake clock via ORCH_NOW_MS).
+//   - An unresolved session-driven ACTION decision with no timer entry anchors one silently at
+//     the decision ack's time (the wake mail went out via handleEvent, or predates this ledger).
+//   - `ORCH_DRIVEN_NUDGE_MIN` (default 10) after the wake with the decision still open: re-mail
+//     once ("still waiting: …"), holder + nested parent, class `now`.
+//   - `ORCH_DRIVEN_ORPHAN_MIN` (default 30) after the wake and still open: when the holder session
+//     is not live, or is live but has not touched the stream since the wake, page the owner
+//     through the existing orphan page path — the stall lands in escalations.jsonl as
+//     `driven-stall <run> idle <age> — /frood-next <stream>` (so it names the stream, the run,
+//     the idle time and the one resume command, and `desk resolve` can close it), then
+//     pageOrphanOrParent pages once per claim like any other orphan.
+//   - A resolved ack or a newly queued run drops the timer: the session acted, nothing pages.
+// The desk still never runs the critic or the resume itself on any of these paths.
+export function sweepDriven(now = nowMs()) {
+  let state;
+  try {
+    state = readDaemonState();
+  } catch {
+    return [];
+  }
+  if (!state.driven || typeof state.driven !== "object" || Array.isArray(state.driven)) state.driven = {};
+  let dirty = false;
+  let streams;
+  try {
+    streams = listStreams(now);
+  } catch {
+    return [];
+  }
+  for (const s of streams) {
+    if (!s || s.status === "done" || s.status === "parked") continue;
+    let acks;
+    try {
+      acks = readAckLines(s.name);
+    } catch {
+      continue;
+    }
+    const resolvedKeys = new Set(acks.filter((l) => l.resolved).map((l) => l.key));
+    const live = new Set();
+    for (const c of acks) {
+      if (!c || c.resolved || resolvedKeys.has(c.key)) continue;
+      if (typeof c.action !== "string") continue;
+      if (!DRIVEN_ACTION_RE.test(c.action)) continue;
+      let driven = false;
+      try {
+        driven = sessionDriven(s.name, actionTicketPath(c.action)).driven;
+      } catch {
+        driven = false;
+      }
+      if (!driven) continue;
+      const id = wakeId(s.name, c.key);
+      live.add(id);
+      let entry = state.driven[id];
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        entry = null;
+      }
+      const ackMs = Date.parse(c.at ?? "");
+      const wake = entry && Number.isFinite(entry.wake) ? entry.wake : (Number.isFinite(ackMs) ? ackMs : now);
+      // Acted: a run queued after the wake means the session dispatched again — no timer at all.
+      if (queuedSince(s.name, wake)) {
+        if (entry) {
+          delete state.driven[id];
+          dirty = true;
+        }
+        continue;
+      }
+      if (!entry) {
+        // Anchor silently: the wake mail went out via handleEvent (or predates this ledger);
+        // timers run from the decision ack's time.
+        state.driven[id] = { wake, nudge: null, orphan: null };
+        dirty = true;
+        continue;
+      }
+      if (queuedSince(s.name, entry.wake)) {
+        delete state.driven[id];
+        dirty = true;
+        continue;
+      }
+      if (entry.nudge == null && now - entry.wake >= drivenNudgeMin() * 60000) {
+        let events = null;
+        try {
+          events = eventsOf(s.name);
+        } catch {
+          events = null;
+        }
+        const run = runOfKey(c.key) ?? c.key;
+        const ageMin = Math.max(0, Math.floor((now - entry.wake) / 60000));
+        const { subject, body } = drivenMail(s.name, c.key, c.action, events, `still waiting: ${run} on ${s.name} is still open (${ageMin}m since the run finished).`);
+        console.log(`daemon: nudging the holder: still waiting on ${run} (${s.name} ${c.key})`);
+        notifyHeldSession(s.name, c.key, c.action, "now", {}, { subject, body });
+        entry.nudge = now;
+        dirty = true;
+      }
+      if (entry.orphan == null && now - entry.wake >= drivenOrphanMin() * 60000) {
+        let holder = null;
+        try {
+          holder = holderSession(s.name);
+        } catch {
+          holder = null;
+        }
+        let touched = false;
+        try {
+          touched = streamTouchedSince(s.name, entry.wake);
+        } catch {
+          touched = false;
+        }
+        if (!holder || !holder.alive || !touched) {
+          const run = runOfKey(c.key) ?? c.key;
+          const idle = fmtAge(now - entry.wake);
+          const reason = `driven-stall ${run} idle ${idle} — /frood-next ${s.name}`;
+          try {
+            fs.mkdirSync(daemonDir(), { recursive: true });
+            fs.appendFileSync(daemonEscFile(), JSON.stringify({ at: new Date(now).toISOString(), stream: s.name, key: c.key, reason }) + "\n");
+          } catch (e) {
+            console.error(`daemon: cannot record driven stall: ${e.message}`);
+          }
+          console.log(`daemon: driven stall open ${idle} — ${s.name}/${run}: run /frood-next ${s.name}`);
+          pageOrphanOrParent(s.name);
+          // pageOrphanOrParent wrote the orphan ledger through its own read: re-read so the
+          // write below keeps its entry instead of clobbering it with this stale state.
+          try {
+            state = readDaemonState();
+          } catch {}
+          if (!state.driven || typeof state.driven !== "object" || Array.isArray(state.driven)) state.driven = {};
+          const kept = state.driven[id];
+          if (kept && typeof kept === "object" && !Array.isArray(kept)) {
+            kept.orphan = now;
+          } else {
+            state.driven[id] = { wake: entry.wake, nudge: entry.nudge ?? null, orphan: now };
+          }
+          entry = state.driven[id];
+          dirty = true;
+        }
+      }
+    }
+    // A timer whose decision is gone (resolved, or never driven) must not nudge or page later.
+    for (const id of Object.keys(state.driven)) {
+      if (id.startsWith(s.name + "\0") && !live.has(id)) {
+        delete state.driven[id];
+        dirty = true;
+      }
+    }
+  }
+  if (dirty) {
+    try {
+      writeDaemonState(state);
+    } catch (e) {
+      console.error(`daemon: cannot record driven sweep: ${e.message}`);
+    }
+  }
+  return [];
 }
 
 // Rehearsal line for the board round a live verdictFlow would record (see recordBoardRound): the slug and
@@ -2993,6 +3300,9 @@ export async function driveOnce(ctx, opts = {}) {
       if (m) handled.push(await handleEvent(m[1], m[2], opts.by));
     }
     if (!opts.skipVerdicts) await sweepVerdicts(opts);
+    try {
+      sweepDriven();
+    } catch {}
     sweepOrphans();
     return handled;
   } finally {

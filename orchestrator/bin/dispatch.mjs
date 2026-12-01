@@ -50,6 +50,8 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { slotConfig, readSample, allowedSlots, heldCount } from "./slots.mjs";
 import { activeRuns } from "./oc-worker.mjs";
+import { sessionDriven } from "./desk.mjs";
+import { readAckLines, readEvents } from "./handoff.mjs";
 
 // build defaults to "auto" (the live machine slots decision, WORKER_SLOTS_MIN..MAX) for every Frood repo;
 // an adapter integer pins it. train stays 1: trains and suites are serial.
@@ -514,6 +516,69 @@ function outMsOf(run) {
   return best;
 }
 
+/** An unresolved session-driven decision still waiting on its session, or null.
+ *  A working ticket whose last run is done has no live run to show — but when its newest
+ *  unresolved ACTION critic / resume-worker ack belongs to a session-driven run (ticket.json
+ *  driver=session or a native-critic board round), the ticket is stalled, not idle: the holder
+ *  must run that ACTION line itself. Returns { run, key, age_s } (age since the run finished),
+ *  or null when there is no such decision or a newer run was queued since (the session acted).
+ *  Read-only: every read fails soft. */
+const DRIVEN_CRITIC_RE = /^ACTION critic (\S+) \S+ \S+ \d+$/;
+function drivenTicketPath(action) {
+  const m = DRIVEN_CRITIC_RE.exec(action);
+  if (m) return m[1];
+  const r = /^ACTION resume-worker (.+)$/.exec(action);
+  if (r) {
+    const o = /--out ([\s\S]+) --session /.exec(r[1]);
+    if (o) return path.join(path.dirname(o[1]), "ticket.json");
+  }
+  return null;
+}
+const runOfDrivenKey = (key) => {
+  const m = /^(?:run:(.+):(?:queued|done|dead)|verdict:(.+))$/.exec(key);
+  return m ? (m[1] ?? m[2]) : null;
+};
+function drivenStallFor(stream, now) {
+  if (!stream) return null;
+  let acks;
+  try {
+    acks = readAckLines(stream);
+  } catch {
+    return null;
+  }
+  const resolved = new Set(acks.filter((l) => l.resolved).map((l) => l.key));
+  for (let i = acks.length - 1; i >= 0; i--) {
+    const c = acks[i];
+    if (!c || c.resolved || resolved.has(c.key)) continue;
+    if (typeof c.action !== "string") continue;
+    if (!DRIVEN_CRITIC_RE.test(c.action) && !c.action.startsWith("ACTION resume-worker ")) continue;
+    let driven = false;
+    try {
+      driven = sessionDriven(stream, drivenTicketPath(c.action)).driven;
+    } catch {
+      driven = false;
+    }
+    if (!driven) continue;
+    // A run queued after the decision means the session acted: not a stall.
+    const ackMs = Date.parse(c.at ?? "");
+    try {
+      const fresh = readEvents(stream).some((e) => e.kind === "queued" && Number.isFinite(Date.parse(e.at ?? "")) && Date.parse(e.at) > ackMs);
+      if (fresh) continue;
+    } catch {}
+    const run = runOfDrivenKey(c.key);
+    let ageMs = null;
+    try {
+      const evs = readEvents(stream);
+      const done = (run && evs.find((e) => e.key === `run:${run}:done`)) || evs.find((e) => e.key === c.key) || c;
+      const t = Date.parse(done.at ?? "");
+      if (Number.isFinite(t)) ageMs = now - t;
+    } catch {}
+    if (ageMs == null || ageMs < 0) ageMs = 0;
+    return { run: run ?? c.key, key: c.key, age_s: ageMs / 1000 };
+  }
+  return null;
+}
+
 /** Age in seconds of the last line of a stream's events.jsonl, or null. */
 function streamLastAgeS(stream, now) {
   if (!stream) return null;
@@ -618,11 +683,15 @@ export function statusData(root, opts = {}) {
       seg = `${t.id} ${shortAgent(run.agent)} ${fmtDurS(elapsed_s ?? 0)}${warn ? " ⚠" : ""}`;
       runSegs.push({ elapsed_s: elapsed_s ?? 0, seg });
     }
+    // No live run, but the stream holds an unresolved session-driven decision: the ticket is
+    // waiting on its session, not idle. Read once per ticket; fails soft to no stall.
+    const waiting = runObj ? null : drivenStallFor(t.stream || (t.assignment && t.assignment.stream) || t.id, now);
     ticketRows.push({
       id: t.id,
       stage: t.stage,
       session: (t.assignment && t.assignment.session) || null,
       run: runObj,
+      ...(waiting ? { waiting_session: waiting } : {}),
       ...(streamAgeOf(t.stream || (t.assignment && t.assignment.stream) || (run && run.stream)) != null
         ? { last_event_age_s: streamAgeOf(t.stream || (t.assignment && t.assignment.stream) || (run && run.stream)) }
         : {}),
@@ -669,10 +738,11 @@ function statusTable(rows) {
   ];
   for (const t of rows) {
     const r = t.run;
+    const w = !r && t.waiting_session ? t.waiting_session : null;
     lines.push(
       `${pad(t.id, 16)}${pad(t.stage, 9)}${pad(t.session, 16)}${pad(r ? r.pid : "-", 6)}${
         pad(r ? shortAgent(r.agent) : "-", 16)
-      }${pad(r ? fmtDurS(r.elapsed_s) : "-", 10)}${pad(r ? fmtDurS(r.out_age_s) : "-", 9)}${r ? (r.alive ? "yes" : "no") : "-"}`
+      }${pad(r ? fmtDurS(r.elapsed_s) : "-", 10)}${pad(r ? fmtDurS(r.out_age_s) : w ? fmtDurS(w.age_s) : "-", 9)}${r ? (r.alive ? "yes" : "no") : w ? `waiting-session ${fmtDurS(w.age_s)}` : "-"}`
     );
   }
   return lines.join("\n");
