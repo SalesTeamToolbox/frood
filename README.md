@@ -149,9 +149,9 @@ python frood-cc-launcher.py status     # Health, tier ids, live providers
 ```
 
 **Strict routing:** the gateway serves the picked model exactly — never a silent
-substitution. When Go pace is over, Go requests are refused 429 (pick another
-`/model`); subagents run on another provider via `CLAUDE_CODE_SUBAGENT_MODEL`,
-never by quiet substitution.
+substitution, never an early refusal. The subscription is used until the upstream
+itself refuses (then pick another `/model`); subagents run on another provider via
+`CLAUDE_CODE_SUBAGENT_MODEL`, never by quiet substitution.
 
 **Available providers:**
 

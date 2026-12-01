@@ -157,13 +157,12 @@ def test_passthrough_ignores_live_go_snapshot(monkeypatch, tmp_path):
     """GW-21: the /gw request path never consults the live go-usage snapshot.
 
     HOME points at a temp dir whose go-usage.jsonl says weekly pct 99 with a
-    fresh ``at``. If the gateway read the live default
-    (~/.config/orchestrator/go-usage.jsonl), this request would be refused
-    429 (pace "over" vs the 90 % limit). _settings() instead points the
-    gateway at a missing temp file (pace "unknown", allowed), so the request
-    returns 200 - proving the live default is never consulted. The same
-    request with ``gateway_go_usage_path=<that 99 % file>`` is refused 429,
-    proving the setting - not HOME - is what the gateway reads.
+    fresh ``at``. The gateway never blocks on pace — the subscription is used
+    until Go itself refuses — so the request returns 200 even against the
+    99 % file, proving the live default is never even consulted as a gate.
+    The same request with ``gateway_go_usage_path=<that 99 % file>`` also
+    returns 200: the setting feeds only the informational ``go_state`` in
+    /gw/v1/routes, never a refusal.
     """
     fake_home = tmp_path / "home"
     (fake_home / ".config" / "orchestrator").mkdir(parents=True)
@@ -178,8 +177,8 @@ def test_passthrough_ignores_live_go_snapshot(monkeypatch, tmp_path):
     resp = client.post("/gw/v1/messages", json=_msg_body(stream=True), headers=AUTH_BEARER)
     assert resp.status_code == 200
 
-    # Same request, same process: point the gateway at the 99 % snapshot =>
-    # refused 429, so the setting is what the gateway reads.
+    # Same request, same process: pointing the gateway at the 99 % snapshot
+    # still serves — pace never blocks.
     client2 = _client_for(
         monkeypatch,
         _settings(
@@ -189,7 +188,7 @@ def test_passthrough_ignores_live_go_snapshot(monkeypatch, tmp_path):
         _streaming_handler(seen),
     )
     resp2 = client2.post("/gw/v1/messages", json=_msg_body(stream=True), headers=AUTH_BEARER)
-    assert resp2.status_code == 429
+    assert resp2.status_code == 200
 
 
 # -- bar 2: upstream request shape -------------------------------------------

@@ -184,7 +184,7 @@ topic: docs/atlas/routes.md
 
 ### /gw/v1/messages
 handler: dashboard.gateway.build_gateway_router
-decides: requested id -> its single provider via dashboard.gateway.plan_route (strict: never substituted; Go pace over via dashboard.gateway.read_go_state refuses 429, missing keys refuse 503; claude-id block and loopback gates via dashboard.gateway.check_gateway_auth) or refused; Zen/Nvidia legs _attempt_openai translate Anthropic -> OpenAI through dashboard/gateway_translate.py, waiting-and-retrying on 429 (<=3 retries, <=30 s)
+decides: requested id -> its single provider via dashboard.gateway.plan_route (strict: never substituted, never pre-refused; pace via dashboard.gateway.read_go_state is informational only; missing keys refuse 503; claude-id block and loopback gates via dashboard.gateway.check_gateway_auth) or refused; Zen/Nvidia legs _attempt_openai translate Anthropic -> OpenAI through dashboard/gateway_translate.py, waiting-and-retrying on 429 (<=3 retries, <=30 s)
 sibling traps: /gw/v1/routes, /gw/v1/models, /gw/v1/messages/count_tokens, /llm/v1/messages, /v1/messages
 topic: docs/atlas/routes.md
 

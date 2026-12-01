@@ -3,8 +3,9 @@
 Go ids are forwarded to OpenCode Go; Zen and Nvidia ids are translated to
 OpenAI Chat Completions and served from their own upstream. Routing is
 strict: the requested model is served by exactly its provider, never
-substituted. When the pace guard reads "over", Go requests are refused 429;
-missing keys refuse 503. Subagents are pointed at other providers by the
+substituted, never pre-refused. The pace snapshot is informational only
+(/gw/v1/routes); the subscription is used until the upstream itself refuses.
+Missing keys refuse 503. Subagents are pointed at other providers by the
 launcher, never by silent substitution here.
 
 No network and no real keys: the upstream is one httpx.MockTransport that
@@ -86,8 +87,8 @@ def _client_for(
 ):
     """create_app TestClient with a host-dispatching mock upstream.
 
-    ``usage_path`` pins the pace snapshot; when None a missing temp path is
-    used so the pace guard reads "unknown" (allowed) deterministically.
+    ``usage_path`` pins the pace snapshot for the informational go_state;
+    when None a missing temp path is used deterministically.
     ``db_path`` pins the Go-key sqlite lookup; when None the real XDG default
     applies (pass a missing path to force "no Go key" deterministically).
     """
@@ -334,43 +335,31 @@ def _write_zen_credential_db(path, key):
 
 
 def test_plan_go_ok_single_candidate():
-    """GW-T3-01a: Go id with pace ok => [go], no second candidate."""
-    candidates, error = plan_route("kimi-k3", _tables(), "ok")
+    """GW-T3-01a: Go id => [go], no second candidate."""
+    candidates, error = plan_route("kimi-k3", _tables())
     assert error is None
     assert candidates == [("go", "kimi-k3")]
 
 
-def test_plan_go_unknown_state_still_go():
-    """GW-T3-01b: unknown pace counts as allowed => Go."""
-    candidates, error = plan_route("kimi-k3", _tables(), "unknown")
+def test_plan_go_never_gated_by_pace():
+    """GW-T3-01b/c: the pace snapshot is not consulted — a Go id always
+    plans Go. The subscription is used until Go itself refuses."""
+    candidates, error = plan_route("kimi-k3", _tables())
     assert error is None
     assert candidates == [("go", "kimi-k3")]
-
-
-def test_plan_go_over_refuses_429():
-    """GW-T3-01c: pace over => 429 naming the spent allowance, never a substitute."""
-    candidates, error = plan_route("kimi-k3", _tables(), "over")
-    assert candidates == []
-    assert error is not None and error.status == 429
-    assert error.kind == "rate_limit_error"
-    assert "OpenCode Go allowance is nearly spent" in error.message
-    assert error.headers.get("x-should-retry") == "false"
-
-
-def test_plan_go_over_unmapped_still_429():
-    """GW-T3-01d: pace over refuses even with openai keys present."""
-    tables = _tables(nvidia={}, zen={})
-    candidates, error = plan_route("glm-5.3-flash", tables, "over")
-    assert candidates == []
-    assert error is not None and error.status == 429
+    # Even with empty openai tables and keys, the Go plan stands.
+    tables = _tables(nvidia={}, zen={}, nvidia_key="", zen_key="")
+    candidates, error = plan_route("glm-5.3-flash", tables)
+    assert error is None
+    assert candidates == [("go", "glm-5.3-flash")]
 
 
 def test_plan_zen_id():
     """GW-T3-01e: Zen id => [zen]; empty key => 503."""
-    candidates, error = plan_route("qwen3.6-plus-free", _tables(), "ok")
+    candidates, error = plan_route("qwen3.6-plus-free", _tables())
     assert error is None
     assert candidates == [("zen", "qwen3.6-plus-free")]
-    candidates, error = plan_route("qwen3.6-plus-free", _tables(zen_key=""), "ok")
+    candidates, error = plan_route("qwen3.6-plus-free", _tables(zen_key=""))
     assert candidates == []
     assert error is not None and error.status == 503
     assert "ZEN_API_KEY" in error.message
@@ -378,7 +367,7 @@ def test_plan_zen_id():
 
 def test_plan_nvidia_id():
     """GW-T3-01e-ii: Nvidia id => [nvidia]."""
-    candidates, error = plan_route(NV_UPSTREAM, _tables(), "ok")
+    candidates, error = plan_route(NV_UPSTREAM, _tables())
     assert error is None
     assert candidates == [("nvidia", NV_UPSTREAM)]
 
@@ -390,7 +379,7 @@ def test_plan_claude_refused_in_either_table():
         nvidia={"nvidia/claude-x": "nvidia/claude-x"},
     )
     for model in ("claude-sonnet-4-6", "nvidia/claude-x", "CLAUDE-y"):
-        candidates, error = plan_route(model, tables, "ok")
+        candidates, error = plan_route(model, tables)
         assert candidates == []
         assert error is not None and error.status == 403
 
@@ -401,13 +390,13 @@ def test_plan_claude_segments():
     assert is_claude_model("nvidia/Claude-y")
     assert not is_claude_model("kimi-k3")
     assert not is_claude_model("myclaude-ish")
-    candidates, error = plan_route("anthropic/claude-x", _tables(), "ok")
+    candidates, error = plan_route("anthropic/claude-x", _tables())
     assert candidates == [] and error is not None and error.status == 403
 
 
 def test_plan_unknown_404():
     """GW-T3-01h: unknown id => 404 pointing at /gw/v1/models."""
-    candidates, error = plan_route("gpt-zzz", _tables(), "ok")
+    candidates, error = plan_route("gpt-zzz", _tables())
     assert candidates == []
     assert error is not None and error.status == 404
     assert error.kind == "not_found_error"
@@ -416,15 +405,15 @@ def test_plan_unknown_404():
 
 def test_plan_no_zen_key_zen_id_503():
     """GW-T3-01i-ii: empty Zen key => Zen id is 503 (Go unaffected)."""
-    candidates, error = plan_route("qwen3.6-plus-free", _tables(zen_key=""), "ok")
+    candidates, error = plan_route("qwen3.6-plus-free", _tables(zen_key=""))
     assert candidates == [] and error is not None and error.status == 503
-    candidates, error = plan_route("kimi-k3", _tables(zen_key=""), "ok")
+    candidates, error = plan_route("kimi-k3", _tables(zen_key=""))
     assert error is None and candidates == [("go", "kimi-k3")]
 
 
 def test_plan_no_nvidia_key_nvidia_id_503():
     """GW-T3-01j: Nvidia id with an empty key => 503."""
-    candidates, error = plan_route(NV_UPSTREAM, _tables(nvidia_key=""), "ok")
+    candidates, error = plan_route(NV_UPSTREAM, _tables(nvidia_key=""))
     assert candidates == []
     assert error is not None and error.status == 503
     assert "NVIDIA_API_KEY" in error.message
@@ -432,24 +421,10 @@ def test_plan_no_nvidia_key_nvidia_id_503():
 
 def test_plan_non_str_key_counts_as_empty():
     """GW-T3-01k: a non-str key counts as empty."""
-    candidates, error = plan_route(NV_UPSTREAM, _tables(nvidia_key=MagicMock()), "ok")
+    candidates, error = plan_route(NV_UPSTREAM, _tables(nvidia_key=MagicMock()))
     assert candidates == [] and error is not None and error.status == 503
-    candidates, error = plan_route("qwen3.6-plus-free", _tables(zen_key=MagicMock()), "ok")
+    candidates, error = plan_route("qwen3.6-plus-free", _tables(zen_key=MagicMock()))
     assert candidates == [] and error is not None and error.status == 503
-
-
-def test_plan_over_no_keys_still_429():
-    """GW-T3-01l: pace over with no openai keys => 429 with x-should-retry."""
-    tables = _tables(nvidia={}, zen={}, nvidia_key="", zen_key="")
-    candidates, error = plan_route("kimi-k3", tables, "over")
-    assert candidates == []
-    assert error is not None and error.status == 429
-    assert error.kind == "rate_limit_error"
-    assert error.headers.get("x-should-retry") == "false"
-    # Same when the keys are missing but tables are populated.
-    tables = _tables(nvidia_key="", zen_key="")
-    candidates, error = plan_route("kimi-k3", tables, "over")
-    assert candidates == [] and error is not None and error.status == 429
 
 
 def test_plan_go_wins_when_in_both_tables():
@@ -459,14 +434,14 @@ def test_plan_go_wins_when_in_both_tables():
         zen={"shared": "shared", "qwen3.6-plus-free": "qwen3.6-plus-free"},
         nvidia={"shared": "shared", NV_UPSTREAM: NV_UPSTREAM},
     )
-    candidates, error = plan_route("shared", tables, "ok")
+    candidates, error = plan_route("shared", tables)
     assert error is None
     assert candidates == [("go", "shared")]
 
 
 def test_plan_zen_id_missing_key_503_names_env():
     """Zen ids name their key source when keyless."""
-    candidates, error = plan_route("qwen3.6-plus-free", _tables(zen_key=""), "ok")
+    candidates, error = plan_route("qwen3.6-plus-free", _tables(zen_key=""))
     assert error is not None and "ZEN_API_KEY" in error.message
 
 
@@ -935,45 +910,52 @@ def test_go_error_body_unreadable_502(monkeypatch, tmp_path, caplog):
     assert len(go_seen) == 1
 
 
-def test_pace_over_429_openai_untouched(monkeypatch, tmp_path):
-    """GW-T3-06c: pace over => 429 naming the spent allowance, upstream untouched."""
-    seen: list[httpx.Request] = []
+def test_pace_over_still_serves_go(monkeypatch, tmp_path):
+    """GW-T3-06c: pace over never blocks — Go 200 is served with go:<id>."""
+    go_seen: list[httpx.Request] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen.append(request)
-        raise AssertionError("no upstream may be called")
+    def go_handler(request: httpx.Request) -> httpx.Response:
+        go_seen.append(request)
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/json"},
+            json={"id": "msg_1", "type": "message"},
+        )
+
+    def other_handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no OpenAI upstream may be called for a Go id")
 
     client = _client_for(
         monkeypatch,
         _settings(),
-        handler,
+        _split_handler(go_handler, other_handler, other_handler),
         usage_path=_write_snapshot(tmp_path, weekly=_window(pct=95)),
     )
     resp = client.post("/gw/v1/messages", json=_msg_body(model="kimi-k3"), headers=AUTH)
-    assert resp.status_code == 429
-    assert resp.json()["error"]["type"] == "rate_limit_error"
-    assert "OpenCode Go allowance is nearly spent" in resp.json()["error"]["message"]
-    assert "/model" in resp.json()["error"]["message"]
-    assert resp.headers["x-should-retry"] == "false"
-    assert resp.headers["x-frood-route"] == "none"
-    assert seen == []
+    assert resp.status_code == 200
+    assert resp.headers["x-frood-route"] == "go:kimi-k3"
+    assert len(go_seen) == 1
 
 
-# -- bar 6: pace over -----------------------------------------------------------
+# -- bar 6: pace is informational ------------------------------------------------
 
 
-def test_pace_over_go_never_called(monkeypatch, tmp_path):
-    """GW-T3-06: pace over refuses 429 before any upstream; nothing called."""
+def test_pace_over_go_attempted_upstream_decides(monkeypatch, tmp_path):
+    """GW-T3-06: pace over still attempts Go; Go's own 429 passes through."""
     go_seen: list[httpx.Request] = []
     other_seen: list[httpx.Request] = []
 
     def go_handler(request: httpx.Request) -> httpx.Response:
         go_seen.append(request)
-        raise AssertionError("Go must not be called when pace is over")
+        return httpx.Response(
+            429,
+            headers={"content-type": "application/json", "retry-after": "7"},
+            json={"type": "error", "error": {"type": "rate_limit_error", "message": "slow"}},
+        )
 
     def other_handler(request: httpx.Request) -> httpx.Response:
         other_seen.append(request)
-        raise AssertionError("no OpenAI upstream may serve a refused Go request")
+        raise AssertionError("no OpenAI upstream may substitute for a Go id")
 
     client = _client_for(
         monkeypatch,
@@ -987,32 +969,36 @@ def test_pace_over_go_never_called(monkeypatch, tmp_path):
         headers=AUTH,
     )
     assert resp.status_code == 429
-    assert resp.headers["x-frood-route"] == "none"
-    assert go_seen == []
+    assert resp.headers["x-frood-route"] == "go:kimi-k3"
+    assert resp.headers["x-should-retry"] == "false"
+    assert resp.headers["retry-after"] == "7"
+    assert len(go_seen) == 1
     assert other_seen == []
 
 
-def test_pace_over_no_keys_still_429(monkeypatch, tmp_path):
-    """GW-T3-06b: pace over with no openai keys => 429, upstream untouched."""
-    seen: list[httpx.Request] = []
+def test_pace_over_no_keys_still_serves_go(monkeypatch, tmp_path):
+    """GW-T3-06b: pace over with no openai keys still serves Go 200."""
+    go_seen: list[httpx.Request] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen.append(request)
-        raise AssertionError("no upstream may be called")
+    def go_handler(request: httpx.Request) -> httpx.Response:
+        go_seen.append(request)
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/json"},
+            json={"id": "msg_1", "type": "message"},
+        )
 
     client = _client_for(
         monkeypatch,
         _settings(zen_api_key="", nvidia_api_key=""),
-        handler,
+        _split_handler(go_handler, go_handler, go_handler),
         db_path=str(tmp_path / "nope-keys.db"),
         usage_path=_write_snapshot(tmp_path, weekly=_window(pct=95)),
     )
     resp = client.post("/gw/v1/messages", json=_msg_body(model="kimi-k3"), headers=AUTH)
-    assert resp.status_code == 429
-    assert resp.json()["error"]["type"] == "rate_limit_error"
-    assert resp.headers["x-should-retry"] == "false"
-    assert resp.headers["x-frood-route"] == "none"
-    assert seen == []
+    assert resp.status_code == 200
+    assert resp.headers["x-frood-route"] == "go:kimi-k3"
+    assert len(go_seen) == 1
 
 
 # -- bar 7: Nvidia 429 ----------------------------------------------------------
@@ -1659,7 +1645,11 @@ def test_nvidia_read_error_502(monkeypatch, tmp_path):
 
 
 def test_pre_route_refusals_carry_route_none(monkeypatch, tmp_path):
-    """(b) claude 403, unknown 404, pace-over 429, no-key 503 => x-frood-route: none."""
+    """(b) claude 403, unknown 404, no-key 503 => x-frood-route: none.
+
+    Pace-over is not a refusal: a Go id with a 95 % snapshot is still
+    attempted (see GW-T3-06), so it is asserted there, not here.
+    """
     seen: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -1680,18 +1670,6 @@ def test_pre_route_refusals_carry_route_none(monkeypatch, tmp_path):
     client = _client_for(monkeypatch, _settings(), handler)
     resp = client.post("/gw/v1/messages", json=_msg_body(model="gpt-zzz"), headers=AUTH)
     assert resp.status_code == 404
-    assert resp.headers["x-frood-route"] == "none"
-
-    # pace-over 429 (strict: refused before any key check).
-    client = _client_for(
-        monkeypatch,
-        _settings(zen_api_key="", nvidia_api_key=""),
-        handler,
-        db_path=str(tmp_path / "nope-keys.db"),
-        usage_path=_write_snapshot(tmp_path, weekly=_window(pct=95)),
-    )
-    resp = client.post("/gw/v1/messages", json=_msg_body(model="kimi-k3"), headers=AUTH)
-    assert resp.status_code == 429
     assert resp.headers["x-frood-route"] == "none"
 
     # no-key 503 (nvidia id, no key anywhere).

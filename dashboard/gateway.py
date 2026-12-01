@@ -3,16 +3,18 @@ Go, Zen and Nvidia.
 
 Terminal Claude Code talks native Anthropic Messages (streaming + tool use)
 to ``POST /gw/v1/messages``. The requested model id is served by exactly the
-provider it names — never substituted. A Go-routed id is forwarded unchanged
-(except ``model``, rewritten to the routed upstream id) to the OpenCode Go
-endpoint ``<GATEWAY_GO_BASE_URL>/messages``; a Zen- or Nvidia-routed id is
-translated to OpenAI Chat Completions (``dashboard/gateway_translate.py``)
-and served from its own ``/chat/completions`` endpoint. When the Go pace
-guard reads ``over`` — or a Go attempt fails — the request is refused with
-the cause named, instead of being silently served by another provider. The
-caller picks another model with ``/model``; subagent tiers are pointed at
-other providers by the launcher (``CLAUDE_CODE_SUBAGENT_MODEL``), never by
-silent substitution here.
+provider it names — never substituted, never pre-refused. A Go-routed id is
+forwarded unchanged (except ``model``, rewritten to the routed upstream id)
+to the OpenCode Go endpoint ``<GATEWAY_GO_BASE_URL>/messages``; a Zen- or
+Nvidia-routed id is translated to OpenAI Chat Completions
+(``dashboard/gateway_translate.py``) and served from its own
+``/chat/completions`` endpoint. The subscription is used until it is gone:
+Go's own 429/402/5xx answers pass through unchanged, so an exhausted
+allowance surfaces as the upstream's refusal (pick another ``/model``).
+The pace snapshot (``read_go_state``) is informational only — shown in
+``GET /gw/v1/routes`` so callers can see pressure coming — and never blocks
+a request. Subagent tiers are pointed at other providers by the launcher
+(``CLAUDE_CODE_SUBAGENT_MODEL``), never by silent substitution here.
 
 Security properties (see Mandates gw-t1, gw-t3):
 - Fail closed: an empty/non-str token refuses every request with 503.
@@ -265,8 +267,8 @@ def read_go_state(
     ``resets_at`` still in the future. "unknown" for a missing/unparsable
     file, a snapshot without a parseable ``at``, or a snapshot older than
     6 h (staleness uses the snapshot's ``at``, not the file mtime).
-    "unknown" counts as allowed: Go itself refuses with 429 when it is
-    really out. A window
+    "unknown" is just another reading: pace never blocks a request, it
+    only feeds the informational ``go_state`` in GET /gw/v1/routes. A window
     with a missing or non-number ``pct`` is skipped. Cached for 60 s on
     the injected clock (``now``); ``now`` defaults to ``time.time()``.
     """
@@ -303,19 +305,17 @@ class PlanError:
     headers: dict[str, str] = field(default_factory=dict)
 
 
-def plan_route(
-    model_id: str, tables: RouteTables, go_state: str
-) -> tuple[list[Candidate], PlanError | None]:
+def plan_route(model_id: str, tables: RouteTables) -> tuple[list[Candidate], PlanError | None]:
     """Route one model id to its single upstream candidate.
 
     Pure: no I/O. ``claude*`` is refused (403) before anything else, for
     every provider. Each routed id gives exactly its own provider — a
-    Go-routed id gives ``[go]``; when ``go_state == "over"`` the plan is a
-    429 naming the spent allowance (pick another ``/model``), never a silent
-    substitution. A Zen-routed id gives ``[zen]`` (503 with an empty Zen
-    key); an Nvidia-routed id gives ``[nvidia]`` (503 with an empty Nvidia
-    key). Unknown ids give 404 pointing at ``/gw/v1/models``. When an id is
-    in more than one table, Go wins, then Zen.
+    Go-routed id always gives ``[go]``; the pace snapshot never blocks, so
+    the subscription is used until Go itself refuses (its 429/402/5xx pass
+    through unchanged). A Zen-routed id gives ``[zen]`` (503 with an empty
+    Zen key); an Nvidia-routed id gives ``[nvidia]`` (503 with an empty
+    Nvidia key). Unknown ids give 404 pointing at ``/gw/v1/models``. When an
+    id is in more than one table, Go wins, then Zen.
     """
     if is_claude_model(model_id):
         return (
@@ -333,17 +333,6 @@ def plan_route(
     zen_key = tables.zen_key if isinstance(tables.zen_key, str) else ""
     nv_key = tables.nvidia_key if isinstance(tables.nvidia_key, str) else ""
     if model_id in go_table:
-        if go_state == "over":
-            return (
-                [],
-                PlanError(
-                    429,
-                    "rate_limit_error",
-                    "gateway: OpenCode Go allowance is nearly spent; "
-                    "pick another /model (see /gw/v1/models)",
-                    {"x-should-retry": "false"},
-                ),
-            )
         return ([("go", go_table[model_id])], None)
     if model_id in zen_table:
         if not zen_key:
@@ -1091,7 +1080,8 @@ def build_gateway_router(
         model_id = body.get("model", "")
         if not isinstance(model_id, str) or not model_id:
             return error_response(400, "invalid_request_error", "gateway: missing model")
-        go_state = await asyncio.to_thread(read_go_state, usage_path, pace_max, time.time())
+        # The pace snapshot never gates: Go itself refuses when the
+        # allowance is really spent, and its answer passes through unchanged.
         # Resolve the OpenAI-upstream keys lazily at request time, once, then
         # cached: configured value (build-time) > env *_API_KEY > credential
         # db row (``integration_id`` 'opencode' for Zen, 'nvidia' for
@@ -1107,7 +1097,7 @@ def build_gateway_router(
             zen_key=effective_zen_key or "",
             nvidia_key=effective_nvidia_key or "",
         )
-        candidates, plan_error = plan_route(model_id, keyed, go_state)
+        candidates, plan_error = plan_route(model_id, keyed)
         if plan_error is not None:
             # Pre-route refusals name no provider or upstream.
             headers = dict(plan_error.headers or {})

@@ -9,11 +9,12 @@ run the launcher below, so this command is the backup path when the CC
 subscription is already at 100%.
 
 **Strict routing:** the gateway serves the picked model exactly — never a
-silent substitution. When Go pace is over, Go requests are refused 429 (pick
-another `/model`); subagents run on another provider via
-`CLAUDE_CODE_SUBAGENT_MODEL`, never by quiet substitution. `/gw/v1/models`
-lists only providers that have keys, so what is connected in OpenCode is
-what can be picked in Claude Code.
+silent substitution, never an early refusal. The subscription is used until
+the upstream itself refuses (then pick another `/model`); subagents run on
+another provider via `CLAUDE_CODE_SUBAGENT_MODEL`, never by quiet
+substitution. `/gw/v1/models` lists only providers that have keys, so what
+is connected in OpenCode is what can be picked in Claude Code. `/gw/v1/routes`
+shows the informational Go pace state (`go_state`).
 
 **Modes:**
 - `go` — Claude Code using OpenCode Go models (kimi-k3 / glm-5.3-flash / deepseek-v4.1-flash)
