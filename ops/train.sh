@@ -539,7 +539,14 @@ run_test_file() {
   set -m
   case "$f" in
     *.py)
-      TMPDIR="$train_tmp" TMP="$train_tmp" TEMP="$train_tmp" timeout -k 10 "$TRAIN_PYTEST_TIMEOUT" "$PYTEST_PYTHON" -m pytest "$f" -q >>"$pytest_log" 2>&1 < /dev/null &
+      # pytest must be importable by the python interpreter. System python3
+      # resolves user site-packages from $HOME; a redirected HOME (e.g. a test
+      # fake home) hides pytest installed in the real home's site-packages.
+      # Run the python child with a real home so the test gate can always
+      # import pytest, without changing train.sh's own HOME usage.
+      real_home="$(getent passwd "${LOGNAME:-$(id -un)}" 2>/dev/null | cut -d: -f6)"
+      real_home="${real_home:-$HOME}"
+      TMPDIR="$train_tmp" TMP="$train_tmp" TEMP="$train_tmp" HOME="$real_home" timeout -k 10 "$TRAIN_PYTEST_TIMEOUT" "$PYTEST_PYTHON" -m pytest "$f" -q >>"$pytest_log" 2>&1 < /dev/null &
       child_pid=$!
       ;;
     *.test.mjs|*.test.js)
