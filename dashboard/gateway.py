@@ -1279,16 +1279,19 @@ def build_gateway_router(
         names: dict[str, str] = {}
 
         def _add_models(provider: str, model_ids: list[str], table: dict, prefix: str, label: str):
+            # Store just the upstream model id; build_route_view adds the
+            # provider prefix when rendering /gw/v1/routes.
             for model_id in model_ids:
                 if model_id not in listed:
                     listed.append(model_id)
                     names[model_id] = model_id
-                    table[model_id] = f"{provider}:{model_id}"
-            for alias in (f"{prefix}{mid}" for mid in model_ids):
+                    table[model_id] = model_id
+            for mid in model_ids:
+                alias = f"{prefix}{mid}"
                 if alias not in listed:
                     listed.append(alias)
-                    names[alias] = f"{label} {alias.removeprefix(prefix)}"
-                    table[alias] = f"{provider}:{alias.removeprefix(prefix)}"
+                    names[alias] = f"{label} {mid}"
+                    table[alias] = mid
 
         # --- Go (fail-closed: only list/fetch when routed_models is non-empty) ---
         go_key = await _read_go_key()
