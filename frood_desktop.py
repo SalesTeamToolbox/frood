@@ -274,17 +274,26 @@ def _provider_for_model(model: dict) -> str | None:
 # ─── Frood process ──────────────────────────────────────────────────────────
 
 
+# pgrep pattern for a frood.py process, including forms started with arguments
+# (e.g. `frood.py --port 8000`). The leading anchor excludes `test_frood.py`
+# and `frood_desktop.py` themselves; the trailing anchor requires the script
+# name to end the token (space or end of command line).
+FROOD_PGREP_PATTERN = r"(^|[ /])frood\.py( |$)"
+
+
 def is_frood_running() -> bool:
     """Check if *this* Frood (`frood.py`) is running.
 
-    The pattern anchors on the script name at the end of the command line so
-    `test_frood.py`, `frood_desktop.py` or any other command line merely
-    mentioning ``frood.py`` does not match. Bracketing the first letter keeps
-    pgrep from matching itself.
+    Matches command lines where ``frood.py`` is the script name, including when
+    it is launched with arguments (``frood.py --port 8000``). The leading
+    ``(^|[ /])`` anchor excludes ``test_frood.py`` and similar, and the trailing
+    ``( |$)`` excludes ``frood_desktop.py``. Bracketing is unnecessary because
+    the pattern is passed as a single argv element to pgrep, so pgrep cannot
+    match itself.
     """
     try:
         result = subprocess.run(
-            ["pgrep", "-f", "[f]rood.py$"],
+            ["pgrep", "-f", FROOD_PGREP_PATTERN],
             capture_output=True,
             text=True,
         )

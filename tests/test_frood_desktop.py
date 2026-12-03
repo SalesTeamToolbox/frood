@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -163,6 +164,20 @@ def test_has_graphical_display_false_headless(monkeypatch):
     monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
     monkeypatch.setenv("XDG_SESSION_TYPE", "")
     assert frood_desktop.has_graphical_display() is False
+
+
+# ─── is_frood_running pgrep pattern ─────────────────────────────────────────
+
+
+def test_is_frood_running_pattern_matches_frood_starts_only():
+    """FROOD_PGREP_PATTERN matches frood.py with or without arguments and not
+    test_frood.py / frood_desktop.py."""
+    pattern = frood_desktop.FROOD_PGREP_PATTERN
+    assert re.search(pattern, "python frood.py")
+    assert re.search(pattern, "/x/.venv/bin/python /x/frood.py --port 8000")
+    assert re.search(pattern, "/x/.venv/bin/python frood.py --port 8000")
+    assert not re.search(pattern, "pytest tests/test_frood.py")
+    assert not re.search(pattern, "python3 /x/frood_desktop.py")
 
 
 # ─── main() no display: exits 0, one-line message, no pystray import ─────
