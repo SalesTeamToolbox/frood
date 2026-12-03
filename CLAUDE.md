@@ -70,71 +70,7 @@ cc or           # OpenRouter (paid)
 cc status       # Show current configuration
 ```
 
-## Frood Desktop App — System Tray Gateway Manager
-
-The **Frood Desktop App** (`frood_desktop.py`) is a system tray application that automatically manages your Frood gateway connection. It runs on Wayland (Hyprland, GNOME, KDE) and X11.
-
-### What It Does
-
-| Feature | Description |
-|---------|-------------|
-| **Auto-Switch** | Detects gateway up/down → toggles OpenCode `api_base` to the Frood gateway |
-| **Auto-Launch** | Starts `python frood.py` if the gateway is down and auto-start is enabled |
-| **Live Status** | Tray icon: ● green (healthy), ◐ amber (degraded), ● red (down) |
-| **Manual Controls** | Start/Stop/Restart Frood, toggle gateway mode, open dashboard |
-
-### Installation (One-Time)
-
-From the Frood repository root:
-
-```bash
-./install_desktop_app.sh
-```
-
-This installs:
-- Desktop entry → `~/.local/share/applications/frood-desktop.desktop`
-- Autostart → `~/.config/autostart/frood-desktop.desktop` (auto-starts on graphical login)
-- Systemd unit → `~/.config/systemd/user/frood-desktop.service` (written, not enabled; holds no API keys)
-
-### Usage
-
-```bash
-# Start now
-systemctl --user start frood-desktop
-
-# Or run directly (from a graphical session)
-python3 frood_desktop.py
-```
-
-### Auto-Start on Login
-
-The app auto-starts via the XDG autostart entry (`~/.config/autostart/frood-desktop.desktop`) on graphical login (Wayland/X11).
-
-### What Happens Automatically
-
-| Scenario | Action |
-|----------|--------|
-| Gateway comes up | OpenCode `api_base` set to `http://127.0.0.1:8000/gw` |
-| Gateway goes down | OpenCode `api_base` removed (direct mode) |
-| Frood not running | Starts `python frood.py` (if auto-start enabled) |
-
-### Tray Menu Controls
-
-- **Auto-start Frood** — Launch gateway on app start
-- **Auto-switch on failure** — Toggle gateway/direct mode automatically
-- **Gateway Mode: ON/OFF** — Manual override (OpenCode `api_base` only)
-- **Open Dashboard** — Opens http://localhost:8000
-- **Open Gateway Models** — Opens http://localhost:8000/gw/v1/models
-
-### Requirements
-
-- Linux with Wayland (Hyprland, GNOME, KDE) or X11
-- `libappindicator-gtk3` (Wayland tray support)
-- Python packages: `pystray`, `pillow` (install once, e.g. `pip install --user pystray pillow`)
-
-### API Keys
-
-Set your provider keys (`ZEN_API_KEY`, `NVIDIA_API_KEY`, `OPENAI_API_KEY`, …) in your environment. On each start, `frood.py` copies any keys missing from `.env` into `.env` (mode 0600); keys already in `.env` are never overwritten. The tray app reads credentials at runtime via OpenCode and never writes key values to disk.
+## Frood Desktop App — documented in README.md ("## 🖥️ Frood Desktop App"); kept out of CLAUDE.md since it is loaded on every session.
 
 ## Key Rules
 

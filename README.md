@@ -702,7 +702,7 @@ python3 frood_desktop.py
 
 ### API Keys
 
-Set your provider keys (`ZEN_API_KEY`, `NVIDIA_API_KEY`, `OPENAI_API_KEY`, …) in your environment. On each start, `frood.py` copies any keys missing from `.env` into `.env` (mode 0600); keys already in `.env` are never overwritten. The tray app reads credentials at runtime via OpenCode and never writes key values to disk.
+Set your provider keys (`ZEN_API_KEY`, `NVIDIA_API_KEY`, `OPENAI_API_KEY`, …) in your environment. On each start, `frood.py` copies any keys missing from `.env` into `.env` (mode 0600); keys already in `.env` are never overwritten. The tray app never reads or writes API keys — it only toggles the OpenCode config (`api_base`) and never writes key values anywhere.
 
 ---
 
