@@ -9,7 +9,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { mkdtempSync, rmSync } from "node:fs";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -143,4 +143,35 @@ test("writeJson: Date calls toJSON", () => {
   const expected = JSON.stringify(value, null, 2) + "\n";
   const out = runScript(`const value = { d: new Date(0) };\nawait writeJson(value);`);
   assert.equal(out, expected, `Date/toJSON: ${out}`);
+});
+
+test("writeJson: closed stdout (EPIPE) is a clean exit 0", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "jsonout-test-"));
+  try {
+    const jsonout = path.join(here, "jsonout.mjs");
+    const script = path.join(dir, "run.mjs");
+    // Large output so the child is mid-write (buffering past a flush) when
+    // stdout's read end is closed; its next write raises EPIPE.
+    fs.writeFileSync(
+      script,
+      `import { writeJson } from "${jsonout}";\nconst value = { rows: Array.from({ length: 40000 }, (_, i) => ({ id: i, txt: "padding " + "x".repeat(100) })) };\nawait writeJson(value);\n`,
+      "utf8",
+    );
+    const node = spawn(process.execPath, [script], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    // Close stdout's read end immediately (mirrors `| head -1` closing the
+    // pipe). jsonout turns EPIPE into process.exit(0).
+    node.stdout.destroy();
+    const code = await new Promise((resolve) => {
+      const t = setTimeout(() => resolve(null), 20000);
+      node.on("exit", (c) => {
+        clearTimeout(t);
+        resolve(c);
+      });
+    });
+    assert.equal(code, 0, `expected exit 0 on EPIPE, got ${code}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
