@@ -356,14 +356,10 @@ def _persist_env_keys_safely(env_file: Path) -> None:
     try:
         persist_env_keys(env_file)
     except (OSError, UnicodeError):  # noqa: BLE001
-        logger.warning("Failed to persist environment keys into .env")
+        print("Failed to persist environment keys into .env", file=sys.stderr)
 
 
 def main():
-    # Persist known API keys from the environment into .env (missing keys
-    # only). Guarded: a bad .env must not prevent Frood from starting.
-    _persist_env_keys_safely(Path(__file__).parent / ".env")
-
     parser = argparse.ArgumentParser(description="Frood — The answer to all your tasks")
     subparsers = parser.add_subparsers(dest="command")
 
@@ -450,6 +446,11 @@ def main():
         handler.run(args)
     else:
         # Default: start dashboard + services
+        # Persist known API keys from the environment into .env (missing keys
+        # only). Guarded: a bad .env must not prevent Frood from starting. The
+        # guard's warning goes to stderr, never stdout, so subcommands that
+        # print JSON (cli-setup detect) are never contaminated.
+        _persist_env_keys_safely(Path(__file__).parent / ".env")
         print("Frood v2.0 initializing (MCP architecture)...", flush=True)
         is_standalone = args.standalone or settings.standalone_mode
         _migrate_data_dir()

@@ -187,6 +187,7 @@ def _run_dotenv_probe(tmp_path: Path) -> subprocess.CompletedProcess:
     env["GEMINI_API_KEY"] = "probe-fake-gemini-not-real"
     return subprocess.run(
         [sys.executable, str(probe), str(repo_root)],
+        cwd=scratch,
         capture_output=True,
         text=True,
         env=env,
@@ -211,9 +212,10 @@ def test_import_frood_leaves_dotenv_byte_identical(tmp_path):
     assert "dotenv byte-identical after import: True" in proc.stdout
 
 
-def test_persist_env_keys_failure_warns_once_no_keys(tmp_path, monkeypatch, caplog):
+def test_persist_env_keys_failure_warns_once_no_keys(tmp_path, monkeypatch, capsys):
     """main()'s persist_env_keys call is guarded: OSError and UnicodeError log
-    one warning with no key names or values and do not crash startup."""
+    one warning to stderr (never stdout) with no key names or values and do not
+    crash startup."""
     monkeypatch.chdir(tmp_path)
     import frood
 
@@ -223,18 +225,99 @@ def test_persist_env_keys_failure_warns_once_no_keys(tmp_path, monkeypatch, capl
         raise OSError("disk full")
 
     monkeypatch.setattr(frood, "persist_env_keys", boom)
-    with caplog.at_level(logging.WARNING):
-        frood._persist_env_keys_safely(env_file)
-    assert "Failed to persist environment keys into .env" in caplog.text
-    from core.env_persist import API_KEYS
-
-    for key in API_KEYS:
-        assert key not in caplog.text  # no key names, no key values
+    frood._persist_env_keys_safely(env_file)
 
     def unicode_boom(*a, **k):
         raise UnicodeError("bad bytes")
 
     monkeypatch.setattr(frood, "persist_env_keys", unicode_boom)
-    with caplog.at_level(logging.WARNING):
-        frood._persist_env_keys_safely(env_file)
-    assert caplog.text.count("Failed to persist environment keys into .env") == 2
+    frood._persist_env_keys_safely(env_file)
+    captured = capsys.readouterr()
+    assert "Failed to persist environment keys into .env" in captured.err
+    assert captured.out == ""  # never stdout
+    from core.env_persist import API_KEYS
+
+    for key in API_KEYS:
+        assert key not in captured.err  # no key names, no key values
+    assert captured.err.count("Failed to persist environment keys into .env") == 2
+
+
+# ─── frood.py main() must not persist .env for subcommands ─────────────────
+
+
+def test_cli_help_leaves_scratch_env_byte_identical(tmp_path):
+    """Running the scratch copy of frood.py with --help must not write .env.
+
+    The persist call now lives only in main()'s default else-branch, so --help
+    (which exits inside parse_args) never touches .env. Everything runs against
+    a scratch copy in tmp_path: the real checkout .env is never read or
+    written.
+    """
+    repo_root = Path(__file__).resolve().parents[1]
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    shutil.copy(repo_root / "frood.py", scratch / "frood.py")
+    env_file = scratch / ".env"
+    env_text = "# scratch .env\nOTHER=keep\n"
+    env_file.write_text(env_text, encoding="utf-8")
+    before = env_file.read_bytes()
+
+    env = os.environ.copy()
+    for key in (
+        "ZEN_API_KEY",
+        "NVIDIA_API_KEY",
+        "OPENROUTER_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+        "JWT_SECRET",
+        "DASHBOARD_USERNAME",
+    ):
+        env.pop(key, None)
+    env["GEMINI_API_KEY"] = "scratch-fake-gemini-not-real"
+    env["PYTHONPATH"] = str(repo_root)
+
+    proc = subprocess.run(
+        [sys.executable, "frood.py", "--help"],
+        cwd=scratch,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert env_file.read_bytes() == before
+
+
+def test_cli_setup_does_not_persist_env_keys(monkeypatch):
+    """main() with `cli-setup` must not call persist_env_keys.
+
+    The persist call lives only in the default else-branch, so subcommands
+    (cli-setup, --help, backup, restore, clone) never write .env. Never writes
+    the real checkout .env: persist is replaced by a recorder.
+    """
+    import frood
+
+    calls: list = []
+
+    def recorder(*a, **k):
+        calls.append((a, k))
+
+    monkeypatch.setattr(frood, "persist_env_keys", recorder)
+
+    class _StubCliSetupHandler:
+        def run(self, args):
+            return None
+
+    monkeypatch.setattr(frood, "CliSetupCommandHandler", _StubCliSetupHandler)
+
+    old_argv = sys.argv
+    sys.argv = ["frood.py", "cli-setup"]
+    try:
+        frood.main()
+    except SystemExit:
+        pass
+    finally:
+        sys.argv = old_argv
+
+    assert calls == [], f"persist_env_keys was called for cli-setup: {calls!r}"
