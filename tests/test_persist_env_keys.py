@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import stat
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -133,3 +136,105 @@ def test_failing_write_leaves_old_env_intact(tmp_path, monkeypatch):
     with pytest.raises(OSError):
         persist_env_keys(env_file, {"NVIDIA_API_KEY": FAKE_KEY})
     assert env_file.read_text(encoding="utf-8") == original
+
+
+# ─── frood.py import-time behavior (subprocess, scratch copy) ───────────────
+
+
+def _write_dotenv_probe(scratch: Path) -> Path:
+    """Write a probe (living in the scratch dir) that imports the scratch copy
+    of frood.py beside a fake .env and reports .env precedence plus whether
+    the import wrote the .env. Modeled on probe3-model.py."""
+    probe = scratch / "probe_dotenv.py"
+    probe.write_text(
+        "import importlib.util, os, sys, warnings\n"
+        "from pathlib import Path\n"
+        'warnings.simplefilter("ignore")\n'
+        "here = Path(__file__).resolve().parent\n"
+        'for k in ("ZEN_API_KEY", "NVIDIA_API_KEY", "OPENROUTER_API_KEY", "ANTHROPIC_API_KEY",\n'
+        '          "OPENAI_API_KEY", "GEMINI_API_KEY", "JWT_SECRET", "DASHBOARD_USERNAME"):\n'
+        "    os.environ.pop(k, None)\n"
+        'os.environ["GEMINI_API_KEY"] = "probe-fake-gemini-not-real"\n'
+        "sys.path.append(sys.argv[1])  # worktree, AFTER the scratch dir\n"
+        'before = (here / ".env").read_bytes()\n'
+        'origin = importlib.util.find_spec("frood").origin\n'
+        "if Path(origin).resolve().parent != here:\n"
+        '    sys.exit("ABORT before import: frood would resolve outside the scratch dir")\n'
+        "import frood\n"
+        'after = (here / ".env").read_bytes()\n'
+        "s = frood.settings\n"
+        'V = "probe-jwt-secret-not-real-0123456789abcdef"\n'
+        'print("settings.jwt_secret == dotenv value:", s.jwt_secret == V)\n'
+        'print("dotenv byte-identical after import:", before == after)\n',
+        encoding="utf-8",
+    )
+    return probe
+
+
+def _run_dotenv_probe(tmp_path: Path) -> subprocess.CompletedProcess:
+    """Copy frood.py to a scratch dir beside a fake .env, run the probe in a
+    subprocess with a timeout, return the result."""
+    repo_root = Path(__file__).resolve().parents[1]
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    shutil.copy(repo_root / "frood.py", scratch / "frood.py")
+    (scratch / ".env").write_text(
+        "JWT_SECRET=probe-jwt-secret-not-real-0123456789abcdef\nDASHBOARD_USERNAME=probe-user\n",
+        encoding="utf-8",
+    )
+    probe = _write_dotenv_probe(scratch)
+    env = os.environ.copy()
+    env["GEMINI_API_KEY"] = "probe-fake-gemini-not-real"
+    return subprocess.run(
+        [sys.executable, str(probe), str(repo_root)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=120,
+    )
+
+
+def test_dotenv_precedence_at_import(tmp_path):
+    """load_dotenv runs before core.config builds the settings singleton, so
+    .env-only keys still load at startup (override=False keeps the process
+    environment on top)."""
+    proc = _run_dotenv_probe(tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    assert "settings.jwt_secret == dotenv value: True" in proc.stdout
+
+
+def test_import_frood_leaves_dotenv_byte_identical(tmp_path):
+    """Importing frood with a fake GEMINI_API_KEY in the environment leaves
+    the scratch .env byte-identical: nothing is written at import time."""
+    proc = _run_dotenv_probe(tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    assert "dotenv byte-identical after import: True" in proc.stdout
+
+
+def test_persist_env_keys_failure_warns_once_no_keys(tmp_path, monkeypatch, caplog):
+    """main()'s persist_env_keys call is guarded: OSError and UnicodeError log
+    one warning with no key names or values and do not crash startup."""
+    monkeypatch.chdir(tmp_path)
+    import frood
+
+    env_file = tmp_path / ".env"
+
+    def boom(*a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(frood, "persist_env_keys", boom)
+    with caplog.at_level(logging.WARNING):
+        frood._persist_env_keys_safely(env_file)
+    assert "Failed to persist environment keys into .env" in caplog.text
+    from core.env_persist import API_KEYS
+
+    for key in API_KEYS:
+        assert key not in caplog.text  # no key names, no key values
+
+    def unicode_boom(*a, **k):
+        raise UnicodeError("bad bytes")
+
+    monkeypatch.setattr(frood, "persist_env_keys", unicode_boom)
+    with caplog.at_level(logging.WARNING):
+        frood._persist_env_keys_safely(env_file)
+    assert caplog.text.count("Failed to persist environment keys into .env") == 2
