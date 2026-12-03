@@ -213,6 +213,11 @@ class Settings:
     # Vision / image analysis
     vision_max_image_mb: int = 10
     vision_model: str = ""  # Override model for vision tasks (empty = auto-detect)
+    # Gateway vision auto-delegation: describe an image with a vision model and
+    # continue the original request with a text placeholder. Disabled by default;
+    # images are only delegated to a provider named in the allowlist.
+    vision_delegation_enabled: bool = False
+    vision_delegation_providers: str = ""  # Comma-separated allowlist of providers
 
     # Chat sessions
     chat_sessions_dir: str = ".frood/chat_sessions"
@@ -619,6 +624,9 @@ class Settings:
             # Vision / image analysis
             vision_max_image_mb=int(os.getenv("VISION_MAX_IMAGE_MB", "10")),
             vision_model=os.getenv("VISION_MODEL", ""),
+            vision_delegation_enabled=os.getenv("VISION_DELEGATION_ENABLED", "false").lower()
+            in ("true", "1", "yes"),
+            vision_delegation_providers=os.getenv("VISION_DELEGATION_PROVIDERS", ""),
             # Chat sessions
             chat_sessions_dir=os.getenv("CHAT_SESSIONS_DIR", ".frood/chat_sessions"),
             # Projects

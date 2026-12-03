@@ -13,12 +13,15 @@ reports, settings, Agent Apps, WebSocket broadcast.
 """
 
 import asyncio
+import base64
+import hashlib
 import logging
 import os
 import time as _time
 from pathlib import Path
 from typing import ClassVar
 
+import httpx
 from fastapi import (
     Depends,
     FastAPI,
@@ -136,6 +139,430 @@ def _get_default_zen_models() -> list[dict]:
         {"id": "nemotron-3-super-free", "provider": "zen", "category": "reasoning"},
         {"id": "big-pickle", "provider": "zen", "category": "content"},
     ]
+
+
+# ---------------------------------------------------------------------------
+# Gateway vision auto-delegation (module level so it is importable and testable)
+# ---------------------------------------------------------------------------
+
+# Max images analysed per request; oversize or remote images are replaced by a
+# placeholder instead of being sent to a vision provider.
+MAX_VISION_IMAGES = 4
+# Total analysis timeout (connect + read) for a vision call, in seconds.
+VISION_ANALYSIS_TIMEOUT_S = 60.0
+# In-process cache of image descriptions, keyed by sha256 of the image bytes.
+_VISION_CACHE: dict[str, str] = {}
+_VISION_CACHE_MAX = 100
+
+
+def _vision_placeholder(index: int, reason: str) -> str:
+    """Placeholder text substituted for an image block that is not analysed."""
+    return f"[image {index}: {reason}]"
+
+
+def message_has_image(message: dict) -> bool:
+    """Check if a message contains an image (OpenAI image_url or Anthropic image block)."""
+    content = message.get("content")
+    if isinstance(content, str):
+        return False
+    if isinstance(content, list):
+        for block in content:
+            if isinstance(block, dict) and block.get("type") in ("image_url", "image"):
+                return True
+    return False
+
+
+def extract_images_from_messages(messages: list[dict]) -> list[dict]:
+    """Return every image block in *messages*, in order."""
+    images: list[dict] = []
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") in ("image_url", "image"):
+                    images.append(block)
+    return images
+
+
+def _image_bytes(block: dict) -> bytes | None:
+    """Raw image bytes for a block carrying inline data, else None.
+
+    Remote ``http(s)`` URLs are never fetched here (SSRF guard): callers
+    substitute a placeholder instead of forwarding the URL to a provider.
+    Malformed blocks (e.g. ``image_url`` as a string) degrade to ``None``
+    instead of raising.
+    """
+    try:
+        if block.get("type") == "image_url":
+            image_url = block.get("image_url")
+            url = image_url.get("url", "") if isinstance(image_url, dict) else ""
+            if url.startswith("data:"):
+                _, b64 = url.split(",", 1)
+                return base64.b64decode(b64)
+            return None
+        if block.get("type") == "image":
+            source = block.get("source") or {}
+            if source.get("type") == "base64":
+                return base64.b64decode(source.get("data", ""))
+            return None
+    except Exception:
+        return None
+    return None
+
+
+def _image_mime(block: dict, default: str = "image/jpeg") -> str:
+    """Best-effort MIME type for an image block. Never raises on malformed input."""
+    try:
+        if block.get("type") == "image_url":
+            image_url = block.get("image_url")
+            url = image_url.get("url", "") if isinstance(image_url, dict) else ""
+            if url.startswith("data:"):
+                header = url.split(",", 1)[0]
+                return header.split(";", 1)[0].split(":", 1)[-1] or default
+            return default
+        if block.get("type") == "image":
+            return (block.get("source") or {}).get("media_type", default)
+    except Exception:
+        return default
+    return default
+
+
+def _image_is_analysable(block: dict, settings) -> bool:
+    """True if *block* carries inline image bytes within the per-image size cap.
+
+    Remote URLs, oversize images and malformed blocks are not analysable: they
+    are replaced by a placeholder instead of being sent to a vision provider.
+    """
+    data = _image_bytes(block)
+    if data is None:
+        return False
+    return len(data) <= (getattr(settings, "vision_max_image_mb", 10) or 10) * 1024 * 1024
+
+
+def _vision_key(provider: str, settings) -> str:
+    """API key for a vision provider, read from the frozen Settings (never os.environ)."""
+    return {
+        "nvidia": getattr(settings, "nvidia_api_key", ""),
+        "openai": getattr(settings, "openai_api_key", ""),
+        "anthropic": getattr(settings, "anthropic_api_key", ""),
+    }.get(provider, "")
+
+
+def _replace_image_blocks(message: dict, descriptions: list[str | None]) -> dict:
+    """Replace each image block in *message* with a text placeholder."""
+    content = message.get("content")
+    if not isinstance(content, list):
+        return message
+    new_content: list[dict] = []
+    img_idx = 0
+    for block in content:
+        if isinstance(block, dict) and block.get("type") in ("image_url", "image"):
+            desc = descriptions[img_idx] if img_idx < len(descriptions) else None
+            img_idx += 1
+            if desc:
+                new_content.append({"type": "text", "text": f"[image {img_idx}: {desc}]"})
+            else:
+                new_content.append(
+                    {"type": "text", "text": _vision_placeholder(img_idx, "omitted")}
+                )
+        else:
+            new_content.append(block)
+    return {**message, "content": new_content}
+
+
+def _allowed_vision_providers(settings) -> set[str]:
+    return {
+        p.strip()
+        for p in (getattr(settings, "vision_delegation_providers", "") or "").split(",")
+        if p.strip()
+    }
+
+
+async def _analyze_images_with_vision_model(
+    images: list[dict],
+    model: str,
+    settings,
+    preferred_provider: str = "",
+) -> str | None:
+    """
+    Describe *images* with a vision-capable model.
+
+    Returns the description text, or None when delegation is not possible or
+    fails (caller substitutes a placeholder and continues the request).
+    """
+    from core.model_capabilities import find_vision_model, get_registry, provider_for_model
+
+    provider = provider_for_model(model)
+    if provider not in ("nvidia", "openai", "anthropic"):
+        return None
+
+    allowed = _allowed_vision_providers(settings)
+    if provider not in allowed:
+        return None
+
+    available_keys = {p for p in ("nvidia", "openai", "anthropic") if _vision_key(p, settings)}
+    vision_model_id = find_vision_model(preferred_provider, available_keys, settings=settings)
+    if not vision_model_id:
+        return None
+
+    registry = get_registry()
+    caps = registry.get_capabilities(vision_model_id)
+    vision_provider = caps.provider if caps else provider
+    # Never fall through to a provider the caller did not name for this image.
+    if vision_provider != provider:
+        return None
+
+    # Gather analysable images with per-image size caps.
+    entries: list[tuple[dict, bytes]] = []
+    for block in images:
+        data = _image_bytes(block)
+        if data is None:
+            continue  # remote URL: caller substitutes a placeholder
+        if len(data) > (getattr(settings, "vision_max_image_mb", 10) or 10) * 1024 * 1024:
+            continue  # oversize: caller substitutes a placeholder
+        entries.append((block, data))
+    if not entries:
+        return None
+
+    key = hashlib.sha256(b"".join(data for _, data in entries)).hexdigest()
+    cached = _VISION_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    # Convert once to the target provider's block format.
+    vision_blocks: list[dict] = []
+    for _, data in entries:
+        b64 = base64.b64encode(data).decode("ascii")
+        mime = _image_mime(images[len(vision_blocks)])
+        if vision_provider == "anthropic":
+            vision_blocks.append(
+                {"type": "image", "source": {"type": "base64", "data": b64, "media_type": mime}}
+            )
+        else:
+            vision_blocks.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{mime};base64,{b64}"},
+                }
+            )
+
+    prompt = (
+        "Analyze these images in detail. Describe what you see, including any text, "
+        "diagrams, UI elements, charts, code, or notable visual information "
+        "relevant for a text-based LLM to understand."
+    )
+    text_prompt = {"type": "text", "text": prompt}
+    description: str | None = None
+
+    try:
+        async with asyncio.timeout(VISION_ANALYSIS_TIMEOUT_S):
+            timeout = httpx.Timeout(connect=10.0, read=50.0, write=30.0, pool=10.0)
+            async with httpx.AsyncClient(timeout=timeout, http2=False) as client:
+                if vision_provider == "anthropic":
+                    api_key = _vision_key("anthropic", settings)
+                    if not api_key:
+                        return None
+                    resp = await client.post(
+                        "https://api.anthropic.com/v1/messages",
+                        headers={
+                            "x-api-key": api_key,
+                            "anthropic-version": "2023-06-01",
+                            "content-type": "application/json",
+                        },
+                        json={
+                            "model": vision_model_id,
+                            "max_tokens": 1024,
+                            "messages": [
+                                {"role": "user", "content": [text_prompt, *vision_blocks]}
+                            ],
+                        },
+                    )
+                    if resp.status_code != 200:
+                        logger.warning(
+                            "vision delegation failed: anthropic %s %s",
+                            resp.status_code,
+                            resp.text[:200],
+                        )
+                        return None
+                    content = resp.json().get("content", [])
+                    description = "".join(
+                        b.get("text", "") for b in content if b.get("type") == "text"
+                    )
+                else:
+                    if vision_provider == "nvidia":
+                        api_key = _vision_key("nvidia", settings)
+                        base_url = "https://integrate.api.nvidia.com"
+                    else:
+                        api_key = _vision_key("openai", settings)
+                        base_url = "https://api.openai.com"
+                    if not api_key:
+                        return None
+                    resp = await client.post(
+                        f"{base_url}/v1/chat/completions",
+                        headers={
+                            "Authorization": f"Bearer {api_key}",
+                            "Content-Type": "application/json",
+                        },
+                        json={
+                            "model": vision_model_id,
+                            "messages": [
+                                {"role": "user", "content": [text_prompt, *vision_blocks]}
+                            ],
+                            "max_tokens": 1024,
+                        },
+                    )
+                    if resp.status_code != 200:
+                        logger.warning(
+                            "vision delegation failed: %s %s %s",
+                            vision_provider,
+                            resp.status_code,
+                            resp.text[:200],
+                        )
+                        return None
+                    choices = resp.json().get("choices", [])
+                    description = (
+                        choices[0].get("message", {}).get("content", "") if choices else ""
+                    )
+    except TimeoutError:
+        logger.warning("vision delegation timed out for model %s", model)
+        return None
+    except Exception as exc:  # noqa: BLE001 — any failure falls back to placeholder
+        logger.warning("vision delegation failed for model %s: %s", model, str(exc)[:200])
+        return None
+
+    if not description:
+        return None
+
+    if len(_VISION_CACHE) >= _VISION_CACHE_MAX:
+        _VISION_CACHE.pop(next(iter(_VISION_CACHE)))
+    _VISION_CACHE[key] = description
+    return description
+
+
+async def preprocess_vision_messages(messages: list[dict], model: str, settings) -> list[dict]:
+    """
+    Rewrite *messages* so images are described by a vision model and replaced
+    by a text placeholder, then continue the original request unchanged.
+
+    Delegation only happens when every gate is open:
+      - settings.vision_delegation_enabled is true,
+      - the requested model is known to the registry and lacks vision
+        (unknown models and vision-capable models pass through untouched),
+      - the model's provider is named in settings.vision_delegation_providers.
+
+    Images in earlier turns are replaced by a short placeholder and never
+    re-analysed (no re-billing), even when the latest user message carries no
+    image (including when it is a tool_result); no vision call is made in that
+    case. The latest user message's image, when present, is described and the
+    description is written only into the image slots that were actually
+    analysed; remote-URL, oversize and malformed slots get their own omission
+    placeholder. Identical image bytes are cached. On any vision failure the
+    images are replaced by a short omission note and the request still
+    proceeds; nothing is returned as an error body.
+    """
+    if not getattr(settings, "vision_delegation_enabled", False):
+        return messages
+
+    # Guard: malformed input returns unchanged, never a 500.
+    if (
+        not isinstance(messages, list)
+        or not isinstance(model, str)
+        or not all(isinstance(m, dict) for m in messages)
+    ):
+        return messages
+
+    from core.model_capabilities import get_registry, provider_for_model
+
+    # Strip an explicit "provider:" prefix for the capability check.
+    check_model = (
+        model.split(":", 1)[1]
+        if ":" in model
+        and model.split(":", 1)[0] in ("nvidia", "openai", "anthropic", "zen", "opencode-go")
+        else model
+    )
+    caps = get_registry().get_capabilities(check_model)
+    if caps is None:
+        # Unknown model: pass through unchanged, no delegation.
+        return messages
+    if caps.vision:
+        # Vision-capable model: byte-for-byte unchanged, no delegation.
+        return messages
+
+    # Known non-vision model: replace earlier-turn images with placeholders,
+    # and describe the latest user message's image if it carries one.
+    latest_user_idx = -1
+    for i, msg in enumerate(messages):
+        if msg.get("role") == "user":
+            latest_user_idx = i
+
+    new_messages = list(messages)
+
+    # Images in earlier turns: replace with a placeholder, never re-analyse.
+    for i in range(latest_user_idx):
+        if message_has_image(new_messages[i]):
+            earlier_images = extract_images_from_messages([new_messages[i]])
+            new_messages[i] = _replace_image_blocks(
+                new_messages[i],
+                ["from an earlier turn omitted"] * len(earlier_images),
+            )
+
+    latest = new_messages[latest_user_idx] if latest_user_idx >= 0 else None
+    if latest is None or not message_has_image(latest):
+        # No image in the latest user message: earlier turns already
+        # placeholdered, no vision call. Return with placeholders only.
+        return new_messages
+
+    provider = provider_for_model(model)
+    allowed = _allowed_vision_providers(settings)
+
+    if provider not in allowed:
+        # Opted in but provider not named: no image leaves the gateway.
+        images = extract_images_from_messages([latest])
+        new_messages[latest_user_idx] = _replace_image_blocks(
+            latest,
+            ["delegation not allowed"] * len(images),
+        )
+        return new_messages
+
+    images = extract_images_from_messages([latest])
+
+    # Which slots are analysable (inline bytes within the per-image size cap)?
+    # Remote URLs, oversize and malformed blocks are not analysed and get their
+    # own omission placeholder instead of the vision description.
+    analysed_idx: list[int] = []
+    for idx, block in enumerate(images):
+        if _image_is_analysable(block, settings):
+            analysed_idx.append(idx)
+    to_analyse_idx = analysed_idx[:MAX_VISION_IMAGES]
+    to_analyse = [images[i] for i in to_analyse_idx]
+    analysed_set = set(to_analyse_idx)
+
+    description: str | None = None
+    if to_analyse:
+        description = await _analyze_images_with_vision_model(
+            to_analyse, model, settings, preferred_provider=provider
+        )
+
+    descriptions: list[str | None] = []
+    for idx in range(len(images)):
+        if idx in analysed_set:
+            descriptions.append(description)  # analysed: description or None (omitted)
+        else:
+            descriptions.append(None)  # remote/oversize/malformed: own placeholder
+
+    if any(d is None for d in descriptions):
+        logger.warning(
+            "vision delegation failed for one or more images; request proceeds with placeholders"
+        )
+
+    return _replace_latest(new_messages, latest_user_idx, descriptions)
+
+
+def _replace_latest(messages: list[dict], index: int, descriptions: list[str | None]) -> list[dict]:
+    """Return *messages* with the message at *index* having its images replaced."""
+    new_messages = list(messages)
+    new_messages[index] = _replace_image_blocks(new_messages[index], descriptions)
+    return new_messages
 
 
 async def _pip_install(packages: list[str]) -> tuple[list[str], list[str]]:
@@ -1079,6 +1506,8 @@ def create_app(
     # Free providers (zen, nvidia) sit last so paid quality wins by default.
     _PROVIDER_QUALITY_ORDER = ["anthropic", "openrouter", "nvidia", "zen", "openai"]
 
+    # ──────────────────────────────────────────────────────────────────────
+
     _PROVIDER_KEY_ENVVARS: dict[str, str] = {
         "anthropic": "ANTHROPIC_API_KEY",
         "openrouter": "OPENROUTER_API_KEY",
@@ -1441,6 +1870,10 @@ def create_app(
             or os.environ.get("LLM_PROXY_MODEL", "qwen3.6-plus-free")
         )
         messages = body.get("messages", [])
+        # Vision auto-delegation: describe images with a vision model, then
+        # continue the original request (tools, stream, history, model unchanged).
+        messages = await preprocess_vision_messages(messages, model, settings)
+        body["messages"] = messages
 
         # ──────────────────────────────────────────────────────────────────────
         # Tool-call passthrough mode
@@ -1850,6 +2283,9 @@ def create_app(
             if ":" in model and model.split(":")[0] in _PROVIDER_KEY_ENVVARS
             else model
         )
+        # Vision auto-delegation: describe images with a vision model, then
+        # continue the original request (tools, stream, history, model unchanged).
+        messages = await preprocess_vision_messages(messages, chat_model, settings)
 
         try:
             text, provider_used = await _chat_complete(
@@ -1921,6 +2357,9 @@ def create_app(
         model = body.get("model") or os.environ.get("LLM_PROXY_MODEL", "claude-sonnet-4-6-20260217")
         system_prompt = body.get("system", "")
         messages = body.get("messages", [])
+        # Vision auto-delegation: describe images with a vision model, then
+        # continue the original request (tools, stream, history, model unchanged).
+        messages = await preprocess_vision_messages(messages, model, settings)
 
         try:
             text, provider_used = await _chat_complete(
