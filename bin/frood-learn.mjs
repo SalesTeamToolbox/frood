@@ -30,7 +30,7 @@ import path from "path";
 import { fileURLToPath } from "url";
 import { spawnSync } from "child_process";
 import readline from "readline";
-import { isoToMs } from "./learn/util.mjs";
+import { isoToMs, sweepTrace } from "./learn/util.mjs";
 import {
   CHILD_ROLES,
   readClaudeCodeJSONL,
@@ -47,6 +47,7 @@ import { readDeskDaemonLogs, readStreamEscalations } from "./learn/desk.mjs";
 import { readStreamState, readStreamEvents, readStreamHandoffs } from "./learn/stream.mjs";
 import { readWorkerReceipts } from "./learn/receipts.mjs";
 import { streamBoardIntegrityFindings } from "./learn/board.mjs";
+import { writeJson } from "./learn/jsonout.mjs";
 
 // ---------------------------------------------------------------------------
 // Phase / lens definitions — PROCESS-ORIENTED
@@ -2465,7 +2466,10 @@ async function main() {
       // full path OR its basename, so pass the names through unchanged.
       metaExclusions: META_REVIEW_EXCLUSION,
     });
-    console.log(JSON.stringify(result, null, 2));
+    // Write incrementally (no single giant string) so a slow pipe never buffers
+    // the whole document; output is byte-identical to JSON.stringify + "\n".
+    await writeJson(result);
+    sweepTrace("output", result.timeline != null ? result.timeline.length : 0);
     // Return instead of process.exit(0): a forced exit can drop the tail of
     // large stdout when it is piped (short writes to a pipe are not retried);
     // letting main() return lets Node flush stdout on normal exit.
