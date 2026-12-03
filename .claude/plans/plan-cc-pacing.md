@@ -2,23 +2,63 @@
 
 ## Handoff
 
-- Done:      **M1 shipped** main 520f595a (usage snapshot store). **M3 shipped** main 9e5170b1 (cc-worker backend:
-  headless `claude -p --model sonnet` under oc-worker, cc slot cap, pool-health reset); patch-identical rebase of
-  reviewed fa8a3b0b, board shipped at fa8a3b0b. Critic approved (r1 critic reply had no VERDICT line → INVALID, r2
-  approved same sha); make check 2192; orchestrator suite 808 pass / 3 fail (the known desk status 3). Installed,
-  `install --check` OK. statusLine wired 2026-11-25 (owner OK) and verified.
-- Next:      M6b (live worker view). `dispatch plan` HOLDS it: other streams have train-node-tests (board.mjs) and
-  worker-liveness (oc-worker.mjs) in flight. Start M6b when both ship; then M2 (pace model).
+- **STREAM DONE 2026-11-26.** M6 shipped main 88ff69f2 (pace line in desk status, `Pace:`/`Reset:` on handoff cards,
+  `fable n/a`). All modules shipped and pushed: M1 520f595a, M2 ba90b2f4, M2b 8cf336b9, M3 9e5170b1, M3b 8a240d62,
+  M4 7159a728, M4b a25ccf1f, M5 1c9443fd, M6 88ff69f2, M6b 04b55052. Later (out of v1 scope): routing other roles by
+  pace, a transcript-based usage ledger, product (non-orchestrator) integration. Lines below are history.
+
+- **2026-11-26 M6 BOARD READY** @ 88ff69f2 (worktree/cc-pacing-m6, base main 7159a728). cc-worker r1 (receipt
+  worker-r1.md.receipt.json, exit 0), critic r1 APPROVED (findings-r1.md verbatim, 2 minors, no change needed), round
+  counted, critic signoff, gates make check exit 0, ready. Train not run. Built: desk status first line `pace: …`
+  (omitted on off, `pace` JSON key), card `Pace:`/`Reset:` lines in frood-orchestrator.md + gauntlet bullet,
+  `cc-usage latest` `n/a` without `%` (gap 5), tests desk-pace / card-template, ATLAS entry. After merge: run
+  `node orchestrator/bin/install.mjs` (the 2 command files drift until then). Then the stream is DONE.
+- **2026-11-26 M4 SHIPPED** main 7159a728 (pace-aware routing; reviewed 2b875db6, patch-identical rebase). Round 4
+  approved by owner ("Yes, round 4"); board blocked rounds_exhausted -> human unblock (owner quote) -> senior (Fable)
+  APPROVED findings-senior-r4.md -> senior signoff on rebased sha -> gates -> ready. Pushed. Live: router-health
+  prints `pace:` first. Next: **M6** (card task_e5552584), then the stream is DONE.
+  Board lessons: claim resets base_sha to main tip (rebase before claim); a 4th round can never be recorded.
+- Done:      M1 520f595a · M3 9e5170b1 · M6b 04b55052 · **M3b** 8a240d62 (cc-worker hook-free, detached, token counts;
+  gaps 6 and 8 fixed) · **M2** ba90b2f4 (pace model `cc-pace.mjs`; live: `ON wk 0%→5% rsv 20%` after the 11-26 weekly
+  reset). orch-autopilot 49a9a5f4 (auto_next_module, auto_push on). All pushed to origin.
+- **M4 status (2026-11-26 19:15 UTC):** split in two.
+  - **cc-pacing-m4b READY** @ ad1b82c4 (worktree/cc-pacing-m4b): desk.mjs `isWorkerAgent` = `/^(cc-)?worker/` at the
+    four `startsWith("worker")` checks, so a cc-worker round reaches the critic and resumes `--agent cc-worker --session`.
+    Critic APPROVED, gates green. **Ship m4b first.**
+  - **cc-pacing-m4 BLOCKED (rounds_exhausted)** @ 2b875db6 (worktree/cc-pacing-m4, base main a25ccf1f). Owner-approved
+    round 4 fixed both senior findings (first hop runs the agent it books, cc-worker kept in vision chains; `--role
+    worker --session <non-ses_>` resumes on cc-worker; rule text at the 3 sites). Critic r4 APPROVED (verdict-gate
+    APPROVED, findings-r4.md verbatim); pace-routing 25/25, npm test 955, make check 2211 (worker). `board round` refused
+    and blocked the ticket: "3 counted rounds already — a 4th round is refused". No signoff/gates recorded for
+    2b875db6. Needs a human `board unblock`/`reopen` decision, then round 4 recorded, critic signoff, gates, senior.
+- Next:      ship m4b, then finish M4 (above); M5 runs on its own stream `cc-pacing-m5`. M6 after M4 (both edit
+  commands/frood-orchestrator.md). Workers can no longer write under .opencode (scope-fence): reports come from the
+  worker's final message.
+- Gap (M2 model, found in M4's live readback): early in the week rule 3 (`projected >= 95`) fires before rule 4
+  (`E < 12 → on`). At weekly 3% with E ≈ 3 h, avg = 1%/h, so projected = 179% and the state is OVER. It fails safe
+  (no prepend) but prints a bogus OVER advice line for the first ~12 h of each week. Fix: evaluate rule 4 before
+  the projection test, keeping five_hour and the reserve test first. **Fixed: cc-pacing-m2b SHIPPED** main 8cf336b9
+  (reviewed 1ad3cecc; pushed; live: `on early week`); state table below updated.
+- **M4 senior review CHANGES_REQUESTED** (`.opencode/reports/cc-pacing-m4/findings-senior.md`): (1) vision filter +
+  prepend books cc-worker's run on worker-nvidia; (2) `--role worker --session <claude id>` goes to opencode after a
+  cc-worker round. Round cap 3 used; waiting on owner OK for round 4.
+  Train it. M4's worktree also edits cc-pace.mjs: its rebase must keep this order.
 - Owner directive 2026-11-25 13:30 PST: "Run on paid slots for now, we have excess subscription to use up on CC."
   cc-pacing tickets use the Claude Code `worker` agent (Sonnet) + in-session critic loop until the owner says otherwise.
-- Waiting:   nothing. statusLine wired 2026-11-25 with the owner's OK
+- Waiting:   nothing. `/workers` pane turned on 2026-11-25 with the owner's OK (`CLAUDE_CODE_PLUGIN_DIRS` now also
+  names `~/.claude/frood-mods/workers-panel`, `:`-separated; backup settings.json.bak2 in the session scratchpad). statusLine wired 2026-11-25 with the owner's OK
   (`~/.claude/settings.json` → `node ~/.claude/hooks/cross-harness-statusline.js`; backup in the session scratchpad);
   verified: sidecar written, `cc-usage snapshot --from-statusline` stored, `latest` reads it back.
 - Gaps found: (1) 3 `desk status` tests fail on main already (tests/desk.test.mjs); (2) `board verify/shipped` has no
-  patch-identical-rebase acceptance (desk merge-check does); (3) the M1 worktree was not removed: wt-finish says busy
-  (the idle M1 session's shell has its cwd there; M3's worktree was removed); (4) before wiring, `~/.claude/.harness-cc.json` held `session_id "s1"`, cwd `/tmp`:
+  patch-identical-rebase acceptance (desk merge-check does); (3) done: M1 worktree removed; (4) before wiring, `~/.claude/.harness-cc.json` held `session_id "s1"`, cwd `/tmp`:
   some test writes the REAL sidecar instead of a temp HOME, so find and isolate it (M6 or a small ticket);
   (5) `cc-usage latest` prints `fable n/a%` when there is no Fable value; it should print `fable n/a` (fix in M6).
+  (6) M3 gap, 2026-11-25: a cc-worker run launched from a session's Bash was SIGTERM'd after 375 s (M6b r3), likely when
+  the session's turn ended. cc-worker runs must be fully detached like OpenCode runs. Its receipt also shows 0 tokens.
+  (7) In-session CC `worker` agent rounds write no receipt, so the board can't record them; use `oc-worker --agent cc-worker`.
+  (8) M3 gap: headless `claude -p` inherits the owner's Stop hooks; the peer-wake hook kept M6b r3b alive after it
+  committed f19c39b4 until the 55 min timeout (receipt exit `timeout`). cc-worker must run hook-free or set
+  `PEER_WAKE_MAX_MIN=0`. M6b then used a no-edit 'confirm' run (r3c) to get a clean receipt for f19c39b4.
 
 ## Why
 
@@ -117,10 +157,15 @@ States, **first match wins**:
 |---|---|---|
 | 1 | `off` | `ORCH_NO_PACE=1` or `cc.enabled: false` |
 | 2 | `unknown` | no snapshot, or newest snapshot older than `stale_hours` (default 2) |
-| 3 | `over` | five_hour.pct ≥ 85, **or** weekly.pct ≥ 100 − reserve, **or** projected ≥ 95 |
+| 3 | `over` | five_hour.pct ≥ 85, **or** weekly.pct ≥ 100 − reserve |
 | 4 | `on` | E < 12 (too early in the week to judge) |
-| 5 | `under` | projected ≤ 80 **and** five_hour.pct < 60 (stays `under` until projected > 85: hysteresis, last state kept in `cc-pace-state.json`) |
-| 6 | `on` | otherwise |
+| 5 | `over` | projected ≥ 95 |
+| 6 | `under` | projected ≤ 80 **and** five_hour.pct < 60 (stays `under` until projected > 85: hysteresis, last state kept in `cc-pace-state.json`) |
+| 7 | `on` | otherwise |
+
+Row 5 sits after row 4 on purpose (M2b, 2026-11-26): a rate extrapolated from the first hours of a week is noise
+(`wk 3%→166%` 2 h after the reset), and a projected OVER there would stop Claude workers on exactly the days they
+should run. The 5-hour and reserve tests are real limits and stay ahead of the cold-start rule.
 
 Fable has its own `over`/`ok` from `fable.pct ≥ 85`. In v1 it feeds only the reset advisor.
 

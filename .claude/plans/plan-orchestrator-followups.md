@@ -36,8 +36,60 @@
              Board has 0 rounds recorded for this ticket. Not merged. Decision needed (parent/owner):
              (a) fix verdict-gate negation first (small ticket; UNREQUESTED only as the entry's tag, e.g.
              `— UNREQUESTED:`), then re-run `desk.mjs verdict` on findings-r3 and merge; or (b) orchestrator override.
-- Next:      M4 desk-senior-rounds merge per that decision; then M4b, or M3 once the owner decides.
-- Waiting:   M3 needs an owner decision (see M3).
+             2026-11-26 04:3xZ: owner chose (a). Ticket gate-unrequested-tag: r1 ffe09f04, r2 (no change; stray
+             cherry-pick e4c62d95 = main's 76309c00 landed on the branch from another session), senior-r2 2 blockers,
+             r3 26d90cc7, senior-r3 1 blocker, r4 3c22d98f = senior's checked rule; native Sonnet critic APPROVED
+             (findings-r4.md). BLOCKED: main's pre-fix gate flips findings-r4 (its blast line quotes the tag), so
+             `board round` records CHANGES_REQUESTED; the board also wants a senior signoff (false trigger: board
+             base_sha 470b5750 is not an ancestor). Needs an owner decision: human signoff/override path.
+             M3 root-bin-cleanup (owner: delete all 13): r2 94e43fd8 critic APPROVED, board round 1 recorded; r3
+             reverts the worker's edits to 4 .claude/plans files (other streams' notes); then senior (ops guarded).
+             SHIPPED 2026-11-26: gate-unrequested-tag = merge 526d74ef (reviewed 3c22d98f, owner human signoff);
+             M4 desk-senior-rounds = merge 7801a427 (reviewed f70e73a1 = 39129329 + the stray identical cherry-pick;
+             README adjacent-row conflict resolved; merged tree desk+gate 94/94 with WORKER_SLOTS unset). Both:
+             install --check OK, desk daemon restarted, board shipped, wt-finish OK. Not pushed.
+             M3 root-bin-cleanup BLOCKED 2026-11-26: critic APPROVED r2+r3 (4023650f, board 2 counted rounds), but
+             senior-r3.md blocker: sales-team-toolbox ops/lib/orch-board.sh:23-25 resolves `<frood>/bin/board.mjs`;
+             after the delete its train falls to the retired ~/projects/orchestrator copy (or "not found"). Fix that
+             resolver (try `$c/orchestrator/bin/board.mjs` first + its test-orch-board.sh:219-236) BEFORE merging M3.
+             Cross-repo: needs the owner/parent to route it.
+             M3 SHIPPED 2026-11-26: merge 44ad0da7 (reviewed 4023650f). STT resolver fix 6e058de6 landed first;
+             senior-r4 APPROVED. Root bin/ now holds only frood.js, frood-learn, frood-learn.mjs. Not pushed.
+             Owner items from senior-r4: pull ~/projects/sales-team-toolbox before it runs the train; 9 older STT
+             worktrees still carry the old resolver (merge brain-backend before training from them);
+             `ops/install.mjs --global --check` reports drift on ~/.claude/commands/frood-setup.md and
+             frood-train.md (pre-existing, unexamined).
+             2026-11-26: scope-fence merged 8604fec2 and main pushed. Owner: start M6 and M5 now, each in its own stream
+             and plan (plan-followups-m6.md, plan-followups-m5.md) so they don't share this Handoff.
+             2026-11-26/27 ALL SHIPPED AND PUSHED: M6 791ef673, M5 (52 escalations resolved), proc-start-skew ab0a8e70,
+             gate-decorated-tags a0dd1213, desk-unit-path 533c97f6 (drop-in removed), worker-sleep-small-edits e8a2695d,
+             worker-prompts-keep-awake 1db93331, M4b followups-m4b 441337ee (6 rounds; OpenCode senior approved).
+- Next:      THIS PLAN IS COMPLETE (2026-11-28); the parent session closed. Everything below is shipped and pushed.
+             The last three follow-ups are tickets with streams, each for a fresh session: `/frood-next
+             board-diff-no-renames`, `/frood-next oc-worker-done-no-commit`, `/frood-next nemotron-special-tokens`
+             (all queued, unclaimed; check `handoff.mjs list` for the exact names).
+             History of the follow-up rounds:
+             Candidate follow-ups (all now ticketed or shipped): board.mjs exact pid_start compare (use sameStart);
+             desk escalates every cc-worker run instead of starting a critic; `board ready` refuses on a critic's
+             advisory `SENIOR_REVIEW: needed` even when the orchestrator skips senior; oc-worker tests spawn the real
+             systemd-inhibit (set ORCH_NO_INHIBIT=1 in the shared test env); `ops/install.mjs --global --check` drift
+             on frood-setup.md / frood-train.md; three scope-fence critic minors.
+             2026-11-27: ticketed as board-followups, oc-worker-tests-no-inhibit, global-install-drift (shipped 1f41c45f);
+             the desk item was already fixed by a25ccf1f. New, not ticketed: board senior triggers come from
+             base_sha..HEAD, so merging main into a branch pulls main's guarded paths (install.mjs) into the ticket
+             (oc-worker-tests-no-inhibit hit it); use merge-base(main, HEAD) instead. Also: the DeepSeek-flash critic
+             dropped the `- ` bullet on every blast line (findings-r1 INVALID).
+             2026-11-27 evening: board-followups SHIPPED (merge 34777c48, reviewed 48e074a4, OpenCode senior approved;
+             adds `board ready --senior-skip`) and oc-worker-tests-no-inhibit SHIPPED (merge d24380db, reviewed
+             49bce493). Both on origin/main. Open, not ticketed: the base_sha..HEAD senior-trigger bug above;
+             board.md design doc lines for --senior-skip; worker-nvidia cannot emit a literal `<s>` (likely a special
+             token), so don't ask it to.
+             2026-11-28: both SHIPPED and on origin/main: nvidia-literal-tokens (merge 9c4cfdd7, reviewed 5fc62d51,
+             first --senior-skip use) and board-senior-merge-base (merge 76fc6a2a, reviewed 0e341c32, OpenCode senior
+             approved; senior triggers now diff from the merge-base). Open, not ticketed: the senior diff lacks
+             --no-renames (pre-existing); oc-worker could flag "RESULT: DONE with no commit" as a stall; which other
+             special tokens Nemotron drops (`</s>`, `<unk>`, chat-template tokens) is unconfirmed.
+- Waiting:   nothing. frood-learn-m1b-security-egm was CLOSED 2026-11-27 on the owner's instruction (sha 1e60c7ba).
 
 ## Pools (2026-11-25 evening)
 - CommandCode is removed from the harness for good.
@@ -78,6 +130,15 @@ while Go is out.
      - exit-10 tests for `--role worker` and `worker-nvidia`;
      - a failed-fetch test;
      - the `origin/-…` option guard.
+6. **M6 UNREQUESTED tag at line start.** The gate fix (gate-unrequested-tag) still reads the tag anywhere after a
+   separator, so a critic quoting the tag word in its own prose can trip it (findings-r4.md:7 quoted
+   `— UNREQUESTED: …` and both main's and the branch's gate flipped a clean APPROVED). Owner, 2026-11-26: critics
+   write UNREQUESTED only as a tag at the START of a blast line, and the gate checks only that.
+   - Change the blast-line format in every critic and senior prompt (`orchestrator/agents/critic*.md`,
+     `senior*.md`) to `- UNREQUESTED | intended | unchanged — <caller path:line>: <detail>` (tag first).
+   - verdict-gate.mjs: a line is UNREQUESTED iff its first word (after `- ` and optional emphasis) is UNREQUESTED;
+     keep a transition rule for old-format lines, or say why not.
+   - Tests from every senior-r2/r3 line in `.opencode/reports/gate-unrequested-tag/`; re-run the 697-entry corpus.
 5. **M5 old escalations.** About 12 desk escalations from before c20f58b2 (dispatch-preflight critic-spawn-failed
    and similar) are still open.
    - List them with `desk.mjs status`.
