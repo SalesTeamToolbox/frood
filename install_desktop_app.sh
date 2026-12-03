@@ -4,8 +4,9 @@
 #
 # Renders frood-desktop.desktop (a template carrying the @FROOD_ROOT@
 # placeholder) into ~/.local/share/applications and ~/.config/autostart, and
-# writes a systemd user unit that holds NO API keys (the app reads credentials
-# at runtime via get_opencode_credentials). The XDG autostart entry is the one
+# writes a systemd user unit that holds NO API keys. frood.py copies any keys
+# missing from .env at startup (mode 0600, never overwrites); the tray app
+# never reads or writes API keys. The XDG autostart entry is the one
 # autostart mechanism; the unit is written but not enabled.
 set -euo pipefail
 

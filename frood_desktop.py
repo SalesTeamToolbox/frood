@@ -275,10 +275,16 @@ def _provider_for_model(model: dict) -> str | None:
 
 
 def is_frood_running() -> bool:
-    """Check if a Frood process is running."""
+    """Check if *this* Frood (`frood.py`) is running.
+
+    The pattern anchors on the script name at the end of the command line so
+    `test_frood.py`, `frood_desktop.py` or any other command line merely
+    mentioning ``frood.py`` does not match. Bracketing the first letter keeps
+    pgrep from matching itself.
+    """
     try:
         result = subprocess.run(
-            ["pgrep", "-f", "frood.py"],
+            ["pgrep", "-f", "[f]rood.py$"],
             capture_output=True,
             text=True,
         )
