@@ -1227,14 +1227,33 @@ function orphanPage(stream) {
     }
 
     // First, try to notify the active desk watcher (orchestrator session) via peer-mail.
-    // The desk watch lock tracks the active watcher with its session ID.
+    // The desk watch lock tracks the active watcher with its session ID. The mail honours the same
+    // rules as every other desk mail: mailClass classifies the reason (digest-class is queued, queued
+    // counts as mailed), the `notice:` subject is only read by CC relays (noticeAllowed), and the
+    // Resolve with: text names a real escalation key. Suppression (ORCH_NO_NOTIFY, handled above) and
+    // no double-notify (return true after a sent mail, else fall through) are unchanged.
     const owner = readOwner();
     if (owner && owner.session && typeof owner.session === "string" && HELD_SESSION_RE.test(owner.session)) {
+      const s = readStream(stream);
       const escalations = openEscalations(stream);
       const reason = escalations.slice(0, 2).map((e) => String(e.reason).split(/\r?\n/)[0].slice(0, 110)).join("; ")
         + (escalations.length > 2 ? `; +${escalations.length - 2} more` : "");
-      const subject = `notice: desk: orphaned stream ${stream}`;
-      const body = `Stream ${stream} has ${escalations.length} open escalation(s) with no live holder:\n${reason}\n\nResolve with:\n  node ${SELF_BIN} step ${stream} <key> --by ${owner.by ?? "cc"}\n  node ${SELF_BIN} resolve ${stream} <key> --note "<what you did>"`;
+      const cls = mailClass(reason);
+      // Digest-class mail is queued like any other desk digest (EGM F): one item per open escalation,
+      // and a queued mail counts as mailed — no desktop notice follows.
+      if (cls === "digest" && digestIsEnabled()) {
+        const items = readDigestQueue();
+        for (const e of escalations) items.push({ at: nowMs(), stream, key: e.key, reason: e.reason, parent: false });
+        writeDigestQueue(items);
+        console.log(`daemon: orphaned stream ${stream}: queued desk watcher digest ${owner.session}`);
+        return true;
+      }
+      const by = (s && s.held_by === "cc") ? "cc" : "oc";
+      const subject = noticeAllowed(owner.session, s)
+        ? `notice: desk: orphaned stream ${stream}`
+        : `desk: orphaned stream ${stream}`;
+      const key = escalations[0]?.key ?? stream;
+      const body = `Stream ${stream} has ${escalations.length} open escalation(s) with no live holder:\n${reason}\n\nResolve with:\n  node ${SELF_BIN} step ${stream} ${key} --by ${by}\n  node ${SELF_BIN} resolve ${stream} ${key} --note "<what you did>"`;
       if (sendDeskMail(owner.session, subject, body)) {
         console.log(`daemon: orphaned stream ${stream}: notified active desk watcher ${owner.session}`);
         return true;

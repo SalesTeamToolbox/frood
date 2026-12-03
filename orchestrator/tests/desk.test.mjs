@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 // once, so the CLI subprocesses these tests start still resolve the real oc-worker path.
 const SAVED_OC_WORKER = process.env.ORCH_OC_WORKER;
 process.env.ORCH_OC_WORKER = path.join(os.tmpdir(), `orch-no-oc-worker-${process.pid}.mjs`);
-const { handleEvent, poll, readDaemonState, statusRows, runIsLive, lockPath, wakeHolder, watchInfo, latestVerdict } = await import("../bin/desk.mjs");
+const { handleEvent, poll, readDaemonState, statusRows, runIsLive, lockPath, wakeHolder, watchInfo, latestVerdict, pageOrphanOrParent } = await import("../bin/desk.mjs");
 if (SAVED_OC_WORKER === undefined) delete process.env.ORCH_OC_WORKER;
 else process.env.ORCH_OC_WORKER = SAVED_OC_WORKER;
 import { workerOutcome } from "../bin/outcome.mjs";
@@ -1722,6 +1722,179 @@ test("completion wake-up: a senior escalation mails the holder exactly once (dpa
       if (saved[k] === undefined) delete process.env[k];
       else process.env[k] = saved[k];
     }
+  }
+});
+
+// ---------------------------------------------------------------- orphanPage: watcher mail vs desktop notice
+
+// desk.watch.lock/owner in this test's home: {pid, at, token, by, session}.
+const writeOwnerFile = (h, owner) => {
+  const dir = path.join(h, ".config", "orchestrator", "desk-watch.lock");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "owner"), JSON.stringify(owner));
+};
+
+// An orphaned (unheld, open escalation) stream reaches orphanPage via pageOrphanOrParent.
+function orphanedStream(h, name) {
+  mkStream(h, name);
+  inHome(h, undefined, () => appendAck(name, "run:t1/worker-r1:done", "ESCALATE senior /x/run:t1/worker-r1:done"));
+}
+
+// Wait for a detached orphan-notice page to reach the stub notify-send.
+async function waitForPage(ns, ms = 5000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (ns.reads().length > 0) return;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  throw new Error("expected a desktop orphan notice that never arrived");
+}
+
+const orphanEnv = (h, extra = {}) => {
+  const saved = { ...process.env };
+  const touched = ["ORCH_HOME", "ORCH_NO_NOTIFY", ...Object.keys(extra)];
+  delete process.env.ORCH_NO_NOTIFY;
+  Object.assign(process.env, { ORCH_HOME: h, ...extra });
+  return { saved, touched };
+};
+const restoreEnv = ({ saved, touched }) => {
+  for (const k of Object.keys(saved)) {
+    if (saved[k] === undefined) delete process.env[k];
+    else process.env[k] = saved[k];
+  }
+  // Keys orphanEnv set that did not exist before (not in `saved`) must be removed, not left leaked.
+  for (const k of touched) if (!(k in saved)) delete process.env[k];
+};
+
+// orphanPage pages the active desk watcher by peer-mail and does not launch the desktop notice.
+test("orphanPage: watcher mail sent -> no desktop notice", () => {
+  const h = home();
+  const name = "op-mail-sent";
+  orphanedStream(h, name);
+  const ns = stubNotifySend();
+  const mailbox = mkMailbox(h);
+  writeOwnerFile(h, { pid: process.pid, at: new Date().toISOString(), token: "t", by: "cc", session: "ses_watcher" });
+  const saved = orphanEnv(h, ns.env);
+  try {
+    inHome(h, undefined, () => {
+      assert.equal(pageOrphanOrParent(name), true, "orphanPage returns true once the watcher mail is sent");
+    });
+    const mail = mailTo(mailbox, "ses_watcher");
+    assert.equal(mail.length, 1, "exactly one peer-mail to the active desk watcher");
+    assert.match(mail[0].subject, /^desk: orphaned stream/, "watcher mail subject (unheld stream)");
+    assert.match(mail[0].body, /Stream op-mail-sent has 1 open escalation\(s\)/);
+    assert.match(mail[0].body, /Resolve with:\n  node [^\n]* step op-mail-sent run:t1\/worker-r1:done --by oc/);
+    assert.match(mail[0].body, /  node [^\n]* resolve op-mail-sent run:t1\/worker-r1:done --note/);
+    assert.doesNotMatch(mail[0].body, /<key>/, "a real escalation key, not a placeholder");
+    assert.deepEqual(ns.reads(), [], "no desktop notice launched when the watcher mail is sent");
+  } finally {
+    restoreEnv(saved);
+  }
+});
+
+// orphanPage: watcher mail fails (no mailbox) -> falls back to the desktop notice.
+test("orphanPage: watcher mail fails -> falls back to the desktop notice", { skip: IS_WIN ? "notify-send stub is a POSIX script" : false }, async () => {
+  const h = home();
+  const name = "op-mail-fails";
+  orphanedStream(h, name);
+  const ns = stubNotifySend();
+  writeOwnerFile(h, { pid: process.pid, at: new Date().toISOString(), token: "t", by: "cc", session: "ses_watcher" });
+  const saved = orphanEnv(h, ns.env);
+  try {
+    inHome(h, undefined, () => {
+      assert.equal(pageOrphanOrParent(name), true, "orphanPage returns true (it paged the desktop)");
+    });
+    await waitForPage(ns);
+    assert.ok(ns.reads().some((p) => p.includes(name)), `desktop notice launched on mail failure: ${JSON.stringify(ns.reads())}`);
+    assert.equal(mailTo(mailboxPath(h), "ses_watcher").length, 0, "no watcher mail when the mailbox is missing");
+  } finally {
+    restoreEnv(saved);
+  }
+});
+
+// orphanPage: no owner -> desktop notice as before.
+test("orphanPage: no owner -> desktop notice as before", { skip: IS_WIN ? "notify-send stub is a POSIX script" : false }, async () => {
+  const h = home();
+  const name = "op-no-owner";
+  orphanedStream(h, name);
+  const ns = stubNotifySend();
+  // no owner file written
+  const saved = orphanEnv(h, ns.env);
+  try {
+    inHome(h, undefined, () => {
+      assert.equal(pageOrphanOrParent(name), true, "orphanPage returns true (no owner, paged the desktop)");
+    });
+    await waitForPage(ns);
+    assert.ok(ns.reads().length > 0, "desktop notice launched with no owner");
+  } finally {
+    restoreEnv(saved);
+  }
+});
+
+// orphanPage: invalid owner session -> desktop notice as before.
+test("orphanPage: invalid owner session -> desktop notice as before", { skip: IS_WIN ? "notify-send stub is a POSIX script" : false }, async () => {
+  const h = home();
+  const name = "op-invalid-owner";
+  orphanedStream(h, name);
+  const ns = stubNotifySend();
+  writeOwnerFile(h, { pid: process.pid, at: new Date().toISOString(), token: "t", by: "cc", session: "bad session!" });
+  const saved = orphanEnv(h, ns.env);
+  try {
+    inHome(h, undefined, () => {
+      assert.equal(pageOrphanOrParent(name), true, "orphanPage returns true (invalid owner session, paged the desktop)");
+    });
+    await waitForPage(ns);
+    assert.ok(ns.reads().length > 0, "desktop notice launched for an invalid owner session");
+  } finally {
+    restoreEnv(saved);
+  }
+});
+
+// orphanPage: ORCH_NO_NOTIFY=1 -> suppressed, no mail, no notice.
+test("orphanPage: ORCH_NO_NOTIFY=1 -> suppressed, no notice", () => {
+  const h = home();
+  const name = "op-suppressed";
+  orphanedStream(h, name);
+  const ns = stubNotifySend();
+  writeOwnerFile(h, { pid: process.pid, at: new Date().toISOString(), token: "t", by: "cc", session: "ses_watcher" });
+  const saved = orphanEnv(h, { ...ns.env, ORCH_NO_NOTIFY: "1" });
+  try {
+    inHome(h, undefined, () => {
+      assert.equal(pageOrphanOrParent(name), true, "orphanPage returns true when notify is suppressed");
+    });
+    assert.deepEqual(ns.reads(), [], "no desktop notice when suppressed");
+    assert.equal(mailTo(mailboxPath(h), "ses_watcher").length, 0, "no watcher mail when suppressed");
+  } finally {
+    restoreEnv(saved);
+  }
+});
+
+// orphanPage: cc-held stream -> `notice:` subject gated by noticeAllowed, real key.
+test("orphanPage: cc-held stream -> notice: subject, real key", { skip: IS_WIN ? "notify-send stub is a POSIX script" : false }, () => {
+  const h = home();
+  const name = "op-notice-subject";
+  mkStream(h, name);
+  const f = path.join(sdir(h), `${name}.json`);
+  const o = JSON.parse(fs.readFileSync(f, "utf8"));
+  Object.assign(o, { held_by: "cc", held_session: "ses_holder", held_at: new Date(Date.now() - 300_000).toISOString() });
+  fs.writeFileSync(f, JSON.stringify(o));
+  const ns = stubNotifySend();
+  const mailbox = mkMailbox(h);
+  writeOwnerFile(h, { pid: process.pid, at: new Date().toISOString(), token: "t", by: "cc", session: "ses_watcher" });
+  const saved = orphanEnv(h, ns.env);
+  try {
+    inHome(h, undefined, () => {
+      appendAck(name, "run:t1/worker-r1:done", "ESCALATE senior /x/run:t1/worker-r1:done");
+      assert.equal(pageOrphanOrParent(name), true, "orphanPage returns true once the watcher mail is sent");
+    });
+    const mail = mailTo(mailbox, "ses_watcher");
+    assert.equal(mail.length, 1, "exactly one peer-mail to the active desk watcher");
+    assert.match(mail[0].subject, /^notice: desk: orphaned stream/, "notice: subject for a CC-held stream");
+    assert.match(mail[0].body, /run:t1\/worker-r1:done/, "body carries the real escalation key");
+    assert.doesNotMatch(mail[0].body, /<key>/, "no placeholder key");
+    assert.deepEqual(ns.reads(), [], "no desktop notice launched when the watcher mail is sent");
+  } finally {
+    restoreEnv(saved);
   }
 });
 
