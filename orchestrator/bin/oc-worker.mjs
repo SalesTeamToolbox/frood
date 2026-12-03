@@ -1465,6 +1465,10 @@ function streamPreflight(a) {
   if (typeof ticket.ticket !== "string" || !ticket.ticket) {
     throw new StreamRefused(`--stream needs ${ticketPath} beside --out: missing non-empty string "ticket"`, 2);
   }
+  // Pass the ticket's base commit through to runWorker so a resumed run's message can show
+  // `git log --oneline <base>..HEAD` without re-reading ticket.json. Undefined without --stream;
+  // runWorker falls back to `git merge-base HEAD origin/main` then. Never re-reads the file.
+  a.base = ticket.base;
   // Fresh-worker freshness check: refuse a stale or dirty tree before the `queued` event and before any
   // slot is taken. Revision rounds (--session), critics, scouts and seniors are never checked.
   if (!a.session && a.stream && /^(cc-)?worker/.test(a.agent)) {
@@ -1733,6 +1737,35 @@ function truncateTo(s, maxLen) {
   if (maxLen <= 0) return "";
   if (maxLen === 1) return "…";
   return s.slice(0, maxLen - 1) + "…";
+}
+
+// Pure text assembly for the resume message: the loop supplies the git snapshots and the
+// pre-computed log section, and this function assembles the message so a test can check the
+// text without spawning opencode. Never throws and never blocks a resume on git.
+export function resumeMessage({ why, status, diffStat, log, hungToolChild, idleMin, truncated, readOnly }) {
+  const out = [];
+  out.push(`The previous run was interrupted (${why}). Continue the task from where you stopped. The Mandate is unchanged.`);
+  out.push(`Before continuing, check the worktree state below and verify any half-finished edit or command.`);
+  out.push(``);
+  out.push(`git status --short:\n${status}`);
+  out.push(``);
+  out.push(`git diff --stat:\n${diffStat}`);
+  if (log) {
+    out.push(``);
+    out.push(log);
+  } else {
+    out.push(``);
+    out.push(`(no commits yet)`);
+  }
+  out.push(``);
+  out.push(`Continue from the last commit and the uncommitted diff above; do not re-read files you already read earlier in this session — they are still in your context; read a file again only if the diff shows it changed or you need a part you have not seen.`);
+  // Read-only agents (critic/senior/scout/explorer, cc-* too) cannot commit: they only review, so do not
+  // tell them to commit each coherent piece. Writer agents keep the commit-as-you-go clause.
+  if (!readOnly) out.push(`Commit each coherent piece as soon as its tests pass — a run that times out keeps its commits.`);
+  if (hungToolChild) out.push(`\nA tool command ran over ${idleMin} min and was stopped: ${hungToolChild.cmd}`);
+  if (truncated) out.push("\nYour last response was cut off at the output token limit; split the remaining edit into smaller pieces, one function or section at a time, and never write more than about 150 lines in one tool call.");
+  out.push(FOOTER);
+  return out.join("\n");
 }
 
 export async function runWorker(a) {
@@ -2293,15 +2326,40 @@ export async function runWorker(a) {
       progressEmit(`retry ${a.agent} (${maskSecrets(why)})`);
       if (waitMs > 0) await new Promise((res) => { const t = setTimeout(res, waitMs); sig.wake = () => { clearTimeout(t); res(); }; });
       sig.wake = null;
-      const msg =
-        `The previous run was interrupted (${why}). Continue the task from where you stopped. The Mandate is unchanged.\n` +
-        `Before continuing, check the worktree state below and verify any half-finished edit or command.\n\n` +
-        `git status --short:\n${gitOut(dir, ["status", "--short"])}\n\ngit diff --stat:\n${gitOut(dir, ["diff", "--stat"])}` +
-        (r.hungToolChild ? `\nA tool command ran over ${idleMin} min and was stopped: ${r.hungToolChild.cmd}` : "") +
-        (resumeReason === "truncated"
-          ? "\nYour last response was cut off at the output token limit; split the remaining edit into smaller pieces, one function or section at a time, and never write more than about 150 lines in one tool call."
-          : "") +
-        FOOTER;
+      // The resume message: commits since the run's base (ticket.json `base`, passed through from
+      // streamPreflight without re-reading the file; otherwise `git merge-base HEAD origin/main`),
+      // then status and diff stat. The log is bounded (-n 30); an empty or unresolvable log prints
+      // `(no commits yet)` and never throws or blocks the resume.
+      let log = null;
+      const ticketBase = a.base;
+      if (ticketBase) {
+        // The ticket base resolves: show commits since it. When base..HEAD is empty leave log
+        // null so the message prints (no commits yet) — do NOT fall back to merge-base, that
+        // would show commits the worker never made on this ticket branch.
+        const out = gitOut(dir, ["log", "--oneline", "-n", "30", `${ticketBase}..HEAD`]);
+        if (out && out !== "(clean)" && out !== "(git unavailable)") {
+          log = `git log --oneline ${ticketBase}..HEAD:\n${out}`;
+        }
+      } else {
+        // No ticket base (non-stream run): fall back to merge-base HEAD origin/main.
+        const mergeBase = gitOut(dir, ["merge-base", "HEAD", "origin/main"]);
+        if (mergeBase && mergeBase !== "(clean)" && mergeBase !== "(git unavailable)") {
+          const out = gitOut(dir, ["log", "--oneline", "-n", "30", `${mergeBase}..HEAD`]);
+          if (out && out !== "(clean)" && out !== "(git unavailable)") {
+            log = `git log --oneline ${mergeBase}..HEAD:\n${out}`;
+          }
+        }
+      }
+      const msg = resumeMessage({
+        why,
+        status: gitOut(dir, ["status", "--short"]),
+        diffStat: gitOut(dir, ["diff", "--stat"]),
+        log,
+        hungToolChild: r.hungToolChild,
+        idleMin,
+        truncated: resumeReason === "truncated",
+        readOnly: isReadOnly,
+      });
       cli = cliFor(sum.session, msg);
     }
     postAttempt = true; // A2: the attempt loop finished; a signal now lands after the last attempt

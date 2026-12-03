@@ -296,6 +296,7 @@ this session drives itself (its own critic and merge) gets `"driver": "session"`
    the suite for a whole round). Kill one pid read from `ps`, and only a process this run started.
 
    **Installer rule (required, verbatim in every Mandate):** Never run an installer (`orchestrator/bin/install.mjs`, `ops/install.mjs`, or any other install script) from a worktree unless `ORCH_HOME` points at a scratch directory: without it the installer writes to the real home. Installing is the orchestrator's job, from main, after ship.
+   **Commit rule (required, verbatim in every Mandate):** Commit each coherent piece on the ticket branch as soon as its tests pass — do not hold every edit for one commit at the end: a run that times out keeps its commits, and a resumed run continues from them.
    **When the repo has `.opencode/board/adapter.json`, every ticket is created and moved through
    `node {{ORCH_REPO}}/bin/board.mjs`** — `create` → `egm approve|waive` →
    `claim` → `oc-worker --ticket <id> --owner <session>` (which calls `board attach` itself) →

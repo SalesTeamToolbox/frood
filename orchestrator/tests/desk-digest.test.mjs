@@ -233,7 +233,9 @@ test("notice mail does not drain the queued digest (EGM item 3, now-only)", asyn
     assert.equal(readQueue(h).length, 2, "the queue is untouched by a notice mail");
     assert.ok(readQueue(h).some((i) => i.reason.includes("worker-timeout")), "worker-timeout still queued");
     assert.ok(readQueue(h).some((i) => i.reason.includes("run-dead")), "run-dead still queued");
-    assert.ok(!mail[0].body.includes("worker-timeout"), "no digest lines leaked into the notice body");
+    assert.ok(!mail[0].body.includes("ESCALATE worker-timeout"), "no queued escalation leaked into the notice body");
+    assert.ok(!mail[0].body.includes("/x/out.md"), "no queued out path leaked into the notice body");
+    assert.ok(!/Also pending/.test(mail[0].body), "no 'Also pending' digest block leaked into the notice body");
   } finally {
     setDigestEnabled(false);
     restoreEnv(saved);
