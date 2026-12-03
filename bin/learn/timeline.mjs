@@ -227,9 +227,11 @@ function refPath(row) {
 }
 
 // Symbol key holding the precomputed JSON.stringify(ref) sort key for a row.
-// Symbol properties are not enumerable and are omitted by JSON.stringify, so
-// they never appear in the emitted timeline; they only let the sort comparator
-// compare precomputed keys instead of stringifying on every comparison.
+// Defined non-enumerable (Object.defineProperty) so it never appears in the
+// emitted timeline and is omitted by JSON.stringify / Object.keys; it only lets
+// the sort comparator compare precomputed keys instead of stringifying on every
+// comparison. (Symbol keys are already skipped by JSON.stringify, but a plain
+// assignment would make the key enumerable and surface in {...row} copies.)
 const REF_SORT_KEY = Symbol("ref.sortKey");
 
 // Merge the given generators' rows into one timeline, sorted by
@@ -271,8 +273,11 @@ export function timeline({
       const out = { ...row, at, session };
       // Precompute the ref sort key once per row (O(n) total) so the comparator
       // below never calls JSON.stringify per comparison (O(n log n) avoided).
-      // The Symbol key never surfaces in output.
-      out[REF_SORT_KEY] = JSON.stringify(row.ref);
+      // Non-enumerable: it never surfaces in output or {...row} copies.
+      Object.defineProperty(out, REF_SORT_KEY, {
+        value: JSON.stringify(row.ref),
+        enumerable: false,
+      });
       if (row.session != null && session !== row.session) {
         out.data = { ...row.data, alias: row.session };
       }
