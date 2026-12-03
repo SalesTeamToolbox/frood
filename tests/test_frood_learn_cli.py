@@ -2305,18 +2305,25 @@ def _normalise_home(obj, home):
 
 
 def test_sweep_flags_require_dump_timeline(sweep_home):
-    """New sweep flags without --dump-timeline print the one-line hint and
-    exit 2; the old code paths are untouched."""
+    """Sweep flags without --dump-timeline now start a sweep that prints the
+    human summary (exit 0), per the EGM contract; --format json yields JSON."""
     home = sweep_home
     for args in (
         ["--since", "24h"],
         ["--since", "24h", "--until", "48h"],
         ["--include-scratch"],
-        ["--format", "json"],
     ):
         r = run(args, home)
-        assert r.returncode == 2, (args, r.stdout, r.stderr)
-        assert "sweep detectors land in M2; use --dump-timeline" in r.stdout, r.stdout
+        assert r.returncode == 0, (args, r.stdout, r.stderr)
+        assert "== /frood learn — sweep ==" in r.stdout, r.stdout
+        assert "Events:" in r.stdout, r.stdout
+        assert "Coverage:" in r.stdout, r.stdout
+    # --format json (no stream) forces machine-readable JSON output.
+    r = run(["--format", "json"], home)
+    assert r.returncode == 0, r.stderr
+    d = json.loads(r.stdout)
+    assert set(d) == {"schema", "window", "timeline", "graph", "coverage"}
+    assert d["schema"] == 1
 
 
 def test_sweep_dump_timeline_without_since(sweep_home):
@@ -2351,11 +2358,73 @@ def test_sweep_flag_without_value_exits_2(sweep_home):
 
 
 def test_sweep_unsupported_format_exits_2(sweep_home):
-    """An unsupported --format value exits 2 with a one-line message."""
+    """An unsupported --format value exits 2 with a one-line message, on both
+    the --dump-timeline path and the plain sweep path."""
     home = sweep_home
-    r = run(["--dump-timeline", "--since", "24h", "--format", "xml"], home)
-    assert r.returncode == 2, (r.stdout, r.stderr)
-    assert "unsupported --format" in r.stderr, r.stderr
+    for args in (
+        ["--dump-timeline", "--since", "24h", "--format", "xml"],
+        ["--since", "24h", "--format", "xml"],
+    ):
+        r = run(args, home)
+        assert r.returncode == 2, (args, r.stdout, r.stderr)
+        assert "unsupported --format" in r.stderr, r.stderr
+
+
+def test_sweep_window_positional_72h(sweep_home):
+    """A first positional that looks like a time window (`72h`) and names no
+    existing stream starts a sweep and prints the human summary (exit 0)."""
+    home = sweep_home
+    r = run(["72h"], home)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert "== /frood learn — sweep ==" in r.stdout, r.stdout
+    assert "Events:" in r.stdout, r.stdout
+
+
+def test_sweep_since_default_summary(sweep_home):
+    """`--since 24h` without --dump-timeline prints the human summary with
+    stable, locale-independent lines (no emoji, no toLocaleTimeString)."""
+    home = sweep_home
+    r = run(["--since", "24h", "--format", "text"], home)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert "== /frood learn — sweep ==" in r.stdout
+    assert "Window:" in r.stdout
+    assert "Events:" in r.stdout
+    assert "Coverage:" in r.stdout
+
+
+def test_sweep_format_json_parses(sweep_home):
+    """`--format json` on a sweep prints machine-readable JSON that parses."""
+    home = sweep_home
+    r = run(["--since", "24h", "--format", "json"], home)
+    assert r.returncode == 0, r.stderr
+    d = json.loads(r.stdout)
+    assert d["schema"] == 1
+    assert set(d) == {"schema", "window", "timeline", "graph", "coverage"}
+    assert isinstance(d["timeline"], list)
+    assert isinstance(d["graph"]["nodes"], list)
+    assert isinstance(d["graph"]["edges"], list)
+
+
+def test_sweep_empty_window_does_not_throw(sweep_home):
+    """A window that matches no events still exits 0 with an empty summary."""
+    home = sweep_home
+    r = run(["--since", "2099-01-01T00:00:00Z", "--until", "2099-01-02T00:00:00Z"], home)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert "== /frood learn — sweep ==" in r.stdout
+    assert "Events:     0 total" in r.stdout
+
+
+def test_sweep_existing_stream_not_sweep(sweep_home):
+    """A positional naming an existing stream (`fx`) is a stream review, never
+    a sweep — no sweep summary is printed."""
+    home = sweep_home
+    r = run(
+        ["fx", "--phase", "1", "--no-mcp", "--report", str(home / "out.json")],
+        home,
+    )
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert "== /frood learn — Phase 1" in r.stdout, r.stdout
+    assert "== /frood learn — sweep ==" not in r.stdout, r.stdout
 
 
 def test_sweep_dump_timeline_golden(sweep_home):
