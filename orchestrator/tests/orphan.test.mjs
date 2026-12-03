@@ -301,13 +301,13 @@ test("notice helper: choosing the action launches the command in the stream's re
   const repo = fs.realpathSync(mkdtemp());
   mkStream(h, "hs", { repo, held_by: "oc", held_at: iso(300) });
   withHome(h, {}, () => escalate("hs"));
-  const st = stubs("resolve");
-  const r = runNotice(h, st);
+  const st = stubs("cc");
+  const r = runNotice(h, st, { ORCH_LAUNCH_CMD: `${st.rec} {stream} {harness}` });
   assert.equal(r.status, 0);
   const said = fs.readFileSync(st.log, "utf8");
-  assert.match(said, /-u critical -A resolve=Resolve in new session --wait orchestrator desk hs: 1 escalation\(s\), unknown session/);
+  assert.match(said, /-u critical -A cc=Open in CC \(Claude Code\) -A oc=Open in OC \(OpenCode\) -A other=Open in Other \(Frood plugin\) -A cancel=Cancel --wait orchestrator desk hs: 1 escalation\(s\), unknown session/);
   await waitFor(st.out);
-  assert.equal(fs.readFileSync(st.out, "utf8").trim(), `cwd=${repo} args=hs oc`);
+  assert.equal(fs.readFileSync(st.out, "utf8").trim(), `cwd=${repo} args=hs cc`);
 });
 
 test("notice helper: dismissing the notice launches nothing; a missing launcher never throws", async () => {
@@ -324,9 +324,10 @@ test("notice helper: dismissing the notice launches nothing; a missing launcher 
 
 test("notice helper: default launch is the terminal wrapper running claude (cc/unheld) or opencode --prompt (oc)", async () => {
   const h = mkdtemp();
+  // Test CC held_by
   mkStream(h, "hs", { held_by: "cc", held_at: iso(300) });
   withHome(h, {}, () => escalate("hs"));
-  const st = stubs("resolve");
+  const st = stubs("cc");
   fs.mkdirSync(path.join(h, ".config", "orchestrator"), { recursive: true });
   fs.writeFileSync(path.join(h, ".config", "orchestrator", "launch.json"), '{"mode":"terminal"}');
   // a stub terminal on PATH records its argv
@@ -335,10 +336,13 @@ test("notice helper: default launch is the terminal wrapper running claude (cc/u
   await waitFor(st.out);
   assert.equal(fs.readFileSync(st.out, "utf8").trim(), "-- claude /frood-next hs");
   fs.rmSync(st.out);
+  // Test OC held_by
   mkStream(h, "hs", { held_by: "oc", held_at: iso(300) });
-  runNotice(h, st, { ORCH_LAUNCH_CMD: "" });
-  await waitFor(st.out);
-  assert.equal(fs.readFileSync(st.out, "utf8").trim(), "-- opencode --prompt /frood-next hs");
+  const st2 = stubs("oc");
+  fs.writeFileSync(path.join(st2.bin, "xdg-terminal-exec"), `#!/bin/sh\necho "$@" >> "${st2.out}"\n`, { mode: 0o755 });
+  runNotice(h, st2, { ORCH_LAUNCH_CMD: "" });
+  await waitFor(st2.out);
+  assert.equal(fs.readFileSync(st2.out, "utf8").trim(), "-- opencode --prompt /frood-next hs");
 });
 
 test("notice helper: ORCH_NO_NOTIFY=1 does nothing", () => {

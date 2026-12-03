@@ -1225,6 +1225,23 @@ function orphanPage(stream) {
       console.log(`daemon: orphaned stream ${stream} (notify suppressed)`);
       return true;
     }
+
+    // First, try to notify the active desk watcher (orchestrator session) via peer-mail.
+    // The desk watch lock tracks the active watcher with its session ID.
+    const owner = readOwner();
+    if (owner && owner.session && typeof owner.session === "string" && HELD_SESSION_RE.test(owner.session)) {
+      const escalations = openEscalations(stream);
+      const reason = escalations.slice(0, 2).map((e) => String(e.reason).split(/\r?\n/)[0].slice(0, 110)).join("; ")
+        + (escalations.length > 2 ? `; +${escalations.length - 2} more` : "");
+      const subject = `notice: desk: orphaned stream ${stream}`;
+      const body = `Stream ${stream} has ${escalations.length} open escalation(s) with no live holder:\n${reason}\n\nResolve with:\n  node ${SELF_BIN} step ${stream} <key> --by ${owner.by ?? "cc"}\n  node ${SELF_BIN} resolve ${stream} <key> --note "<what you did>"`;
+      if (sendDeskMail(owner.session, subject, body)) {
+        console.log(`daemon: orphaned stream ${stream}: notified active desk watcher ${owner.session}`);
+        return true;
+      }
+      console.error(`daemon: failed to notify desk watcher ${owner.session}, falling back to desktop notice`);
+    }
+
     console.log(`daemon: orphaned stream ${stream}: notice launched`);
     detached(process.execPath, [ORPHAN_NOTICE, stream]);
     return true;
