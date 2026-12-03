@@ -23,6 +23,7 @@ import {
   statePath,
   logPath,
   STREAMS_TIMEOUT_MS,
+  MOVE_TIMEOUT_MS,
 } from "../bin/cc-handover-notify.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -373,20 +374,39 @@ test("prompt with actions: final warning is critical", () => {
   assert.equal(log[1].args[log[1].args.length - 2], "Final warning: weekly 99%");
 });
 
-test("prompt: the move action spawns the launcher handover, later/empty spawn nothing", () => {
+test("prompt: the move action starts the launcher in its own scope; later/empty spawn nothing", () => {
   const h = home();
-  for (const printed of ["move"]) {
+  for (const printed of ["move", "later", ""]) {
     const { fn } = promptRun({ printed });
-    const detached = [];
-    const r = withHome(h, undefined, () =>
-      promptNotify(promptOpts, { spawnSync: fn, spawnDetached: () => detached.push(launcherArgv()) }),
-    );
-    assert.deepEqual(r, { notified: true, action: "move" });
-    assert.equal(detached.length, 1);
-    assert.equal(detached[0][0], "python3");
-    assert.equal(detached[0][2], "handover");
-    assert.ok(String(detached[0][1]).endsWith("frood-cc-launcher.py"));
+    const r = withHome(h, undefined, () => promptNotify(promptOpts, { spawnSync: fn }));
+    assert.deepEqual(r, { notified: true, action: printed === "move" ? "move" : printed || "dismissed" });
   }
+  // re-run "move" on a fresh home: gdbus reports actions support, notify-send prints "move",
+  // then assert the exact systemd-run scope argv (no detached spawn)
+  const mh = home();
+  const calls = [];
+  const spawn = (cmd, args, opts) => {
+    calls.push({ cmd, args, opts });
+    if (cmd === "gdbus") return { stdout: "('actions', 'body', 'body-hyperlinks')", status: 0 };
+    if (cmd === "notify-send") return { stdout: "move", status: 0 };
+    return { stdout: "", status: 0 };
+  };
+  withHome(mh, undefined, () => promptNotify(promptOpts, { spawnSync: spawn }));
+  const move = calls.find((c) => c.cmd === "systemd-run");
+  assert.ok(move, "move must call systemd-run, not spawn the launcher detached");
+  assert.equal(move.args[0], "--user");
+  assert.ok(move.args.includes("--scope"));
+  assert.ok(move.args.includes("--collect"));
+  const unit = move.args.find((a) => String(a).startsWith("--unit="));
+  assert.ok(unit, "--unit=<name> present");
+  assert.match(String(unit), /^--unit=frood-handover-move-\d+$/);
+  assert.ok(move.args.includes("--"));
+  const py = move.args.indexOf("python3");
+  assert.ok(py >= 0);
+  assert.ok(String(move.args[py + 1]).endsWith("frood-cc-launcher.py"));
+  assert.equal(move.args[py + 2], "handover");
+  assert.equal(move.opts.stdio, "ignore");
+  assert.equal(move.opts.timeout, MOVE_TIMEOUT_MS);
   assert.deepEqual(launcherArgv()[0], "python3");
   assert.deepEqual(launcherArgv()[2], "handover");
   assert.ok(launcherPath().endsWith("frood-cc-launcher.py"));
@@ -461,10 +481,13 @@ function stubBin({ printed = "", caps = "('actions', 'body')" } = {}) {
   CLEAN.push(dir);
   const notifyLog = path.join(dir, "notify.log");
   const pyLog = path.join(dir, "python.log");
+  const moveLog = path.join(dir, "move.log");
   fs.writeFileSync(path.join(dir, "notify-send"), `#!/bin/sh\necho "notify-send $@" >> "${notifyLog}"\nprintf '%s' "${printed}"\n`, { mode: 0o755 });
   fs.writeFileSync(path.join(dir, "gdbus"), `#!/bin/sh\nprintf '%s' "${caps}"\n`, { mode: 0o755 });
   fs.writeFileSync(path.join(dir, "python3"), `#!/bin/sh\necho "python3 $@" >> "${pyLog}"\n`, { mode: 0o755 });
-  return { dir, notifyLog, pyLog };
+  // systemd-run is stubbed on PATH: the real unit is never started in tests.
+  fs.writeFileSync(path.join(dir, "systemd-run"), `#!/bin/sh\necho "systemd-run $@" >> "${moveLog}"\nexit 0\n`, { mode: 0o755 });
+  return { dir, notifyLog, pyLog, moveLog };
 }
 
 function cliEnv(h, stub, extra = {}) {
@@ -474,7 +497,7 @@ function cliEnv(h, stub, extra = {}) {
   return env;
 }
 
-test("CLI prompt: move clicks through to the launcher handover", () => {
+test("CLI prompt: move clicks through to the launcher handover (own scope: real systemd-run and real python3 never run)", () => {
   const h = home();
   const stub = stubBin({ printed: "move" });
   const r = spawnSync(process.execPath, [BIN, "prompt", "--threshold", "99", "--weekly", "99", "--resets", W1, "--streams", "1"], {
@@ -487,7 +510,9 @@ test("CLI prompt: move clicks through to the launcher handover", () => {
   assert.match(said, /--wait/);
   assert.match(said, /-A move=Move sessions to terminal/);
   assert.match(said, /Final warning: weekly 99%/);
-  assert.match(fs.readFileSync(stub.pyLog, "utf8"), /frood-cc-launcher\.py handover/);
+  const moved = fs.readFileSync(stub.moveLog, "utf8");
+  assert.match(moved, /systemd-run --user --scope --collect --unit=frood-handover-move-\d+ -- python3 .*frood-cc-launcher\.py handover/);
+  assert.ok(!fs.existsSync(stub.pyLog), "no real python3 (launcher) is spawned");
 });
 
 test("CLI prompt without actions: plain notice plus log line, no launcher", () => {

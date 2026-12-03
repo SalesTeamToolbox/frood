@@ -9,8 +9,12 @@
 // at the final threshold (FROOD_CC_HANDOVER_FINAL, default 99) — it launches
 // one `prompt` run inside its own `systemd-run --user` unit (so the
 // `notify-send --wait` blocks the unit, never the timer). `prompt` shows the
-// notice; the `move` action spawns `python3 frood-cc-launcher.py handover`,
-// which opens the picker in a new terminal because it has no TTY (M1b).
+// notice; the `move` action starts `python3 frood-cc-launcher.py handover`
+// synchronously in its own transient scope
+// (`systemd-run --user --scope --collect --unit=frood-handover-move-<epochSeconds>`),
+// so the picker and the moved terminals survive the notify unit's exit: with the
+// default KillMode=control-group systemd SIGTERMs everything left in the unit's
+// cgroup when prompt (the main process) exits, and RuntimeMaxSec bounds it at 6 h.
 // `status` prints the thresholds, the current weekly and which thresholds
 // already fired in this window (read-only).
 //
@@ -29,7 +33,7 @@
 // ({readPace, listStreams, spawnSync, spawnDetached, now, fs, env}) so tests
 // use fakes (never a real notification, unit or terminal).
 import "./no-window.mjs"; // hide console windows of every child process (Windows)
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -45,6 +49,7 @@ export const STREAMS_TIMEOUT_MS = 5000;
 export const PACE_TIMEOUT_MS = 5000;
 export const CAPS_TIMEOUT_MS = 5000;
 export const UNIT_RUNTIME_MAX_SEC = 21600;
+export const MOVE_TIMEOUT_MS = 15000;
 export const MINUTE_MS = 60_000;
 
 export function statePath() {
@@ -218,12 +223,35 @@ export function handoverNotifyTick(deps = {}) {
     return { fired: null };
   }
 }
-/** Detached `python3 <frood>/frood-cc-launcher.py handover` (no TTY: the launcher hops to a terminal). */
-export function spawnLauncher() {
-  const argv = launcherArgv();
-  const child = spawn(argv[0], argv.slice(1), { detached: true, stdio: "ignore" });
-  child.on("error", () => {});
-  child.unref();
+/**
+ * Start `python3 <frood>/frood-cc-launcher.py handover` synchronously in its own
+ * transient scope, before `prompt` exits. The scope is its own unit: the notify
+ * unit's default KillMode=control-group can't reach into it when prompt (the
+ * unit's main process) exits, and a scope has no RuntimeMaxSec, so the picker
+ * and the moved terminals survive the notice. `--scope` runs the launcher in the
+ * foreground; the launcher exits promptly once it has re-spawned the picker in a
+ * new terminal (start_new_session, detached), so prompt is not blocked for the
+ * life of the terminal. `timeout` bounds the wait if systemd-run or the launcher
+ * hangs.
+ */
+export function spawnMoveLauncher(deps = {}) {
+  const run = deps.spawnSync ?? spawnSync;
+  const epoch = Math.floor((typeof deps.now === "function" ? deps.now() : Date.now()) / 1000);
+  const argv = [
+    "--user",
+    "--scope",
+    "--collect",
+    `--unit=frood-handover-move-${epoch}`,
+    "--",
+    "python3",
+    launcherPath(),
+    "handover",
+  ];
+  try {
+    run("systemd-run", argv, { stdio: "ignore", timeout: MOVE_TIMEOUT_MS });
+  } catch {
+    // best effort: the move cannot be offered from this notice
+  }
 }
 
 function appendLog(F, line) {
@@ -288,7 +316,7 @@ export function promptNotify(opts = {}, deps = {}) {
     }
     if (action === "move") {
       try {
-        (deps.spawnDetached ?? spawnLauncher)();
+        (deps.spawnMoveLauncher ?? spawnMoveLauncher)(deps);
       } catch {
         // best effort
       }
