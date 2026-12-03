@@ -80,10 +80,12 @@ export function coverage(sources, { since = null, until = null, skip = () => fal
       status = "missing";
       note = `source not found: ${pathLabel != null ? pathLabel : source}`;
     } else {
-      // from/to are the oldest/newest event `at` in the window. When runSweep
-      // supplies per-source bounds (observed by timeline() in one pass, no
-      // second source read) use them; otherwise fall back to re-reading the
-      // source so coverage() keeps working standalone for its own tests.
+      // from/to are the oldest/newest event `at` in the window, taken from the
+      // rows that survived timeline()'s per-row refPath post-filter. runSweep
+      // folds those bounds in one pass over the timeline it already built (no
+      // second source read) and passes them via fromTo; a row excluded post-hoc
+      // never contributes to from/to. Without fromTo, fall back to re-reading
+      // the source so coverage() keeps working standalone for its own tests.
       const bounds = fromTo && fromTo.has(source) ? fromTo.get(source) : null;
       if (bounds) {
         from = bounds.from;

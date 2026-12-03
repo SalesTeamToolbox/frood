@@ -411,6 +411,36 @@ test("coverage: timeline-bounds from/to equal source re-read on sweep fixture", 
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
+// coverage: from/to are attained by kept timeline rows only — a row excluded
+// post-hoc (timeline's refPath post-filter) never contributes to coverage
+// bounds, because runSweep folds from/to from the post-filtered timeline in one
+// pass rather than re-reading each source.
+test("coverage: from/to equal min/max of kept timeline rows (post-filtered bounds)", () => {
+  const { home } = makeSweepHome();
+  try {
+    const out = withEnv("HOME", home, () => runSweep({
+      since: "2026-01-01T00:00:00Z", until: "2026-01-02T00:00:00Z",
+    }));
+    const bySource = new Map(out.coverage.map((c) => [c.source, c]));
+    // Every kept timeline row's at lies within its source's coverage bounds.
+    for (const row of out.timeline) {
+      const c = bySource.get(row.source);
+      assert.ok(c, `coverage row for ${row.source}`);
+      if (c.from != null) {
+        assert.ok(row.at >= c.from, `${row.source} row at ${row.at} below coverage from ${c.from}`);
+        assert.ok(row.at <= c.to, `${row.source} row at ${row.at} above coverage to ${c.to}`);
+      }
+    }
+    // Each coverage from/to is actually attained by a kept (post-filter) row.
+    for (const c of out.coverage) {
+      if (c.status === "ok" && c.from != null) {
+        assert.ok(out.timeline.some((r) => r.source === c.source && r.at === c.from), `${c.source} from ${c.from} unattained`);
+        assert.ok(out.timeline.some((r) => r.source === c.source && r.at === c.to), `${c.source} to ${c.to} unattained`);
+      }
+    }
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
 // Collect mtimeMs of every regular file under a dir (recursive), skipping the
 // test's own mkdtemp dirs so the snapshot is stable.
 function treeMtimes(root) {
