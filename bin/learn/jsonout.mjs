@@ -11,9 +11,15 @@
 // only the JSON document itself.
 // ---------------------------------------------------------------------------
 
-import fs from "fs";
-
 const stdout = process.stdout;
+
+// A closed stdout (e.g. `frood-learn --dump-timeline | head -1`) raises EPIPE.
+// Treat it as a clean end: the pre-change console.log(JSON.stringify(...))
+// exited 0 with no output, so a normal debug pipe must not turn into exit 1.
+process.stdout.on("error", (e) => {
+  if (e && e.code === "EPIPE") process.exit(0);
+  throw e;
+});
 
 // Flush threshold: keep the in-memory buffer small (64 KiB) regardless of
 // document size. Each flush is one stdout.write; when it reports backpressure
@@ -55,6 +61,11 @@ function indent(depth) {
 async function serialize(value, depth, emit) {
   if (value === null) { await emit("null"); return; }
   if (value === undefined) return; // dropped in objects; arrays write "null" explicitly
+  // JSON.stringify calls toJSON() first when present (Date, custom objects).
+  if (value != null && typeof value === "object" && typeof value.toJSON === "function") {
+    await serialize(value.toJSON(), depth, emit);
+    return;
+  }
   if (Array.isArray(value)) { await serializeArray(value, depth, emit); return; }
   if (typeof value === "object") { await serializeObject(value, depth, emit); return; }
   if (typeof value === "string") { await emit(jsonString(value)); return; }
@@ -70,7 +81,14 @@ async function serialize(value, depth, emit) {
 }
 
 async function serializeObject(obj, depth, emit) {
-  const keys = Object.keys(obj);
+  // Filter keys first: drop undefined / function / symbol members, exactly as
+  // JSON.stringify drops them. Drive both the loop and the comma from the
+  // filtered list so a dropped member in the last position never leaves a
+  // dangling comma.
+  const keys = Object.keys(obj).filter((k) => {
+    const v = obj[k];
+    return v !== undefined && typeof v !== "function" && typeof v !== "symbol";
+  });
   // JSON.stringify({}) -> "{}", no newline.
   if (keys.length === 0) { await emit("{}"); return; }
   await emit("{\n");
@@ -79,7 +97,6 @@ async function serializeObject(obj, depth, emit) {
   for (let i = 0; i < keys.length; i += 1) {
     const key = keys[i];
     const val = obj[key];
-    if (val === undefined) continue; // JSON.stringify drops undefined object fields
     await emit(sp);
     await emit(jsonString(key));
     await emit(": ");
@@ -99,7 +116,9 @@ async function serializeArray(arr, depth, emit) {
   for (let i = 0; i < arr.length; i += 1) {
     await emit(sp);
     const v = arr[i];
-    if (v === undefined) { await emit("null"); } // JSON.stringify([undefined]) -> "[null]"
+    // JSON.stringify drops undefined / function / symbol array elements and
+    // emits "null" in their place.
+    if (v === undefined || typeof v === "function" || typeof v === "symbol") { await emit("null"); }
     else await serialize(v, depth + 1, emit);
     if (i < last) await emit(",");
     await emit("\n");

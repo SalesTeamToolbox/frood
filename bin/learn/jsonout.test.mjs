@@ -53,6 +53,26 @@ function runWriteJson(value) {
   }
 }
 
+// Run an arbitrary child script (text) that calls writeJson and return stdout.
+function runScript(scriptText) {
+  const dir = mkdtempSync(path.join(tmpdir(), "jsonout-test-"));
+  try {
+    const jsonout = path.join(here, "jsonout.mjs");
+    const script = path.join(dir, "run.mjs");
+    fs.writeFileSync(
+      script,
+      `import { writeJson } from "${jsonout}";\n${scriptText}\n`,
+      "utf8",
+    );
+    const result = spawnSync(process.execPath, [script], { encoding: "utf8", timeout: 60000 });
+    assert.equal(result.status, 0, `child exited ${result.status}: ${result.stderr}`);
+    assert.equal(result.signal, null, `child killed by ${result.signal}`);
+    return result.stdout;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 test("writeJson: output equals JSON.stringify(x, null, 2) + \"\\n\"", () => {
   const cases = [
     {},
@@ -86,4 +106,41 @@ test("writeJson: large output through a pipe (backpressure) stays identical", ()
   };
   const out = runWriteJson(value);
   assert.equal(out, JSON.stringify(value, null, 2) + "\n");
+});
+
+test("writeJson: trailing undefined object field", () => {
+  const value = { a: 1, b: undefined };
+  const expected = JSON.stringify(value, null, 2) + "\n";
+  const out = runScript(`const value = { a: 1, b: undefined };\nawait writeJson(value);`);
+  assert.equal(out, expected, `trailing undefined: ${out}`);
+});
+
+test("writeJson: all-undefined object -> {}", () => {
+  const value = { x: undefined, y: undefined };
+  const expected = JSON.stringify(value, null, 2) + "\n";
+  const out = runScript(`const value = { x: undefined, y: undefined };\nawait writeJson(value);`);
+  assert.equal(out, expected, `all-undefined: ${out}`);
+});
+
+test("writeJson: function and symbol members are dropped", () => {
+  const value = { a: 1, f: function () {}, s: Symbol("x") };
+  const expected = JSON.stringify(value, null, 2) + "\n";
+  const out = runScript(
+    `const value = { a: 1, f: function () {}, s: Symbol("x") };\nawait writeJson(value);`,
+  );
+  assert.equal(out, expected, `function/symbol member: ${out}`);
+});
+
+test("writeJson: function array element -> null", () => {
+  const value = [1, () => 1, 3];
+  const expected = JSON.stringify(value, null, 2) + "\n";
+  const out = runScript(`const value = [1, () => 1, 3];\nawait writeJson(value);`);
+  assert.equal(out, expected, `function array element: ${out}`);
+});
+
+test("writeJson: Date calls toJSON", () => {
+  const value = { d: new Date(0) };
+  const expected = JSON.stringify(value, null, 2) + "\n";
+  const out = runScript(`const value = { d: new Date(0) };\nawait writeJson(value);`);
+  assert.equal(out, expected, `Date/toJSON: ${out}`);
 });
