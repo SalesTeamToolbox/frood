@@ -180,6 +180,12 @@ decides: LLM proxy configuration (endpoint, default model, available models) (ga
 sibling traps: /llm/models, /llm/chat/completions
 topic: docs/atlas/routes.md
 
+### gateway vision delegation
+handler: dashboard.server.create_app.llm_chat_completions + dashboard.server.preprocess_vision_messages; core/model_capabilities.py find_vision_model
+decides: vision auto-delegation for the three LLM proxy routes: images in the latest user message are described by a vision model and replaced by a text placeholder, then the original model/tools/stream/history request proceeds byte-for-byte; delegation is off by default (settings.vision_delegation_enabled) and only providers named in settings.vision_delegation_providers are used; vision-capable models and unknown models pass through with zero outbound calls; no image, key, prompt or description beyond a length is logged
+sibling traps: /llm/v1/messages, /v1/messages, /llm/chat/completions
+topic: docs/atlas/routes.md
+
 ## Claude Code gateway (/gw strict per-provider routing over Go, Zen and Nvidia)
 
 ### /gw/v1/messages
