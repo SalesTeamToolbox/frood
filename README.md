@@ -646,6 +646,66 @@ frood/
 
 ---
 
+## 🖥️ Frood Desktop App — *Your Towel in the System Tray*
+
+The **Frood Desktop App** is a system tray application that manages your Frood gateway connection automatically. It runs on Wayland (Hyprland, GNOME, KDE) and X11.
+
+### Features
+
+| Feature | Description |
+|---------|-------------|
+| **🔄 Auto-Switch** | Detects gateway up/down, toggles OpenCode `api_base` to the Frood gateway |
+| **🚀 Auto-Launch** | Starts `python frood.py` if the gateway is down and auto-start is enabled |
+| **📊 Live Status** | Tray icon: ● green (healthy), ◐ amber (degraded), ● red (down) |
+| **🎛️ Manual Controls** | Start/Stop/Restart Frood, toggle gateway mode, open dashboard |
+
+### Quick Start
+
+```bash
+# 1. Install (one-time setup)
+./install_desktop_app.sh
+
+# 2. Start now
+systemctl --user start frood-desktop
+
+# 3. Auto-starts on graphical login (Wayland/X11)
+# App appears in system tray (top/bottom panel)
+```
+
+### Manual Run
+
+```bash
+# From graphical session (required for tray)
+python3 frood_desktop.py
+```
+
+### What Happens Automatically
+
+| Scenario | Action |
+|----------|--------|
+| Gateway comes up | OpenCode `api_base` set to `http://127.0.0.1:8000/gw` |
+| Gateway goes down | OpenCode `api_base` removed (direct mode) |
+| Frood not running | Starts `python frood.py` (if auto-start enabled) |
+| User clicks tray | Opens menu: status, providers, controls, dashboard link |
+
+### Configuration (Tray Menu)
+
+- **Auto-start Frood** — Launch gateway on app start
+- **Auto-switch on failure** — Toggle gateway/direct mode automatically
+- **Gateway Mode: ON/OFF** — Manual override (OpenCode `api_base` only)
+
+### Requirements
+
+- **Linux** with Wayland (Hyprland, GNOME, KDE) or X11
+- **Python 3.11+** with `pystray`, `pillow` (install once, e.g. `pip install --user pystray pillow`)
+- **libappindicator-gtk3** (for Wayland tray support)
+
+### API Keys
+
+Set your provider keys (`ZEN_API_KEY`, `NVIDIA_API_KEY`, `OPENAI_API_KEY`, …) in your environment. On each start, `frood.py` copies any keys missing from `.env` into `.env` (mode 0600); keys already in `.env` are never overwritten. The tray app reads credentials at runtime via OpenCode and never writes key values to disk.
+
+---
+
 ## 🤝 Contributing — *Join the Crew*
 
 1. **Fork** the repository

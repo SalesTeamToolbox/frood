@@ -29,8 +29,6 @@ from pathlib import Path
 import uvicorn
 from dotenv import load_dotenv
 
-load_dotenv(Path(__file__).parent / ".env", override=True)
-
 from commands import (
     BackupCommandHandler,
     CliSetupCommandHandler,
@@ -40,6 +38,7 @@ from commands import (
 from core.agent_manager import AgentManager
 from core.app_manager import AppManager
 from core.config import settings
+from core.env_persist import persist_env_keys
 from core.heartbeat import HeartbeatService
 from core.key_store import KeyStore
 from core.rate_limiter import ToolRateLimiter
@@ -56,6 +55,13 @@ from skills.loader import SkillLoader
 from tools.cron import CronScheduler
 from tools.plugin_loader import PluginLoader
 from tools.registry import ToolRegistry
+
+# Persist known API keys from the environment into .env (missing keys only)
+# BEFORE loading, so the process environment always wins (override=False).
+persist_env_keys(Path(__file__).parent / ".env")
+
+# Load .env without overriding the process environment (shell/env keys win).
+load_dotenv(Path(__file__).parent / ".env", override=False)
 
 # ── Logging ──────────────────────────────────────────────────────────────
 LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
