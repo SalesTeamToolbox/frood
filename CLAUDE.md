@@ -70,6 +70,8 @@ cc or           # OpenRouter (paid)
 cc status       # Show current configuration
 ```
 
+## Frood Desktop App — documented in README.md ("## 🖥️ Frood Desktop App"); kept out of CLAUDE.md since it is loaded on every session.
+
 ## Key Rules
 
 - **All I/O is async** — use `aiofiles`, `httpx`, `asyncio`. Never blocking I/O in tools.

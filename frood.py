@@ -29,7 +29,12 @@ from pathlib import Path
 import uvicorn
 from dotenv import load_dotenv
 
-load_dotenv(Path(__file__).parent / ".env", override=True)
+# Load .env before any project import: core.config builds the frozen `settings`
+# singleton at import from os.getenv, so .env-only keys (JWT_SECRET,
+# DASHBOARD_PASSWORD_HASH, ...) reach it at startup. The process environment
+# wins (override=False); missing keys are persisted in main() instead of at
+# import time.
+load_dotenv(Path(__file__).parent / ".env", override=False)
 
 from commands import (
     BackupCommandHandler,
@@ -40,6 +45,7 @@ from commands import (
 from core.agent_manager import AgentManager
 from core.app_manager import AppManager
 from core.config import settings
+from core.env_persist import persist_env_keys
 from core.heartbeat import HeartbeatService
 from core.key_store import KeyStore
 from core.rate_limiter import ToolRateLimiter
@@ -341,6 +347,18 @@ class Frood:
         logger.info("Frood stopped (cancelled %d pending tasks)", len(pending))
 
 
+def _persist_env_keys_safely(env_file: Path) -> None:
+    """Persist missing API keys into ``.env`` without ever stopping startup.
+
+    An unwritable or undecodable .env is logged once — with no key names or
+    values — and ignored; Frood still starts.
+    """
+    try:
+        persist_env_keys(env_file)
+    except (OSError, UnicodeError):  # noqa: BLE001
+        print("Failed to persist environment keys into .env", file=sys.stderr)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Frood — The answer to all your tasks")
     subparsers = parser.add_subparsers(dest="command")
@@ -428,6 +446,11 @@ def main():
         handler.run(args)
     else:
         # Default: start dashboard + services
+        # Persist known API keys from the environment into .env (missing keys
+        # only). Guarded: a bad .env must not prevent Frood from starting. The
+        # guard's warning goes to stderr, never stdout, so subcommands that
+        # print JSON (cli-setup detect) are never contaminated.
+        _persist_env_keys_safely(Path(__file__).parent / ".env")
         print("Frood v2.0 initializing (MCP architecture)...", flush=True)
         is_standalone = args.standalone or settings.standalone_mode
         _migrate_data_dir()
