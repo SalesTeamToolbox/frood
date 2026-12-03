@@ -53,7 +53,7 @@ export function noticeText(stream, escalations, holder) {
  *  When `holder` is given (the holder session still exists) terminal mode resumes it (`claude --resume <id>` /
  *  `opencode --session <id>`) instead of opening a fresh session, and desktop mode opens the app without a new session.
  *  `ORCH_LAUNCH_CMD` additionally substitutes `{session}` (empty when there is no holder). */
-export function launchPlan(stream, s, holder, harness) {
+export function launchPlan(stream, s, holder, harness = s?.held_by ?? "cc") {
   const repo = s?.repo && fs.existsSync(s.repo) ? s.repo : "";
   const cwd = repo || process.cwd();
   const eff = effectiveLaunch();
@@ -104,7 +104,7 @@ export function main(stream) {
     const r = spawnSync("notify-send", ["-u", "critical", ...actionArgs, "--wait", "orchestrator desk", text], { encoding: "utf8" });
     const choice = String(r.stdout ?? "").trim();
     if (choice === "cc" || choice === "oc" || choice === "other") {
-      const harness = choice === "other" ? "cc" : choice; // "other" uses CC mode for custom launch
+      const harness = choice === "other" ? "other" : choice; // "other" runs ORCH_LAUNCH_CMD / launch.json custom ({harness} substituted)
       launch(launchPlan(stream, s, holder, harness));
     }
     // "cancel" or dismiss: do nothing

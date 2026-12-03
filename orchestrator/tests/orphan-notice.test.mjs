@@ -164,6 +164,10 @@ function stubs(printed) {
 function runNotice(h, st, env = {}) {
   return spawnSync(process.execPath, [NOTICE, "hs"], { env: { ...process.env, ORCH_HOME: h, ORCH_NO_NOTIFY: "", PATH: `${st.bin}${path.delimiter}${process.env.PATH}`, ...env }, encoding: "utf8" });
 }
+async function waitFor(file, ms = 5000) {
+  for (let i = 0; i < ms / 50 && !fs.existsSync(file); i++) await new Promise((r) => setTimeout(r, 50));
+  if (!fs.existsSync(file)) throw new Error(`expected ${file} to be written`);
+}
 
 test("main: holder session -> buttons for harness choices, waiting-on-you text", () => {
   const h = mkdtemp();
@@ -189,4 +193,17 @@ test("main: no holder session -> buttons for harness choices, today's text", () 
   const said = fs.readFileSync(st.log, "utf8");
   assert.match(said, /-A cc=Open in CC \(Claude Code\) -A oc=Open in OC \(OpenCode\) -A other=Open in Other \(Frood plugin\) -A cancel=Cancel/);
   assert.match(said, /unknown session/);
+});
+test("main: choosing Other runs the custom launcher with {harness}=other, not cc", async () => {
+  const h = mkdtemp();
+  const repo = fs.realpathSync(mkdtemp());
+  holderSessionFile(h, "ses_live", { idleMin: 10 });
+  mkStream(h, "hs", { repo, held_by: "cc", held_session: "ses_live", held_at: iso(300) });
+  withHome(h, {}, () => appendAck("hs", "run:t1/worker-r1:done", "ESCALATE senior /x/run:t1/worker-r1:done"));
+  const st = stubs("other");
+  const r = runNotice(h, st, { ORCH_LAUNCH_CMD: `${path.join(st.bin, "rec.sh")} {stream} {harness} {session}` });
+  assert.equal(r.status, 0);
+  assert.match(fs.readFileSync(st.log, "utf8"), /-A other=Open in Other \(Frood plugin\)/, "the Other button is offered");
+  await waitFor(st.out);
+  assert.equal(fs.readFileSync(st.out, "utf8").trim(), `args=hs other ses_live`, "Other launches the custom command with {harness}=other");
 });

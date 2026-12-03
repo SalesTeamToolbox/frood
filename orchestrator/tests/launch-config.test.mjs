@@ -83,6 +83,32 @@ test("ORCH_LAUNCH_CMD substitutes {stream}, {harness} and {session} (session emp
   });
 });
 
+test("launchPlan: omitted harness defaults to held_by (oc -> oc, anything else -> cc)", () => {
+  const h = mkdtemp();
+  const repo = fs.realpathSync(mkdtemp());
+  const cfgDir = path.join(h, ".config", "orchestrator");
+  fs.mkdirSync(cfgDir, { recursive: true });
+  fs.writeFileSync(path.join(cfgDir, "launch.json"), '{"mode":"terminal"}');
+  const saved = process.env.ORCH_HOME;
+  process.env.ORCH_HOME = h;
+  try {
+    // an OpenCode-held stream gets OC by default (the old held_by === "oc" rule, restored as a default)
+    const oc = launchPlan("s1", { repo, held_by: "oc", held_session: "ses_x" }, { id: "ses_x" });
+    assert.deepEqual(oc.argv, ["xdg-terminal-exec", "--", "opencode", "--session", "ses_x"]);
+    // a CC-held stream with no session, and an unheld stream, default to CC
+    const cc = launchPlan("s1", { repo, held_by: "cc", held_session: null }, null);
+    assert.deepEqual(cc.argv, ["xdg-terminal-exec", "--", "claude", "/frood-next s1"]);
+    const unheld = launchPlan("s1", { repo }, null);
+    assert.deepEqual(unheld.argv, ["xdg-terminal-exec", "--", "claude", "/frood-next s1"]);
+    // an explicit harness still wins over the default
+    const forced = launchPlan("s1", { repo, held_by: "oc", held_session: "ses_x" }, { id: "ses_x" }, "cc");
+    assert.deepEqual(forced.argv, ["xdg-terminal-exec", "--", "claude", "--resume", "ses_x"]);
+  } finally {
+    if (saved === undefined) delete process.env.ORCH_HOME;
+    else process.env.ORCH_HOME = saved;
+  }
+});
+
 test("desktop mode: exact xdg-open argv; oc-held stays on the terminal; missing repo omits folder", () => {
   const h = mkdtemp();
   const repo = mkdtemp();
