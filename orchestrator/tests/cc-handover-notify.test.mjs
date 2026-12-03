@@ -262,6 +262,15 @@ test("unknown pace fires nothing and writes no state", () => {
   }
 });
 
+test("a non-numeric weekly (null) is not a number: the tick fires nothing and writes no state", () => {
+  const h = home();
+  const { calls, fn } = collector();
+  const r = tick(h, { weekly: null, resets: W1, rows: rowsOf("pending"), spawn: fn });
+  assert.deepEqual(r, { fired: null });
+  assert.equal(calls.length, 0);
+  assert.equal(stateExists(h), false);
+});
+
 test("state is written before the launch: a throwing launch does not re-fire", () => {
   const h = home();
   const bad = collector({ throwOn: "systemd-run" });
@@ -474,6 +483,20 @@ test("statusInfo: thresholds, weekly, resets and this window's fires (read-only)
   assert.deepEqual(u.fired, {});
 });
 
+test("statusInfo: a null weekly prints unknown, not 0 (typeof check)", () => {
+  const h = home();
+  withHome(h, undefined, () => {
+    fs.mkdirSync(path.join(h, ".config", "orchestrator"), { recursive: true });
+    fs.writeFileSync(statePath(), JSON.stringify({ [W1]: { 95: "2026-12-01T11:00:00.000Z" } }));
+  });
+  const s = withHome(h, undefined, () =>
+    statusInfo({ readPace: () => ({ state: "on", weekly: null, weekly_resets_at: W1 }) }),
+  );
+  assert.equal(s.weekly, null);
+  assert.equal(s.resets, W1);
+  assert.deepEqual(s.fired, { 95: "2026-12-01T11:00:00.000Z" });
+});
+
 // ---- CLI end to end (stub notify-send/gdbus/python3 on PATH: never the real ones) ----
 
 function stubBin({ printed = "", caps = "('actions', 'body')" } = {}) {
@@ -552,4 +575,25 @@ test("CLI status prints thresholds, weekly and fires; usage exits 2", () => {
   assert.match(r.stdout, /fired: 95 at 2026-12-01T11:00:00\.000Z/);
   const bad = spawnSync(process.execPath, [BIN], { env: cliEnv(h, stub), encoding: "utf8", timeout: 15_000 });
   assert.equal(bad.status, 2);
+});
+
+test("CLI status prints weekly=unknown for a null weekly pace", () => {
+  const h = home();
+  const stub = stubBin();
+  const paceBin = path.join(h, "pace-stub.mjs");
+  fs.writeFileSync(paceBin, `console.log(JSON.stringify(${JSON.stringify({ state: "on", weekly: null, weekly_resets_at: W1 })}));\n`);
+  fs.mkdirSync(path.join(h, ".config", "orchestrator"), { recursive: true });
+  fs.writeFileSync(
+    path.join(h, ".config", "orchestrator", "cc-handover-notify.json"),
+    JSON.stringify({ [W1]: { 95: "2026-12-01T11:00:00.000Z" } }),
+  );
+  const r = spawnSync(process.execPath, [BIN, "status"], {
+    env: cliEnv(h, stub, { ORCH_PACE_BIN: paceBin }),
+    encoding: "utf8",
+    timeout: 15_000,
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /warn=95 final=99/);
+  assert.match(r.stdout, new RegExp(`weekly=unknown resets=${W1.replace(/[.:]/g, (c) => `\\${c}`)}`));
+  assert.match(r.stdout, /fired: 95 at 2026-12-01T11:00:00\.000Z/);
 });

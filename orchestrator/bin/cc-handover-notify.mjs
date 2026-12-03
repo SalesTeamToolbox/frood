@@ -163,7 +163,10 @@ export function handoverNotifyTick(deps = {}) {
     } catch {
       return { fired: null };
     }
-    const weekly = Number(pace?.weekly);
+    // `weekly: null` (stale/unknown pace) is not a number: `Number(null)` is 0,
+    // which would read as below-warn silence instead of "unknown". Guard with
+    // typeof first, everywhere weekly is read.
+    const weekly = typeof pace?.weekly === "number" ? pace.weekly : NaN;
     const resets = pace?.weekly_resets_at;
     if (!Number.isFinite(weekly)) return { fired: null };
     if (typeof resets !== "string" || !resets) return { fired: null };
@@ -347,7 +350,7 @@ export function statusInfo(deps = {}) {
   } catch {
     pace = null;
   }
-  const weekly = Number(pace?.weekly);
+  const weekly = typeof pace?.weekly === "number" ? pace.weekly : NaN;
   const resets = typeof pace?.weekly_resets_at === "string" ? pace.weekly_resets_at : null;
   const key = typeof resets === "string" ? windowKey(resets) : NaN;
   let fired = {};
