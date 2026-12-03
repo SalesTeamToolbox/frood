@@ -504,14 +504,14 @@ test("escalation on an unheld stream pages the desktop", async () => {
   assert.match(pages, /orchestrator desk/);
   // The notice cuts each reason at 110 chars (orphan-notice.mjs:37), so pin the escalation kind at the start of the reason, not a phrase whose position depends on the tmp path length.
   assert.match(pages, /verdict-failed/);
-  assert.match(pages, /Resolve in new session/);
+  assert.match(pages, /Open in CC \(Claude Code\)/);
 });
 
 test("escalation on a done stream gets a plain desktop page with no resolve action", async () => {
   const { pages } = await pagedDesktop(home(), "done");
   assert.match(pages, /orchestrator desk/);
   assert.match(pages, /lacks worktree/);
-  assert.doesNotMatch(pages, /Resolve in new session/);
+  assert.doesNotMatch(pages, /Open in CC \(Claude Code\)/);
 });
 
 test("driveOnce: a verdict that cannot run pages exactly once, naming the fix", async () => {

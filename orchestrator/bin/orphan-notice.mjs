@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-// Desktop notice for an orphaned stream, with a "Resolve in new session" action.
+// Desktop notice for an orphaned stream, with harness choice actions.
 //   node orphan-notice.mjs <stream>
 // Launched detached by the desk daemon (desk.mjs orphanPage): `notify-send --wait` blocks THIS process until the
-// notice is clicked or dismissed, never the daemon. If the action is chosen, opens a terminal running a fresh
-// orchestrator session on the stream (`/frood-next <stream>`). How it opens is `launch.json` (see launch-config.mjs,
+// notice is clicked or dismissed, never the daemon. If an action is chosen, opens a session on the stream
+// (`/frood-next <stream>`) in the chosen harness. How it opens is `launch.json` (see launch-config.mjs,
 // chosen at setup, changed with `--set`): desktop = the Claude desktop app via
 //   xdg-open "claude://code/new?q=/frood-next <stream>&folder=<repo>"      (held by cc, or unheld)
 // terminal = xdg-terminal-exec -- claude "/frood-next <stream>" (cwd = the stream's repo), or for an OpenCode holder
@@ -53,8 +53,7 @@ export function noticeText(stream, escalations, holder) {
  *  When `holder` is given (the holder session still exists) terminal mode resumes it (`claude --resume <id>` /
  *  `opencode --session <id>`) instead of opening a fresh session, and desktop mode opens the app without a new session.
  *  `ORCH_LAUNCH_CMD` additionally substitutes `{session}` (empty when there is no holder). */
-export function launchPlan(stream, s, holder) {
-  const harness = s?.held_by === "oc" ? "oc" : "cc";
+export function launchPlan(stream, s, holder, harness = s?.held_by ?? "cc") {
   const repo = s?.repo && fs.existsSync(s.repo) ? s.repo : "";
   const cwd = repo || process.cwd();
   const eff = effectiveLaunch();
@@ -80,15 +79,35 @@ export function launch(plan) {
   child.unref();
 }
 
+// Build the action list for notify-send: one per harness choice + cancel.
+function buildActions(holder) {
+  const actions = [];
+  // CC (Claude Code) - always available
+  actions.push({ id: "cc", label: holder ? "Open in CC" : "Open in CC (Claude Code)" });
+  // OC (OpenCode) - always available
+  actions.push({ id: "oc", label: holder ? "Open in OC" : "Open in OC (OpenCode)" });
+  // Other - custom harness with Frood plugin
+  actions.push({ id: "other", label: "Open in Other (Frood plugin)" });
+  // Cancel - dismiss without action
+  actions.push({ id: "cancel", label: "Cancel" });
+  return actions;
+}
+
 export function main(stream) {
   try {
     if (process.env.ORCH_NO_NOTIFY === "1" || !NAME_RE.test(String(stream))) return;
     const s = readStream(stream);
     const holder = holderSession(stream);
     const text = noticeText(stream, openEscalations(stream), holder);
-    const action = holder ? "Open session" : "Resolve in new session";
-    const r = spawnSync("notify-send", ["-u", "critical", "-A", `resolve=${action}`, "--wait", "orchestrator desk", text], { encoding: "utf8" });
-    if (String(r.stdout ?? "").trim() === "resolve") launch(launchPlan(stream, s, holder));
+    const actions = buildActions(holder);
+    const actionArgs = actions.flatMap((a) => ["-A", `${a.id}=${a.label}`]);
+    const r = spawnSync("notify-send", ["-u", "critical", ...actionArgs, "--wait", "orchestrator desk", text], { encoding: "utf8" });
+    const choice = String(r.stdout ?? "").trim();
+    if (choice === "cc" || choice === "oc" || choice === "other") {
+      const harness = choice === "other" ? "other" : choice; // "other" runs ORCH_LAUNCH_CMD / launch.json custom ({harness} substituted)
+      launch(launchPlan(stream, s, holder, harness));
+    }
+    // "cancel" or dismiss: do nothing
   } catch {}
 }
 
