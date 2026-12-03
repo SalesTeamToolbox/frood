@@ -124,6 +124,16 @@ def marker_path(main_repo: Path, ticket: str) -> Path:
     return main_repo / ".opencode" / "board" / "trains" / f"{ticket}.json"
 
 
+def real_home() -> str:
+    """The account's home from the passwd database (not $HOME)."""
+    try:
+        import pwd
+
+        return pwd.getpwuid(os.getuid()).pw_dir
+    except Exception:  # pragma: no cover - no passwd entry (unusual containers)
+        return os.path.expanduser("~")
+
+
 def wait_for(path: Path, timeout: float = 20.0) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -292,6 +302,54 @@ class TestMarkerLockModes:
         assert res.returncode == 0, res.stderr
         assert "suite-lock.sh not found" in res.stderr
         assert not marker_path(repo, ticket).exists()
+
+    def test_pytest_child_runs_with_the_accounts_real_home(self, tmp_path):
+        """A redirected HOME must not hide pytest from the test gate.
+
+        The system interpreter resolves the user site-packages (where pytest is
+        installed) from $HOME, so a train run with a temporary HOME would fail with
+        "No module named pytest". The pytest child therefore runs with the account's
+        real home, taken from the passwd database. The probe file lives in the temp
+        dir and is named by its own env var — never under $HOME, so nothing is written
+        into the real home.
+        """
+        ticket = "marker-ticket"
+        bin_dir = tmp_path / "bin"
+        make_stub_ruff(bin_dir)
+        reports_root = tmp_path / "reports"
+        fake_home = tmp_path / "home"
+        fake_home.mkdir()
+        probe = tmp_path / "seen-home.txt"
+        repo = make_fixture(
+            tmp_path,
+            ticket,
+            tracked_files={
+                "tests/test_marker-ticket.py": (
+                    "import os\n"
+                    "\n"
+                    "def test_passes():\n"
+                    "    assert True\n"
+                    "\n"
+                    "def test_records_home():\n"
+                    "    path = os.environ['TRAIN_HOME_PROBE']\n"
+                    "    with open(path, 'w', encoding='utf-8') as fh:\n"
+                    "        fh.write(os.environ.get('HOME', ''))\n"
+                )
+            },
+            copy_lock_lib=False,
+        )
+        res = run_train(
+            repo,
+            ticket,
+            bin_dir,
+            reports_root,
+            env_extra={"HOME": str(fake_home), "TRAIN_HOME_PROBE": str(probe)},
+        )
+        assert res.returncode == 0, res.stderr
+        seen = probe.read_text(encoding="utf-8").strip() if probe.exists() else ""
+        assert seen, "the pytest child never ran"
+        assert seen != str(fake_home), "the pytest child inherited the redirected HOME"
+        assert seen == real_home(), "the pytest child did not run with the account's real home"
 
     def test_suite_lock_held_marker_lifecycle(self, tmp_path):
         ticket = "marker-ticket"

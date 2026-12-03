@@ -68,7 +68,25 @@ function commitBase(root, { gatesExtra = [], atlas = false } = {}) {
   fs.chmodSync(path.join(root, "ops", "train.sh"), 0o755);
   if (atlas) {
     fs.mkdirSync(path.join(root, "tests"), { recursive: true });
-    fs.writeFileSync(path.join(root, "tests", "test_atlas.py"), "def test_ok():\n    assert True\n");
+    // The atlas fixture records the HOME it was run with, so a test can pin the real-home
+    // rule: the atlas pytest step must see the ACCOUNT's home (where the user
+    // site-packages and pytest live), never the redirected temp HOME.
+    fs.writeFileSync(
+      path.join(root, "tests", "test_atlas.py"),
+      [
+        "import os",
+        "",
+        "def test_ok():",
+        "    assert True",
+        "",
+        "def test_records_home():",
+        "    p = os.environ.get('TB_ATLAS_HOME_FILE')",
+        "    if p:",
+        "        with open(p, 'w', encoding='utf-8') as f:",
+        "            f.write(os.environ.get('HOME', ''))",
+        "",
+      ].join("\n"),
+    );
   }
   git(root, ["add", "-A"]);
   git(root, ["commit", "-q", "-m", "base"]);
@@ -178,13 +196,17 @@ function makeEnv(extra = {}) {
   const env = { ...process.env };
   delete env.FROOD_SUITE_LOCK_HELD;
   delete env.SUITE_LOCK;
+  // The atlas fixture writes the HOME it was run with to this file, so a test can pin the
+  // real-home rule (the atlas step must see the account's home, not this temp home).
+  const atlasHome = path.join(home, "atlas-home.txt");
   Object.assign(env, {
     HOME: home, ORCH_HOME: home, SUITE_LOCK_ROOT: lock,
     FROOD_REPORTS_ROOT: reports, TB_STUB_DIR: stub, TB_COUNT: count,
+    TB_ATLAS_HOME_FILE: atlasHome,
     TRAIN_BATCH_TIMEOUT_S: "60",
     ...extra,
   });
-  return { env, home, reports, lock, stub, count };
+  return { env, home, reports, lock, stub, count, atlasHome };
 }
 
 function cleanupDirs(...dirs) {
@@ -259,6 +281,12 @@ test("three green tickets: one gate run, three ordered merges, three shipped, on
     const body = fs.readFileSync(receipts[0], "utf8");
     assert.ok(body.includes("[pytest tests/test_atlas.py] exit=0"), "atlas step ran green");
     assert.ok(body.includes("atlas: ran"), "receipt reports atlas ran");
+    // The atlas pytest step must run with the ACCOUNT's real home: python resolves the
+    // user site-packages (where pytest is installed) from HOME, so a redirected HOME would
+    // hide pytest and fail the step for a reason unrelated to the code under test.
+    const seenHome = fs.existsSync(ctx.atlasHome) ? fs.readFileSync(ctx.atlasHome, "utf8").trim() : "";
+    assert.notEqual(seenHome, ctx.home, `atlas step saw the redirected HOME ${ctx.home}`);
+    assert.equal(seenHome, os.userInfo().homedir, "atlas step saw the account's real home");
   } finally {
     cleanupDirs(root, ctx.home, ctx.reports, ctx.lock, ctx.stub, path.dirname(ctx.count), bare);
   }
