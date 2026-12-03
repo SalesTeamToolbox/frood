@@ -189,41 +189,54 @@ def _image_bytes(block: dict) -> bytes | None:
 
     Remote ``http(s)`` URLs are never fetched here (SSRF guard): callers
     substitute a placeholder instead of forwarding the URL to a provider.
+    Malformed blocks (e.g. ``image_url`` as a string) degrade to ``None``
+    instead of raising.
     """
-    if block.get("type") == "image_url":
-        url = (block.get("image_url") or {}).get("url", "")
-        if url.startswith("data:"):
-            try:
+    try:
+        if block.get("type") == "image_url":
+            image_url = block.get("image_url")
+            url = image_url.get("url", "") if isinstance(image_url, dict) else ""
+            if url.startswith("data:"):
                 _, b64 = url.split(",", 1)
                 return base64.b64decode(b64)
-            except Exception:
-                return None
-        return None
-    if block.get("type") == "image":
-        source = block.get("source") or {}
-        if source.get("type") == "base64":
-            try:
+            return None
+        if block.get("type") == "image":
+            source = block.get("source") or {}
+            if source.get("type") == "base64":
                 return base64.b64decode(source.get("data", ""))
-            except Exception:
-                return None
+            return None
+    except Exception:
         return None
     return None
 
 
 def _image_mime(block: dict, default: str = "image/jpeg") -> str:
-    """Best-effort MIME type for an image block."""
-    if block.get("type") == "image_url":
-        url = (block.get("image_url") or {}).get("url", "")
-        if url.startswith("data:"):
-            try:
+    """Best-effort MIME type for an image block. Never raises on malformed input."""
+    try:
+        if block.get("type") == "image_url":
+            image_url = block.get("image_url")
+            url = image_url.get("url", "") if isinstance(image_url, dict) else ""
+            if url.startswith("data:"):
                 header = url.split(",", 1)[0]
                 return header.split(";", 1)[0].split(":", 1)[-1] or default
-            except Exception:
-                return default
+            return default
+        if block.get("type") == "image":
+            return (block.get("source") or {}).get("media_type", default)
+    except Exception:
         return default
-    if block.get("type") == "image":
-        return (block.get("source") or {}).get("media_type", default)
     return default
+
+
+def _image_is_analysable(block: dict, settings) -> bool:
+    """True if *block* carries inline image bytes within the per-image size cap.
+
+    Remote URLs, oversize images and malformed blocks are not analysable: they
+    are replaced by a placeholder instead of being sent to a vision provider.
+    """
+    data = _image_bytes(block)
+    if data is None:
+        return False
+    return len(data) <= (getattr(settings, "vision_max_image_mb", 10) or 10) * 1024 * 1024
 
 
 def _vision_key(provider: str, settings) -> str:
@@ -438,9 +451,13 @@ async def preprocess_vision_messages(messages: list[dict], model: str, settings)
         (unknown models and vision-capable models pass through untouched),
       - the model's provider is named in settings.vision_delegation_providers.
 
+    Only the latest user message is described; images in earlier turns of the
+    resent history are replaced by a short placeholder and never re-analysed
+    (no re-billing). The vision description is written only into the image
+    slots that were actually analysed; remote-URL, oversize and malformed
+    slots get their own omission placeholder. Identical image bytes are cached.
     On any vision failure the images are replaced by a short omission note and
     the request still proceeds; nothing is returned as an error body.
-    Only the latest user message is analysed; identical image bytes are cached.
     """
     if not getattr(settings, "vision_delegation_enabled", False):
         return messages
@@ -476,34 +493,62 @@ async def preprocess_vision_messages(messages: list[dict], model: str, settings)
 
     provider = provider_for_model(model)
     allowed = _allowed_vision_providers(settings)
+
+    new_messages = list(messages)
+
+    # Images in earlier turns: replace with a placeholder, never re-analyse.
+    for i in range(latest_user_idx):
+        if message_has_image(new_messages[i]):
+            earlier_images = extract_images_from_messages([new_messages[i]])
+            new_messages[i] = _replace_image_blocks(
+                new_messages[i],
+                [
+                    _vision_placeholder(j + 1, "from an earlier turn omitted")
+                    for j in range(len(earlier_images))
+                ],
+            )
+
     if provider not in allowed:
         # Opted in but provider not named: no image leaves the gateway.
         images = extract_images_from_messages([latest])
-        return _replace_latest(
-            messages,
-            latest_user_idx,
+        new_messages[latest_user_idx] = _replace_image_blocks(
+            latest,
             [_vision_placeholder(i + 1, "delegation not allowed") for i in range(len(images))],
         )
+        return new_messages
 
     images = extract_images_from_messages([latest])
-    # Count cap: analyse at most MAX_VISION_IMAGES; the rest are omitted.
-    analysed = images[:MAX_VISION_IMAGES]
-    omitted = len(images) - len(analysed)
+
+    # Which slots are analysable (inline bytes within the per-image size cap)?
+    # Remote URLs, oversize and malformed blocks are not analysed and get their
+    # own omission placeholder instead of the vision description.
+    analysed_idx: list[int] = []
+    for idx, block in enumerate(images):
+        if _image_is_analysable(block, settings):
+            analysed_idx.append(idx)
+    to_analyse_idx = analysed_idx[:MAX_VISION_IMAGES]
+    to_analyse = [images[i] for i in to_analyse_idx]
+    analysed_set = set(to_analyse_idx)
+
+    description: str | None = None
+    if to_analyse:
+        description = await _analyze_images_with_vision_model(
+            to_analyse, model, settings, preferred_provider=provider
+        )
 
     descriptions: list[str | None] = []
-    if analysed:
-        description = await _analyze_images_with_vision_model(
-            analysed, model, settings, preferred_provider=provider
-        )
-        descriptions = [description] * len(analysed) if description else [None] * len(analysed)
-    descriptions += [None] * omitted
+    for idx in range(len(images)):
+        if idx in analysed_set:
+            descriptions.append(description)  # analysed: description or None (omitted)
+        else:
+            descriptions.append(None)  # remote/oversize/malformed: own placeholder
 
     if any(d is None for d in descriptions):
         logger.warning(
             "vision delegation failed for one or more images; request proceeds with placeholders"
         )
 
-    return _replace_latest(messages, latest_user_idx, descriptions)
+    return _replace_latest(new_messages, latest_user_idx, descriptions)
 
 
 def _replace_latest(messages: list[dict], index: int, descriptions: list[str | None]) -> list[dict]:
@@ -2025,9 +2070,6 @@ def create_app(
             if ":" in model and model.split(":")[0] in _PROVIDER_KEY_ENVVARS
             else model
         )
-        # Vision auto-delegation: describe images with a vision model, then
-        # continue the original request (tools, stream, history, model unchanged).
-        messages = await preprocess_vision_messages(messages, chat_model, settings)
 
         system_msg = ""
         filtered_messages = []
@@ -2234,6 +2276,9 @@ def create_app(
             if ":" in model and model.split(":")[0] in _PROVIDER_KEY_ENVVARS
             else model
         )
+        # Vision auto-delegation: describe images with a vision model, then
+        # continue the original request (tools, stream, history, model unchanged).
+        messages = await preprocess_vision_messages(messages, chat_model, settings)
 
         try:
             text, provider_used = await _chat_complete(

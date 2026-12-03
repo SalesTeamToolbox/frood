@@ -12,6 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from core.config import Settings
+from core.model_capabilities import find_vision_model
 from dashboard.server import (
     _analyze_images_with_vision_model as analyze_images_with_vision_model,
 )
@@ -68,6 +69,39 @@ def _client(monkeypatch, settings_obj, handler):
     monkeypatch.setattr("dashboard.server.settings", settings_obj)
     _install(monkeypatch, handler)
     return TestClient(create_app())
+
+
+def _bodies(handler):
+    """Parse the JSON body of every MockTransport call, in order."""
+    bodies = []
+    for r in handler.calls:
+        ctype = r.headers.get("content-type", "")
+        if ctype.startswith("application/json") and r.content:
+            try:
+                bodies.append(json.loads(r.content))
+            except Exception:
+                bodies.append(None)
+        else:
+            bodies.append(None)
+    return bodies
+
+
+def _body_has_image_block(body) -> bool:
+    """True if an OpenAI/Anthropic request body forwards an image block."""
+    if not isinstance(body, dict):
+        return False
+    for msg in body.get("messages") or []:
+        content = msg.get("content")
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") in ("image_url", "image"):
+                    return True
+    return False
+
+
+def _vision_model_id(settings) -> str:
+    """The vision model the gateway would delegate to for the nvidia provider."""
+    return find_vision_model("nvidia", {"nvidia"}, settings=settings)
 
 
 def _headers():
@@ -247,6 +281,74 @@ class TestPreprocessUnit:
         # One analyse call (count cap: 4 analysed, 1 omitted)
         assert len(handler.calls) == 1
 
+    async def test_malformed_image_block_degrades_to_placeholder(self, monkeypatch):
+        # A malformed block (image_url as a string) must degrade to a placeholder,
+        # never raise a 500, and must not trigger a vision call.
+        handler = _Handler(
+            httpx.Response(200, json={"choices": [{"message": {"content": "desc"}}]})
+        )
+        _install(monkeypatch, handler)
+        settings = _delegate_settings()
+        msgs = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "x"},
+                    {"type": "image_url", "image_url": "data:not-an-object"},
+                ],
+            }
+        ]
+        out = await preprocess_vision_messages(msgs, NON_VISION_MODEL, settings)
+        assert handler.calls == []  # not analysable: no vision call
+        content = out[-1]["content"]
+        assert all(b.get("type") != "image_url" for b in content)
+        assert any("omitted" in b.get("text", "") for b in content if b.get("type") == "text")
+
+    async def test_earlier_turn_images_omitted_not_reanalysed(self, monkeypatch):
+        # Images in earlier turns are replaced by a placeholder and never
+        # re-analysed (no re-billing); only the latest user message is described.
+        handler = _Handler(
+            httpx.Response(200, json={"choices": [{"message": {"content": "desc"}}]})
+        )
+        _install(monkeypatch, handler)
+        settings = _delegate_settings()
+        msgs = [
+            {"role": "user", "content": [{"type": "text", "text": "old"}, IMG_BLOCK]},
+            {"role": "user", "content": [{"type": "text", "text": "new"}, IMG_BLOCK]},
+        ]
+        out = await preprocess_vision_messages(msgs, NON_VISION_MODEL, settings)
+        assert len(handler.calls) == 1  # only the latest turn is analysed
+        latest = out[-1]
+        assert all(b.get("type") != "image_url" for b in latest["content"])
+        assert any(
+            "desc" in b.get("text", "") for b in latest["content"] if b.get("type") == "text"
+        )
+        earlier = out[0]
+        assert all(b.get("type") != "image_url" for b in earlier["content"])
+        assert any(
+            "from an earlier turn omitted" in b.get("text", "")
+            for b in earlier["content"]
+            if b.get("type") == "text"
+        )
+
+    async def test_description_only_in_analysed_slots(self, monkeypatch):
+        # The vision description is written only into slots that were actually
+        # analysed; a remote-URL image gets its own omission placeholder.
+        handler = _Handler(
+            httpx.Response(200, json={"choices": [{"message": {"content": "desc"}}]})
+        )
+        _install(monkeypatch, handler)
+        settings = _delegate_settings()
+        remote = {"type": "image_url", "image_url": {"url": "https://example.com/img.png"}}
+        msgs = [{"role": "user", "content": [{"type": "text", "text": "t"}, remote, IMG_BLOCK]}]
+        out = await preprocess_vision_messages(msgs, NON_VISION_MODEL, settings)
+        assert len(handler.calls) == 1  # only the inline image was sent to vision
+        content = out[-1]["content"]
+        assert all(b.get("type") != "image_url" for b in content)
+        texts = [b.get("text", "") for b in content if b.get("type") == "text"]
+        assert any("omitted" in t for t in texts), f"remote slot missing placeholder: {texts}"
+        assert any("desc" in t for t in texts), f"analysed slot missing description: {texts}"
+
 
 class TestAnalyzeHttp:
     async def test_no_http2(self, monkeypatch):
@@ -352,23 +454,33 @@ class TestGatewayRoutes:
         assert handler.calls == []
 
     def test_anthropic_messages_provider_not_allowlisted(self, monkeypatch):
-        handler = _Handler(httpx.Response(200, json={"choices": []}))
-        client = _client(
-            monkeypatch,
-            Settings(
-                frood_gateway_token=TOKEN,
-                vision_delegation_enabled=True,
-                vision_delegation_providers="nvidia",
-            ),
-            handler,
+        # Provider not in the allowlist: no vision delegation call, and no image
+        # block may leak through to the text model. Fails without the hook because
+        # the image block would be forwarded to _chat_complete intact.
+        monkeypatch.setenv("NVIDIA_API_KEY", "sk-test-nvidia")
+        handler = _Handler(httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]}))
+        settings = Settings(
+            frood_gateway_token=TOKEN,
+            vision_delegation_enabled=True,
+            vision_delegation_providers="nvidia",
+            nvidia_api_key="sk-test-nvidia",
         )
+        vision_model_id = _vision_model_id(settings)
+        client = _client(monkeypatch, settings, handler)
         resp = self._post(
             client,
             "/llm/v1/messages",
             {"model": "qwen3.6-plus-free", "messages": _msgs(), "max_tokens": 10},
         )
         assert resp.status_code == 200
-        assert handler.calls == []
+        bodies = _bodies(handler)
+        vision_calls = [b for b in bodies if b and b.get("model") == vision_model_id]
+        assert not vision_calls, "vision delegation call made though provider not allowlisted"
+        text_calls = [b for b in bodies if b and b.get("model") != vision_model_id]
+        assert text_calls, "no text-model call was forwarded"
+        assert all(not _body_has_image_block(b) for b in text_calls), (
+            "text model received an image block though delegation is not allowed"
+        )
 
     def test_v1_messages_vision_model_zero_calls(self, monkeypatch):
         handler = _Handler(httpx.Response(200, json={"choices": []}))
@@ -380,6 +492,52 @@ class TestGatewayRoutes:
         )
         assert resp.status_code == 200
         assert handler.calls == []
+
+    def test_llm_messages_vision_call_and_no_image_in_text_body(self, monkeypatch):
+        # Flag ON: /llm/v1/messages must describe the image and forward a
+        # text-only body to the text model. Fails without the hook.
+        monkeypatch.setenv("NVIDIA_API_KEY", "sk-test-nvidia")
+        handler = _Handler(httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]}))
+        settings = _delegate_settings()
+        vision_model_id = _vision_model_id(settings)
+        client = _client(monkeypatch, settings, handler)
+        resp = self._post(
+            client,
+            "/llm/v1/messages",
+            {"model": NON_VISION_MODEL, "messages": _msgs(), "max_tokens": 10},
+        )
+        assert resp.status_code == 200
+        bodies = _bodies(handler)
+        vision_calls = [b for b in bodies if b and b.get("model") == vision_model_id]
+        assert len(vision_calls) >= 1, f"vision delegation call not made; bodies={bodies}"
+        text_calls = [b for b in bodies if b and b.get("model") == NON_VISION_MODEL]
+        assert text_calls, "no text-model call was forwarded"
+        assert all(not _body_has_image_block(b) for b in text_calls), (
+            f"text model received an image block: {text_calls}"
+        )
+
+    def test_v1_messages_vision_call_and_no_image_in_text_body(self, monkeypatch):
+        # Flag ON: /v1/messages must describe the image and forward a text-only
+        # body to the text model. Fails without the hook.
+        monkeypatch.setenv("NVIDIA_API_KEY", "sk-test-nvidia")
+        handler = _Handler(httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]}))
+        settings = _delegate_settings()
+        vision_model_id = _vision_model_id(settings)
+        client = _client(monkeypatch, settings, handler)
+        resp = self._post(
+            client,
+            "/v1/messages",
+            {"model": NON_VISION_MODEL, "messages": _msgs(), "max_tokens": 10},
+        )
+        assert resp.status_code == 200
+        bodies = _bodies(handler)
+        vision_calls = [b for b in bodies if b and b.get("model") == vision_model_id]
+        assert len(vision_calls) >= 1, f"vision delegation call not made; bodies={bodies}"
+        text_calls = [b for b in bodies if b and b.get("model") == NON_VISION_MODEL]
+        assert text_calls, "no text-model call was forwarded"
+        assert all(not _body_has_image_block(b) for b in text_calls), (
+            f"text model received an image block: {text_calls}"
+        )
 
     def test_delegation_makes_vision_call_and_proceeds(self, monkeypatch):
         handler = _Handler(
@@ -395,13 +553,12 @@ class TestGatewayRoutes:
         assert len(handler.calls) >= 1  # the vision delegation call was made
 
     def test_tools_stream_preserved_no_image_block_sent(self, monkeypatch):
+        # Flag ON with tools + stream: the vision delegation runs first, then the
+        # tool-call passthrough forwards a body with no image block. Fails without
+        # the hook because the image block would be forwarded intact.
         monkeypatch.setenv("NVIDIA_API_KEY", "sk-test-nvidia")
         handler = _Handler(httpx.Response(200, text="ok"))
-        client = _client(
-            monkeypatch,
-            Settings(frood_gateway_token=TOKEN, nvidia_api_key="sk-test-nvidia"),
-            handler,
-        )
+        client = _client(monkeypatch, _delegate_settings(), handler)
         body = {
             "model": NON_VISION_MODEL,
             "stream": True,
@@ -414,4 +571,13 @@ class TestGatewayRoutes:
         resp = self._post(client, "/llm/v1/chat/completions", body)
         assert resp.status_code == 200
         assert resp.headers.get("content-type", "").startswith("text/event-stream")
-        assert len(handler.calls) >= 1  # the tool-call passthrough call was made
+        bodies = _bodies(handler)
+        settings = _delegate_settings()
+        vision_model_id = _vision_model_id(settings)
+        vision_calls = [b for b in bodies if b and b.get("model") == vision_model_id]
+        passthrough = [b for b in bodies if b and b.get("model") == NON_VISION_MODEL]
+        assert len(vision_calls) >= 1, f"vision delegation call not made; bodies={bodies}"
+        assert passthrough, "no tool-call passthrough call was forwarded"
+        assert all(not _body_has_image_block(b) for b in passthrough), (
+            f"passthrough body carried an image block: {passthrough}"
+        )
