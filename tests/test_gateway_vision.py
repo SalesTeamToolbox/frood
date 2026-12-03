@@ -255,19 +255,71 @@ class TestPreprocessUnit:
         assert len(handler.calls) == 1
 
     async def test_only_latest_user_message_analysed(self, monkeypatch):
+        # Earlier turn carries an image, latest turn is text: the earlier image
+        # is replaced by a placeholder and no vision call is made.
         handler = _Handler(
             httpx.Response(200, json={"choices": [{"message": {"content": "desc"}}]})
         )
         _install(monkeypatch, handler)
         settings = _delegate_settings()
-        # Earlier turn carries an image, latest turn is text: no new call.
         msgs = [
             {"role": "user", "content": [IMG_BLOCK, {"type": "text", "text": "old"}]},
             {"role": "user", "content": "new question"},
         ]
         out = await preprocess_vision_messages(msgs, NON_VISION_MODEL, settings)
+        assert handler.calls == []  # no vision call when latest turn has no image
+        assert out is not msgs  # earlier turn was placeholdered
+        earlier = out[0]
+        assert all(b.get("type") != "image_url" for b in earlier["content"])
+        assert any(
+            "from an earlier turn omitted" in b.get("text", "")
+            for b in earlier["content"]
+            if b.get("type") == "text"
+        )
+        latest = out[1]
+        assert latest == {"role": "user", "content": "new question"}  # untouched
+
+    async def test_earlier_turn_placeholder_not_double_wrapped(self, monkeypatch):
+        # The placeholder must appear exactly once: "[image 1: from an earlier turn omitted]",
+        # never "[image 1: [image 1: from an earlier turn omitted]]".
+        handler = _Handler(
+            httpx.Response(200, json={"choices": [{"message": {"content": "desc"}}]})
+        )
+        _install(monkeypatch, handler)
+        settings = _delegate_settings()
+        msgs = [
+            {"role": "user", "content": [IMG_BLOCK, {"type": "text", "text": "old"}]},
+            {"role": "user", "content": [IMG_BLOCK, {"type": "text", "text": "new"}]},
+        ]
+        out = await preprocess_vision_messages(msgs, NON_VISION_MODEL, settings)
+        earlier = out[0]
+        texts = [b.get("text", "") for b in earlier["content"] if b.get("type") == "text"]
+        assert any("from an earlier turn omitted" in t for t in texts), texts
+        assert not any("[image 1: [image" in t for t in texts), (
+            f"placeholder is double-wrapped: {texts}"
+        )
+        omitted_count = sum(1 for t in texts if "from an earlier turn omitted" in t)
+        assert omitted_count == 1, f"duplicate placeholder: {texts}"
+
+    async def test_guard_returns_unchanged_on_malformed_input(self, monkeypatch):
+        # Malformed envelopes must return the same as flag OFF (no 500).
+        handler = _Handler(httpx.Response(200, json={"choices": []}))
+        _install(monkeypatch, handler)
+        settings = _delegate_settings()
+
+        # messages: None
+        out = await preprocess_vision_messages(None, NON_VISION_MODEL, settings)
+        assert out is None
+
+        # model: not a str (list)
+        out = await preprocess_vision_messages(_msgs(), ["not", "a", "string"], settings)
+        assert out == _msgs()
+
+        # non-dict element before an image-bearing user message
+        msgs = ["not a dict", {"role": "user", "content": [IMG_BLOCK]}]
+        out = await preprocess_vision_messages(msgs, NON_VISION_MODEL, settings)
+        assert out == msgs
         assert handler.calls == []
-        assert out is msgs
 
     async def test_max_image_count_cap(self, monkeypatch):
         handler = _Handler(
@@ -581,3 +633,177 @@ class TestGatewayRoutes:
         assert all(not _body_has_image_block(b) for b in passthrough), (
             f"passthrough body carried an image block: {passthrough}"
         )
+
+    # ── Finding 1: latest turn text-only → zero vision calls, no image block ──
+    def test_chat_completions_latest_text_only_zero_vision_calls(self, monkeypatch):
+        # Earlier turn has an image, latest turn is text-only: no vision call,
+        # no image block forwarded to the text model.
+        monkeypatch.setenv("NVIDIA_API_KEY", "sk-test-nvidia")
+        handler = _Handler(httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]}))
+        settings = _delegate_settings()
+        vision_model_id = _vision_model_id(settings)
+        client = _client(monkeypatch, settings, handler)
+        body = {
+            "model": NON_VISION_MODEL,
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "old"}, IMG_BLOCK]},
+                {"role": "user", "content": "new question"},
+            ],
+        }
+        resp = self._post(client, "/llm/v1/chat/completions", body)
+        assert resp.status_code == 200
+        bodies = _bodies(handler)
+        vision_calls = [b for b in bodies if b and b.get("model") == vision_model_id]
+        assert not vision_calls, f"vision call made though latest turn is text-only: {bodies}"
+        text_calls = [b for b in bodies if b and b.get("model") == NON_VISION_MODEL]
+        assert text_calls, "no text-model call was forwarded"
+        assert all(not _body_has_image_block(b) for b in text_calls), (
+            f"text model received an image block: {text_calls}"
+        )
+
+    def test_llm_messages_latest_text_only_zero_vision_calls(self, monkeypatch):
+        monkeypatch.setenv("NVIDIA_API_KEY", "sk-test-nvidia")
+        handler = _Handler(httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]}))
+        settings = _delegate_settings()
+        vision_model_id = _vision_model_id(settings)
+        client = _client(monkeypatch, settings, handler)
+        body = {
+            "model": NON_VISION_MODEL,
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "old"}, IMG_BLOCK]},
+                {"role": "user", "content": "new question"},
+            ],
+            "max_tokens": 10,
+        }
+        resp = self._post(client, "/llm/v1/messages", body)
+        assert resp.status_code == 200
+        bodies = _bodies(handler)
+        vision_calls = [b for b in bodies if b and b.get("model") == vision_model_id]
+        assert not vision_calls, f"vision call made though latest turn is text-only: {bodies}"
+        text_calls = [b for b in bodies if b and b.get("model") == NON_VISION_MODEL]
+        assert text_calls, "no text-model call was forwarded"
+        assert all(not _body_has_image_block(b) for b in text_calls), (
+            f"text model received an image block: {text_calls}"
+        )
+
+    def test_v1_messages_latest_text_only_zero_vision_calls(self, monkeypatch):
+        monkeypatch.setenv("NVIDIA_API_KEY", "sk-test-nvidia")
+        handler = _Handler(httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]}))
+        settings = _delegate_settings()
+        vision_model_id = _vision_model_id(settings)
+        client = _client(monkeypatch, settings, handler)
+        body = {
+            "model": NON_VISION_MODEL,
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "old"}, IMG_BLOCK]},
+                {"role": "user", "content": "new question"},
+            ],
+            "max_tokens": 10,
+        }
+        resp = self._post(client, "/v1/messages", body)
+        assert resp.status_code == 200
+        bodies = _bodies(handler)
+        vision_calls = [b for b in bodies if b and b.get("model") == vision_model_id]
+        assert not vision_calls, f"vision call made though latest turn is text-only: {bodies}"
+        text_calls = [b for b in bodies if b and b.get("model") == NON_VISION_MODEL]
+        assert text_calls, "no text-model call was forwarded"
+        assert all(not _body_has_image_block(b) for b in text_calls), (
+            f"text model received an image block: {text_calls}"
+        )
+
+    # ── Finding 2: malformed envelopes return the same as flag OFF (no 500) ──
+    def _make_client(self, monkeypatch, handler, flag_on=True):
+        """Create a test client; flag_on controls vision_delegation_enabled.
+
+        Uses ``raise_server_exceptions=False`` so malformed-envelope crashes
+        downstream in ``_chat_complete`` surface as 500 responses instead of
+        being re-raised, allowing a flag-ON vs flag-OFF status-code comparison.
+        """
+        if flag_on:
+            settings = Settings(
+                frood_gateway_token=TOKEN,
+                vision_delegation_enabled=True,
+                vision_delegation_providers="nvidia",
+                nvidia_api_key="sk-test-nvidia",
+            )
+        else:
+            settings = Settings(frood_gateway_token=TOKEN)
+        _install(monkeypatch, handler)
+        from fastapi.testclient import TestClient
+
+        return TestClient(create_app(), raise_server_exceptions=False)
+
+    def test_chat_completions_malformed_envelopes(self, monkeypatch):
+        # Flag ON vs flag OFF must return the same status code for each malformed envelope.
+        envelopes = [
+            {"model": NON_VISION_MODEL, "messages": None},
+            {"model": ["not", "a", "string"], "messages": _msgs()},
+            {
+                "model": NON_VISION_MODEL,
+                "messages": ["not a dict", {"role": "user", "content": [IMG_BLOCK]}],
+            },
+        ]
+        for env in envelopes:
+            handler_on = _Handler(
+                httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+            )
+            client_on = self._make_client(monkeypatch, handler_on, flag_on=True)
+            handler_off = _Handler(
+                httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+            )
+            client_off = self._make_client(monkeypatch, handler_off, flag_on=False)
+            resp_on = self._post(client_on, "/llm/v1/chat/completions", dict(env))
+            resp_off = self._post(client_off, "/llm/v1/chat/completions", dict(env))
+            assert resp_on.status_code == resp_off.status_code, (
+                f"flag ON {resp_on.status_code} != flag OFF {resp_off.status_code} for {env}"
+            )
+
+    def test_llm_messages_malformed_envelopes(self, monkeypatch):
+        envelopes = [
+            {"model": NON_VISION_MODEL, "messages": None, "max_tokens": 10},
+            {"model": ["not", "a", "string"], "messages": _msgs(), "max_tokens": 10},
+            {
+                "model": NON_VISION_MODEL,
+                "messages": ["not a dict", {"role": "user", "content": [IMG_BLOCK]}],
+                "max_tokens": 10,
+            },
+        ]
+        for env in envelopes:
+            handler_on = _Handler(
+                httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+            )
+            client_on = self._make_client(monkeypatch, handler_on, flag_on=True)
+            handler_off = _Handler(
+                httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+            )
+            client_off = self._make_client(monkeypatch, handler_off, flag_on=False)
+            resp_on = self._post(client_on, "/llm/v1/messages", dict(env))
+            resp_off = self._post(client_off, "/llm/v1/messages", dict(env))
+            assert resp_on.status_code == resp_off.status_code, (
+                f"flag ON {resp_on.status_code} != flag OFF {resp_off.status_code} for {env}"
+            )
+
+    def test_v1_messages_malformed_envelopes(self, monkeypatch):
+        envelopes = [
+            {"model": NON_VISION_MODEL, "messages": None, "max_tokens": 10},
+            {"model": ["not", "a", "string"], "messages": _msgs(), "max_tokens": 10},
+            {
+                "model": NON_VISION_MODEL,
+                "messages": ["not a dict", {"role": "user", "content": [IMG_BLOCK]}],
+                "max_tokens": 10,
+            },
+        ]
+        for env in envelopes:
+            handler_on = _Handler(
+                httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+            )
+            client_on = self._make_client(monkeypatch, handler_on, flag_on=True)
+            handler_off = _Handler(
+                httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+            )
+            client_off = self._make_client(monkeypatch, handler_off, flag_on=False)
+            resp_on = self._post(client_on, "/v1/messages", dict(env))
+            resp_off = self._post(client_off, "/v1/messages", dict(env))
+            assert resp_on.status_code == resp_off.status_code, (
+                f"flag ON {resp_on.status_code} != flag OFF {resp_off.status_code} for {env}"
+            )

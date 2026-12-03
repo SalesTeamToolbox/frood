@@ -446,32 +446,29 @@ async def preprocess_vision_messages(messages: list[dict], model: str, settings)
 
     Delegation only happens when every gate is open:
       - settings.vision_delegation_enabled is true,
-      - the latest user message carries an image,
       - the requested model is known to the registry and lacks vision
         (unknown models and vision-capable models pass through untouched),
       - the model's provider is named in settings.vision_delegation_providers.
 
-    Only the latest user message is described; images in earlier turns of the
-    resent history are replaced by a short placeholder and never re-analysed
-    (no re-billing). The vision description is written only into the image
-    slots that were actually analysed; remote-URL, oversize and malformed
-    slots get their own omission placeholder. Identical image bytes are cached.
-    On any vision failure the images are replaced by a short omission note and
-    the request still proceeds; nothing is returned as an error body.
+    Images in earlier turns are replaced by a short placeholder and never
+    re-analysed (no re-billing), even when the latest user message carries no
+    image (including when it is a tool_result); no vision call is made in that
+    case. The latest user message's image, when present, is described and the
+    description is written only into the image slots that were actually
+    analysed; remote-URL, oversize and malformed slots get their own omission
+    placeholder. Identical image bytes are cached. On any vision failure the
+    images are replaced by a short omission note and the request still
+    proceeds; nothing is returned as an error body.
     """
     if not getattr(settings, "vision_delegation_enabled", False):
         return messages
 
-    # Only the latest user message is analysed.
-    latest_user_idx = -1
-    for i, msg in enumerate(messages):
-        if msg.get("role") == "user":
-            latest_user_idx = i
-    if latest_user_idx < 0:
-        return messages
-
-    latest = messages[latest_user_idx]
-    if not message_has_image(latest):
+    # Guard: malformed input returns unchanged, never a 500.
+    if (
+        not isinstance(messages, list)
+        or not isinstance(model, str)
+        or not all(isinstance(m, dict) for m in messages)
+    ):
         return messages
 
     from core.model_capabilities import get_registry, provider_for_model
@@ -491,8 +488,12 @@ async def preprocess_vision_messages(messages: list[dict], model: str, settings)
         # Vision-capable model: byte-for-byte unchanged, no delegation.
         return messages
 
-    provider = provider_for_model(model)
-    allowed = _allowed_vision_providers(settings)
+    # Known non-vision model: replace earlier-turn images with placeholders,
+    # and describe the latest user message's image if it carries one.
+    latest_user_idx = -1
+    for i, msg in enumerate(messages):
+        if msg.get("role") == "user":
+            latest_user_idx = i
 
     new_messages = list(messages)
 
@@ -502,18 +503,24 @@ async def preprocess_vision_messages(messages: list[dict], model: str, settings)
             earlier_images = extract_images_from_messages([new_messages[i]])
             new_messages[i] = _replace_image_blocks(
                 new_messages[i],
-                [
-                    _vision_placeholder(j + 1, "from an earlier turn omitted")
-                    for j in range(len(earlier_images))
-                ],
+                ["from an earlier turn omitted"] * len(earlier_images),
             )
+
+    latest = new_messages[latest_user_idx] if latest_user_idx >= 0 else None
+    if latest is None or not message_has_image(latest):
+        # No image in the latest user message: earlier turns already
+        # placeholdered, no vision call. Return with placeholders only.
+        return new_messages
+
+    provider = provider_for_model(model)
+    allowed = _allowed_vision_providers(settings)
 
     if provider not in allowed:
         # Opted in but provider not named: no image leaves the gateway.
         images = extract_images_from_messages([latest])
         new_messages[latest_user_idx] = _replace_image_blocks(
             latest,
-            [_vision_placeholder(i + 1, "delegation not allowed") for i in range(len(images))],
+            ["delegation not allowed"] * len(images),
         )
         return new_messages
 

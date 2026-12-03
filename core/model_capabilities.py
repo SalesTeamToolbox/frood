@@ -116,18 +116,6 @@ _KNOWN_CAPABILITIES: dict[str, ModelCapabilities] = {
         tool_calling=True,
         provider="openai",
     ),
-    "o1": ModelCapabilities(
-        model_id="o1",
-        vision=False,
-        tool_calling=True,
-        provider="openai",
-    ),
-    "o3": ModelCapabilities(
-        model_id="o3",
-        vision=False,
-        tool_calling=True,
-        provider="openai",
-    ),
     # Anthropic models
     "claude-opus-4-6-20260205": ModelCapabilities(
         model_id="claude-opus-4-6-20260205",

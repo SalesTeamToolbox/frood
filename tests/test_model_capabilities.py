@@ -68,12 +68,13 @@ class TestHasVision:
     def test_non_vision_models(self):
         assert has_vision("qwen3.6-plus-free") is False
         assert has_vision("deepseek-v4.1-flash") is False
-        assert has_vision("o1") is False
         assert has_vision("minimaxai/minimax-m3.1-flash") is False
 
     def test_unknown_models(self):
         assert has_vision("no-such-model-2026") is False
         assert has_vision("") is False
+        assert has_vision("o1") is False
+        assert has_vision("o3") is False
 
 
 class TestFindVisionModel:
