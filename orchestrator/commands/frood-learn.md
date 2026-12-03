@@ -1,6 +1,6 @@
 ---
 description: Run a process-aware learning review (/frood learn) — analyze real session artifacts
-argument-hint: "<stream> [--phase <n>] [--lens <name>] [--no-mcp] [--report <path>]"
+argument-hint: "<stream|session-id|time-window> [--phase <n>] [--lens <name>] [--no-mcp] [--report <path>]"
 ---
 
 # /frood learn
@@ -39,6 +39,11 @@ tagged `source: "session-data"` are computed from the artifacts actually read;
 - `--apply` — **interactive mode**: categorize findings and apply fixes or create PRs
 - `--session <id>` — explicit OpenCode session ID (for phase 5)
 - `--no-children` — skip collecting and reviewing the stream's child sessions (output matches the default run without a children section)
+- `--since <window>` — time window start for a sweep (`72h`, `24h`, `1d`, `3d`, `7d`, or an ISO time); without `--dump-timeline` prints the human sweep summary
+- `--until <window>` — time window end for a sweep (same formats as `--since`)
+- `--format <json|text>` — sweep output format: `json` emits the raw timeline/graph/coverage JSON, `text` (default) prints the human sweep summary
+- `--include-scratch` — include scratch/excluded paths in the sweep
+- `--dump-timeline` — dump the raw timeline events as JSON (always JSON, never the summary, whatever flags accompany it)
 - `--help` / `-h` — show usage
 
 ## Phase 1 — Communication Patterns
@@ -177,6 +182,12 @@ falls back to built-in prompts and records the fallback in the report.
 /frood learn ses_df5f6f1f9ffeNgND1IUBfkyxXG --phase 5
 /frood learn --phase 5 --session ses_df5f6f1f9ffeNgND1IUBfkyxXG
 /frood learn ses_df5f6f1f9ffeNgND1IUBfkyxXG --phase 5 --lens error-patterns --apply
+
+# Sweep mode (time window as first argument, no phase)
+/frood learn 72h                                    # human sweep summary, last 72 hours
+/frood learn --since 24h                            # human sweep summary, last 24 hours
+/frood learn --since 3d --until 1d --format json    # machine-readable sweep JSON
+/frood learn --dump-timeline --format json          # raw timeline JSON (never the summary)
 
 /frood learn --help
 ```
