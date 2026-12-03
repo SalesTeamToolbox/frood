@@ -6,7 +6,8 @@ atomic (temp file in the same directory, then :func:`os.replace`), a new file is
 created at mode 0600 and an existing file's mode is preserved (never widened).
 Nothing is written when nothing changed.
 
-Called from :mod:`frood` at import, before :func:`dotenv.load_dotenv`, so keys
+Called from :mod:`frood` ``main()`` in the default "start dashboard +
+services" branch (after :func:`dotenv.load_dotenv` has run at import), so keys
 present only in the process environment are copied into ``.env`` once while
 keys already in ``.env`` are respected.
 """
