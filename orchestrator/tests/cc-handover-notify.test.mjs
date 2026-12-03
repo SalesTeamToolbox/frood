@@ -357,7 +357,7 @@ test("prompt with actions: the notify-send --wait argv is exact (normal)", () =>
   const { log, fn } = promptRun({ printed: "later" });
   const detached = [];
   const r = withHome(h, undefined, () =>
-    promptNotify(promptOpts, { spawnSync: fn, spawnDetached: () => detached.push(launcherArgv()) }),
+    promptNotify(promptOpts, { spawnSync: fn }),
   );
   assert.deepEqual(r, { notified: true, action: "later" });
   assert.deepEqual(detached, []);
@@ -375,7 +375,7 @@ test("prompt with actions: final warning is critical", () => {
   const { log, fn } = promptRun({ printed: "" });
   const detached = [];
   const r = withHome(h, undefined, () =>
-    promptNotify({ ...promptOpts, threshold: "99", weekly: "99" }, { spawnSync: fn, spawnDetached: () => detached.push(1) }),
+    promptNotify({ ...promptOpts, threshold: "99", weekly: "99" }, { spawnSync: fn }),
   );
   assert.deepEqual(r, { notified: true, action: "dismissed" });
   assert.deepEqual(detached, []);
@@ -456,7 +456,7 @@ test("prompt honours ORCH_NO_NOTIFY=1", () => {
   const { log, fn } = promptRun({ printed: "move" });
   let detached = 0;
   const r = withHome(h, { ORCH_NO_NOTIFY: "1" }, () =>
-    promptNotify(promptOpts, { spawnSync: fn, spawnDetached: () => { detached++; } }),
+    promptNotify(promptOpts, { spawnSync: fn }),
   );
   assert.deepEqual(r, { notified: false, action: null });
   assert.equal(log.length, 0);

@@ -30,7 +30,7 @@
 //   node cc-handover-notify.mjs status
 //
 // All side effects go through one injectable deps object
-// ({readPace, listStreams, spawnSync, spawnDetached, now, fs, env}) so tests
+// ({readPace, listStreams, spawnSync, spawnMoveLauncher, now, fs, env}) so tests
 // use fakes (never a real notification, unit or terminal).
 import "./no-window.mjs"; // hide console windows of every child process (Windows)
 import { spawnSync } from "node:child_process";
