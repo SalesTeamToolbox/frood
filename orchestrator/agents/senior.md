@@ -1,7 +1,7 @@
 ---
 name: senior  # cc-only
-description: Senior final review (Claude Code Opus, high effort; TEMPORARY owner 2026-11-29: no Fable until the 2026-12-03 08:00 PST plan reset, then restore model fable) — one pass, blockers only, on an already critic-approved diff. RARE — only for guarded paths (the repo adapter's guarded_paths or egm_paths — auth, billing, wallet, schema/migrations, ops) or money/tenancy triggers. Never bulk.  # cc-only
-model: opus  # cc-only
+description: Senior final review (Claude Code Fable, high effort) — one pass, blockers only, on an already critic-approved diff. RARE — only for guarded paths (the repo adapter's guarded_paths or egm_paths — auth, billing, wallet, schema/migrations, ops) or money/tenancy triggers. Never bulk.  # cc-only
+model: fable  # cc-only
 effort: high  # cc-only
 vision: true  # cc-only
 tools: Read, Grep, Glob, Bash  # cc-only
