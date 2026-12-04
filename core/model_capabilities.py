@@ -377,9 +377,11 @@ def provider_for_model(model_id: str) -> str | None:
         prefix = m.split(":", 1)[0]
         if prefix in ("nvidia", "openai", "anthropic"):
             return prefix
-        if prefix == "zen":
+        if prefix in ("zen", "opencode-go"):
             return "opencode-go"
         return None
+    if m.startswith("opencode-go/"):
+        return "opencode-go"
     if m.startswith("nvidia/") or "/" in m:
         return "nvidia"
     if m.startswith("gpt-") or m in ("o1", "o3"):
