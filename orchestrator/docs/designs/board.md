@@ -81,10 +81,12 @@ locks/<id>.lock/    gitignored; mkdir lock, contains owner.json
 
 **Blast radius parsing (create, scope):** in the Mandate, a line matching `/^\s*\**blast radius\b/i`, then the
 following `- ` bullets until the next non-bullet, non-blank line. Each bullet → `{caller, expect}` split on the
-first ` — ` (no separator ⇒ `expect: "unchanged"`); an optional trailing `test: <path>` ⇒ `test`. Zero
-bullets ⇒ refuse. `create` stores the list as `ticket.blast_radius`; `scope` re-parses the same section and,
-when the list differs from the stored one, applies create's refusals (no bullets; a changed-expectation bullet
-with no `test`) before any mutation and replaces the stored list. Equal lists ⇒ nothing about the blast radius
+first ` — ` (no separator ⇒ `expect: "unchanged"`); an optional trailing `test: <path>` ⇒ `test`. An indented
+continuation line directly after a bullet (whitespace-start, trimmed form not beginning with `-`) is joined to
+that bullet with one space; a `test: <path>` on any physical line of the bullet is kept as its `test` (the last
+one wins). Zero bullets ⇒ refuse. `create` stores the list as `ticket.blast_radius`; `scope` re-parses the same
+section and, when the list differs from the stored one, applies create's refusals (no bullets; a changed-expectation
+bullet with no `test`) before any mutation and replaces the stored list. Equal lists ⇒ nothing about the blast radius
 is checked or written, so an unrelated scope amend on a ticket whose stored list predates a create rule keeps
 working exactly as before. (Readiness #17, critic #5.)
 

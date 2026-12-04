@@ -641,11 +641,34 @@ function parseBlastRadius(md) {
     if (!/^\s*-\s+/.test(l)) break;
     let b = l.replace(/^\s*-\s+/, "").trim();
     let test;
-    const tm = b.match(/(?:[;,]\s*|\s+)test:\s*(\S+)\s*$/i);
-    if (tm) {
-      test = tm[1];
-      b = b.slice(0, tm.index).trim().replace(/[;,]$/, "").trim();
+    // Test extraction runs on each physical line before joining, end-anchored exactly as the
+    // original: a `test: <path>` at the end of the first line (or of a continuation line) is
+    // captured (the last matching line wins) and cut out, trimming a trailing `;`/`,`. Applying it
+    // per line keeps Mandates without continuation lines byte-identical to the original — there is
+    // no joined text for an unanchored regex to misread (finding 3, regression: mid-text
+    // `test: none (doc)` must stay in the caller text).
+    const tm = b.match(/(?:^|[;,]\s*|\s+)test:\s*(\S+)\s*$/i);
+    if (tm) { test = tm[1]; b = b.slice(0, tm.index).trim().replace(/[;,]$/, "").trim(); }
+    // Continuation lines: each is test-cut independently (end-anchored) before joining with one
+    // space, so a `test:` on any physical line is captured (last wins). A blank line ends the
+    // current bullet; an indented `  - ` is its own entry; any other non-bullet line ends the
+    // section.
+    let j = i + 1;
+    while (j < lines.length) {
+      const c = lines[j];
+      if (/^\s*$/.test(c)) break;
+      if (/^\s*-\s+/.test(c)) break;
+      if (!/^\s/.test(c)) break;
+      const ct = c.trim();
+      const cm = ct.match(/(?:^|[;,]\s*|\s+)test:\s*(\S+)\s*$/i);
+      if (cm) { test = cm[1]; const cut = ct.slice(0, cm.index).trim().replace(/[;,]$/, "").trim(); if (cut) b += " " + cut; }
+      else b += " " + ct;
+      j++;
     }
+    i = j - 1;
+    // When the test was found on a continuation line, the first line's trailing `;`/`,` (which the
+    // original removed by slicing at the joined match index) must be trimmed here.
+    if (test) b = b.replace(/[;,]$/, "").trim();
     const sep = b.indexOf(" — "); // the first " — " splits caller from expect; none means unchanged
     const entry = sep < 0
       ? { caller: b, expect: "unchanged" }

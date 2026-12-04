@@ -269,6 +269,88 @@ test("5d. an expect starting with 'unchanged' (e.g. 'unchanged (reason)') counts
   ]);
 });
 
+test("5e. a bullet continued onto an indented line keeps its ; test: part and the ` — ` split", () => {
+  const c = mk();
+  const bullets = "**Blast radius:**\n\n- `run()` in `bin/main.mjs` — unchanged;\n  test: bin/demo.test.mjs\n- `parse()` in `bin/other.mjs`\n  — unchanged; test: bin/other.test.mjs\n- `load()` in `bin/load.mjs` — unchanged\n";
+  const mandate = path.join(c.root, "mandate-wrap.md");
+  fs.writeFileSync(mandate, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n${bullets}\n`);
+  const r = board(c, "create", "wrap-one", "--mandate", mandate, "--scope", "bin/**");
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.ticket.blast_radius, [
+    { caller: "`run()` in `bin/main.mjs`", expect: "unchanged", test: "bin/demo.test.mjs" },
+    { caller: "`parse()` in `bin/other.mjs`", expect: "unchanged", test: "bin/other.test.mjs" },
+    { caller: "`load()` in `bin/load.mjs`", expect: "unchanged" },
+  ]);
+});
+
+test("5i. a bullet whose first line ends with ; test: keeps its test across a continuation", () => {
+  const c = mk();
+  const bullets = "**Blast radius:**\n\n- `f()` in `a.mjs` — changes: raw name is normalised; test: tests/a.test.mjs\n  (also exercised by the desk smoke test)\n";
+  const mandate = path.join(c.root, "mandate-first-test.md");
+  fs.writeFileSync(mandate, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n${bullets}\n`);
+  const r = board(c, "create", "first-test", "--mandate", mandate, "--scope", "bin/demo.mjs");
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.ticket.blast_radius, [
+    { caller: "`f()` in `a.mjs`", expect: "changes: raw name is normalised (also exercised by the desk smoke test)", test: "tests/a.test.mjs" },
+  ]);
+});
+
+test("5j. a mid-text `test: none (doc)` with no continuation stays in caller (byte-identical to origin)", () => {
+  const c = mk();
+  const bullets = "**Blast radius:**\n\n- `run()` in `bin/main.mjs` — unchanged; test: none (doc)\n";
+  const mandate = path.join(c.root, "mandate-mid-text.md");
+  fs.writeFileSync(mandate, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n${bullets}\n`);
+  const r = board(c, "create", "mid-text", "--mandate", mandate, "--scope", "bin/demo.mjs");
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.ticket.blast_radius, [
+    { caller: "`run()` in `bin/main.mjs`", expect: "unchanged; test: none (doc)" },
+  ]);
+});
+
+test("5f. a blank line ends the current bullet but later bullets are still collected", () => {
+  const c = mk();
+  const bullets = "**Blast radius:**\n\n- `run()` in `bin/main.mjs` — unchanged\n  test: bin/demo.test.mjs\n\n- `parse()` in `bin/other.mjs` — stays intact; test: bin/other.test.mjs\n";
+  const mandate = path.join(c.root, "mandate-blank.md");
+  fs.writeFileSync(mandate, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n${bullets}\n`);
+  const r = board(c, "create", "blank-one", "--mandate", mandate, "--scope", "bin/demo.mjs");
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.ticket.blast_radius, [
+    { caller: "`run()` in `bin/main.mjs`", expect: "unchanged", test: "bin/demo.test.mjs" },
+    { caller: "`parse()` in `bin/other.mjs`", expect: "stays intact", test: "bin/other.test.mjs" },
+  ]);
+});
+
+test("5g. an indented `  - ` line is its own entry, not a continuation", () => {
+  const c = mk();
+  const bullets = "**Blast radius:**\n\n- `run()` in `bin/main.mjs` — unchanged\n  - `parse()` in `bin/other.mjs` — stays intact; test: bin/other.test.mjs\n";
+  const mandate = path.join(c.root, "mandate-indent.md");
+  fs.writeFileSync(mandate, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n${bullets}\n`);
+  const r = board(c, "create", "indent-one", "--mandate", mandate, "--scope", "bin/demo.mjs");
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.ticket.blast_radius, [
+    { caller: "`run()` in `bin/main.mjs`", expect: "unchanged" },
+    { caller: "`parse()` in `bin/other.mjs`", expect: "stays intact", test: "bin/other.test.mjs" },
+  ]);
+});
+
+test("5h. a flush-left non-bullet line ends the section; a Mandate without wraps parses as before", () => {
+  const c = mk();
+  const bullets = "**Blast radius:**\n\n- `run()` in `bin/main.mjs` — unchanged; test: bin/demo.test.mjs\nnotes: this is not a bullet\n- `parse()` in `bin/other.mjs` stays intact\n";
+  const mandate = path.join(c.root, "mandate-end.md");
+  fs.writeFileSync(mandate, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n${bullets}\n`);
+  const r = board(c, "create", "end-one", "--mandate", mandate, "--scope", "bin/demo.mjs");
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.ticket.blast_radius, [
+    { caller: "`run()` in `bin/main.mjs`", expect: "unchanged", test: "bin/demo.test.mjs" },
+  ]);
+  // the fixture Mandate (no continuation lines) parses exactly as before
+  const fixed = created(c, "as-before", "--title", "as before");
+  assert.equal(fixed.blast_radius.length, 3);
+  assert.deepEqual(fixed.blast_radius[0], { caller: "`run()` in `bin/main.mjs`", expect: "unchanged", test: "bin/demo.test.mjs" });
+  assert.equal(fixed.blast_radius[1].expect, "unchanged");
+  assert.equal(fixed.blast_radius[2].expect, "new caller only");
+});
+
 // atlas-m1: the Mandate's map answer. A repo without a map still answers ("no map"); silence is refused.
 test("5b. a Mandate with no 'Atlas refs consulted / updated?' line is refused; an empty label is not an answer", () => {
   const c = mk();
