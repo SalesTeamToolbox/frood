@@ -111,6 +111,31 @@ test("an Nvidia 429 marks only that model down, as a 5-minute rate limit — not
   delete process.env.ORCH_HOME;
 });
 
+test("a short Nvidia rate-limit mark is waited out, not skipped: the run goes to Nvidia", () => {
+  const h = home();
+  fs.writeFileSync(path.join(h, ".config", "opencode", "agents", "critic.md"), "---\ndescription: x\nmode: subagent\nmodel: nvidia/nvidia/nemotron-test\n---\nbody\n");
+  process.env.ORCH_HOME = h;
+  markDown("nvidia/nvidia/nemotron-test", { reason: "rate-limit", ms: 1500 });
+  delete process.env.ORCH_HOME;
+  const t0 = Date.now();
+  const r = run(h, {});
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const receipt = JSON.parse(r.stdout.trim());
+  assert.equal(receipt.agent, "critic");
+  assert.ok(Date.now() - t0 >= 1500, "waited for the mark");
+  assert.match(JSON.stringify(receipt.notes ?? []), /rate-limit mark/);
+});
+
+test("a Nvidia rate-limit mark longer than the wait cap is still skipped (exit 6)", () => {
+  const h = home();
+  fs.writeFileSync(path.join(h, ".config", "opencode", "agents", "critic.md"), "---\ndescription: x\nmode: subagent\nmodel: nvidia/nvidia/nemotron-test\n---\nbody\n");
+  process.env.ORCH_HOME = h;
+  markDown("nvidia/nvidia/nemotron-test", { reason: "rate-limit", ms: 600_000 });
+  delete process.env.ORCH_HOME;
+  const r = run(h, { ORCH_NVIDIA_MARK_WAIT_MAX_MS: "1000" });
+  assert.equal(r.status, 6, r.stdout + r.stderr);
+});
+
 test("every pool known-down: exit 6, no call made", () => {
   const h = home();
   process.env.ORCH_HOME = h;

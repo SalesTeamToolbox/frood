@@ -1594,7 +1594,19 @@ async function runChain(a) {
         continue;
       }
     }
-    const down = isDown(poolKey);
+    let down = isDown(poolKey);
+    // A short Nvidia rate-limit mark is another run's momentary 429 on the shared key: it clears on its own in
+    // minutes. Wait it out rather than skip Nvidia (and, with nothing else healthy, refuse the launch with exit 6).
+    // Bounded by ORCH_NVIDIA_MARK_WAIT_MAX_MS (default 30 min, the longest Nvidia rate-limit mark pool-health writes).
+    if (down && down.reason === "rate-limit" && (providerOf(model) === "nvidia" || isNvidiaAgent(agent))) {
+      const waitMs = Date.parse(down.until) - Date.now();
+      if (waitMs > 0 && waitMs <= Number(process.env.ORCH_NVIDIA_MARK_WAIT_MAX_MS ?? 30 * 60_000)) {
+        chainProgress(`${agent}: Nvidia rate-limit mark, waiting ${Math.ceil(waitMs / 1000)} s for it to clear`);
+        await new Promise((res) => setTimeout(res, waitMs + 1000));
+        notes.push(`waited ${Math.ceil(waitMs / 1000)} s for a Nvidia rate-limit mark to clear`);
+        down = isDown(poolKey);
+      }
+    }
     if (down) {
       hops.push({ agent, model, skipped: true, reason: `${down.reason} until ${down.until}` });
       continue;
