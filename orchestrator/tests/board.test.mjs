@@ -295,6 +295,18 @@ test("5i. a bullet whose first line ends with ; test: keeps its test across a co
   ]);
 });
 
+test("5j. a mid-text `test: none (doc)` with no continuation stays in caller (byte-identical to origin)", () => {
+  const c = mk();
+  const bullets = "**Blast radius:**\n\n- `run()` in `bin/main.mjs` — unchanged; test: none (doc)\n";
+  const mandate = path.join(c.root, "mandate-mid-text.md");
+  fs.writeFileSync(mandate, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n${bullets}\n`);
+  const r = board(c, "create", "mid-text", "--mandate", mandate, "--scope", "bin/demo.mjs");
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.ticket.blast_radius, [
+    { caller: "`run()` in `bin/main.mjs`", expect: "unchanged; test: none (doc)" },
+  ]);
+});
+
 test("5f. a blank line ends the current bullet but later bullets are still collected", () => {
   const c = mk();
   const bullets = "**Blast radius:**\n\n- `run()` in `bin/main.mjs` — unchanged\n  test: bin/demo.test.mjs\n\n- `parse()` in `bin/other.mjs` — stays intact; test: bin/other.test.mjs\n";

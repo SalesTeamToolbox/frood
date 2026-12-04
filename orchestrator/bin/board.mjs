@@ -640,29 +640,36 @@ function parseBlastRadius(md) {
     if (/^\s*$/.test(l)) continue;
     if (!/^\s*-\s+/.test(l)) break;
     let b = l.replace(/^\s*-\s+/, "").trim();
-    // Continuation lines: an indented line directly after a bullet (starts with whitespace, trimmed
-    // form does not begin with `-`) is joined to that bullet with one space, so a `; test:` or
-    // ` — ` split that fell on the next line stays intact. A blank line ends the current bullet
-    // (later bullets are still collected), an indented `  - ` is its own entry, and any other
-    // non-bullet line ends the section. A Mandate without continuation lines parses byte-identical
-    // to before this rule.
+    let test;
+    // Test extraction runs on each physical line before joining, end-anchored exactly as the
+    // original: a `test: <path>` at the end of the first line (or of a continuation line) is
+    // captured (the last matching line wins) and cut out, trimming a trailing `;`/`,`. Applying it
+    // per line keeps Mandates without continuation lines byte-identical to the original — there is
+    // no joined text for an unanchored regex to misread (finding 3, regression: mid-text
+    // `test: none (doc)` must stay in the caller text).
+    const tm = b.match(/(?:^|[;,]\s*|\s+)test:\s*(\S+)\s*$/i);
+    if (tm) { test = tm[1]; b = b.slice(0, tm.index).trim().replace(/[;,]$/, "").trim(); }
+    // Continuation lines: each is test-cut independently (end-anchored) before joining with one
+    // space, so a `test:` on any physical line is captured (last wins). A blank line ends the
+    // current bullet; an indented `  - ` is its own entry; any other non-bullet line ends the
+    // section.
     let j = i + 1;
     while (j < lines.length) {
       const c = lines[j];
       if (/^\s*$/.test(c)) break;
       if (/^\s*-\s+/.test(c)) break;
       if (!/^\s/.test(c)) break;
-      b += " " + c.trim();
+      const ct = c.trim();
+      const cm = ct.match(/(?:^|[;,]\s*|\s+)test:\s*(\S+)\s*$/i);
+      if (cm) { test = cm[1]; const cut = ct.slice(0, cm.index).trim().replace(/[;,]$/, "").trim(); if (cut) b += " " + cut; }
+      else b += " " + ct;
       j++;
     }
     i = j - 1;
-    // A pinned `test: <path>` may sit on the first line and/or on a continuation line; after the join
-    // it is no longer end-anchored, so collect every `test: <path>` in the joined bullet and take the
-    // last one as the bullet's test (finding 3: a wrapped bullet keeps its pinned test instead of
-    // losing it to the join). Remove them all from the expect text.
-    let test;
-    b = b.replace(/(?:[;,]\s*|\s+)test:\s*(\S+)/gi, (_m, p1) => { test = p1; return ""; }).replace(/[;,]$/, "").trim();
-    let sep = b.indexOf(" — "); // the first " — " splits caller from expect; none means unchanged
+    // When the test was found on a continuation line, the first line's trailing `;`/`,` (which the
+    // original removed by slicing at the joined match index) must be trimmed here.
+    if (test) b = b.replace(/[;,]$/, "").trim();
+    const sep = b.indexOf(" — "); // the first " — " splits caller from expect; none means unchanged
     const entry = sep < 0
       ? { caller: b, expect: "unchanged" }
       : { caller: b.slice(0, sep).trim(), expect: b.slice(sep + 3).trim() };
