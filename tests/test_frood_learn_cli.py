@@ -22,6 +22,7 @@ pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="node not i
 def run(args, home, cwd=None, script=SCRIPT, extra_env=None):
     env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home)}
     env.pop("OPENCODE_SESSION_ID", None)
+    env.pop("CLAUDE_CODE_SESSION_ID", None)
     env.update(extra_env or {})
     return subprocess.run(
         ["node", str(script), *args],
@@ -2574,16 +2575,26 @@ def _stream_home(tmp_path, streams):
 
 def test_auto_detect_claude_code_session_holds_its_own_stream(tmp_path):
     """CLAUDE_CODE_SESSION_ID (no OPENCODE_SESSION_ID) auto-detects the stream
-    whose held_session matches, even when another stream for the same repo exists."""
+    whose held_session matches, even when another stream for the same repo exists
+    and would win the repo fallback (it has a newer written_at)."""
     home, proj = _stream_home(
         tmp_path,
         {
-            "mine": {"status": "active", "waiting": "", "next": "M2", "held_session": "cc-id-mine"},
+            "mine": {
+                "status": "active",
+                "waiting": "",
+                "next": "M2",
+                "held_session": "cc-id-mine",
+                "written_at": "2026-01-01T00:00:00Z",
+            },
             "other": {
                 "status": "active",
                 "waiting": "",
                 "next": "M3",
                 "held_session": "cc-id-other",
+                # Newer written_at so the repo fallback would deterministically
+                # pick "other" if the session-id step did not take precedence.
+                "written_at": "2026-06-01T00:00:00Z",
             },
         },
     )
@@ -2716,6 +2727,29 @@ def test_handoff_stale_from_noted_at_older_than_48h(tmp_path):
     assert "stale" in hq[0]["detail"] and "48 h" in hq[0]["detail"], hq[0]
 
 
+def test_handoff_stale_ignores_garbage_timestamp(tmp_path):
+    """One unparsable timestamp must not hide a valid old one: garbage + a
+    49 h-old noted_at still yields a stale finding."""
+    home = tmp_path / "home"
+    noted = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(hours=49)).isoformat()
+    rep = _handoff_report(
+        home,
+        "fx",
+        1,
+        {
+            "name": "fx",
+            "status": "active",
+            "waiting": "",
+            "next": "M2",
+            "noted_at": "not-a-timestamp",
+            "written_at": noted,
+        },
+    )
+    hq = _hq_findings(rep)
+    assert len(hq) == 1, hq
+    assert "stale" in hq[0]["detail"] and "48 h" in hq[0]["detail"], hq[0]
+
+
 def test_handoff_not_done_no_timestamps_no_stale_finding(tmp_path):
     """Missing timestamps -> no stale finding (next free text is ignored)."""
     home = tmp_path / "home"
@@ -2724,5 +2758,50 @@ def test_handoff_not_done_no_timestamps_no_stale_finding(tmp_path):
         "fx",
         1,
         {"name": "fx", "status": "active", "waiting": "", "next": "2020-01-01T00:00:00Z"},
+    )
+    assert _hq_findings(rep) == [], _hq_findings(rep)
+
+
+# ------------------------------------------------------------------ phase-3 handoff-quality
+
+
+def test_handoff_phase3_waiting_empty_is_not_a_finding(tmp_path):
+    """Phase 3: waiting: "" means nothing waits on the owner: no finding."""
+    home = tmp_path / "home"
+    rep = _handoff_report(
+        home,
+        "fx",
+        3,
+        {"name": "fx", "status": "active", "waiting": "", "next": "M2"},
+    )
+    assert _hq_findings(rep) == [], _hq_findings(rep)
+
+
+def test_handoff_phase3_stale_from_written_at_older_than_72h(tmp_path):
+    """Phase 3: a stream noted more than 72 h ago gives one finding mentioning
+    72 h (judged from the timestamps, not from free-text next)."""
+    home = tmp_path / "home"
+    noted = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(hours=73)).isoformat()
+    rep = _handoff_report(
+        home,
+        "fx",
+        3,
+        {"name": "fx", "status": "active", "waiting": "", "next": "M2", "written_at": noted},
+    )
+    hq = _hq_findings(rep)
+    assert len(hq) == 1, hq
+    assert "stale" in hq[0]["detail"] and "72 h" in hq[0]["detail"], hq[0]
+
+
+def test_handoff_parked_not_stale_even_when_old(tmp_path):
+    """Parked streams are not watched for staleness (same as done): a parked
+    stream noted 49 h ago gives no stale finding."""
+    home = tmp_path / "home"
+    noted = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(hours=49)).isoformat()
+    rep = _handoff_report(
+        home,
+        "fx",
+        1,
+        {"name": "fx", "status": "parked", "waiting": "", "next": "M2", "written_at": noted},
     )
     assert _hq_findings(rep) == [], _hq_findings(rep)
