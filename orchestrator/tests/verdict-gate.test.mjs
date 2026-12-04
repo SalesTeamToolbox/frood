@@ -693,3 +693,72 @@ test("the old r<N> finding <M> + uppercase FIXED recap rule is unchanged", () =>
   assert.equal(r2.majors.length, 1);
   assert.deepEqual(r2.resolved, []);
 });
+
+// Pass bar (this ticket): recap cases (h)–(l). A recap without a prior-finding
+// reference is never exempted even if it says FIXED; a recap with a negation
+// stays open; real references (r<N> finding <M> / r<N>#<M>, spaced or
+// parenthesized) still resolve under the recap rule.
+
+test("recap: FIXED without any prior-finding reference stays open (h)", () => {
+  const d = doc("APPROVED", "- a.py:1 — unchanged", "1. [major] a.py:12 FIXED the null guard is gone");
+  const r = gate(d);
+  assert.equal(r.effective, "CHANGES_REQUESTED", "h: effective");
+  assert.equal(r.majors.length, 1, "h: majors");
+  assert.deepEqual(r.resolved, [], "h: resolved");
+});
+
+test("recap: var1#2 is not a prior-finding reference (i)", () => {
+  const d = doc("APPROVED", "- a.py:1 — unchanged", "1. [major] see var1#2 FIXED");
+  const r = gate(d);
+  assert.equal(r.effective, "CHANGES_REQUESTED", "i: effective");
+  assert.equal(r.majors.length, 1, "i: majors");
+  assert.deepEqual(r.resolved, [], "i: resolved");
+});
+
+test("recap: RESOLVED with 'remains' stays open (j)", () => {
+  const d = doc("APPROVED", "- a.py:1 — unchanged", "1. [major] r2 finding 1 — RESOLVED the try/catch; the crash remains");
+  const r = gate(d);
+  assert.equal(r.effective, "CHANGES_REQUESTED", "j: effective");
+  assert.equal(r.majors.length, 1, "j: majors");
+  assert.deepEqual(r.resolved, [], "j: resolved");
+});
+
+test("recap: FIXED with 'left open' stays open (k)", () => {
+  const d = doc("APPROVED", "- a.py:1 — unchanged", "1. [major] r1#2 — FIXED, left open for the Windows path");
+  const r = gate(d);
+  assert.equal(r.effective, "CHANGES_REQUESTED", "k: effective");
+  assert.equal(r.majors.length, 1, "k: majors");
+  assert.deepEqual(r.resolved, [], "k: resolved");
+});
+
+test("recap: FIXED with 'regression'/'regressed' stays open (l)", () => {
+  const lines = [
+    "1. [major] r2#3 — FIXED, regression in the upload path",
+    "1. [major] r2#3 — FIXED, regressed on Windows",
+  ];
+  for (const l of lines) {
+    const r = gate(doc("APPROVED", "- a.py:1 — unchanged", l));
+    assert.equal(r.effective, "CHANGES_REQUESTED", `l: effective ${l}`);
+    assert.equal(r.majors.length, 1, `l: majors ${l}`);
+    assert.deepEqual(r.resolved, [], `l: resolved ${l}`);
+  }
+});
+
+test("real prior references still resolve under the recap rule", () => {
+  const lines = [
+    "1. [major] r3 finding 5 — FIXED: x",
+    "1. [major] r1#2 — FIXED: x",
+    "1. [major] r1 #2 — FIXED: x",
+    "1. [major] (r1#2) — FIXED: x",
+    // no status separator: only the recap rule (isResolvedRecap) can resolve these
+    "1. [major] r1#2 FIXED x",
+    "1. [major] r1 #2 FIXED x",
+    "1. [major] (r3 finding 5) FIXED x",
+  ];
+  for (const l of lines) {
+    const r = gate(doc("APPROVED", "- a.py:1 — unchanged", l));
+    assert.equal(r.effective, "APPROVED", `reference resolves: ${l}`);
+    assert.equal(r.majors.length, 0, `no open majors: ${l}`);
+    assert.equal(r.resolved.length, 1, `one resolved: ${l}`);
+  }
+});
