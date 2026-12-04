@@ -1,46 +1,19 @@
-# Frood LLM Proxy PowerShell Functions
-# Add this to your PowerShell profile: $PROFILE
-# Then run: Set-FroodModel qwen3.6-plus-free
-# Or: Set-FroodModel subscription
+# agent42-proxy.ps1 — retired.
+# The old Frood LLM proxy setup is retired; use the gateway launcher instead:
+#   python frood-cc-launcher.py [all|go|zen|nvidia|cc|status]
+# See .claude/commands/frood-cc.md for the mode descriptions.
+#
+# Set-FroodModel / Set-FroodSubscription are kept (dot-sourced from $PROFILE)
+# but only print the retirement message; they set no variables.
 
 function Set-FroodModel {
-    param(
-        [string]$Model = "qwen3.6-plus-free"
-    )
+    param([string]$Model = "unused")
 
-    $env:ANTHROPIC_BASE_URL = "http://localhost:8000/llm/v1"
-    $env:ANTHROPIC_API_KEY = "dummy"
-    $env:ANTHROPIC_MODEL = $Model
-
-    Write-Host "Frood LLM Proxy: Using model '$Model'" -ForegroundColor Cyan
-    Write-Host "  Base URL: $env:ANTHROPIC_BASE_URL" -ForegroundColor Gray
-    Write-Host "  Model: $env:ANTHROPIC_MODEL" -ForegroundColor Gray
-    Write-Host ""
-    Write-Host "Start Claude Code with: claude ." -ForegroundColor Yellow
+    Write-Host "The old Frood LLM proxy setup is retired."
+    Write-Host "Use:  python frood-cc-launcher.py [all|go|zen|nvidia|cc|status]"
+    Write-Host "See:  .claude/commands/frood-cc.md"
 }
 
 function Set-FroodSubscription {
     Set-FroodModel "subscription"
-}
-
-function Get-FroodModels {
-    Write-Host "Available Frood LLM Proxy Models:" -ForegroundColor Cyan
-    Write-Host ""
-    Write-Host "Zen Free Models:" -ForegroundColor Green
-    Write-Host "  - qwen3.6-plus-free       (fast/coding)" -ForegroundColor White
-    Write-Host "  - minimax-m2.5-free      (general)" -ForegroundColor White
-    Write-Host "  - nemotron-3-super-free  (reasoning)" -ForegroundColor White
-    Write-Host "  - big-pickle             (content)" -ForegroundColor White
-    Write-Host ""
-    Write-Host "Other Models (if API keys configured):" -ForegroundColor Yellow
-    Write-Host "  - claude-sonnet-4-6      (Anthropic API)" -ForegroundColor White
-    Write-Host "  - gpt-4o-mini            (OpenAI API)" -ForegroundColor White
-    Write-Host "  - subscription           (Claude Code subscription)" -ForegroundColor White
-}
-
-function Start-FroodProxy {
-    Write-Host "Starting Frood dashboard..." -ForegroundColor Cyan
-    Start-Process -FilePath "python" -ArgumentList "frood.py" -WindowStyle Hidden
-    Start-Sleep -Seconds 3
-    Write-Host "Frood dashboard started. Use Set-FroodModel to configure." -ForegroundColor Green
 }

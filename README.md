@@ -141,11 +141,13 @@ gateway at `http://127.0.0.1:8000/gw` — every provider connected in OpenCode
 
 ```bash
 # Direct launch with a specific provider
+python frood-cc-launcher.py all        # All connected providers (default, recommended)
 python frood-cc-launcher.py go         # OpenCode Go (same allowance as oc-workers)
 python frood-cc-launcher.py zen        # OpenCode Zen (free)
 python frood-cc-launcher.py nvidia     # Nvidia (free)
 python frood-cc-launcher.py cc         # Claude Code subscription (default)
 python frood-cc-launcher.py status     # Health, tier ids, live providers
+python frood-cc-launcher.py handover   # Move live desktop sessions to gateway terminals
 ```
 
 **Strict routing:** the gateway serves the picked model exactly — never a silent
@@ -176,9 +178,10 @@ python frood-cc-launcher.py cc
 /frood-cc nvidia        # Force Nvidia tiers
 /frood-cc cc            # Switch back to CC subscription
 /frood-cc status        # Show current configuration
+/frood-cc handover      # Move live desktop sessions to gateway terminals
 ```
 
-This clears the custom `ANTHROPIC_BASE_URL` and uses your native Claude Code subscription.
+`cc` mode clears the custom `ANTHROPIC_BASE_URL` and tier variables so Claude Code uses your native Claude Code subscription.
 
 ### Full Setup (The Works)
 

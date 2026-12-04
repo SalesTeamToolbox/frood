@@ -23,13 +23,16 @@ logger = logging.getLogger("frood.providers.nvidia")
 # Default model list — verified against NVIDIA's /v1/models catalog 2026-04-14.
 # Previous list had fabricated `:free` suffixes that returned 404. These IDs are
 # confirmed to exist in the live build.nvidia.com catalog.
+# The `coding` entry was replaced 2026-11-28: the retired coder model returns
+# 410 Gone from integrate.api.nvidia.com/v1/chat/completions; it is now
+# minimaxai/minimax-m3.1-flash.
 _DEFAULT_FREE_MODELS = [
     "nvidia/llama-3.3-nemotron-super-49b-v1.5",
     "meta/llama-3.3-70b-instruct",
     "meta/llama-3.2-3b-instruct",
     "meta/llama-3.2-1b-instruct",
     "qwen/qwen3.5-397b-a17b",
-    "qwen/qwen3-coder-480b-a35b-instruct",
+    "minimaxai/minimax-m3.1-flash",
     "qwen/qwq-32b",
     "deepseek-ai/deepseek-v3.2",
     "writer/palmyra-creative-122b",
