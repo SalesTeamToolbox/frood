@@ -231,6 +231,8 @@ priority, adapter `queue_priority_hours`, default 48) (`held`, with the reason),
 names an id not on the board (`unknown`; fix the typo). Dispatch the older queued ticket first rather than around it. If that older ticket is itself stuck (held, or waiting on a `depends:`), the hold still
 lasts until its window ends: dispatch it, close it, or set `queue_priority_hours: 0` for the repo.
 
+To start a queued ticket in one step: `node {{ORCH_REPO}}/bin/ticket-start.mjs <id> --stream <name> --owner <your session>` (exit 3 = held: do not wait in this session).
+
 <!-- cc-only -->
 One desktop session per ticket of the first group, each running `/frood-next <stream>` for that ticket's stream.
 Start the session from THIS one with `start_session` (`initiation: "user_asked"`, `context: "fresh"`,
