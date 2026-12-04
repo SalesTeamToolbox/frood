@@ -89,9 +89,10 @@ fails; never block on it.
      - **Ticket and close:** group related items (one ticket per area; at most 5 tickets; when there are more groups, fold the smallest into one `misc` ticket). Run `/frood-ticket` steps 1–5 for each (Mandate with blast radius, `board create`, plan file, stream; skip its step 6 offer), `mark` each item with its ticket id, write the handoff (`--status done` now passes), show the handoff card listing the new streams, then archive this session (`archive_session self`; the button click is the owner's yes). On partial failure, stop at the first failing `/frood-ticket`, do not write done and do not archive; report which items were marked and which were not.
      - **Not now:** no `mark`, no done; run `handoff.mjs write --stream <n> --next "follow-ups open: <n>"` (status stays `active`), then the normal card below, so `/frood-next` still lists this stream.
    - When items are open and this session is nested (`get_session self` shows `parentSessionId`): never ticket or archive itself. Write the handoff without `--status done`, and the report carries `FOLLOW-UPS: <n> open in <plan>#handoff`; the parent runs the question above.
-4. End the message with the **handoff card**, nothing after it. Above the card write at most 5 lines. Receipts,
-   test output, findings and reasoning go in the plan file and the reports, and the card links them. They are
-   never pasted into chat. Use the same card for every stop (module boundary, a question for the owner, a block)
+4. End the message with the **handoff card**: READY and DONE cards have nothing after it; WAITING, NEEDS YOU and
+   BLOCKED cards end with the one-line status fence below, and nothing after that. Above the card write at most 5
+   lines. Receipts, test output, findings and reasoning go in the plan file and the reports, and the card links them.
+   They are never pasted into chat. Use the same card for every stop (module boundary, a question for the owner, a block)
    so the owner reads only the first line and `You:`. Every line is plain language first, machine refs in
    parentheses: a stranger must understand what shipped and what is next without knowing ticket slugs or shas.
 
@@ -115,6 +116,17 @@ fails; never block on it.
    (stream finished; `Next:` is `—`). Never READY with items under `You:`. Every line fits in 100 characters.
    Omit a line only when it would be `none` (`You:` and `Next:` are always shown); `Pace:` and `Reset:` have their
    own omit rules below.
+
+   When `<STATUS>` is WAITING, NEEDS YOU or BLOCKED, append after the card exactly one fenced block tagged `bash`
+   holding one line — no `$`, no output in the fence, nothing after it:
+
+   ```bash
+   node {{ORCH_REPO}}/bin/status.mjs <tickets this stream waits on>
+   ```
+
+   The desktop app puts a Run button on a single-line bash fence, so the owner clicks it to see what is held, why
+   and what shipped without a model turn in this session: ask status there, not here. READY and DONE cards end at
+   the card — nothing after it.
 
    `Pace:` is the first stdout line of `node {{ORCH_REPO}}/bin/cc-pace.mjs status`; omit it when the pace is off
    (status prints `OFF …`). `Reset:` is the top (first) line of `node {{ORCH_REPO}}/bin/cc-pace.mjs advise`
