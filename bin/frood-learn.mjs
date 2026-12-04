@@ -1309,13 +1309,15 @@ function analyzeCommunicationPatterns(stream, args) {
     }
 
     // Stale: newest of noted_at / written_at / consumed_at older than the
-    // threshold on a non-done stream. Missing timestamps -> no stale finding.
-    // 'next' is free text (a sentence), never a timestamp, so it is not used here.
-    if (!done) {
+    // threshold on a non-done, non-parked stream (parked streams are not
+    // watched for staleness, same as done). Missing timestamps -> no stale
+    // finding. 'next' is free text (a sentence), never a timestamp.
+    if (!done && handoff.status !== "parked") {
       const stamps = [handoff.noted_at, handoff.written_at, handoff.consumed_at].filter(
         (s) => typeof s === "string" && s,
       );
-      const newestMs = stamps.length ? Math.max(...stamps.map((s) => Date.parse(s))) : NaN;
+      const stampMs = stamps.map((s) => Date.parse(s)).filter((m) => Number.isFinite(m));
+      const newestMs = stampMs.length ? Math.max(...stampMs) : NaN;
       if (Number.isFinite(newestMs) && Date.now() - newestMs > 48 * 3600 * 1000) {
         const ageH = Math.floor((Date.now() - newestMs) / 3600_000);
         findings.push({
@@ -1510,13 +1512,15 @@ function analyzeCoordinationPatterns(stream, args) {
     }
 
     // Stale: newest of noted_at / written_at / consumed_at older than the
-    // threshold on a non-done stream. Missing timestamps -> no stale finding.
-    // 'next' is free text (a sentence), never a timestamp, so it is not used here.
-    if (!done) {
+    // threshold on a non-done, non-parked stream (parked streams are not
+    // watched for staleness, same as done). Missing timestamps -> no stale
+    // finding. 'next' is free text (a sentence), never a timestamp.
+    if (!done && streamState2.status !== "parked") {
       const stamps = [streamState2.noted_at, streamState2.written_at, streamState2.consumed_at].filter(
         (s) => typeof s === "string" && s,
       );
-      const newestMs = stamps.length ? Math.max(...stamps.map((s) => Date.parse(s))) : NaN;
+      const stampMs = stamps.map((s) => Date.parse(s)).filter((m) => Number.isFinite(m));
+      const newestMs = stampMs.length ? Math.max(...stampMs) : NaN;
       if (Number.isFinite(newestMs) && Date.now() - newestMs > 72 * 3600 * 1000) {
         const ageH = Math.floor((Date.now() - newestMs) / 3600_000);
         findings.push({
