@@ -247,21 +247,6 @@
     "stream_findings": [
       {
         "id": 1,
-        "area": "handoff-quality",
-        "focus": "stream handoff completeness",
-        "status": "analyzed",
-        "detail": "Handoff missing 'waiting' field stale 'next' pointer.",
-        "recommendation": "Add handoff validation gate in desk.mjs; require 'waiting' field for non-done states.",
-        "evidence": [
-          ".config/orchestrator/streams/*.json",
-          "bin/handoff.mjs"
-        ],
-        "source": "session-data",
-        "category": "frood-code",
-        "lens": "handoff-quality"
-      },
-      {
-        "id": 2,
         "area": "cross-harness-sync",
         "focus": "Claude Code \u2194 OpenCode handoff",
         "status": "heuristic",
@@ -308,23 +293,7 @@
         ]
       }
     ],
-    "stream_findings": [
-      {
-        "id": 1,
-        "area": "handoff-quality",
-        "focus": "stream handoff completeness",
-        "status": "analyzed",
-        "detail": "Handoff missing 'waiting' field stale 'next' pointer.",
-        "recommendation": "Add handoff validation gate in desk.mjs; require 'waiting' field for non-done states.",
-        "evidence": [
-          ".config/orchestrator/streams/*.json",
-          "bin/handoff.mjs"
-        ],
-        "source": "session-data",
-        "category": "frood-code",
-        "lens": "handoff-quality"
-      }
-    ]
+    "stream_findings": []
   },
   "cc-denied-board.jsonl": {
     "children": [
@@ -391,22 +360,6 @@
         ]
       }
     ],
-    "stream_findings": [
-      {
-        "id": 1,
-        "area": "handoff-quality",
-        "focus": "stream handoff completeness",
-        "status": "analyzed",
-        "detail": "Handoff missing 'waiting' field stale 'next' pointer.",
-        "recommendation": "Add handoff validation gate in desk.mjs; require 'waiting' field for non-done states.",
-        "evidence": [
-          ".config/orchestrator/streams/*.json",
-          "bin/handoff.mjs"
-        ],
-        "source": "session-data",
-        "category": "frood-code",
-        "lens": "handoff-quality"
-      }
-    ]
+    "stream_findings": []
   }
 }
