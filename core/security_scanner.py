@@ -15,6 +15,7 @@ import logging
 import math
 import re
 import time
+import urllib.parse
 from datetime import UTC, datetime
 
 logger = logging.getLogger("frood.security_scanner")
@@ -248,7 +249,7 @@ class ScheduledSecurityScanner:
                 "repo",
                 "view",
                 "--json",
-                "visibility,nameWithOwner",
+                "visibility,nameWithOwner,url",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=self._workspace,
@@ -272,12 +273,25 @@ class ScheduledSecurityScanner:
             name = data.get("nameWithOwner") or "unknown repo"
             self._repo_name = str(name)
             self._repo_visibility = str(vis) if vis is not None else None
-            # Pin writes to this repo only when we have a usable nameWithOwner.
+            # Pin writes to this repo only when we can build a host-qualified slug
+            # (host/owner/name) from the gh repo view url. nameWithOwner alone has no
+            # host, so on GHES/ghe.com a bare --repo owner/name would hit gh's default
+            # host — a different repo than the one checked.
             raw_name = data.get("nameWithOwner")
-            if isinstance(raw_name, str) and re.fullmatch(
-                r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", raw_name
+            raw_url = data.get("url")
+            if (
+                isinstance(raw_name, str)
+                and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", raw_name)
+                and isinstance(raw_url, str)
             ):
-                self._repo_slug = raw_name
+                parts = urllib.parse.urlsplit(raw_url)
+                if (
+                    parts.scheme == "https"
+                    and isinstance(parts.hostname, str)
+                    and re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?", parts.hostname)
+                    and parts.path.rstrip("/").lower() == "/" + raw_name.lower()
+                ):
+                    self._repo_slug = f"{parts.hostname}/{raw_name}"
             if self._repo_visibility in ("PRIVATE", "INTERNAL"):
                 # Fail closed: a private repo with no usable name cannot be pinned.
                 if self._repo_slug is None:
