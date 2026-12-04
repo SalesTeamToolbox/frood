@@ -6,6 +6,7 @@ import path from "node:path";
 import { spawnSync, spawn } from "node:child_process";
 
 const BIN = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "bin", "merged-gate.mjs");
+const REPO_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "..");
 
 // ---------------------------------------------------------------------------
 // Fixture builders
@@ -625,4 +626,22 @@ test("--json on failure has documented keys, status fail, failed = label", (t) =
   } finally {
     cleanupDirs(repo.root, home);
   }
+});
+
+// ---------------------------------------------------------------------------
+// atlas wiring: heading + handler exist
+// ---------------------------------------------------------------------------
+
+test("atlas: docs/ATLAS.md has the merged-tree gate section and its handler exists", (t) => {
+  const atlas = fs.readFileSync(path.join(REPO_ROOT, "docs", "ATLAS.md"), "utf8").replace(/\r\n/g, "\n");
+  const flatAtlas = atlas.replace(/\s+/g, " ");
+  assert.ok(
+    flatAtlas.includes("### merged-tree gate (before the base push)"),
+    "atlas has the merged-tree gate heading",
+  );
+  assert.match(atlas, /handler: orchestrator\/bin\/merged-gate\.mjs/, "atlas handler names merged-gate.mjs");
+  assert.ok(
+    fs.existsSync(path.join(REPO_ROOT, "orchestrator", "bin", "merged-gate.mjs")),
+    "handler file exists",
+  );
 });

@@ -374,7 +374,7 @@ this session drives itself (its own critic and merge) gets `"driver": "session"`
    shipped verification (prod sha readback) is deferred to the next session
    start or a desk event. Workers never push, merge or deploy.
    After the train lands a ticket on the base branch, a top-level parent pushes the local base branch (short
-   name, e.g. `main`) from the main checkout when
+   name, e.g. `main`) from the main checkout, after the merged-tree gate passes, when
    `node {{ORCH_REPO}}/bin/settings.mjs get auto_push` prints `true` (Standing rule **Push the base branch after
    a landing**). Workers and nested sessions never push.
 
@@ -447,6 +447,11 @@ If vision was used, receipt includes: `vision: { images_detected: N, total_bytes
   - `node {{ORCH_REPO}}/bin/board.mjs` shows the ticket `shipped`;
   - after `node {{ORCH_REPO}}/bin/install.mjs` installs the landed text, `install.mjs --check` exits 0. If
     `--check` still fails, do not push; report the drift;
+  - the merged tree passes: `node {{ORCH_REPO}}/bin/merged-gate.mjs --repo <repo>` exits 0. It re-runs the adapter
+    gates and `tests/test_atlas.py` in a scratch worktree at the merged HEAD (it waits on the box-wide suite lock). On
+    exit 1 do not push: show a **NEEDS YOU** card with the sha and the `FAIL` line it prints, and the log path; leave
+    the merge in place for the owner. On exit 2, do not push; report the refusal. Right before the push,
+    `git -C <repo> rev-parse HEAD` must still be the sha its `PASS` line printed; if HEAD moved, run the gate again.
   - `node {{ORCH_REPO}}/bin/settings.mjs get auto_push` prints `true`.
   Then run a plain `git -C <repo> push origin <base-branch>`. `<repo>` is the main checkout, never a ticket
   worktree. `<base-branch>` is the adapter `base` without the `origin/` prefix (e.g. `main`). Rules:
