@@ -6,6 +6,7 @@ All settings are validated at import time so failures surface early.
 
 import json
 import logging
+import math
 import os
 import secrets
 from dataclasses import dataclass
@@ -822,20 +823,62 @@ class Settings:
         return [int(p.strip()) for p in self.tunnel_allowed_ports.split(",") if p.strip()]
 
     def get_security_scan_interval_seconds(self) -> float:
-        """Parse security scan interval string to seconds (e.g. '8h' -> 28800)."""
-        s = self.security_scan_interval.strip().lower()
+        """Parse security scan interval string to seconds (e.g. '8h' -> 28800).
+
+        Clamped to [1 h, 7 d]. Empty/unset returns 8 h silently. Unparseable or
+        non-finite values (junk, nan, inf, 1e400, ...) return 8 h with a warning.
+        Out-of-range values are clamped to the nearest bound with a warning.
+        Warns on logger ``frood.config`` on every out-of-range call.
+        """
+        MIN_SECONDS = 3600.0  # 1 h
+        MAX_SECONDS = 604800.0  # 7 d
+        DEFAULT_SECONDS = 28800.0  # 8 h
+
+        raw = self.security_scan_interval
+        s = raw.strip().lower()
+        if not s:
+            # Unset — use the default silently.
+            return DEFAULT_SECONDS
         try:
             if s.endswith("h"):
-                return float(s[:-1]) * 3600
+                v = float(s[:-1]) * 3600
             elif s.endswith("m"):
-                return float(s[:-1]) * 60
+                v = float(s[:-1]) * 60
             elif s.endswith("d"):
-                return float(s[:-1]) * 86400
+                v = float(s[:-1]) * 86400
             elif s.endswith("s"):
-                return float(s[:-1])
-            return float(s)
+                v = float(s[:-1])
+            else:
+                v = float(s)
         except ValueError:
-            return 28800.0  # Default: 8 hours
+            logger.warning(
+                "SECURITY_SCAN_INTERVAL=%r out of range; using %ds",
+                raw,
+                int(DEFAULT_SECONDS),
+            )
+            return DEFAULT_SECONDS
+        if not math.isfinite(v):
+            logger.warning(
+                "SECURITY_SCAN_INTERVAL=%r out of range; using %ds",
+                raw,
+                int(DEFAULT_SECONDS),
+            )
+            return DEFAULT_SECONDS
+        if v < MIN_SECONDS:
+            logger.warning(
+                "SECURITY_SCAN_INTERVAL=%r out of range; using %ds",
+                raw,
+                int(MIN_SECONDS),
+            )
+            return MIN_SECONDS
+        if v > MAX_SECONDS:
+            logger.warning(
+                "SECURITY_SCAN_INTERVAL=%r out of range; using %ds",
+                raw,
+                int(MAX_SECONDS),
+            )
+            return MAX_SECONDS
+        return v
 
     def validate_dashboard_auth(self) -> list[str]:
         """Validate dashboard auth configuration. Returns list of warnings."""

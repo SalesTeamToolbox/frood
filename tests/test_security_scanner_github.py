@@ -5,8 +5,12 @@ These tests mock ``asyncio.create_subprocess_exec`` so no real ``gh`` process is
 ever spawned and no network request is made.
 """
 
+import json
 import logging
+import sys
+from pathlib import Path
 
+import dotenv
 import pytest
 
 from core.security_scanner import ScheduledSecurityScanner
@@ -151,7 +155,7 @@ class TestPublicGuard:
         mocker = SubprocessMocker()
         mocker.responses["repo_view"] = (
             0,
-            b'{"visibility": "PRIVATE", "nameWithOwner": "owner/repo"}',
+            b'{"visibility": "PRIVATE", "nameWithOwner": "owner/repo", "url": "https://github.com/owner/repo"}',
             b"",
         )
         _patch_subprocess(monkeypatch, mocker)
@@ -216,8 +220,9 @@ class TestPublicGuard:
         scanner._github_issues = True
         await scanner._report_to_github(_make_report())
 
-        # The first (and only) spawn attempt was gh repo view; no issue subcommand.
-        assert recorded == [("gh", "repo", "view", "--json", "visibility,nameWithOwner")]
+        # The first (and only) spawn attempt was gh repo view; it requests
+        # visibility,nameWithOwner,url; no issue subcommand.
+        assert recorded == [("gh", "repo", "view", "--json", "visibility,nameWithOwner,url")]
         assert mocker.issue_calls() == []
         warns = _warning_messages(caplog)
         assert any("UNKNOWN (gh not found)" in w and "skipped" in w for w in warns), warns
@@ -231,7 +236,7 @@ class TestTruthfulLogs:
         mocker = SubprocessMocker()
         mocker.responses["repo_view"] = (
             0,
-            b'{"visibility": "PRIVATE", "nameWithOwner": "owner/repo"}',
+            b'{"visibility": "PRIVATE", "nameWithOwner": "owner/repo", "url": "https://github.com/owner/repo"}',
             b"",
         )
         mocker.responses["issue_list"] = (0, b"[]", b"")
@@ -254,7 +259,7 @@ class TestTruthfulLogs:
         mocker = SubprocessMocker()
         mocker.responses["repo_view"] = (
             0,
-            b'{"visibility": "PRIVATE", "nameWithOwner": "owner/repo"}',
+            b'{"visibility": "PRIVATE", "nameWithOwner": "owner/repo", "url": "https://github.com/owner/repo"}',
             b"",
         )
         mocker.responses["issue_list"] = (0, b"[]", b"")
@@ -276,7 +281,7 @@ class TestTruthfulLogs:
         mocker = SubprocessMocker()
         mocker.responses["repo_view"] = (
             0,
-            b'{"visibility": "PRIVATE", "nameWithOwner": "owner/repo"}',
+            b'{"visibility": "PRIVATE", "nameWithOwner": "owner/repo", "url": "https://github.com/owner/repo"}',
             b"",
         )
         # existing issue #7
@@ -311,7 +316,24 @@ class TestConstructorAndSettings:
         scanner = ScheduledSecurityScanner(workspace_path="/tmp/wt")
         assert scanner._github_issues is False
 
-    def test_frood_wires_settings(self, monkeypatch):
+    def test_constructor_interval_clamp(self):
+        """__init__ clamps the interval to [1 h, 7 d] silently (defence for direct callers)."""
+        assert (
+            ScheduledSecurityScanner(workspace_path="/tmp/wt", interval_seconds=0)._interval == 3600
+        )
+        assert (
+            ScheduledSecurityScanner(
+                workspace_path="/tmp/wt", interval_seconds=float("nan")
+            )._interval
+            == 28800.0
+        )
+        assert (
+            ScheduledSecurityScanner(workspace_path="/tmp/wt", interval_seconds=86400.0)._interval
+            == 86400.0
+        )
+        assert ScheduledSecurityScanner(workspace_path="/tmp/wt")._interval == 28800.0
+
+    def test_frood_wires_settings(self, monkeypatch, tmp_path):
         from core.config import settings
 
         # Settings is a frozen dataclass: set via object.__setattr__ and restore
@@ -329,13 +351,46 @@ class TestConstructorAndSettings:
             object.__setattr__(settings, "security_scan_interval", "6h")
             object.__setattr__(settings, "security_scan_min_severity", "high")
 
-            from frood import Frood
+            # Isolate the import from the real environment:
+            # (a) stub dotenv.load_dotenv — it records every call and returns
+            #     False, so importing frood never really loads the repo-root .env;
+            # (b) drop frood from sys.modules so the import re-runs under the
+            #     stub (monkeypatch restores the previous module on teardown);
+            # (c) point default_repo_path at tmp_path so Frood() never touches
+            #     the real repo workspace.
+            loaded: list = []
 
-            frood = Frood()
-            sc = frood.security_scanner
-            assert sc._github_issues is False
-            assert sc._interval == 6 * 3600
-            assert sc._min_severity == "high"
+            def stub_load_dotenv(path, *args, **kwargs):
+                loaded.append(path)
+                return False
+
+            monkeypatch.setattr(dotenv, "load_dotenv", stub_load_dotenv)
+            monkeypatch.delitem(sys.modules, "frood", raising=False)
+
+            orig_repo_path = settings.default_repo_path
+            try:
+                object.__setattr__(settings, "default_repo_path", str(tmp_path))
+
+                from frood import Frood
+
+                frood = Frood()
+                sc = frood.security_scanner
+                assert sc._github_issues is False
+                assert sc._interval == 6 * 3600
+                assert sc._min_severity == "high"
+                # The stub intercepted load_dotenv (proving the import re-ran under
+                # the stub) and the repo-root load went through the stub rather than
+                # the real dotenv loader, so the real .env was not read.
+                assert loaded, (
+                    "load_dotenv stub was never called — frood did not re-import under the stub"
+                )
+                repo_env = Path(__file__).resolve().parents[1] / ".env"
+                assert any(Path(call).resolve() == repo_env for call in loaded)
+            finally:
+                object.__setattr__(settings, "default_repo_path", orig_repo_path)
+                # Remove the freshly imported (stub-holding) frood module so it
+                # never leaks into sys.modules for later tests.
+                sys.modules.pop("frood", None)
         finally:
             for name, value in orig.items():
                 object.__setattr__(settings, name, value)
@@ -364,7 +419,7 @@ class TestConstructorAndSettings:
         mocker = SubprocessMocker()
         mocker.responses["repo_view"] = (
             0,
-            b'{"visibility": "PRIVATE", "nameWithOwner": "owner/repo"}',
+            b'{"visibility": "PRIVATE", "nameWithOwner": "owner/repo", "url": "https://github.com/owner/repo"}',
             b"",
         )
         mocker.responses["issue_list"] = (0, b"[]", b"")
@@ -399,7 +454,7 @@ class TestConstructorAndSettings:
         mocker = SubprocessMocker()
         mocker.responses["repo_view"] = (
             0,
-            b'{"visibility": "PRIVATE", "nameWithOwner": "owner/repo"}',
+            b'{"visibility": "PRIVATE", "nameWithOwner": "owner/repo", "url": "https://github.com/owner/repo"}',
             b"",
         )
         mocker.responses["issue_list"] = (0, b"[]", b"")
@@ -440,4 +495,201 @@ class TestConstructorAndSettings:
         mocker.calls.clear()
         ok = await scanner._create_issue("t", "b", ["security-scan"])
         assert ok is False
+        assert mocker.issue_calls() == []
+
+
+class TestRepoPin:
+    """gh issue writes are pinned to the repo whose visibility was just checked."""
+
+    @pytest.mark.asyncio
+    async def test_private_repo_writes_carry_checked_slug(self, monkeypatch, caplog):
+        mocker = SubprocessMocker()
+        mocker.responses["repo_view"] = (
+            0,
+            b'{"visibility": "PRIVATE", "nameWithOwner": "owner/name", "url": "https://github.com/owner/name"}',
+            b"",
+        )
+        mocker.responses["issue_list"] = (0, b"[]", b"")
+        mocker.responses["issue_create"] = (
+            0,
+            b"https://github.com/owner/name/issues/2",
+            b"",
+        )
+        _patch_subprocess(monkeypatch, mocker)
+        caplog.set_level(logging.DEBUG, logger="frood.security_scanner")
+
+        scanner = ScheduledSecurityScanner(workspace_path="/tmp/wt")
+        scanner._github_issues = True
+        await scanner._report_to_github(_make_report())
+
+        # gh repo view asked for visibility,nameWithOwner,url.
+        repo_view = mocker.repo_view_calls()
+        assert len(repo_view) == 1
+        assert list(repo_view[0][0]) == [
+            "gh",
+            "repo",
+            "view",
+            "--json",
+            "visibility,nameWithOwner,url",
+        ]
+
+        # Slug is host/owner/name = github.com/owner/name, on every gh issue argv.
+        assert len(mocker.issue_calls()) >= 2  # list + create
+        for args, _kwargs in mocker.issue_calls():
+            cmd = list(args)
+            assert cmd[0:2] == ["gh", "issue"], cmd
+            assert cmd[3:5] == ["--repo", "github.com/owner/name"], cmd
+
+    @pytest.mark.asyncio
+    async def test_ghes_repo_pins_host_slug(self, monkeypatch, caplog):
+        """GHES: slug is host/owner/name (ghe.example.test/acme/app), not bare owner/name."""
+        mocker = SubprocessMocker()
+        mocker.responses["repo_view"] = (
+            0,
+            b'{"visibility": "PRIVATE", "nameWithOwner": "acme/app", "url": "https://ghe.example.test/acme/app"}',
+            b"",
+        )
+        mocker.responses["issue_list"] = (0, b"[]", b"")
+        mocker.responses["issue_create"] = (
+            0,
+            b"https://ghe.example.test/acme/app/issues/3",
+            b"",
+        )
+        _patch_subprocess(monkeypatch, mocker)
+        caplog.set_level(logging.DEBUG, logger="frood.security_scanner")
+
+        scanner = ScheduledSecurityScanner(workspace_path="/tmp/wt")
+        scanner._github_issues = True
+        await scanner._report_to_github(_make_report())
+
+        assert len(mocker.issue_calls()) >= 2  # list + create
+        for args, _kwargs in mocker.issue_calls():
+            cmd = list(args)
+            assert cmd[0:2] == ["gh", "issue"], cmd
+            assert cmd[3:5] == ["--repo", "ghe.example.test/acme/app"], cmd
+
+    @pytest.mark.asyncio
+    async def test_comment_on_existing_issue_pins_slug(self, monkeypatch, caplog):
+        """Existing issue + findings -> comment argv carries --repo <slug>."""
+        mocker = SubprocessMocker()
+        mocker.responses["repo_view"] = (
+            0,
+            b'{"visibility": "PRIVATE", "nameWithOwner": "owner/name", "url": "https://github.com/owner/name"}',
+            b"",
+        )
+        mocker.responses["issue_list"] = (0, b'[{"number": 7}]', b"")
+        mocker.responses["issue_comment"] = (0, b"", b"")
+        _patch_subprocess(monkeypatch, mocker)
+        caplog.set_level(logging.DEBUG, logger="frood.security_scanner")
+
+        scanner = ScheduledSecurityScanner(workspace_path="/tmp/wt")
+        scanner._github_issues = True
+        await scanner._report_to_github(_make_report())
+
+        comments = [c for c in mocker.issue_calls() if len(c[0]) > 2 and c[0][2] == "comment"]
+        assert comments, "no issue comment call"
+        for args, _kwargs in comments:
+            cmd = list(args)
+            assert cmd[3:5] == ["--repo", "github.com/owner/name"], cmd
+
+    @pytest.mark.asyncio
+    async def test_close_clean_scan_pins_slug(self, monkeypatch, caplog):
+        """Existing issue + clean report -> close argv carries --repo <slug>."""
+        mocker = SubprocessMocker()
+        mocker.responses["repo_view"] = (
+            0,
+            b'{"visibility": "PRIVATE", "nameWithOwner": "owner/name", "url": "https://github.com/owner/name"}',
+            b"",
+        )
+        mocker.responses["issue_list"] = (0, b'[{"number": 7}]', b"")
+        mocker.responses["issue_close"] = (0, b"", b"")
+        _patch_subprocess(monkeypatch, mocker)
+        caplog.set_level(logging.DEBUG, logger="frood.security_scanner")
+
+        scanner = ScheduledSecurityScanner(workspace_path="/tmp/wt")
+        scanner._github_issues = True
+        await scanner._report_to_github(_make_report(total=0))
+
+        closes = [c for c in mocker.issue_calls() if len(c[0]) > 2 and c[0][2] == "close"]
+        assert closes, "no issue close call"
+        for args, _kwargs in closes:
+            cmd = list(args)
+            assert cmd[3:5] == ["--repo", "github.com/owner/name"], cmd
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "payload,label",
+        [
+            # url missing entirely.
+            ({"visibility": "PRIVATE", "nameWithOwner": "owner/name"}, "url missing"),
+            # non-https scheme.
+            (
+                {
+                    "visibility": "PRIVATE",
+                    "nameWithOwner": "owner/name",
+                    "url": "http://github.com/owner/name",
+                },
+                "non-https scheme",
+            ),
+            # url path names a different repo than nameWithOwner.
+            (
+                {
+                    "visibility": "PRIVATE",
+                    "nameWithOwner": "owner/name",
+                    "url": "https://github.com/other/repo",
+                },
+                "path names another repo",
+            ),
+        ],
+    )
+    async def test_private_invalid_url_writes_nothing(self, monkeypatch, caplog, payload, label):
+        """PRIVATE with an unusable url -> fail closed, zero writes, "no repo name" warning."""
+        mocker = SubprocessMocker()
+        mocker.responses["repo_view"] = (0, json.dumps(payload).encode(), b"")
+        _patch_subprocess(monkeypatch, mocker)
+        caplog.set_level(logging.DEBUG, logger="frood.security_scanner")
+
+        scanner = ScheduledSecurityScanner(workspace_path="/tmp/wt")
+        scanner._github_issues = True
+        await scanner._report_to_github(_make_report())
+
+        assert mocker.issue_calls() == [], f"wrote without usable slug ({label})"
+        warns = _warning_messages(caplog)
+        assert any("skipped" in w and "no repo name" in w for w in warns), warns
+        # Direct write methods also spawn nothing without a slug.
+        assert await scanner._create_issue("t", "b", ["security-scan"]) is False
+        assert mocker.issue_calls() == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "name",
+        [
+            None,  # nameWithOwner missing
+            "",  # empty name
+            "not a slug",  # spaces / no slash
+        ],
+    )
+    async def test_private_without_usable_name_writes_nothing(self, monkeypatch, caplog, name):
+        """PRIVATE with no usable nameWithOwner -> fail closed, zero writes, skip warning."""
+        mocker = SubprocessMocker()
+        payload: dict = {"visibility": "PRIVATE"}
+        if name is not None:
+            payload["nameWithOwner"] = name
+        mocker.responses["repo_view"] = (
+            0,
+            json.dumps(payload).encode(),
+            b"",
+        )
+        _patch_subprocess(monkeypatch, mocker)
+        caplog.set_level(logging.DEBUG, logger="frood.security_scanner")
+
+        scanner = ScheduledSecurityScanner(workspace_path="/tmp/wt")
+        scanner._github_issues = True
+        await scanner._report_to_github(_make_report())
+
+        assert mocker.issue_calls() == [], f"wrote without slug for nameWithOwner={name!r}"
+        warns = _warning_messages(caplog)
+        assert any("skipped" in w for w in warns), warns
+        assert any("no repo name" in w for w in warns), warns
+        assert await scanner._create_issue("t", "b", ["security-scan"]) is False
         assert mocker.issue_calls() == []
