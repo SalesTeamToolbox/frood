@@ -49,6 +49,10 @@ function makeMailbox(file, rows, { withExpiry = true } = {}) {
 
 function envFor(over = {}) {
   const env = { ...process.env };
+  // The suite itself may run under `claude -p` (CLAUDE_CODE_SESSION_ATTENDED=0): every hook run
+  // starts from the interactive default (unset) and only takes the value a test explicitly sets.
+  delete env.CLAUDE_CODE_SESSION_ATTENDED;
+  if (over.attended !== undefined) env.CLAUDE_CODE_SESSION_ATTENDED = String(over.attended);
   if (over.orchHome) env.ORCH_HOME = over.orchHome;
   if (over.mailbox) env.PEER_MAIL_DB = over.mailbox;
   env.PEER_WAKE_POLL_MS = String(over.pollMs ?? 50);
@@ -110,6 +114,49 @@ test("unread mail for the session -> exit 2 within ~1s, stderr names id/from/sub
   assert.match(r.stderr, /ESCALATE no-ticket/);
   assert.match(r.stderr, /peer_read/);
   assert.match(r.stderr, /peer_ack/);
+});
+
+// ---------------------------------------------------------------- headless runs
+
+test("CLAUDE_CODE_SESSION_ATTENDED=0 -> exit 0 at once, log line, no pid file, no polling", async () => {
+  const d = tmpDir("pmw-");
+  const mbox = path.join(d, "m.db");
+  makeMailbox(mbox, [{ id: "msg_a", to: SESSION, from_title: "desk", subject: "ESCALATE no-ticket" }]);
+  const started = Date.now();
+  const { ps, wait } = startHook({ orchHome: d, mailbox: mbox, attended: "0" }, JSON.stringify({ session_id: SESSION }));
+  const r = await waitWithTimeout(wait, 5000, "headless hook did not exit");
+  assert.equal(r.code, 0, `headless exited ${r.code} (${r.signal})`);
+  assert.ok(Date.now() - started < 2000, `headless did not exit at once: ${Date.now() - started}ms`);
+  const log = path.join(d, ".config", "orchestrator", "peer-wake", "peer-wake.log");
+  assert.ok(fs.existsSync(log), "peer-wake.log was not written");
+  assert.match(fs.readFileSync(log, "utf8"), /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z headless \(CLAUDE_CODE_SESSION_ATTENDED=0\): exit/);
+  assert.equal(fs.existsSync(pidFile(d)), false, "no pid file for a headless run");
+});
+
+test("CLAUDE_CODE_SESSION_ATTENDED=1 -> still waits (killed cleanly with exit 0)", async () => {
+  const d = tmpDir("pmw-");
+  const mbox = path.join(d, "m.db");
+  makeMailbox(mbox, []); // empty: nothing to wake on, so an attended hook keeps polling
+  const { ps, kill, wait } = startHook({ orchHome: d, mailbox: mbox, maxMin: 1, attended: "1" }, JSON.stringify({ session_id: SESSION }));
+  let woke = false;
+  try { await waitWithTimeout(wait, 700, "stayed-alive probe"); woke = true; } catch { /* stayed alive: good */ }
+  assert.equal(woke, false, "attended=1 woke the hook (exited 2)");
+  kill();
+  const res = await waitWithTimeout(wait, 3000, "hook did not exit after kill");
+  assert.equal(res.code, 0, `attended=1 killed hook exited ${res.code} (${res.signal})`);
+});
+
+test("CLAUDE_CODE_SESSION_ATTENDED unset -> still waits (killed cleanly with exit 0)", async () => {
+  const d = tmpDir("pmw-");
+  const mbox = path.join(d, "m.db");
+  makeMailbox(mbox, []);
+  const { ps, kill, wait } = startHook({ orchHome: d, mailbox: mbox, maxMin: 1 }, JSON.stringify({ session_id: SESSION }));
+  let woke = false;
+  try { await waitWithTimeout(wait, 700, "stayed-alive probe"); woke = true; } catch { /* stayed alive: good */ }
+  assert.equal(woke, false, "unset CLAUDE_CODE_SESSION_ATTENDED woke the hook");
+  kill();
+  const res = await waitWithTimeout(wait, 3000, "hook did not exit after kill");
+  assert.equal(res.code, 0, `unset killed hook exited ${res.code} (${res.signal})`);
 });
 
 // ---------------------------------------------------------------- announced suppression

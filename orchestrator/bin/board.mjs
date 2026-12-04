@@ -640,6 +640,22 @@ function parseBlastRadius(md) {
     if (/^\s*$/.test(l)) continue;
     if (!/^\s*-\s+/.test(l)) break;
     let b = l.replace(/^\s*-\s+/, "").trim();
+    // Continuation lines: an indented line directly after a bullet (starts with whitespace, trimmed
+    // form does not begin with `-`) is joined to that bullet with one space, so a `; test:` or
+    // ` — ` split that fell on the next line stays intact. A blank line ends the current bullet
+    // (later bullets are still collected), an indented `  - ` is its own entry, and any other
+    // non-bullet line ends the section. A Mandate without continuation lines parses byte-identical
+    // to before this rule.
+    let j = i + 1;
+    while (j < lines.length) {
+      const c = lines[j];
+      if (/^\s*$/.test(c)) break;
+      if (/^\s*-\s+/.test(c)) break;
+      if (!/^\s/.test(c)) break;
+      b += " " + c.trim();
+      j++;
+    }
+    i = j - 1;
     let test;
     const tm = b.match(/(?:[;,]\s*|\s+)test:\s*(\S+)\s*$/i);
     if (tm) {
