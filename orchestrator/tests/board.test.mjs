@@ -1452,6 +1452,47 @@ test("phase 2 case 13: senior is required by a critic, by a third counted round,
   assert.ok(r3.ticket.senior.reasons.includes("guarded path: ops/release.sh"), JSON.stringify(r3.ticket.senior.reasons));
 });
 
+test("round: renaming a guarded file to an unguarded path still flags the old guarded path", () => {
+  // ops/release.sh is on main (adapter.base) before claim -> in base_sha; scope bin/** has no guarded path.
+  const c = mk();
+  commitInRepo(c, "ops/release.sh", "#!/bin/sh\nexit 0\n", "main: guarded file before claim");
+  workingTicket(c, "p2-rename");
+  git(c.wt, "merge", "-q", "main");
+  fs.mkdirSync(path.join(c.wt, "tools"), { recursive: true });
+  git(c.wt, "mv", "ops/release.sh", "tools/release.sh");
+  git(c.wt, "add", "-A");
+  git(c.wt, "commit", "-m", "rename ops/release.sh to tools/release.sh");
+  const sha = head(c);
+  const r = round(c, "p2-rename", { reviewed: sha });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.ticket.senior.required, true, JSON.stringify(r.ticket.senior.reasons));
+  assert.ok(r.ticket.senior.reasons.includes("guarded path: ops/release.sh"), JSON.stringify(r.ticket.senior.reasons));
+});
+
+test("round: deleting a guarded file still flags its old path", () => {
+  const c = mk();
+  commitInRepo(c, "ops/release.sh", "#!/bin/sh\nexit 0\n", "main: guarded file before claim");
+  workingTicket(c, "p2-delete");
+  git(c.wt, "merge", "-q", "main");
+  git(c.wt, "rm", "-q", "ops/release.sh");
+  git(c.wt, "commit", "-m", "delete ops/release.sh");
+  const sha = head(c);
+  const r = round(c, "p2-delete", { reviewed: sha });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.ticket.senior.required, true, JSON.stringify(r.ticket.senior.reasons));
+  assert.ok(r.ticket.senior.reasons.includes("guarded path: ops/release.sh"), JSON.stringify(r.ticket.senior.reasons));
+});
+
+test("round: a non-ASCII guarded path is matched unquoted", () => {
+  const c = mk();
+  workingTicket(c, "p2-nonascii");
+  const sha = commitFile(c, "ops/é.sh", "#!/bin/sh\nexit 0\n", "ticket: non-ASCII guarded file");
+  const r = round(c, "p2-nonascii", { reviewed: sha });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.ticket.senior.required, true, JSON.stringify(r.ticket.senior.reasons));
+  assert.ok(r.ticket.senior.reasons.includes("guarded path: ops/é.sh"), JSON.stringify(r.ticket.senior.reasons));
+});
+
 test("round: guarded paths main gained after base_sha do not count when the branch merged main", () => {
   const c = mk();
   // scope bin/** (no guarded path); base_sha = claim-time main

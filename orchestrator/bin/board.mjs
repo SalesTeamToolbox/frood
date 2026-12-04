@@ -447,7 +447,9 @@ function trailingUncounted(rounds) {
 // senior is recomputed every round (design): the declared scope's guarded paths are never dropped (fail safe),
 // and the actual diff — taken from the scope fence's merge-base via diffFrom (exported by scope-check.mjs),
 // not the stale claim-time base_sha — a critic asking for it, and a third counted round can each add the
-// requirement.
+// requirement. The diff runs `--no-renames -z` so a renamed or deleted guarded file is listed by its old
+// path too (rename detection would collapse it to the new name only), and non-ASCII paths stay unquoted.
+// Paths are split on "\0".
 function recomputeSenior(t, adapter, wt, findingsText) {
   const reasons = seniorFor(t.scope, adapter).reasons;
   const counted = t.rounds.filter((r) => r.counted).length;
@@ -460,7 +462,7 @@ function recomputeSenior(t, adapter, wt, findingsText) {
     // still shows: it is in HEAD and not in the merge-base. diffFrom falls back to base_sha when the base
     // ref does not resolve, preserving the old behaviour there.
     const from = diffFrom(wt, t.base_sha, "HEAD", adapter.base);
-    for (const p of (tryGit(wt, ["diff", "--name-only", from, "HEAD"]) || "").split("\n").filter(Boolean)) {
+    for (const p of (tryGit(wt, ["diff", "--no-renames", "--name-only", "-z", from, "HEAD"]) || "").split("\0").filter(Boolean)) {
       if (matchAny(p, adapter.guarded_paths)) reasons.push(`guarded path: ${p}`);
     }
   }
