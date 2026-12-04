@@ -45,7 +45,7 @@ echo  Frood is now running as a service!
 echo ========================================
 echo.
 echo Dashboard: http://localhost:8000
-echo LLM Proxy: http://localhost:8000/llm/v1
+echo Claude Code gateway: http://localhost:8000/gw (run: python frood-cc-launcher.py)
 echo.
 echo Commands:
 echo   net start frood     - Start

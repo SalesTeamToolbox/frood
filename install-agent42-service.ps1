@@ -11,7 +11,7 @@
 # After installation:
 #   - Frood starts automatically on boot
 #   - Dashboard: http://localhost:8000
-#   - LLM Proxy: http://localhost:8000/llm/v1
+#   - Claude Code gateway: http://localhost:8000/gw (run: python frood-cc-launcher.py)
 #
 # Management:
 #   Start-Service frood
@@ -137,7 +137,7 @@ if ($Status.Status -eq "Running") {
     Write-Host "========================================" -ForegroundColor Green
     Write-Host ""
     Write-Host "Dashboard: http://localhost:8000" -ForegroundColor Cyan
-    Write-Host "LLM Proxy: http://localhost:8000/llm/v1" -ForegroundColor Cyan
+    Write-Host "Claude Code gateway: http://localhost:8000/gw (run: python frood-cc-launcher.py)" -ForegroundColor Cyan
     Write-Host ""
     Write-Host "Commands:" -ForegroundColor Yellow
     Write-Host "  Start-Service frood    # Start" -ForegroundColor White
