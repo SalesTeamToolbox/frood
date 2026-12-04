@@ -150,9 +150,21 @@ def _get_default_zen_models() -> list[dict]:
 MAX_VISION_IMAGES = 4
 # Total analysis timeout (connect + read) for a vision call, in seconds.
 VISION_ANALYSIS_TIMEOUT_S = 60.0
-# In-process cache of image descriptions, keyed by sha256 of the image bytes.
+# In-process cache of image descriptions, keyed by sha256(vision model + image bytes).
 _VISION_CACHE: dict[str, str] = {}
 _VISION_CACHE_MAX = 100
+# Short-lived cache of upstream vision failures, keyed like _VISION_CACHE: key ->
+# expiry (monotonic seconds). Only network/upstream failures are stored so a
+# retry within the TTL does not re-hit a failing provider; config returns are
+# never cached.
+_VISION_FAIL_CACHE: dict[str, float] = {}
+_VISION_FAIL_CACHE_MAX = 100
+_VISION_FAIL_TTL_S = 30.0
+
+
+def _vision_now() -> float:
+    """Monotonic clock for the vision failure cache (monkeypatch this, not time)."""
+    return _time.monotonic()
 
 
 def _vision_placeholder(index: int, reason: str) -> str:
@@ -161,26 +173,47 @@ def _vision_placeholder(index: int, reason: str) -> str:
 
 
 def message_has_image(message: dict) -> bool:
-    """Check if a message contains an image (OpenAI image_url or Anthropic image block)."""
+    """Check if a message contains an image (OpenAI image_url or Anthropic image block).
+
+    Also looks one level inside a ``tool_result`` block whose ``content`` is a
+    list (how Claude Code sends tool-read images).
+    """
     content = message.get("content")
     if isinstance(content, str):
         return False
     if isinstance(content, list):
         for block in content:
-            if isinstance(block, dict) and block.get("type") in ("image_url", "image"):
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") in ("image_url", "image"):
                 return True
+            if block.get("type") == "tool_result" and isinstance(block.get("content"), list):
+                for inner in block["content"]:
+                    if isinstance(inner, dict) and inner.get("type") in ("image_url", "image"):
+                        return True
     return False
 
 
 def extract_images_from_messages(messages: list[dict]) -> list[dict]:
-    """Return every image block in *messages*, in order."""
+    """Return every image block in *messages*, in order.
+
+    Descends one level into a ``tool_result`` block's ``content`` list, in the
+    same depth-first order as :func:`_replace_image_blocks` (descriptions are
+    positional).
+    """
     images: list[dict] = []
     for msg in messages:
         content = msg.get("content")
         if isinstance(content, list):
             for block in content:
-                if isinstance(block, dict) and block.get("type") in ("image_url", "image"):
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") in ("image_url", "image"):
                     images.append(block)
+                elif block.get("type") == "tool_result" and isinstance(block.get("content"), list):
+                    for inner in block["content"]:
+                        if isinstance(inner, dict) and inner.get("type") in ("image_url", "image"):
+                            images.append(inner)
     return images
 
 
@@ -249,22 +282,45 @@ def _vision_key(provider: str, settings) -> str:
 
 
 def _replace_image_blocks(message: dict, descriptions: list[str | None]) -> dict:
-    """Replace each image block in *message* with a text placeholder."""
+    """Replace each image block in *message* with a text placeholder.
+
+    Descends one level into a ``tool_result`` block's ``content`` list, replacing
+    image blocks in place there and keeping the ``tool_result`` block itself and
+    every other key (``tool_use_id``, ``is_error``). Blocks are walked in the
+    same depth-first order as :func:`extract_images_from_messages`.
+    """
     content = message.get("content")
     if not isinstance(content, list):
         return message
-    new_content: list[dict] = []
     img_idx = 0
+
+    def _replacement() -> dict:
+        nonlocal img_idx
+        desc = descriptions[img_idx] if img_idx < len(descriptions) else None
+        img_idx += 1
+        if desc:
+            return {"type": "text", "text": f"[image {img_idx}: {desc}]"}
+        return {"type": "text", "text": _vision_placeholder(img_idx, "omitted")}
+
+    def _replace_in_list(blocks: list) -> list:
+        out: list = []
+        for block in blocks:
+            if isinstance(block, dict) and block.get("type") in ("image_url", "image"):
+                out.append(_replacement())
+            else:
+                out.append(block)
+        return out
+
+    new_content: list[dict] = []
     for block in content:
         if isinstance(block, dict) and block.get("type") in ("image_url", "image"):
-            desc = descriptions[img_idx] if img_idx < len(descriptions) else None
-            img_idx += 1
-            if desc:
-                new_content.append({"type": "text", "text": f"[image {img_idx}: {desc}]"})
-            else:
-                new_content.append(
-                    {"type": "text", "text": _vision_placeholder(img_idx, "omitted")}
-                )
+            new_content.append(_replacement())
+        elif (
+            isinstance(block, dict)
+            and block.get("type") == "tool_result"
+            and isinstance(block.get("content"), list)
+        ):
+            new_content.append({**block, "content": _replace_in_list(block["content"])})
         else:
             new_content.append(block)
     return {**message, "content": new_content}
@@ -276,6 +332,13 @@ def _allowed_vision_providers(settings) -> set[str]:
         for p in (getattr(settings, "vision_delegation_providers", "") or "").split(",")
         if p.strip()
     }
+
+
+def _mark_vision_failure(key: str) -> None:
+    """Record an upstream vision failure for a short TTL (bounded, oldest evicted)."""
+    if len(_VISION_FAIL_CACHE) >= _VISION_FAIL_CACHE_MAX:
+        _VISION_FAIL_CACHE.pop(next(iter(_VISION_FAIL_CACHE)))
+    _VISION_FAIL_CACHE[key] = _vision_now() + _VISION_FAIL_TTL_S
 
 
 async def _analyze_images_with_vision_model(
@@ -324,10 +387,18 @@ async def _analyze_images_with_vision_model(
     if not entries:
         return None
 
-    key = hashlib.sha256(b"".join(data for _, data in entries)).hexdigest()
+    image_hashes = "\0".join(hashlib.sha256(data).hexdigest() for _, data in entries)
+    key = hashlib.sha256((vision_model_id + "\0" + image_hashes).encode()).hexdigest()
     cached = _VISION_CACHE.get(key)
     if cached is not None:
         return cached
+
+    # Short-lived failure cache: skip a known-failing provider until the TTL.
+    expiry = _VISION_FAIL_CACHE.get(key)
+    if expiry is not None:
+        if expiry > _vision_now():
+            return None
+        _VISION_FAIL_CACHE.pop(key, None)
 
     # Convert once to the target provider's block format.
     vision_blocks: list[dict] = []
@@ -383,6 +454,7 @@ async def _analyze_images_with_vision_model(
                             resp.status_code,
                             resp.text[:200],
                         )
+                        _mark_vision_failure(key)
                         return None
                     content = resp.json().get("content", [])
                     description = "".join(
@@ -418,6 +490,7 @@ async def _analyze_images_with_vision_model(
                             resp.status_code,
                             resp.text[:200],
                         )
+                        _mark_vision_failure(key)
                         return None
                     choices = resp.json().get("choices", [])
                     description = (
@@ -425,14 +498,20 @@ async def _analyze_images_with_vision_model(
                     )
     except TimeoutError:
         logger.warning("vision delegation timed out for model %s", model)
+        _mark_vision_failure(key)
         return None
     except Exception as exc:  # noqa: BLE001 — any failure falls back to placeholder
         logger.warning("vision delegation failed for model %s: %s", model, str(exc)[:200])
+        _mark_vision_failure(key)
         return None
 
     if not description:
+        # A 200 with an empty description is an upstream failure, not a config
+        # return: cache it briefly so a retry does not re-hit the provider.
+        _mark_vision_failure(key)
         return None
 
+    _VISION_FAIL_CACHE.pop(key, None)
     if len(_VISION_CACHE) >= _VISION_CACHE_MAX:
         _VISION_CACHE.pop(next(iter(_VISION_CACHE)))
     _VISION_CACHE[key] = description
@@ -446,19 +525,24 @@ async def preprocess_vision_messages(messages: list[dict], model: str, settings)
 
     Delegation only happens when every gate is open:
       - settings.vision_delegation_enabled is true,
-      - the requested model is known to the registry and lacks vision
-        (unknown models and vision-capable models pass through untouched),
+      - the requested model lacks vision. A vision-capable model passes through
+        untouched; a model the registry does not know (o1, o3, any unregistered
+        id) is treated as NOT vision-capable and follows the delegation path
+        below (provider allowlist, caps, placeholders).
       - the model's provider is named in settings.vision_delegation_providers.
 
-    Images in earlier turns are replaced by a short placeholder and never
-    re-analysed (no re-billing), even when the latest user message carries no
-    image (including when it is a tool_result); no vision call is made in that
-    case. The latest user message's image, when present, is described and the
-    description is written only into the image slots that were actually
-    analysed; remote-URL, oversize and malformed slots get their own omission
-    placeholder. Identical image bytes are cached. On any vision failure the
-    images are replaced by a short omission note and the request still
-    proceeds; nothing is returned as an error body.
+    "Current turn" is the latest user message plus every message after it
+    (e.g. OpenAI ``tool`` messages); "earlier turns" are everything before it.
+    Images in earlier turns (top-level or nested in a ``tool_result``) are
+    replaced by a short placeholder and never re-analysed (no re-billing).
+    Images in the current turn (top-level or nested in a ``tool_result``, across
+    all current-turn messages) are described with one vision call; the
+    description is written only into the slots actually analysed, while
+    remote-URL, oversize and malformed slots get their own omission placeholder.
+    Identical image bytes for the same vision model are cached; upstream
+    failures are cached for a short TTL. On any vision failure the images are
+    replaced by a short omission note and the request still proceeds; nothing is
+    returned as an error body.
     """
     if not getattr(settings, "vision_delegation_enabled", False):
         return messages
@@ -481,23 +565,26 @@ async def preprocess_vision_messages(messages: list[dict], model: str, settings)
         else model
     )
     caps = get_registry().get_capabilities(check_model)
-    if caps is None:
-        # Unknown model: pass through unchanged, no delegation.
-        return messages
-    if caps.vision:
+    if caps is not None and caps.vision:
         # Vision-capable model: byte-for-byte unchanged, no delegation.
+        # An unknown model (caps is None) is NOT vision-capable: it follows the
+        # delegation path below (allowlist, caps, placeholders).
         return messages
 
-    # Known non-vision model: replace earlier-turn images with placeholders,
-    # and describe the latest user message's image if it carries one.
+    # "Current turn" = the latest user message and every message after it;
+    # everything before it is an earlier turn.
     latest_user_idx = -1
     for i, msg in enumerate(messages):
         if msg.get("role") == "user":
             latest_user_idx = i
 
     new_messages = list(messages)
+    if latest_user_idx < 0:
+        # No user turn at all: nothing to delegate, return unchanged.
+        return new_messages
 
-    # Images in earlier turns: replace with a placeholder, never re-analyse.
+    # Images in earlier turns (top-level or nested): replace with a placeholder,
+    # never re-analyse.
     for i in range(latest_user_idx):
         if message_has_image(new_messages[i]):
             earlier_images = extract_images_from_messages([new_messages[i]])
@@ -506,35 +593,48 @@ async def preprocess_vision_messages(messages: list[dict], model: str, settings)
                 ["from an earlier turn omitted"] * len(earlier_images),
             )
 
-    latest = new_messages[latest_user_idx] if latest_user_idx >= 0 else None
-    if latest is None or not message_has_image(latest):
-        # No image in the latest user message: earlier turns already
-        # placeholdered, no vision call. Return with placeholders only.
+    # Gather images from every current-turn message, in order, remembering how
+    # many belong to each message so descriptions can be written back
+    # positionally (descriptions are positional).
+    current_images: list[dict] = []
+    per_message: list[tuple[int, int]] = []
+    for i in range(latest_user_idx, len(new_messages)):
+        msg_images = extract_images_from_messages([new_messages[i]])
+        if msg_images:
+            current_images.extend(msg_images)
+            per_message.append((i, len(msg_images)))
+
+    if not current_images:
+        # No image in the current turn: earlier turns already placeholdered,
+        # no vision call. Return with placeholders only.
         return new_messages
 
     provider = provider_for_model(model)
     allowed = _allowed_vision_providers(settings)
 
-    if provider not in allowed:
-        # Opted in but provider not named: no image leaves the gateway.
-        images = extract_images_from_messages([latest])
-        new_messages[latest_user_idx] = _replace_image_blocks(
-            latest,
-            ["delegation not allowed"] * len(images),
-        )
+    def _write_back(descriptions: list[str | None]) -> list[dict]:
+        offset = 0
+        for msg_index, count in per_message:
+            new_messages[msg_index] = _replace_image_blocks(
+                new_messages[msg_index], descriptions[offset : offset + count]
+            )
+            offset += count
         return new_messages
 
-    images = extract_images_from_messages([latest])
+    if provider not in allowed:
+        # Opted in but provider not named (or unknown): no image leaves the
+        # gateway.
+        return _write_back(["delegation not allowed"] * len(current_images))
 
     # Which slots are analysable (inline bytes within the per-image size cap)?
     # Remote URLs, oversize and malformed blocks are not analysed and get their
     # own omission placeholder instead of the vision description.
     analysed_idx: list[int] = []
-    for idx, block in enumerate(images):
+    for idx, block in enumerate(current_images):
         if _image_is_analysable(block, settings):
             analysed_idx.append(idx)
     to_analyse_idx = analysed_idx[:MAX_VISION_IMAGES]
-    to_analyse = [images[i] for i in to_analyse_idx]
+    to_analyse = [current_images[i] for i in to_analyse_idx]
     analysed_set = set(to_analyse_idx)
 
     description: str | None = None
@@ -544,7 +644,7 @@ async def preprocess_vision_messages(messages: list[dict], model: str, settings)
         )
 
     descriptions: list[str | None] = []
-    for idx in range(len(images)):
+    for idx in range(len(current_images)):
         if idx in analysed_set:
             descriptions.append(description)  # analysed: description or None (omitted)
         else:
@@ -555,14 +655,7 @@ async def preprocess_vision_messages(messages: list[dict], model: str, settings)
             "vision delegation failed for one or more images; request proceeds with placeholders"
         )
 
-    return _replace_latest(new_messages, latest_user_idx, descriptions)
-
-
-def _replace_latest(messages: list[dict], index: int, descriptions: list[str | None]) -> list[dict]:
-    """Return *messages* with the message at *index* having its images replaced."""
-    new_messages = list(messages)
-    new_messages[index] = _replace_image_blocks(new_messages[index], descriptions)
-    return new_messages
+    return _write_back(descriptions)
 
 
 async def _pip_install(packages: list[str]) -> tuple[list[str], list[str]]:
@@ -1869,11 +1962,13 @@ def create_app(
             or request.headers.get("X-Model")
             or os.environ.get("LLM_PROXY_MODEL", "qwen3.6-plus-free")
         )
-        messages = body.get("messages", [])
         # Vision auto-delegation: describe images with a vision model, then
         # continue the original request (tools, stream, history, model unchanged).
-        messages = await preprocess_vision_messages(messages, model, settings)
-        body["messages"] = messages
+        # Rewrite only a present `messages` key: a request without one must stay
+        # byte-identical (never synthesize a "messages": [] field).
+        if "messages" in body:
+            body["messages"] = await preprocess_vision_messages(body["messages"], model, settings)
+        messages = body.get("messages", [])
 
         # ──────────────────────────────────────────────────────────────────────
         # Tool-call passthrough mode

@@ -87,15 +87,28 @@ def _bodies(handler):
 
 
 def _body_has_image_block(body) -> bool:
-    """True if an OpenAI/Anthropic request body forwards an image block."""
+    """True if an OpenAI/Anthropic request body forwards an image block.
+
+    Also looks inside a ``tool_result`` block's ``content`` list so a test
+    cannot pass for the wrong reason.
+    """
     if not isinstance(body, dict):
         return False
     for msg in body.get("messages") or []:
         content = msg.get("content")
         if isinstance(content, list):
             for block in content:
-                if isinstance(block, dict) and block.get("type") in ("image_url", "image"):
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") in ("image_url", "image"):
                     return True
+                if block.get("type") == "tool_result" and isinstance(block.get("content"), list):
+                    for inner in block["content"]:
+                        if isinstance(inner, dict) and inner.get("type") in (
+                            "image_url",
+                            "image",
+                        ):
+                            return True
     return False
 
 
@@ -110,10 +123,11 @@ def _headers():
 
 @pytest.fixture(autouse=True)
 def _clear_vision_cache():
-    """Keep the in-process vision cache from leaking state between tests."""
-    from dashboard.server import _VISION_CACHE
+    """Keep the in-process vision caches from leaking state between tests."""
+    from dashboard.server import _VISION_CACHE, _VISION_FAIL_CACHE
 
     _VISION_CACHE.clear()
+    _VISION_FAIL_CACHE.clear()
 
 
 def _delegate_settings(**overrides):
@@ -173,13 +187,23 @@ class TestPreprocessUnit:
         assert out is msgs
         assert handler.calls == []
 
-    async def test_unknown_model_untouched(self, monkeypatch):
+    async def test_unknown_model_not_vision_capable(self, monkeypatch):
+        # Unknown models are treated as NOT vision-capable: they follow the
+        # allowlist path. This one's provider is None, so no image leaves the
+        # gateway and no vision call is made.
         handler = _Handler(httpx.Response(200, json={"choices": []}))
         _install(monkeypatch, handler)
         msgs = _msgs()
         out = await preprocess_vision_messages(msgs, UNKNOWN_MODEL, _delegate_settings())
-        assert out is msgs
         assert handler.calls == []
+        assert out is not msgs  # the image was placeholdered
+        content = out[-1]["content"]
+        assert all(b.get("type") != "image_url" for b in content)
+        assert any(
+            "delegation not allowed" in b.get("text", "")
+            for b in content
+            if b.get("type") == "text"
+        )
 
     async def test_provider_not_allowlisted_no_call(self, monkeypatch):
         handler = _Handler(httpx.Response(200, json={"choices": []}))
@@ -401,6 +425,208 @@ class TestPreprocessUnit:
         assert any("omitted" in t for t in texts), f"remote slot missing placeholder: {texts}"
         assert any("desc" in t for t in texts), f"analysed slot missing description: {texts}"
 
+    # ── Item 2: images nested in tool results / tool-role messages ──
+    async def test_tool_result_list_image_latest_analysed(self, monkeypatch):
+        # Anthropic tool_result (inside a user message) with a list content
+        # carrying an image: detected, described once, image replaced in place,
+        # tool_use_id/is_error preserved.
+        handler = _Handler(
+            httpx.Response(200, json={"choices": [{"message": {"content": "desc"}}]})
+        )
+        _install(monkeypatch, handler)
+        settings = _delegate_settings()
+        msgs = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "look"},
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_123",
+                        "is_error": False,
+                        "content": [ANTHROPIC_IMG_BLOCK],
+                    },
+                ],
+            }
+        ]
+        out = await preprocess_vision_messages(msgs, NON_VISION_MODEL, settings)
+        assert len(handler.calls) == 1
+        block = out[-1]["content"][1]
+        assert block["type"] == "tool_result"
+        assert block["tool_use_id"] == "toolu_123"
+        assert block["is_error"] is False
+        inner = block["content"]
+        assert all(b.get("type") not in ("image_url", "image") for b in inner)
+        assert any("desc" in b.get("text", "") for b in inner if b.get("type") == "text")
+
+    async def test_tool_result_string_content_untouched(self, monkeypatch):
+        # A tool_result whose content is a string holds no image: unchanged.
+        handler = _Handler(httpx.Response(200, json={"choices": []}))
+        _install(monkeypatch, handler)
+        settings = _delegate_settings()
+        msgs = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "just text"}
+                ],
+            }
+        ]
+        out = await preprocess_vision_messages(msgs, NON_VISION_MODEL, settings)
+        assert handler.calls == []
+        assert out == msgs
+
+    async def test_earlier_turn_tool_result_image_placeholdered(self, monkeypatch):
+        # An earlier-turn tool_result image is placeholdered, never re-analysed.
+        handler = _Handler(
+            httpx.Response(200, json={"choices": [{"message": {"content": "desc"}}]})
+        )
+        _install(monkeypatch, handler)
+        settings = _delegate_settings()
+        msgs = [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_old",
+                        "content": [ANTHROPIC_IMG_BLOCK],
+                    }
+                ],
+            },
+            {"role": "user", "content": "new question"},
+        ]
+        out = await preprocess_vision_messages(msgs, NON_VISION_MODEL, settings)
+        assert handler.calls == []
+        block = out[0]["content"][0]
+        assert block["type"] == "tool_result"
+        assert block["tool_use_id"] == "toolu_old"
+        assert all(b.get("type") not in ("image_url", "image") for b in block["content"])
+        assert any(
+            "from an earlier turn omitted" in b.get("text", "")
+            for b in block["content"]
+            if b.get("type") == "text"
+        )
+
+    async def test_openai_tool_message_image_current_turn(self, monkeypatch):
+        # An OpenAI role:"tool" message after the latest user turn is part of the
+        # current turn: its image is described once and tool_call_id preserved.
+        handler = _Handler(
+            httpx.Response(200, json={"choices": [{"message": {"content": "desc"}}]})
+        )
+        _install(monkeypatch, handler)
+        settings = _delegate_settings()
+        msgs = [
+            {"role": "user", "content": "read the image please"},
+            {
+                "role": "tool",
+                "tool_call_id": "call_abc",
+                "content": [{"type": "text", "text": "result"}, IMG_BLOCK],
+            },
+        ]
+        out = await preprocess_vision_messages(msgs, NON_VISION_MODEL, settings)
+        assert len(handler.calls) == 1
+        tool_msg = out[1]
+        assert tool_msg["role"] == "tool"
+        assert tool_msg["tool_call_id"] == "call_abc"
+        assert all(b.get("type") != "image_url" for b in tool_msg["content"])
+        assert any(
+            "desc" in b.get("text", "") for b in tool_msg["content"] if b.get("type") == "text"
+        )
+
+    # ── Item 3: unknown models are not vision-capable ──
+    async def test_unknown_model_o1_openai_allowlisted_analysed(self, monkeypatch):
+        # o1 is unknown to the registry, but it maps to openai; with openai in the
+        # allowlist and an openai key it follows the delegation path: one call.
+        handler = _Handler(
+            httpx.Response(200, json={"choices": [{"message": {"content": "desc"}}]})
+        )
+        _install(monkeypatch, handler)
+        settings = Settings(
+            frood_gateway_token=TOKEN,
+            vision_delegation_enabled=True,
+            vision_delegation_providers="openai",
+            openai_api_key="sk-test-openai",
+        )
+        out = await preprocess_vision_messages(_msgs(), "o1", settings)
+        assert len(handler.calls) == 1
+        content = out[-1]["content"]
+        assert all(b.get("type") != "image_url" for b in content)
+        assert any("desc" in b.get("text", "") for b in content if b.get("type") == "text")
+
+    async def test_unknown_model_o1_nvidia_not_allowlisted(self, monkeypatch):
+        # o1 maps to openai; with only nvidia allowlisted, no image leaves.
+        handler = _Handler(httpx.Response(200, json={"choices": []}))
+        _install(monkeypatch, handler)
+        out = await preprocess_vision_messages(_msgs(), "o1", _delegate_settings())
+        assert handler.calls == []
+        content = out[-1]["content"]
+        assert any(
+            "delegation not allowed" in b.get("text", "")
+            for b in content
+            if b.get("type") == "text"
+        )
+
+    # ── Item 5: failure cache + model-scoped cache key ──
+    async def test_failure_cached_short_ttl(self, monkeypatch):
+        # A 500 is an upstream failure: identical bytes again within the TTL make
+        # no second call.
+        handler = _Handler(httpx.Response(500, text="boom"))
+        _install(monkeypatch, handler)
+        settings = _delegate_settings()
+        msgs = _msgs()
+        await preprocess_vision_messages(msgs, NON_VISION_MODEL, settings)
+        assert len(handler.calls) == 1
+        await preprocess_vision_messages(msgs, NON_VISION_MODEL, settings)
+        assert len(handler.calls) == 1
+
+    async def test_failure_cache_expires(self, monkeypatch):
+        handler = _Handler(httpx.Response(500, text="boom"))
+        _install(monkeypatch, handler)
+        settings = _delegate_settings()
+        clock = {"t": 1000.0}
+        monkeypatch.setattr("dashboard.server._vision_now", lambda: clock["t"])
+        msgs = _msgs()
+        await preprocess_vision_messages(msgs, NON_VISION_MODEL, settings)
+        assert len(handler.calls) == 1
+        await preprocess_vision_messages(msgs, NON_VISION_MODEL, settings)
+        assert len(handler.calls) == 1  # still cached
+        clock["t"] += 31.0  # past _VISION_FAIL_TTL_S (30 s)
+        await preprocess_vision_messages(msgs, NON_VISION_MODEL, settings)
+        assert len(handler.calls) == 2  # expired entry deleted, call proceeds
+
+    async def test_failure_key_includes_vision_model(self, monkeypatch):
+        # One vision model's failure must not block a different vision model.
+        handler = _Handler(httpx.Response(500, text="boom"))
+        _install(monkeypatch, handler)
+        msgs = _msgs()
+        await preprocess_vision_messages(msgs, NON_VISION_MODEL, _delegate_settings())
+        assert len(handler.calls) == 1  # nvidia vision model failed, cached
+        openai_settings = Settings(
+            frood_gateway_token=TOKEN,
+            vision_delegation_enabled=True,
+            vision_delegation_providers="openai",
+            openai_api_key="sk-test-openai",
+        )
+        await preprocess_vision_messages(msgs, "o1", openai_settings)
+        assert len(handler.calls) == 2  # different vision model: not blocked
+
+    async def test_config_returns_not_cached(self, monkeypatch):
+        # No key is a config return, never a cached failure.
+        from dashboard.server import _VISION_FAIL_CACHE
+
+        handler = _Handler(httpx.Response(200, json={"choices": []}))
+        _install(monkeypatch, handler)
+        settings = Settings(
+            frood_gateway_token=TOKEN,
+            vision_delegation_enabled=True,
+            vision_delegation_providers="nvidia",
+            # no nvidia_api_key
+        )
+        await preprocess_vision_messages(_msgs(), NON_VISION_MODEL, settings)
+        assert handler.calls == []
+        assert _VISION_FAIL_CACHE == {}
+
 
 class TestAnalyzeHttp:
     async def test_no_http2(self, monkeypatch):
@@ -466,6 +692,22 @@ class TestGatewayRoutes:
         )
         assert resp.status_code == 200
         assert handler.calls == []
+
+    def test_chat_completions_no_messages_key_stays_absent(self, monkeypatch):
+        # Flag OFF, a body with tools and no messages key: the forwarded request
+        # must stay byte-identical — no synthetic "messages": [] field.
+        monkeypatch.setenv("NVIDIA_API_KEY", "sk-test-nvidia")
+        handler = _Handler(httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]}))
+        client = _client(monkeypatch, Settings(frood_gateway_token=TOKEN), handler)
+        body = {
+            "model": NON_VISION_MODEL,
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {}}}],
+        }
+        resp = self._post(client, "/llm/v1/chat/completions", body)
+        assert resp.status_code == 200
+        bodies = _bodies(handler)
+        assert bodies, "no upstream request captured"
+        assert all("messages" not in b for b in bodies if b is not None), bodies
 
     def test_provider_not_allowlisted_zero_calls(self, monkeypatch):
         handler = _Handler(httpx.Response(200, json={"choices": []}))
@@ -712,26 +954,44 @@ class TestGatewayRoutes:
         )
 
     # ── Finding 2: malformed envelopes return the same as flag OFF (no 500) ──
-    def _make_client(self, monkeypatch, handler, flag_on=True):
-        """Create a test client; flag_on controls vision_delegation_enabled.
-
-        Uses ``raise_server_exceptions=False`` so malformed-envelope crashes
-        downstream in ``_chat_complete`` surface as 500 responses instead of
-        being re-raised, allowing a flag-ON vs flag-OFF status-code comparison.
+    def _make_client(self):
+        """Create a test client; ``raise_server_exceptions=False`` so a malformed
+        envelope that crashes downstream in ``_chat_complete`` surfaces as a 500
+        response instead of being re-raised, allowing a flag-ON vs flag-OFF
+        status-code comparison.
         """
-        if flag_on:
-            settings = Settings(
-                frood_gateway_token=TOKEN,
-                vision_delegation_enabled=True,
-                vision_delegation_providers="nvidia",
-                nvidia_api_key="sk-test-nvidia",
-            )
-        else:
-            settings = Settings(frood_gateway_token=TOKEN)
-        _install(monkeypatch, handler)
-        from fastapi.testclient import TestClient
-
         return TestClient(create_app(), raise_server_exceptions=False)
+
+    def _on_settings(self):
+        return Settings(
+            frood_gateway_token=TOKEN,
+            vision_delegation_enabled=True,
+            vision_delegation_providers="nvidia",
+            nvidia_api_key="sk-test-nvidia",
+        )
+
+    def _off_settings(self):
+        return Settings(frood_gateway_token=TOKEN)
+
+    def _post_flagged(self, monkeypatch, path, body, flag_on):
+        """Install transport + settings immediately before one request.
+
+        ``dashboard.server.settings`` and the patched ``httpx.AsyncClient`` are
+        read at request time, so each request must install its own settings and
+        transport right before it runs (an ON request then an OFF request must
+        each be patched right before their own ``_post``).
+        """
+        handler = _Handler(httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]}))
+        # Patch settings BEFORE create_app(): it captures _legacy_gateway_token
+        # from settings at construction time.
+        monkeypatch.setattr(
+            "dashboard.server.settings",
+            self._on_settings() if flag_on else self._off_settings(),
+        )
+        client = self._make_client()
+        _install(monkeypatch, handler)
+        resp = self._post(client, path, dict(body))
+        return resp, handler
 
     def test_chat_completions_malformed_envelopes(self, monkeypatch):
         # Flag ON vs flag OFF must return the same status code for each malformed envelope.
@@ -744,19 +1004,50 @@ class TestGatewayRoutes:
             },
         ]
         for env in envelopes:
-            handler_on = _Handler(
-                httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+            resp_on, _ = self._post_flagged(
+                monkeypatch, "/llm/v1/chat/completions", env, flag_on=True
             )
-            client_on = self._make_client(monkeypatch, handler_on, flag_on=True)
-            handler_off = _Handler(
-                httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+            resp_off, _ = self._post_flagged(
+                monkeypatch, "/llm/v1/chat/completions", env, flag_on=False
             )
-            client_off = self._make_client(monkeypatch, handler_off, flag_on=False)
-            resp_on = self._post(client_on, "/llm/v1/chat/completions", dict(env))
-            resp_off = self._post(client_off, "/llm/v1/chat/completions", dict(env))
             assert resp_on.status_code == resp_off.status_code, (
                 f"flag ON {resp_on.status_code} != flag OFF {resp_off.status_code} for {env}"
             )
+
+        # A VALID flagged envelope: the latest user message carries a tool_result
+        # image. Flag ON makes the vision call; flag OFF makes none; both return
+        # the same status.
+        valid = {
+            "model": NON_VISION_MODEL,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_valid",
+                            "content": [ANTHROPIC_IMG_BLOCK],
+                        }
+                    ],
+                }
+            ],
+        }
+        resp_on, handler_on = self._post_flagged(
+            monkeypatch, "/llm/v1/chat/completions", valid, flag_on=True
+        )
+        resp_off, handler_off = self._post_flagged(
+            monkeypatch, "/llm/v1/chat/completions", valid, flag_on=False
+        )
+        assert resp_on.status_code == resp_off.status_code
+        vision_model_id = _vision_model_id(self._on_settings())
+        on_bodies = _bodies(handler_on)
+        off_bodies = _bodies(handler_off)
+        assert any(b and b.get("model") == vision_model_id for b in on_bodies), (
+            f"flag ON made no vision call: {on_bodies}"
+        )
+        assert not any(b and b.get("model") == vision_model_id for b in off_bodies), (
+            f"flag OFF made a vision call: {off_bodies}"
+        )
 
     def test_llm_messages_malformed_envelopes(self, monkeypatch):
         envelopes = [
@@ -769,16 +1060,8 @@ class TestGatewayRoutes:
             },
         ]
         for env in envelopes:
-            handler_on = _Handler(
-                httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
-            )
-            client_on = self._make_client(monkeypatch, handler_on, flag_on=True)
-            handler_off = _Handler(
-                httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
-            )
-            client_off = self._make_client(monkeypatch, handler_off, flag_on=False)
-            resp_on = self._post(client_on, "/llm/v1/messages", dict(env))
-            resp_off = self._post(client_off, "/llm/v1/messages", dict(env))
+            resp_on, _ = self._post_flagged(monkeypatch, "/llm/v1/messages", env, flag_on=True)
+            resp_off, _ = self._post_flagged(monkeypatch, "/llm/v1/messages", env, flag_on=False)
             assert resp_on.status_code == resp_off.status_code, (
                 f"flag ON {resp_on.status_code} != flag OFF {resp_off.status_code} for {env}"
             )
@@ -794,16 +1077,8 @@ class TestGatewayRoutes:
             },
         ]
         for env in envelopes:
-            handler_on = _Handler(
-                httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
-            )
-            client_on = self._make_client(monkeypatch, handler_on, flag_on=True)
-            handler_off = _Handler(
-                httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
-            )
-            client_off = self._make_client(monkeypatch, handler_off, flag_on=False)
-            resp_on = self._post(client_on, "/v1/messages", dict(env))
-            resp_off = self._post(client_off, "/v1/messages", dict(env))
+            resp_on, _ = self._post_flagged(monkeypatch, "/v1/messages", env, flag_on=True)
+            resp_off, _ = self._post_flagged(monkeypatch, "/v1/messages", env, flag_on=False)
             assert resp_on.status_code == resp_off.status_code, (
                 f"flag ON {resp_on.status_code} != flag OFF {resp_off.status_code} for {env}"
             )
