@@ -2427,6 +2427,89 @@ def test_sweep_existing_stream_not_sweep(sweep_home):
     assert "== /frood learn — sweep ==" not in r.stdout, r.stdout
 
 
+def test_sweep_window_named_stream_reviewed(sweep_home):
+    """A positional matching the window pattern but naming an existing stream
+    (`24h`) is reviewed as a stream, never swept — per the EGM contract both
+    halves are guarded."""
+    home = sweep_home
+    (home / ".config" / "orchestrator" / "streams" / "24h.json").write_text(
+        (home / ".config" / "orchestrator" / "streams" / "fx.json").read_text()
+    )
+    out = home / "out.json"
+    r = run(
+        ["24h", "--phase", "1", "--no-mcp", "--report", str(out)],
+        home,
+    )
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert "== /frood learn — Phase 1" in r.stdout, r.stdout
+    assert "== /frood learn — sweep ==" not in r.stdout, r.stdout
+
+
+def test_sweep_window_positional_conflict_exits_2(sweep_home):
+    """A window positional combined with --since/--until/--phase/--lens exits 2
+    instead of silently ignoring the explicit flags."""
+    home = sweep_home
+    for args in (
+        ["72h", "--since", "24h"],
+        ["72h", "--until", "48h"],
+        ["72h", "--phase", "1"],
+        ["72h", "--lens", "peer-mail"],
+    ):
+        r = run(args, home)
+        assert r.returncode == 2, (args, r.stdout, r.stderr)
+        assert "cannot be combined" in r.stderr, r.stderr
+
+
+def test_dump_timeline_always_json(sweep_home):
+    """`--dump-timeline` always prints parseable JSON, never the summary:
+    with no --format, with --format text, and with a window positional."""
+    home = sweep_home
+    for args in (
+        ["--dump-timeline"],
+        ["--dump-timeline", "--format", "text"],
+        ["72h", "--dump-timeline"],
+    ):
+        r = run(args, home)
+        assert r.returncode == 0, (args, r.stdout, r.stderr)
+        d = json.loads(r.stdout)
+        assert set(d) == {"schema", "window", "timeline", "graph", "coverage"}, r.stdout
+        assert d["schema"] == 1
+
+
+def test_sweep_plain_format_text_summary(sweep_home):
+    """A plain sweep (window positional) with --format text prints the human
+    summary (default summary output), not JSON."""
+    home = sweep_home
+    r = run(["72h", "--format", "text"], home)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert "== /frood learn — sweep ==" in r.stdout, r.stdout
+    assert "Events:" in r.stdout, r.stdout
+    assert "Coverage:" in r.stdout, r.stdout
+
+
+def test_sweep_summary_on_synthetic_window(sweep_home):
+    """`printSweepSummary` on the real sweep fixture (no --dump-timeline,
+    plain SWEEP_SINCE/SWEEP_UNTIL window) prints stable, locale-independent
+    lines: header, window, event count, coverage row per source, graph
+    sessions/edges, desk escalation, board action, peer-mail."""
+    home = sweep_home
+    r = run(["--since", SWEEP_SINCE, "--until", SWEEP_UNTIL], home)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert "== /frood learn — sweep ==" in r.stdout, r.stdout
+    assert "Window:     2026-01-01T00:00:00.000Z → 2026-01-02T00:00:00.000Z" in r.stdout, r.stdout
+    assert "Events:     15 total" in r.stdout, r.stdout
+    assert "Coverage:" in r.stdout, r.stdout
+    # One coverage row per source, each status ok.
+    for src in sorted(SWEEP_SOURCES):
+        assert f"  {src:<8} ok" in r.stdout, (src, r.stdout)
+    assert "Sessions (graph nodes): 8" in r.stdout, r.stdout
+    assert "  By harness: claude-code=3, unknown=4, opencode=1" in r.stdout, r.stdout
+    assert "  Edges:      4 (" in r.stdout, r.stdout
+    assert "Desk escalations: 1" in r.stdout, r.stdout
+    assert "Board actions: 1" in r.stdout, r.stdout
+    assert "Peer-mail messages: 1" in r.stdout, r.stdout
+
+
 def test_sweep_dump_timeline_golden(sweep_home):
     """Golden regression of `frood-learn --since ... --dump-timeline` output:
     timeline + graph + coverage for a fixture covering every source. The

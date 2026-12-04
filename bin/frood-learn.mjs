@@ -2515,7 +2515,8 @@ function printUsage() {
   console.log(`  frood-learn --since 24h          # last 24 hours (human summary)`);
   console.log(`  frood-learn 72h --format json    # machine-readable output`);
   console.log(`  frood-learn --dump-timeline      # raw timeline JSON (never the summary)`);
-  console.log(`  frood-learn fx                   # stream review, even though fx looks like nothing`);
+  console.log(`  frood-learn fx                   # stream review: a stream named like a window (e.g. 24h)
+                                   # is reviewed as a stream, never swept`);
   console.log(``);
   console.log(`Quick start (current session):`);
   console.log(`  frood-learn -a          # analyze current session, interactive, no MCP`);
@@ -2539,13 +2540,20 @@ function printUsage() {
 async function main() {
   const args = parseArgs(process.argv.slice(2));
 
+  // Remember which window flags were given explicitly on the command line, so
+  // a window positional can't silently override them (conflict check below).
+  const sinceFromFlag = args.since;
+  const untilFromFlag = args.until;
+
   // A first positional that looks like a time window (`72h`, `24h`, `7d`)
   // starts a sweep unless a stream of that exact name exists — then it is a
   // stream review, never a sweep (`frood-learn 24h` sweeps, `frood-learn fx`
   // reviews stream fx even with --format).
+  let windowFromPositional = false;
   if (args.stream && WINDOW_RE.test(args.stream) && !streamExists(args.stream)) {
     args.since = args.stream;
     args.stream = null;
+    windowFromPositional = true;
   }
 
   // Sweep mode (M1c-ii): --since/--until/--dump-timeline/--format/--include-scratch
@@ -2559,6 +2567,14 @@ async function main() {
     (args.format != null && args.stream == null);
   if (sweepRequested) {
     const { runSweep, parseWindow } = await import("./learn/sweep.mjs");
+    // A window positional conflicts with an explicit --since/--until or with
+    // --phase/--lens (those only apply to a stream review): error out rather
+    // than silently ignoring them.
+    if (windowFromPositional &&
+        (sinceFromFlag != null || untilFromFlag != null || args.phase != null || args.lens != null)) {
+      console.error(`frood-learn: a time-window positional cannot be combined with --since/--until/--phase/--lens`);
+      process.exit(2);
+    }
     // Validate window/format flags before running: an unparseable --since or
     // --until, or an unsupported --format, exits 2 with a one-line message.
     if (args.since != null) {
