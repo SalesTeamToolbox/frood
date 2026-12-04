@@ -17,15 +17,16 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { statusData } from "./dispatch.mjs";
-import { readLatest } from "./cc-usage.mjs";
-import { readGoPace } from "./pace-read.mjs";
+// Read-only, honours ORCH_HOME via orchRoot; returns stream objects with a derived
+// `state` (parked/done from `status`; stale from written_at; else consumed_at ?
+// consumed : pending). Corrupt files surface as {name, state: "corrupt"}.
+import { listStreams } from "./handoff.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DISPATCH_BIN = process.env.ORCH_DISPATCH_BIN || path.join(HERE, "dispatch.mjs");
 const DISPATCH_TIMEOUT_MS = 10000;
 const GIT_TIMEOUT_MS = 10000;
-const STREAMS_DIR = path.join(process.env.ORCH_HOME || os.homedir(), ".config", "orchestrator", "streams");
+const STREAM_SECTION_MAX = 12;
 
 class Usage extends Error {}
 const cut = (s, n) => String(s ?? "").slice(0, n);
@@ -66,33 +67,41 @@ function planFirstLine(ticket) {
   return (String(r.stdout || "").split(/\r?\n/).filter(Boolean)[0] || "").trimEnd();
 }
 
+/** Map a `dispatch.mjs plan <ticket>` first line to what the owner wants to see:
+ *  `group N: …`        → `<id> go (group N)`   (a runnable ticket)
+ *  `held: <id> — …`    → same minus the `held: ` prefix
+ *  anything else       → the raw line
+ *  Cut at 160 chars. */
+function planLine(ticket, line) {
+  const g = /^group (\d+):/.exec(line);
+  if (g) return cut(`${ticket} go (group ${g[1]})`, 160);
+  const h = /^held: (.*)$/.exec(line);
+  if (h) return cut(h[1], 160);
+  return cut(line, 160);
+}
+
 /** Stream names in state pending/consumed whose board stage is queued. */
 function queuedStreamTickets() {
   const ids = [];
-  try {
-    for (const f of fs.readdirSync(STREAMS_DIR).filter((n) => n.endsWith(".json")).sort()) {
-      let s;
-      try { s = JSON.parse(fs.readFileSync(path.join(STREAMS_DIR, f), "utf8")); } catch { continue; }
-      if (!s || typeof s !== "object") continue;
-      const state = String(s.status ?? s.state ?? "");
-      if (state !== "pending" && state !== "consumed") continue;
-      const ticket = s.ticket || s.name || f.slice(0, -".json".length);
-      let stage = s.stage;
-      if (stage === undefined && s.repo) {
-        try {
-          const b = JSON.parse(fs.readFileSync(path.join(s.repo, ".opencode", "board", "tickets", `${ticket}.json`), "utf8"));
-          stage = b && typeof b === "object" ? b.stage : undefined;
-        } catch { /* board unreadable: not queued */ }
-      }
-      if (stage === "queued") ids.push(ticket);
+  for (const s of listStreams()) {
+    if (s.state !== "pending" && s.state !== "consumed") continue;
+    const ticket = s.ticket || s.name;
+    let stage = s.stage;
+    if (stage === undefined && s.repo) {
+      try {
+        const b = JSON.parse(fs.readFileSync(path.join(s.repo, ".opencode", "board", "tickets", `${ticket}.json`), "utf8"));
+        stage = b && typeof b === "object" ? b.stage : undefined;
+      } catch { /* board unreadable: not queued */ }
     }
-  } catch { /* streams dir unreadable: no auto tickets */ }
+    if (stage === "queued") ids.push(ticket);
+  }
   return ids;
 }
 
-function buildingLines() {
+async function buildingLines() {
   const lines = [];
   if (!ROOT) return lines;
+  const { statusData } = await import("./dispatch.mjs");
   const data = statusData(ROOT, { now: Date.now() });
   for (const t of data.tickets) {
     let line = `${t.id} ${t.stage}`;
@@ -103,29 +112,20 @@ function buildingLines() {
   return lines;
 }
 
-function heldLines(tickets) {
-  const lines = [];
-  for (const id of tickets) lines.push(cut(planFirstLine(id), 160));
-  return lines;
-}
-
 function streamsLines() {
   const lines = [];
   const json = [];
-  try {
-    for (const f of fs.readdirSync(STREAMS_DIR).filter((n) => n.endsWith(".json")).sort()) {
-      let s;
-      try { s = JSON.parse(fs.readFileSync(path.join(STREAMS_DIR, f), "utf8")); } catch { continue; }
-      if (!s || typeof s !== "object") continue;
-      const state = String(s.status ?? s.state ?? "");
-      if (state === "done" || state === "parked") continue;
-      const name = s.name || f.slice(0, -".json".length);
-      const next = cut(s.next ?? "", 100);
-      lines.push(`${name} ${state} ${next}`);
-      json.push({ name, state, next });
-      if (lines.length >= 12) break;
-    }
-  } catch { throw new Error("streams dir unreadable"); }
+  const streams = listStreams()
+    .filter((s) => s.state !== "done" && s.state !== "parked" && s.state !== "corrupt")
+    .sort((a, b) => {
+      const aw = Date.parse(a.written_at), bw = Date.parse(b.written_at);
+      return (Number.isFinite(aw) && Number.isFinite(bw)) ? bw - aw : 0;
+    });
+  for (const s of streams.slice(0, STREAM_SECTION_MAX)) {
+    const next = cut(s.next ?? "", 100);
+    lines.push(`${s.name} ${s.state} ${next}`);
+    json.push({ name: s.name, state: s.state, next });
+  }
   return { lines, json };
 }
 
@@ -145,10 +145,10 @@ function mergedLines() {
   return { lines, json };
 }
 
-function claudeSection() {
+async function claudeSection() {
   const now = Date.now();
   let rec;
-  try { rec = readLatest(); } catch (e) { throw new Error(String(e.message).slice(0, 60)); }
+  try { const { readLatest } = await import("./cc-usage.mjs"); rec = readLatest(); } catch (e) { throw new Error(String(e.message ?? e).slice(0, 60)); }
   if (!rec) return { lines: ["claude: no snapshot"], json: null, single: true };
   const resetsIn = rec.weekly && rec.weekly.resets_at ? durMs(Date.parse(rec.weekly.resets_at) - now) : "n/a";
   const age = rec.at ? durMs(now - Date.parse(rec.at)) : "n/a";
@@ -162,15 +162,23 @@ function claudeSection() {
   return { lines: [line], json };
 }
 
-function goSection() {
+async function goSection() {
+  const { readGoPace } = await import("./pace-read.mjs");
   const pace = readGoPace();
-  const line = `go: ${pace.state}${pace.reason ? ` — ${pace.reason}` : ""}`;
+  // One content line, no `go:` prefix: the header already names the section.
+  const line = `${pace.state}${pace.reason ? ` — ${pace.reason}` : ""}`;
   return { lines: [line], json: { state: pace.state, reason: pace.reason || null } };
 }
 
-function runSection(name, compute, failMsg) {
+function heldLines(tickets) {
+  const lines = [];
+  for (const id of tickets) lines.push(planLine(id, planFirstLine(id)));
+  return lines;
+}
+
+async function runSection(name, compute, failMsg) {
   try {
-    return { name, ...compute(), failed: false };
+    return { name, ...await compute(), failed: false };
   } catch (e) {
     const msg = failMsg || `unavailable (${String(e.message ?? e).slice(0, 60)})`;
     return { name, text: [`${name}: ${msg}`], json: null, failed: true };
@@ -181,7 +189,7 @@ function runSection(name, compute, failMsg) {
 function renderSection(s, out, json) {
   if (s.failed) { out.push(s.text[0]); json[s.name] = null; return; }
   if (s.single) { out.push(s.lines[0]); json[s.name] = s.json; return; }
-  out.push(`${s.name}:`, ...s.lines.slice(0, 12));
+  out.push(`${s.name}:`, ...s.lines.slice(0, STREAM_SECTION_MAX));
   json[s.name] = s.json;
 }
 
@@ -199,31 +207,30 @@ function parse(argv) {
   }
   return { tickets, json };
 }
-function main(argv) {
+async function main(argv) {
   const o = parse(argv);
   if (o.help) { console.log(usage()); return 0; }
   const tickets = o.tickets.length ? o.tickets : queuedStreamTickets();
   const out = [];
   const json = {};
   const sections = [
-    runSection("building", () => { const l = buildingLines(); return { lines: l, json: l }; }),
+    runSection("building", async () => { const l = await buildingLines(); return { lines: l, json: l }; }),
     runSection("held", () => { const l = heldLines(tickets); return { lines: l, json: l }; }),
     runSection("streams", () => streamsLines()),
     runSection("merged", () => mergedLines(), "(git unavailable)"),
-    runSection("claude", () => claudeSection()),
-    runSection("go", () => goSection()),
+    runSection("claude", async () => claudeSection()),
+    runSection("go", async () => goSection()),
   ];
-  for (const s of sections) renderSection(s, out, json);
+  const results = await Promise.all(sections);
+  for (const s of results) renderSection(s, out, json);
   if (o.json) { console.log(JSON.stringify(json)); return 0; }
   console.log(out.join("\n"));
   return 0;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  try {
-    process.exit(main(process.argv.slice(2)));
-  } catch (e) {
+  main(process.argv.slice(2)).then((code) => process.exit(code)).catch((e) => {
     console.error(`status: ${e instanceof Error ? e.message : e}`);
     process.exit(2);
-  }
+  });
 }
