@@ -1,15 +1,9 @@
 @echo off
-REM zen-claude.bat - Run Claude Code with Zen API (via Frood proxy)
+REM zen-claude.bat — forwards to frood-cc-launcher.py in Zen mode.
 REM Usage: zen-claude [args...]
-
-set ANTHROPIC_BASE_URL=http://localhost:8000/llm/v1
-set ANTHROPIC_API_KEY=%ZEN_API_KEY%
-set ANTHROPIC_DEFAULT_SONNET_MODEL=qwen3.6-plus-free
-set ANTHROPIC_DEFAULT_OPUS_MODEL=minimax-m2.5-free
-set ANTHROPIC_DEFAULT_HAIKU_MODEL=nemotron-3-super-free
-set CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
-
-echo [Zen] Using Frood proxy at %ANTHROPIC_BASE_URL%
-echo [Zen] Models: qwen3.6-plus-free, minimax-m2.5-free, nemotron-3-super-free
-
-claude %*
+REM
+REM The old Zen proxy setup is retired; /gw now requires the gateway token via
+REM frood-cc-launcher.py. This script only forwards arguments and exits with its
+REM code. No env vars are set here.
+python "%~dp0frood-cc-launcher.py" zen %*
+exit /b %ERRORLEVEL%
