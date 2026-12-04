@@ -19,6 +19,7 @@ from scripts.setup_helpers import (
     print_health_report,
     read_hook_metadata,
     register_hooks,
+    run_windows_setup,
 )
 
 # ---------------------------------------------------------------------------
@@ -886,3 +887,44 @@ class TestClaudeMdFull:
         self._run_generate(tmp_path)
         content = (tmp_path / "CLAUDE.md").read_text()
         assert "pytest" in content or "Quick Reference" in content or "## Testing" in content
+
+
+# ---------------------------------------------------------------------------
+# TestWindowsSetupNoSetx
+# ---------------------------------------------------------------------------
+
+
+class TestWindowsSetupNoSetx:
+    """gw-stale-defaults: run_windows_setup must not setx any ANTHROPIC_* variable
+    and must point at frood-cc-launcher.py instead."""
+
+    def test_run_windows_setup_no_setx_names_launcher(self, tmp_path, capsys):
+        """On win32, run_windows_setup mocks services and prints launcher guidance,
+        never calling setx."""
+        run_calls = []
+
+        def fake_run(args, **kwargs):
+            run_calls.append(list(args))
+            result = mock.MagicMock()
+            result.returncode = 0
+            result.stdout = ""
+            result.stderr = b""
+            return result
+
+        with (
+            mock.patch("scripts.setup_helpers.sys") as mock_sys,
+            mock.patch("scripts.setup_helpers.subprocess.run", side_effect=fake_run),
+            mock.patch("scripts.setup_helpers.setup_windows_service"),
+            mock.patch("scripts.setup_helpers.setup_n8n_service"),
+        ):
+            mock_sys.platform = "win32"
+            run_windows_setup(str(tmp_path))
+
+        setx_calls = [c for c in run_calls if c and c[0] == "setx"]
+        assert not setx_calls, f"setx was called: {setx_calls}"
+
+        captured = capsys.readouterr()
+        assert "frood-cc-launcher.py" in captured.out, (
+            f"launcher guidance missing from output: {captured.out!r}"
+        )
+        assert "all|go|zen|nvidia|cc|status" in captured.out
