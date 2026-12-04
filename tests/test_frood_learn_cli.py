@@ -2549,3 +2549,180 @@ def test_sweep_dump_timeline_golden(sweep_home):
 
     golden = json.loads(SWEEP_GOLDEN.read_text())
     assert actual == golden, f"{SWEEP_GOLDEN} is out of date (run with LEARN_GOLDEN_UPDATE=1)"
+
+
+# ------------------------------------------------------------------ auto-detect stream
+
+
+def _stream_home(tmp_path, streams):
+    """A temp HOME with streams/<name>.json for each {name: state} dict, plus a
+    desk-daemon log and a proj dir the streams point at. Never the real home."""
+    home = tmp_path / "home"
+    orch = home / ".config" / "orchestrator"
+    (orch / "streams").mkdir(parents=True)
+    (orch / "desk-daemon").mkdir(parents=True)
+    (orch / "desk-daemon" / "daemon.log").write_text("t1 verdict-failed ticket-a\n")
+    proj = home / "proj"
+    proj.mkdir(parents=True)
+    for name, state in streams.items():
+        state = dict(state)
+        state.setdefault("name", name)
+        state.setdefault("repo", str(proj))
+        (orch / "streams" / f"{name}.json").write_text(json.dumps(state) + "\n")
+    return home, proj
+
+
+def test_auto_detect_claude_code_session_holds_its_own_stream(tmp_path):
+    """CLAUDE_CODE_SESSION_ID (no OPENCODE_SESSION_ID) auto-detects the stream
+    whose held_session matches, even when another stream for the same repo exists."""
+    home, proj = _stream_home(
+        tmp_path,
+        {
+            "mine": {"status": "active", "waiting": "", "next": "M2", "held_session": "cc-id-mine"},
+            "other": {
+                "status": "active",
+                "waiting": "",
+                "next": "M3",
+                "held_session": "cc-id-other",
+            },
+        },
+    )
+    out = home / "out.json"
+    env = {"CLAUDE_CODE_SESSION_ID": "cc-id-mine"}
+    r = run(["--phase", "1", "--no-mcp", "--report", str(out)], home, cwd=proj, extra_env=env)
+    assert r.returncode == 0, r.stderr
+    assert "Detected: mine" in r.stdout, r.stdout
+    assert json.loads(out.read_text())["stream"] == "mine", out.read_text()
+
+
+def test_auto_detect_matches_claim_session(tmp_path):
+    """findStreamBySession also matches claim.session (claim is {session, at,
+    taken_from}), via --session and via CLAUDE_CODE_SESSION_ID."""
+    home, proj = _stream_home(
+        tmp_path,
+        {
+            "mine": {
+                "status": "active",
+                "waiting": "",
+                "next": "M2",
+                "claim": {"session": "cc-claim", "at": "2026-01-01T00:00:00Z", "taken_from": None},
+            }
+        },
+    )
+    out = home / "out.json"
+    r = run(
+        ["--session", "cc-claim", "--phase", "1", "--no-mcp", "--report", str(out)], home, cwd=proj
+    )
+    assert r.returncode == 0, r.stderr
+    assert json.loads(out.read_text())["stream"] == "mine"
+    r2 = run(
+        ["--phase", "1", "--no-mcp", "--report", str(out)],
+        home,
+        cwd=proj,
+        extra_env={"CLAUDE_CODE_SESSION_ID": "cc-claim"},
+    )
+    assert r2.returncode == 0, r2.stderr
+    assert json.loads(out.read_text())["stream"] == "mine"
+
+
+def _handoff_report(home, stream_name, phase, state):
+    orch = home / ".config" / "orchestrator"
+    (orch / "streams").mkdir(parents=True)
+    (orch / "desk-daemon").mkdir(parents=True)
+    (orch / "desk-daemon" / "daemon.log").write_text("t1 verdict-failed ticket-a\n")
+    _write_stream(orch, stream_name, state)
+    out = home / "out.json"
+    r = run(
+        [
+            stream_name,
+            "--phase",
+            str(phase),
+            "--lens",
+            "handoff-quality",
+            "--no-mcp",
+            "--report",
+            str(out),
+        ],
+        home,
+        cwd=home,
+    )
+    assert r.returncode == 0, r.stderr
+    return json.loads(out.read_text())
+
+
+def _hq_findings(rep):
+    return [f for f in rep["findings"] if f["area"] == "handoff-quality"]
+
+
+def test_handoff_waiting_empty_is_not_a_finding(tmp_path):
+    """waiting: "" means nothing waits on the owner: no handoff-quality finding."""
+    home = tmp_path / "home"
+    rep = _handoff_report(
+        home,
+        "fx",
+        1,
+        {"name": "fx", "status": "active", "waiting": "", "next": "M2"},
+    )
+    assert _hq_findings(rep) == [], _hq_findings(rep)
+
+
+def test_handoff_missing_waiting_key_is_a_finding(tmp_path):
+    """An absent waiting key on a non-done stream is a real gap."""
+    home = tmp_path / "home"
+    rep = _handoff_report(
+        home,
+        "fx",
+        1,
+        {"name": "fx", "status": "active", "next": "M2"},
+    )
+    hq = _hq_findings(rep)
+    assert len(hq) == 1, hq
+    assert "missing the 'waiting' field" in hq[0]["detail"], hq[0]
+
+
+def test_handoff_done_stream_next_names_running_work(tmp_path):
+    """A done stream whose next still says a worker is running gives one finding."""
+    home = tmp_path / "home"
+    rep = _handoff_report(
+        home,
+        "fx",
+        1,
+        {
+            "name": "fx",
+            "status": "done",
+            "waiting": "",
+            "next": "worker-r1 running (desk follows)…",
+            "noted_at": "2026-12-01T00:00:00Z",
+        },
+    )
+    hq = _hq_findings(rep)
+    assert len(hq) == 1, hq
+    assert "live work in 'next'" in hq[0]["detail"], hq[0]
+
+
+def test_handoff_stale_from_noted_at_older_than_48h(tmp_path):
+    """A stream noted more than 48 h ago gives a stale finding (judged from
+    the timestamps, not from free-text 'next')."""
+    home = tmp_path / "home"
+    noted = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(hours=49)).isoformat()
+    rep = _handoff_report(
+        home,
+        "fx",
+        1,
+        {"name": "fx", "status": "active", "waiting": "", "next": "M2", "noted_at": noted},
+    )
+    hq = _hq_findings(rep)
+    assert len(hq) == 1, hq
+    assert "stale" in hq[0]["detail"] and "48 h" in hq[0]["detail"], hq[0]
+
+
+def test_handoff_not_done_no_timestamps_no_stale_finding(tmp_path):
+    """Missing timestamps -> no stale finding (next free text is ignored)."""
+    home = tmp_path / "home"
+    rep = _handoff_report(
+        home,
+        "fx",
+        1,
+        {"name": "fx", "status": "active", "waiting": "", "next": "2020-01-01T00:00:00Z"},
+    )
+    assert _hq_findings(rep) == [], _hq_findings(rep)

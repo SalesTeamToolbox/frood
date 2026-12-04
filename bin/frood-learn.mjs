@@ -98,6 +98,10 @@ const SESSION_RE = /^ses_[A-Za-z0-9_-]+$/;
 const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 // Valid harnesses a child event may record.
 const CHILD_HARNESSES = ["opencode", "claude-code"];
+// 'next' wording that still describes live work on a done stream. 'next' is
+// free text (a sentence), never a timestamp, so staleness is judged from the
+// stream's timestamps instead (noted_at / written_at / consumed_at).
+const RUNNING_WORK_RE = /\b(running|in progress|desk follows|worker-r\d+)\b/i;
 
 // Where child transcripts are copied for retention (outside every repo, so
 // transcripts that can hold secrets never reach .opencode/reports and a commit).
@@ -185,20 +189,30 @@ function autoDetectStream(args) {
     if (streamFromSession) return streamFromSession;
   }
 
-  // 2. Check OPENCODE_SESSION_ID env var
+  // 2. Check OPENCODE_SESSION_ID env var (OpenCode harness)
   const sessionId = process.env.OPENCODE_SESSION_ID;
   if (sessionId) {
     const streamFromSession = findStreamBySession(sessionId);
     if (streamFromSession) return streamFromSession;
   }
 
-  // 3. Check current working directory for git repo and recent streams
+  // 3. Check CLAUDE_CODE_SESSION_ID env var (Claude Code harness). A Claude
+  // Code session id is its peer-mail id (the transcript UUID), which equals
+  // the stream's held_session / claim.session, so this is the session's own
+  // stream — never "any stream for this repo".
+  const ccSessionId = process.env.CLAUDE_CODE_SESSION_ID;
+  if (ccSessionId) {
+    const streamFromSession = findStreamBySession(ccSessionId);
+    if (streamFromSession) return streamFromSession;
+  }
+
+  // 4. Check current working directory for git repo and recent streams
   const cwd = process.cwd();
   const repoName = path.basename(cwd);
   const streamFromRepo = findStreamByRepo(cwd, repoName);
   if (streamFromRepo) return streamFromRepo;
 
-  // 4. Check for recent active streams
+  // 5. Check for recent active streams
   const recentStream = findRecentActiveStream();
   if (recentStream) return recentStream;
 
@@ -214,7 +228,7 @@ function findStreamBySession(sessionId) {
     try {
       const streamPath = path.join(streamsDir, file);
       const stream = JSON.parse(fs.readFileSync(streamPath, "utf8"));
-      if (stream.held_session === sessionId || stream.claim === sessionId) {
+      if (stream.held_session === sessionId || stream.claim?.session === sessionId) {
         return stream.name;
       }
     } catch {}
@@ -1276,16 +1290,57 @@ function analyzeCommunicationPatterns(stream, args) {
 
   // Handoff quality -> handoff-quality lens
   if (handoff) {
-    const missingWaiting = !handoff.waiting || handoff.waiting.trim() === "";
-    const staleNext = handoff.next && (Date.now() - new Date(handoff.next).getTime()) > 48 * 3600 * 1000;
-    if (missingWaiting || staleNext) {
+    const done = handoff.status === "done";
+
+    // `waiting: ""` means "nothing waits on the owner" (the documented
+    // handoff.mjs write --waiting "") and is not a gap. Only an absent key
+    // on a non-done stream is a real finding.
+    if (handoff.waiting === undefined && !done) {
       findings.push({
         area: "handoff-quality",
         focus: "stream handoff completeness",
         lens: "handoff-quality",
         status: "analyzed",
-        detail: `Handoff ${missingWaiting ? "missing 'waiting' field" : ""} ${staleNext ? "stale 'next' pointer" : ""}.`,
-        recommendation: "Add handoff validation gate in desk.mjs; require 'waiting' field for non-done states.",
+        detail: `Handoff on non-done stream "${args.stream}" is missing the 'waiting' field.`,
+        recommendation: "Add handoff validation gate in desk.mjs; require 'waiting' for non-done states (use --waiting \"\" when nothing waits on the owner).",
+        evidence: [".config/orchestrator/streams/*.json", "bin/handoff.mjs"],
+        source: "session-data",
+      });
+    }
+
+    // Stale: newest of noted_at / written_at / consumed_at older than the
+    // threshold on a non-done stream. Missing timestamps -> no stale finding.
+    // 'next' is free text (a sentence), never a timestamp, so it is not used here.
+    if (!done) {
+      const stamps = [handoff.noted_at, handoff.written_at, handoff.consumed_at].filter(
+        (s) => typeof s === "string" && s,
+      );
+      const newestMs = stamps.length ? Math.max(...stamps.map((s) => Date.parse(s))) : NaN;
+      if (Number.isFinite(newestMs) && Date.now() - newestMs > 48 * 3600 * 1000) {
+        const ageH = Math.floor((Date.now() - newestMs) / 3600_000);
+        findings.push({
+          area: "handoff-quality",
+          focus: "stream handoff completeness",
+          lens: "handoff-quality",
+          status: "analyzed",
+          detail: `Handoff on stream "${args.stream}" is stale: newest of noted_at/written_at/consumed_at is ${ageH} h old (older than 48 h).`,
+          recommendation: "Touch the stream (handoff.mjs note/write) so its timestamps are fresh, or mark it done/parked.",
+          evidence: [".config/orchestrator/streams/*.json", "bin/handoff.mjs"],
+          source: "session-data",
+        });
+      }
+    }
+
+    // A done stream whose 'next' still names live work is worth a finding:
+    // it was marked done while work was still in flight.
+    if (done && handoff.next && RUNNING_WORK_RE.test(handoff.next)) {
+      findings.push({
+        area: "handoff-quality",
+        focus: "stream handoff completeness",
+        lens: "handoff-quality",
+        status: "analyzed",
+        detail: `Done stream "${args.stream}" still has live work in 'next' (${String(handoff.next).slice(0, 120)}).`,
+        recommendation: "Close out 'next' when marking a stream done, or reopen it if the work is still in flight.",
         evidence: [".config/orchestrator/streams/*.json", "bin/handoff.mjs"],
         source: "session-data",
       });
@@ -1436,16 +1491,57 @@ function analyzeCoordinationPatterns(stream, args) {
 
   // Handoff quality -> handoff-quality lens
   if (streamState2) {
-    const missingWaiting = !streamState2.waiting || streamState2.waiting.trim() === "";
-    const staleNext = streamState2.next && (Date.now() - new Date(streamState2.next).getTime()) > 72 * 3600 * 1000;
-    if (missingWaiting || staleNext) {
+    const done = streamState2.status === "done";
+
+    // `waiting: ""` means "nothing waits on the owner" (the documented
+    // handoff.mjs write --waiting "") and is not a gap. Only an absent key
+    // on a non-done stream is a real finding.
+    if (streamState2.waiting === undefined && !done) {
       findings.push({
         area: "handoff-quality",
         focus: "stream handoff fidelity",
         lens: "handoff-quality",
         status: "analyzed",
-        detail: `Handoff ${missingWaiting ? "missing 'waiting' field" : ""} ${staleNext ? "stale 'next' pointer" : ""}.`,
-        recommendation: "Add handoff validation in bin/handoff.mjs claim; require 'waiting' for non-done states.",
+        detail: `Handoff on non-done stream "${args.stream}" is missing the 'waiting' field.`,
+        recommendation: "Add handoff validation in bin/handoff.mjs claim; require 'waiting' for non-done states (use --waiting \"\" when nothing waits on the owner).",
+        evidence: [".config/orchestrator/streams/*.json", "bin/handoff.mjs"],
+        source: "session-data",
+      });
+    }
+
+    // Stale: newest of noted_at / written_at / consumed_at older than the
+    // threshold on a non-done stream. Missing timestamps -> no stale finding.
+    // 'next' is free text (a sentence), never a timestamp, so it is not used here.
+    if (!done) {
+      const stamps = [streamState2.noted_at, streamState2.written_at, streamState2.consumed_at].filter(
+        (s) => typeof s === "string" && s,
+      );
+      const newestMs = stamps.length ? Math.max(...stamps.map((s) => Date.parse(s))) : NaN;
+      if (Number.isFinite(newestMs) && Date.now() - newestMs > 72 * 3600 * 1000) {
+        const ageH = Math.floor((Date.now() - newestMs) / 3600_000);
+        findings.push({
+          area: "handoff-quality",
+          focus: "stream handoff fidelity",
+          lens: "handoff-quality",
+          status: "analyzed",
+          detail: `Handoff on stream "${args.stream}" is stale: newest of noted_at/written_at/consumed_at is ${ageH} h old (older than 72 h).`,
+          recommendation: "Touch the stream (handoff.mjs note/write) so its timestamps are fresh, or mark it done/parked.",
+          evidence: [".config/orchestrator/streams/*.json", "bin/handoff.mjs"],
+          source: "session-data",
+        });
+      }
+    }
+
+    // A done stream whose 'next' still names live work is worth a finding:
+    // it was marked done while work was still in flight.
+    if (done && streamState2.next && RUNNING_WORK_RE.test(streamState2.next)) {
+      findings.push({
+        area: "handoff-quality",
+        focus: "stream handoff fidelity",
+        lens: "handoff-quality",
+        status: "analyzed",
+        detail: `Done stream "${args.stream}" still has live work in 'next' (${String(streamState2.next).slice(0, 120)}).`,
+        recommendation: "Close out 'next' when marking a stream done, or reopen it if the work is still in flight.",
         evidence: [".config/orchestrator/streams/*.json", "bin/handoff.mjs"],
         source: "session-data",
       });

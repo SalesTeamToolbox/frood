@@ -750,6 +750,13 @@ trap: a new test temp prefix is not swept until it is added to PATTERNS
 handler: ops/frood_service.py install / render_unit; ops/systemd/frood.service
 decides: how the unit is filled (render_unit replaces @REPO@/@PYTHON@/@PORT@/@PATH@/@LOG@), active unit with changed content restarts and unchanged content prints already-running (no port probe), inactive unit with a busy port enables without starting (names the port), restart on failure 5 times in 300 s then reset-failed clears the failed state, log path from FROOD_SERVICE_LOG or ~/.local/state/frood/frood-http.log
 
+## CLI
+
+### /frood learn (frood-learn)
+handler: bin/frood-learn.mjs autoDetectStream, findStreamBySession, and the handoff-quality blocks in analyzeCommunicationPatterns / analyzeCoordinationPatterns
+decides: which stream /frood-learn reviews when no <stream> is given — --session, then OPENCODE_SESSION_ID, then CLAUDE_CODE_SESSION_ID (a Claude Code session id is its peer-mail id, equal to the stream's held_session / claim.session), then repo, then recent; and the handoff-quality findings — missing 'waiting' only when the key is absent on a non-done stream (`waiting: ""` means nothing waits and is not a gap), staleness judged from noted_at/written_at/consumed_at (48 h phase 1, 72 h phase 3; missing timestamps no finding), and a done stream whose 'next' still names live work (running / in progress / desk follows / worker-rN)
+sibling traps: orchestrator handoff write, orchestrator handoff claim
+
 ## How to keep this map accurate
 
 - A handler rename is a same-commit map update: edit the `handler:` line in the
