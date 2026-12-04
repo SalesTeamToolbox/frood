@@ -1275,6 +1275,183 @@ test("phase 2 case 11: the 4th counted round blocks rounds_exhausted and records
   assert.match(after.stderr, /round needs stage working, ticket is blocked/);
 });
 
+test("extend: no extension → the 4th counted round still blocks rounds_exhausted (a)", () => {
+  const c = mk();
+  workingTicket(c, "x-no-ext");
+  const sha = landBlastFile(c);
+  for (let i = 1; i <= 3; i++) {
+    const r = round(c, "x-no-ext", { findingsMarker: `r${i}`, reviewed: sha });
+    assert.equal(r.status, 0, r.stderr);
+  }
+  const before = JSON.parse(bytes(ticketFile(c, "x-no-ext")));
+  assert.equal(before.senior.required, true, "a third counted round requires senior review");
+  const fourth = round(c, "x-no-ext", { findingsMarker: "r4", reviewed: sha });
+  assert.equal(fourth.status, 0, fourth.stderr);
+  assert.equal(fourth.ticket.stage, "blocked");
+  assert.equal(fourth.ticket.blocked.reason, "rounds_exhausted");
+  assert.equal(fourth.ticket.rounds.length, 3, "the refused 4th round is not recorded");
+  assert.equal(fs.existsSync(lockDir(c, "x-no-ext")), false, "leaving working drops the lock");
+});
+
+test("extend: blocked/rounds_exhausted → queued, claim again → round 4 records, senior still required → ready (b)+(g)", () => {
+  const c = mk();
+  workingTicket(c, "x-ext");
+  const sha = landBlastFile(c);
+  for (let i = 1; i <= 3; i++) {
+    const r = round(c, "x-ext", { findingsMarker: `r${i}`, reviewed: sha });
+    assert.equal(r.status, 0, r.stderr);
+  }
+  const blocked = round(c, "x-ext", { findingsMarker: "r4", reviewed: sha });
+  assert.equal(blocked.status, 0, blocked.stderr);
+  assert.equal(blocked.ticket.stage, "blocked");
+  assert.equal(blocked.ticket.blocked.reason, "rounds_exhausted");
+
+  // Owner grants one extra counted round from blocked: ticket -> queued, assignment + blocked cleared.
+  const ext = board(c, "extend", "x-ext", "--by", "human", "--rounds", "1", "--note", "owner approved the extra round in chat");
+  assert.equal(ext.status, 0, ext.stderr);
+  assert.equal(ext.ticket.stage, "queued", "extend from blocked goes to queued (EGM A)");
+  assert.equal(ext.ticket.assignment, null, "extend from blocked clears assignment");
+  assert.equal(ext.ticket.blocked, null, "extend from blocked clears blocked");
+  assert.equal(fs.existsSync(lockDir(c, "x-ext")), false, "extend from blocked drops the lock");
+  assert.equal(ext.ticket.extensions.length, 1);
+  assert.equal(ext.ticket.extensions[0].rounds, 1);
+  assert.equal(ext.ticket.extensions[0].by, "human");
+  assert.equal(ext.ticket.extensions[0].lap, 0);
+  assert.match(ext.ticket.extensions[0].note, /owner approved the extra round/);
+
+  // Claim re-takes the lock; the cap is now 4 so round 4 records.
+  const claimed = claim(c, "x-ext", "s1");
+  assert.equal(claimed.status, 0, claimed.stderr);
+  assert.equal(claimed.ticket.stage, "working");
+  assert.equal(fs.existsSync(lockDir(c, "x-ext")), true, "claim re-took the lock");
+
+  const fourth = round(c, "x-ext", { findingsMarker: "r4-after-ext", reviewed: sha });
+  assert.equal(fourth.status, 0, fourth.stderr);
+  assert.equal(fourth.ticket.rounds.length, 4, "round 4 is recorded after the extension");
+  assert.equal(fourth.ticket.rounds[3].counted, true);
+  assert.equal(fourth.ticket.stage, "working");
+  // Senior is still required (counted rounds 4 > 2); extension never waives it (g).
+  assert.equal(fourth.ticket.senior.required, true, "senior still required after extension");
+  assert.ok(fourth.ticket.senior.reasons.includes("counted rounds 4 > 2"), JSON.stringify(fourth.ticket.senior.reasons));
+
+  // Usual signoff/gates/ready path: senior signoff (paid) at the round-4 sha.
+  const sen = board(c, "signoff", "x-ext", "--by", "senior", "--owner", "s1", "--findings", fixture(c, "findings/senior.md"), "--receipt", fixture(c, "receipts/senior-paid.json"));
+  assert.equal(sen.status, 0, sen.stderr);
+  gatesOk(c, "x-ext");
+  const ok = board(c, "ready", "x-ext", "--owner", "s1");
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(ok.ticket.stage, "ready");
+  const lines = ok.stdout.trim().split("\n");
+  assert.equal(lines.length, 2, "ready prints the ticket, then the wake-up line");
+});
+
+test("extend: a 5th round after +1 blocks again (c)", () => {
+  const c = mk();
+  workingTicket(c, "x-ext5");
+  const sha = landBlastFile(c);
+  for (let i = 1; i <= 3; i++) assert.equal(round(c, "x-ext5", { findingsMarker: `r${i}`, reviewed: sha }).status, 0);
+  const blocked = round(c, "x-ext5", { findingsMarker: "r4", reviewed: sha });
+  assert.equal(blocked.ticket.stage, "blocked");
+  board(c, "extend", "x-ext5", "--by", "human", "--rounds", "1", "--note", "one more round, owner said yes in chat");
+  claim(c, "x-ext5", "s1");
+  // Round 4 records (cap now 4).
+  const fourth = round(c, "x-ext5", { findingsMarker: "r4-after-ext", reviewed: sha });
+  assert.equal(fourth.status, 0, fourth.stderr);
+  assert.equal(fourth.ticket.rounds.length, 4);
+  // A 5th round is still over the cap: blocks again.
+  const fifth = round(c, "x-ext5", { findingsMarker: "r5", reviewed: sha });
+  assert.equal(fifth.status, 0, fifth.stderr);
+  assert.equal(fifth.ticket.stage, "blocked");
+  assert.equal(fifth.ticket.blocked.reason, "rounds_exhausted");
+  assert.equal(fifth.ticket.rounds.length, 4, "the refused 5th round is not recorded");
+});
+
+test("extend: a 3rd extend is refused (d)", () => {
+  const c = mk();
+  workingTicket(c, "x-ext3");
+  const sha = landBlastFile(c);
+  for (let i = 1; i <= 3; i++) assert.equal(round(c, "x-ext3", { findingsMarker: `r${i}`, reviewed: sha }).status, 0);
+  round(c, "x-ext3", { findingsMarker: "r4", reviewed: sha }); // -> blocked
+  board(c, "extend", "x-ext3", "--by", "human", "--rounds", "1", "--note", "first extension, owner said yes");
+  claim(c, "x-ext3", "s1");
+  round(c, "x-ext3", { findingsMarker: "r4-after-ext", reviewed: sha }); // cap now 4, round 4 records
+  round(c, "x-ext3", { findingsMarker: "r5", reviewed: sha }); // -> blocked again (5th over cap of 4)
+  board(c, "extend", "x-ext3", "--by", "human", "--rounds", "1", "--note", "second extension, owner said yes again");
+  claim(c, "x-ext3", "s1");
+  round(c, "x-ext3", { findingsMarker: "r5-after-ext2", reviewed: sha }); // cap now 5, round 5 records
+  assert.equal(JSON.parse(bytes(ticketFile(c, "x-ext3"))).extensions.length, 2);
+  // A 3rd extend is refused: EXTEND_CAP counts ALL extensions per ticket.
+  const third = board(c, "extend", "x-ext3", "--by", "human", "--rounds", "1", "--note", "a third extension, owner said yes yet again");
+  assert.equal(third.status, 1, third.stderr);
+  assert.match(third.stderr, /already has 2 extensions/);
+  assert.equal(JSON.parse(bytes(ticketFile(c, "x-ext3"))).extensions.length, 2, "the refused 3rd extend is not recorded");
+});
+
+test("extend: refused without --by human, with a short note, and from ready (e)", () => {
+  const c = mk();
+  workingTicket(c, "x-ref");
+  const sha = landBlastFile(c);
+  round(c, "x-ref", { findingsMarker: "r1", reviewed: sha });
+  round(c, "x-ref", { findingsMarker: "r2", reviewed: sha });
+  round(c, "x-ref", { findingsMarker: "r3", reviewed: sha }); // cap reached
+
+  // Without --by human is a usage error (exit 2).
+  const noBy = board(c, "extend", "x-ref", "--rounds", "1", "--note", "owner approved the extra round in chat");
+  assert.equal(noBy.status, 2, noBy.stderr);
+
+  // Short note (< 20 chars) is refused (exit 1).
+  const short = board(c, "extend", "x-ref", "--by", "human", "--rounds", "1", "--note", "too short");
+  assert.equal(short.status, 1, short.stderr);
+  assert.match(short.stderr, /at least 20 characters/);
+
+  // --rounds 3 is refused.
+  const badRounds = board(c, "extend", "x-ref", "--by", "human", "--rounds", "3", "--note", "owner approved the extra round in chat");
+  assert.equal(badRounds.status, 1, badRounds.stderr);
+
+  // From ready is refused naming the stage.
+  editTicket(c, "x-ref", (t) => { t.stage = "ready"; });
+  const fromReady = board(c, "extend", "x-ref", "--by", "human", "--rounds", "1", "--note", "owner approved the extra round in chat");
+  assert.equal(fromReady.status, 1, fromReady.stderr);
+  assert.match(fromReady.stderr, /ticket is ready/);
+});
+
+test("extend: from working keeps the lock and assignment", () => {
+  const c = mk();
+  workingTicket(c, "x-work");
+  const before = JSON.parse(bytes(ticketFile(c, "x-work")));
+  assert.equal(before.stage, "working");
+  assert.equal(before.assignment.owner, "s1");
+  assert.equal(fs.existsSync(lockDir(c, "x-work")), true);
+  const ext = board(c, "extend", "x-work", "--by", "human", "--rounds", "2", "--note", "owner approved two extra rounds in chat");
+  assert.equal(ext.status, 0, ext.stderr);
+  assert.equal(ext.ticket.stage, "working", "extend from working stays working");
+  assert.equal(ext.ticket.assignment.owner, "s1", "extend from working keeps the assignment");
+  assert.equal(fs.existsSync(lockDir(c, "x-work")), true, "extend from working keeps the lock");
+  assert.equal(ext.ticket.extensions.length, 1);
+  assert.equal(ext.ticket.extensions[0].rounds, 2);
+  assert.equal(ext.ticket.extensions[0].lap, 0);
+});
+
+test("extend: dup-after-extend — re-recording the same review after an extension adds no round", () => {
+  const c = mk();
+  workingTicket(c, "x-dup-ext");
+  const sha = landBlastFile(c);
+  round(c, "x-dup-ext", { findingsMarker: "r1", reviewed: sha });
+  round(c, "x-dup-ext", { findingsMarker: "r2", reviewed: sha });
+  round(c, "x-dup-ext", { findingsMarker: "r3", reviewed: sha }); // at cap
+  board(c, "extend", "x-dup-ext", "--by", "human", "--rounds", "1", "--note", "owner approved the extra round in chat");
+  claim(c, "x-dup-ext", "s1");
+  // Re-record round 3 (same sha + findings) — the dup path runs before the cap check, so it succeeds.
+  const again = round(c, "x-dup-ext", { findingsMarker: "r3", reviewed: sha });
+  assert.equal(again.status, 0, again.stderr);
+  assert.equal(again.ticket.rounds.length, 3, "the dup adds no round");
+  assert.equal(again.ticket.stage, "working");
+  // A genuinely new review (round 4) records normally now that the cap is 4.
+  const fourth = round(c, "x-dup-ext", { findingsMarker: "r4-new", reviewed: sha });
+  assert.equal(fourth.status, 0, fourth.stderr);
+  assert.equal(fourth.ticket.rounds.length, 4);
+});
+
 test("round: re-recording the same review (same sha + findings) adds no round and never caps", () => {
   const c = mk();
   workingTicket(c, "p2-dup");
