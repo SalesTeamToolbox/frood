@@ -545,7 +545,7 @@ trap: a `user` line holding only tool_results is not a prompt
 
 ### frood-learn sweep dump
 handler: bin/learn/sweep.mjs (runSweep: sources → timeline → buildGraph + coverage)
-decides: timeline/graph/coverage JSON for a --since/--until window, emitted by `frood-learn --dump-timeline --format json`
+decides: timeline/graph/coverage JSON for a --since/--until window; `frood-learn --dump-timeline` always emits JSON (never the summary), a window/`--since` sweep without `--dump-timeline` prints the human summary, `--format json` forces JSON and `--format text` forces the summary
 sibling traps: frood-learn Claude Code child review
 
 ### orchestrator handoff write
