@@ -52,3 +52,21 @@ test("gauntlet handoff-card bullet names the Pace: line", () => {
   assert.match(bullet, /`Pace:`/);
   assert.match(bullet, /`Reset:`/);
 });
+
+test("WAITING / NEEDS YOU / BLOCKED cards end with the one-line status bash fence", () => {
+  const fenceRe = /^[ ]*```bash\n([^\n]+)\s*\n[ ]*```/m;
+  const expected = `node {{ORCH_REPO}}/bin/status.mjs <tickets this stream waits on>`;
+  for (const n of ["frood-orchestrator.md", "frood-next.md"]) {
+    const m = CMD(n).match(fenceRe);
+    assert.ok(m, `${n}: single-line \`\`\`bash fence with the status command`);
+    const line = m[1].trimStart();
+    assert.ok(line.startsWith("node {{ORCH_REPO}}/bin/status.mjs"), `${n}: fence line starts with the status command`);
+    assert.equal(line, expected, `${n}: fence line is exactly the status command`);
+    assert.ok(!line.includes("$"), `${n}: fence line has no \$`);
+  }
+  assert.match(
+    CMD("frood-orchestrator.md"),
+    /WAITING,\s+NEEDS\s+YOU\s+and\s+BLOCKED\s+cards\s+end\s+with\s+the\s+one-line\s+status\s+fence/,
+    "frood-orchestrator.md names the rule for the three waiting statuses",
+  );
+});

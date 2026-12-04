@@ -170,6 +170,15 @@ The tab title is set by the `orchestrator-handoff.js` hook to `[<stream>] <repo>
    **NEEDS YOU** handoff card). Every stop in this session ends with the handoff card from `/frood-orchestrator`
    ("At every module boundary").
 
+   When the stream is held or waiting — the board ticket is held, or this session started a run whose report is
+   awaited — the report ends with exactly one fenced block tagged `bash` holding one line:
+
+   ```bash
+   node {{ORCH_REPO}}/bin/status.mjs <tickets this stream waits on>
+   ```
+
+   — no `$`, no output in the fence, nothing after it. A held ticket's report is one line why held, then the fence.
+
 <!-- cc-only -->
 **Claude plan usage (Claude Code desktop only).** At session start, before each dispatch and at each module
 boundary, call the `get_usage` tool and pipe its JSON to

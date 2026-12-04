@@ -465,6 +465,19 @@ trap: never overwrites an existing `ticket.json` with different content (exit 4 
 handler: orchestrator/bin/dispatch.mjs status (board tickets in active stages, live oc-worker runs from `~/.config/orchestrator/runs`, stream last-event ages from `~/.config/orchestrator/streams`); orchestrator/hooks/cross-harness-statusline.js (the `--line` segment on statusline line 2 and the `dispatch` key in `--json`)
 decides: a single ≤120-char status line showing `building`/`ready` counts and live worker runs (dead pid or output past its idle limit marked `⚠`), computed in-process by importing `dispatch.mjs` — never spawning node; absent when no `.opencode/board/` is found. Contract: `--line` and `--json` are stable for a later desktop-app poller.
 
+### status.mjs (one-command status, Run button)
+handler: orchestrator/bin/status.mjs (status.mjs [ticket…] [--json])
+decides: nothing — a read-only roll-up: `building` rows from `dispatch.mjs status` (in-process `statusData`), `held`
+from `dispatch.mjs plan <ticket>` first lines (cut at 160 chars; no tickets named → the tickets of streams in state
+pending/consumed whose board stage is queued), `streams` name/state/`next` (cut at 100 chars; done/parked omitted)
+from `~/.config/orchestrator/streams/*.json` (honouring `ORCH_HOME`), `merged` from `git log --oneline --merges
+origin/main` (last 5 subjects, cut at 100 chars, timeout 10 s), `claude` 5 h % / weekly % / resets-in / snapshot age
+from the stored `cc-usage.mjs latest` snapshot (never a live usage call; no snapshot → `claude: no snapshot`), `go`
+one line from `pace-read.mjs` `readGoPace`; every failing section prints `<section>: <message>` and the command still
+exits 0
+sibling: the card rule in orchestrator/commands/frood-orchestrator.md — WAITING / NEEDS YOU / BLOCKED cards end with
+one `bash` fence holding `node {{ORCH_REPO}}/bin/status.mjs <tickets this stream waits on>` (Run button target)
+
 ### dispatch-status desktop mod
 handler: orchestrator/mods/dispatch-status/hooks/register.ts (session.start polls `dispatch.mjs status --line --session <$.session.id()>` every 10 s and sets `$.ui.status`); orchestrator/bin/dispatch.mjs heldBy (the `--session` filter: assignment.session/owner, or the ticket-named stream's held_session); orchestrator/manifest.json `mods` kind → `~/.claude/frood-mods`
 decides: the status entry (desktop footer / terminal line) showing only the tickets this session holds; empty → no entry. Loaded in every session only when `CLAUDE_CODE_PLUGIN_DIRS` in `~/.claude/settings.json` env names `~/.claude/frood-mods/dispatch-status`.
