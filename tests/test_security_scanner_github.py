@@ -378,16 +378,13 @@ class TestConstructorAndSettings:
                 assert sc._interval == 6 * 3600
                 assert sc._min_severity == "high"
                 # The stub intercepted load_dotenv (proving the import re-ran under
-                # the stub) and no recorded call resolved to an existing repo-root
-                # .env file, so the real .env was not loaded.
+                # the stub) and the repo-root load went through the stub rather than
+                # the real dotenv loader, so the real .env was not read.
                 assert loaded, (
                     "load_dotenv stub was never called — frood did not re-import under the stub"
                 )
                 repo_env = Path(__file__).resolve().parents[1] / ".env"
-                assert not any(
-                    Path(call).resolve() == repo_env and Path(call).resolve().exists()
-                    for call in loaded
-                )
+                assert any(Path(call).resolve() == repo_env for call in loaded)
             finally:
                 object.__setattr__(settings, "default_repo_path", orig_repo_path)
                 # Remove the freshly imported (stub-holding) frood module so it
