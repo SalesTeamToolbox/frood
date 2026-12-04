@@ -801,6 +801,25 @@ test("worker-nvidia: a 429 before any output waits and retries Nvidia fresh — 
   assert.equal(calls[1].at(-1), calls[0].at(-1), "the retry carries the original prompt");
 });
 
+test("worker-nvidia: OpenCode's own retry 429s reach the machine-wide Nvidia cap, throttled per run", async () => {
+  const { readNvidiaState, nvidiaCap } = await import("../bin/slots.mjs");
+  const stateOf = (r) => readNvidiaState(path.join(r.dir, ".config", "orchestrator", "slots"));
+  // default throttle (60 s): three retries in one run are one record
+  const one = run({ FAKE_OC_RETRY429: "3" }, "--agent", "worker-nvidia");
+  assert.equal(one.status, 0, one.stdout + one.stderr);
+  assert.equal(stateOf(one)?.strikes, 1, "recorded once although the attempt finished cleanly");
+  // no throttle: every retry is a strike, and the cap for the next admission drops to the floor of 2
+  const three = run({ FAKE_OC_RETRY429: "3", ORCH_NVIDIA_RETRY_RECORD_MS: "0" }, "--agent", "worker-nvidia");
+  assert.equal(three.status, 0, three.stdout + three.stderr);
+  const st = stateOf(three);
+  assert.equal(st?.strikes, 3);
+  assert.equal(nvidiaCap({ env: {}, now: st.last429, state: st }).cap, 2);
+  // a non-Nvidia agent's retries never touch the Nvidia cap
+  const other = run({ FAKE_OC_RETRY429: "3", ORCH_NVIDIA_RETRY_RECORD_MS: "0" });
+  assert.equal(other.status, 0, other.stdout + other.stderr);
+  assert.equal(stateOf(other), null);
+});
+
 test("non-nvidia agent: a 429 before any output still hops down the chain", () => {
   const state = tmp();
   CLEAN.push(state);
@@ -2540,6 +2559,8 @@ test("nvidia cap: admission is by live-holder count, not slot index (cap 1, slot
   CLEAN.push(process.env.ORCH_HOME);
   delete process.env.NVIDIA_SLOTS;
   process.env.NVIDIA_SLOTS_MAX = "2"; // a 429 halves 2 -> 1
+  const savedMin = process.env.NVIDIA_SLOTS_MIN;
+  process.env.NVIDIA_SLOTS_MIN = "1"; // the default floor is 2
   try {
     const { acquireProviderSlot } = await import("../bin/oc-worker.mjs");
     const { nvidiaCapNow, recordNvidia429 } = await import("../bin/slots.mjs");
@@ -2573,6 +2594,8 @@ test("nvidia cap: admission is by live-holder count, not slot index (cap 1, slot
     if (savedSlots !== undefined) process.env.NVIDIA_SLOTS = savedSlots;
     if (savedMax === undefined) delete process.env.NVIDIA_SLOTS_MAX;
     else process.env.NVIDIA_SLOTS_MAX = savedMax;
+    if (savedMin === undefined) delete process.env.NVIDIA_SLOTS_MIN;
+    else process.env.NVIDIA_SLOTS_MIN = savedMin;
   }
 });
 
@@ -2667,9 +2690,10 @@ test("nvidia cap: a 429 inside the cooldown halves the cap (max 2 -> 1)", async 
   fs.mkdirSync(slotDir_(home), { recursive: true });
   fs.writeFileSync(path.join(slotDir_(home), "provider-nvidia.state.json"), JSON.stringify({ last429: Date.now() }));
   // NVIDIA_SLOTS_MAX=2: a 429 halves it to 1, so the second run must wait.
-  const a = startNvidia(home, "a", { delay: 1200, extraEnv: { NVIDIA_SLOTS_MAX: "2" } });
+  // NVIDIA_SLOTS_MIN=1: the default floor of 2 would keep the cap at 2.
+  const a = startNvidia(home, "a", { delay: 1200, extraEnv: { NVIDIA_SLOTS_MAX: "2", NVIDIA_SLOTS_MIN: "1" } });
   await sleep(400);
-  const b = startNvidia(home, "b", { delay: 100, extraEnv: { NVIDIA_SLOTS_MAX: "2" } });
+  const b = startNvidia(home, "b", { delay: 100, extraEnv: { NVIDIA_SLOTS_MAX: "2", NVIDIA_SLOTS_MIN: "1" } });
   await sleep(500);
   assert.ok(a.started());
   assert.ok(!b.started(), "b waits: the cap is 1 inside the cooldown");

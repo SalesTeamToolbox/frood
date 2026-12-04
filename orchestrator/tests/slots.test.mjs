@@ -578,10 +578,34 @@ test("nvidiaCap: a 429 halves the cap, then steps up one per quiet cooldown (def
   assert.equal(cap(4 * C), 9);
   assert.equal(cap(5 * C), 10);
   assert.equal(cap(50 * C), 10, "never more than the max");
-  assert.equal(cap(0, { NVIDIA_SLOTS_MAX: "3" }), 1, "floor(3/2) = 1");
+  assert.equal(cap(0, { NVIDIA_SLOTS_MAX: "3" }), 2, "floor(3/2) = 1, raised to NVIDIA_SLOTS_MIN (2)");
+  assert.equal(cap(0, { NVIDIA_SLOTS_MAX: "3", NVIDIA_SLOTS_MIN: "1" }), 1, "NVIDIA_SLOTS_MIN is configurable");
   assert.equal(cap(0, { NVIDIA_SLOTS_MAX: "1" }), 1, "never below 1");
   assert.equal(cap(C, { NVIDIA_SLOTS_MAX: "4" }), 3);
   assert.equal(cap(1500, { NVIDIA_COOLDOWN_MS: "1000" }), 6, "cooldown is configurable");
+});
+
+test("nvidiaCap: each further strike halves again, floored at NVIDIA_SLOTS_MIN (default 2), then recovers one per cooldown", () => {
+  const t = 1e12;
+  const cap = (strikes, since = 0, env = {}) => nvidiaCap({ env, now: t + since, state: { last429: t, strikes } }).cap;
+  assert.equal(cap(1), 5);
+  assert.equal(cap(2), 2, "10 / 4");
+  assert.equal(cap(3), 2, "never below the floor of 2");
+  assert.equal(cap(50), 2);
+  assert.equal(cap(3, C), 3);
+  assert.equal(cap(3, 8 * C), 10, "back to the max after eight quiet cooldowns");
+  assert.equal(cap(3, 0, { NVIDIA_SLOTS_MAX: "1" }), 1, "the floor never exceeds the max");
+});
+
+test("recordNvidia429: a 429 within one cooldown of the last is a further strike; a later one starts over", () => {
+  const dir = path.join(tmp(), "slots");
+  recordNvidia429(dir, 1e12, { env: {} });
+  recordNvidia429(dir, 1e12 + C - 1, { env: {} });
+  assert.deepEqual(readNvidiaState(dir), { last429: 1e12 + C - 1, strikes: 2 });
+  recordNvidia429(dir, 1e12 + 3 * C, { env: {} });
+  assert.deepEqual(readNvidiaState(dir), { last429: 1e12 + 3 * C, strikes: 1 });
+  recordNvidia429(dir, 1e12 + 3 * C + 500, { env: { NVIDIA_COOLDOWN_MS: "100" } });
+  assert.equal(readNvidiaState(dir).strikes, 1, "the cooldown is configurable");
 });
 
 test("nvidiaCap: a fixed NVIDIA_SLOTS overrides the adaptive cap in both directions", () => {
@@ -599,7 +623,7 @@ test("nvidia state file: atomic write, read back, cap change logged once per cha
   assert.equal(readNvidiaState(dir), null);
   assert.equal(nvidiaCapNow(dir, { env, now: 1e12 }).cap, 10);
   recordNvidia429(dir, 1e12);
-  assert.deepEqual(readNvidiaState(dir), { last429: 1e12 });
+  assert.deepEqual(readNvidiaState(dir), { last429: 1e12, strikes: 1 });
   assert.ok(!fs.readdirSync(dir).some((n) => n.endsWith(".tmp")), "no tmp file left behind");
   assert.equal(nvidiaCapNow(dir, { env, now: 1e12 + 10 }).cap, 5);
   assert.equal(nvidiaCapNow(dir, { env, now: 1e12 + 20 }).cap, 5);

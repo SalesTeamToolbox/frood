@@ -33,8 +33,10 @@
 // - Machine-wide Nvidia provider slot: a run whose model starts with `nvidia/` first claims one of the lock dirs
 //   `provider-nvidia-<i>` beside the worker slots, then a machine slot. One API key means one 429 budget, so Nvidia
 //   runs are capped across every ticket and role. The cap is adaptive: NVIDIA_SLOTS_MAX (default 10) with no recent
-//   429; an Nvidia rate-limit/quota classification is recorded in provider-nvidia.state.json, halves the cap
-//   (never below 1), and it steps back up one per quiet NVIDIA_COOLDOWN_MS (default 300000). NVIDIA_SLOTS=N
+//   429; an Nvidia rate-limit/quota classification, or one of OpenCode's own retry 429s (recorded at most once per
+//   ORCH_NVIDIA_RETRY_RECORD_MS, default 60000, per run), is recorded in provider-nvidia.state.json; each 429 within
+//   a cooldown of the last halves the cap again (never below NVIDIA_SLOTS_MIN, default 2), and it steps back up one
+//   per quiet NVIDIA_COOLDOWN_MS (default 300000). NVIDIA_SLOTS=N
 //   (positive integer) is a fixed cap that turns adaptive off. In-flight runs keep their slot; only new admissions
 //   see a lower cap. Cap changes are logged to slot-decisions.log. Waiting takes no machine slot and does not spend
 //   --timeout-min; a chain hop to a non-Nvidia agent holds none. ORCH_NVIDIA_POLL_MS (default 3000) is the poll
@@ -2109,6 +2111,11 @@ export async function runWorker(a) {
         return candidates.length === 1 ? candidates[0] : null;
       };
       let buf = "";
+      // OpenCode retries a 429 itself (up to ~11 times) before an attempt fails, so a saturated key can throttle a run
+      // for hours without one failed attempt. Feed those retries to the machine-wide Nvidia cap, throttled per run.
+      const nvRun = !isCc && (isNvidiaModel(wanted) || isNvidiaAgent(a.agent));
+      const retryRecordMs = Number(process.env.ORCH_NVIDIA_RETRY_RECORD_MS ?? 60_000);
+      let retryRecordedAt = -Infinity;
       child.stdout.on("data", (d) => {
         lastOut = Date.now();
         stallSince = lastOut; // real output restarts both the silence measure and the stall decision
@@ -2120,6 +2127,14 @@ export async function runWorker(a) {
           const line = buf.slice(0, i);
           buf = buf.slice(i + 1);
           lines.push(line);
+          if (nvRun && line.includes('"retry"') && line.includes("429") && Date.now() - retryRecordedAt >= retryRecordMs) {
+            let ev = null;
+            try { ev = JSON.parse(line); } catch {}
+            if (ev?.type === "retry" && (ev.error?.status === 429 || /HTTP 429/.test(ev.error?.message || ""))) {
+              retryRecordedAt = Date.now();
+              try { recordNvidia429(slotDir()); } catch {}
+            }
+          }
           // Live progress: one stderr line per agent event, never the prompt body.
           if (progressOn && line.trim().startsWith("{")) {
             let ev = null;
@@ -2321,7 +2336,7 @@ export async function runWorker(a) {
       }
       const resumeReason = !clean && !r.killReason ? resumableReason(classifyErrors, wanted || (isNvidiaAgent(a.agent) ? `nvidia/${a.agent}` : null)) : null;
       // An Nvidia rate limit shrinks the machine-wide Nvidia cap for the next admissions (slots.mjs nvidiaCap).
-      if (isNvidiaModel(wanted) && (resumeReason === "quota" || resumeReason === "rate-limit")) {
+      if ((isNvidiaModel(wanted) || isNvidiaAgent(a.agent)) && (resumeReason === "quota" || resumeReason === "rate-limit")) {
         try { recordNvidia429(slotDir()); } catch {}
       }
       const interrupted = r.killReason === "stalled" || resumeReason != null;

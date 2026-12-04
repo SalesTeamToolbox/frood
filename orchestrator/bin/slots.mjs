@@ -225,9 +225,14 @@ function decisionLogFile(env = process.env) {
 // Measured 2026-11-26..28: 89 Nvidia runs, 6 hit a 429 and all 6 resumed on their session (0 failed), while
 // waiting for a slot under the old cap of 3 (1 after any 429, +1 per 10 min) cost 2.2 h. A 429 is a pause, not
 // a failure, so the cap only backs off by half.
+// 2026-12-04: five Nvidia workers on one key sat at the old floor of 5 for 3 hours; one run logged 616 OpenCode
+// retries of a 429 that never reached this cap (only a whole failed attempt did). Now each 429 within one cooldown
+// of the last is a further strike, and the cap is floor(max / 2^strikes), never below NVIDIA_SLOTS_MIN (default 2):
+// with max 10, one 429 -> 5, a second inside 5 min -> 2. oc-worker records OpenCode's own retry 429s too.
 // Pure: takes env, now and state ({ last429 } or null); the state file helpers below do the I/O.
 const nvInt = (v) => (/^[1-9]\d*$/.test(String(v ?? "").trim()) ? Number(String(v).trim()) : null);
 export const NVIDIA_DEFAULT_MAX = 10;
+export const NVIDIA_DEFAULT_MIN = 2;
 export const NVIDIA_DEFAULT_COOLDOWN_MS = 300000;
 
 export function nvidiaCap({ env = process.env, now = Date.now(), state = null } = {}) {
@@ -238,8 +243,10 @@ export function nvidiaCap({ env = process.env, now = Date.now(), state = null } 
   const last = Number.isFinite(state?.last429) ? state.last429 : null;
   if (last === null) return { cap: max, fixed: false, max, last429: null };
   const quiet = Math.max(0, now - last);
-  const floor = Math.max(1, Math.floor(max / 2));
-  return { cap: Math.min(max, floor + Math.floor(quiet / cooldown)), fixed: false, max, last429: last };
+  const strikes = Number.isInteger(state?.strikes) && state.strikes > 0 ? state.strikes : 1;
+  const min = Math.min(max, nvInt(env.NVIDIA_SLOTS_MIN) ?? NVIDIA_DEFAULT_MIN);
+  const floor = Math.max(min, Math.floor(max / 2 ** Math.min(strikes, 30)));
+  return { cap: Math.min(max, floor + Math.floor(quiet / cooldown)), fixed: false, max, last429: last, strikes };
 }
 
 const nvidiaStateFile = (dir) => path.join(dir, "provider-nvidia.state.json");
@@ -284,12 +291,17 @@ export function writeClearState(dir, state) {
 
 export function readNvidiaState(dir) {
   const st = readJson(nvidiaStateFile(dir));
-  return st && Number.isFinite(st.last429) ? { last429: st.last429 } : null;
+  if (!st || !Number.isFinite(st.last429)) return null;
+  return { last429: st.last429, strikes: Number.isInteger(st.strikes) && st.strikes > 0 ? st.strikes : 1 };
 }
 
-// An Nvidia rate-limit or quota was classified: remember when. tmp + rename, so a reader never sees half a file.
-export function recordNvidia429(dir, now = Date.now()) {
-  writeJsonAtomic(nvidiaStateFile(dir), { last429: now });
+// An Nvidia 429 (a classified rate-limit/quota, or one of OpenCode's own retries): remember when, and count it as a
+// further strike when it lands within one cooldown of the last. tmp + rename, so a reader never sees half a file.
+export function recordNvidia429(dir, now = Date.now(), { env = process.env } = {}) {
+  const prev = readNvidiaState(dir);
+  const cooldown = nvInt(env.NVIDIA_COOLDOWN_MS) ?? NVIDIA_DEFAULT_COOLDOWN_MS;
+  const strikes = prev && now - prev.last429 < cooldown ? prev.strikes + 1 : 1;
+  writeJsonAtomic(nvidiaStateFile(dir), { last429: now, strikes });
 }
 
 // The cap for a new admission now. Appends one decision line (decisionLog) when it differs from the last cap
@@ -298,7 +310,7 @@ export function nvidiaCapNow(dir, { env = process.env, now = Date.now() } = {}) 
   const r = nvidiaCap({ env, now, state: readNvidiaState(dir) });
   const prev = readJson(nvidiaCapFile(dir))?.cap ?? null;
   if (prev !== r.cap) {
-    const why = r.fixed ? "NVIDIA_SLOTS fixed" : r.last429 === null ? "no recent 429" : `429 at ${new Date(r.last429).toISOString()}`;
+    const why = r.fixed ? "NVIDIA_SLOTS fixed" : r.last429 === null ? "no recent 429" : `429 at ${new Date(r.last429).toISOString()}, strike ${r.strikes}`;
     try {
       decisionLog({ provider: "nvidia", cap: r.cap, prev, reason: `nvidia cap ${prev ?? "-"} -> ${r.cap} (${why})` }, { env });
       writeJsonAtomic(nvidiaCapFile(dir), { cap: r.cap });

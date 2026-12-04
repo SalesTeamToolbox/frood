@@ -7,6 +7,7 @@
 //   drop-once    -> `drop` on the first call (marker file in FAKE_OC_STATE_DIR), normal finish on the resumed call;
 //                   every call's argv is appended to FAKE_OC_STATE_DIR/calls.jsonl
 //   once-rate429 -> an HTTP 429 rate-limit error before any output on the first call, normal finish after
+//   FAKE_OC_RETRY429=N (any mode reaching the normal finish) -> first emits N OpenCode `retry` events for an HTTP 429
 //   midrun-quota-once -> text + `text-then-quota`-style 429 on the first call, normal finish on the resumed call
 //   orphan       -> spawns a detached grandchild (sleeps 60 s, pid in FAKE_OC_STATE_DIR/grandchild.pid), waits
 //                   FAKE_OC_ORPHAN_WAIT ms (default 4000) so a watcher can see it, then finishes like `ok` and exits,
@@ -301,6 +302,11 @@ else if (mode === "fail") {
 } else {
   const ev = (type, part) => process.stdout.write(JSON.stringify({ type, sessionID: session, part: { sessionID: session, messageID: "msg_2", ...part } }) + "\n");
   ev("step_start", { type: "step-start" });
+  for (let i = 0; i < Number(process.env.FAKE_OC_RETRY429 || 0); i++) {
+    // OpenCode's own retry event, shape copied from a real Nvidia run (2026-12-04)
+    process.stdout.write(JSON.stringify({ type: "retry", timestamp: Date.now(), sessionID: session, messageID: "msg_2", attempt: i + 2, nextRetryAt: Date.now() + 2000,
+      error: { type: "provider.rate-limit", message: 'Provider request failed with HTTP 429: {"status":429,"title":"Too Many Requests"}', status: 429 } }) + "\n");
+  }
   if (mode !== "silent") {
     ev("text", { type: "text", text: `VERDICT: APPROVED\nagent=${agent}\n` });
     if (process.env.FAKE_OC_BLAST) ev("text", { type: "text", text: "BLAST RADIUS:\n- a.js: no callers affected\nTOKEN SURFACE:\n- ok — no token surface\n" });
