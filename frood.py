@@ -465,12 +465,24 @@ def main():
             sys.exit(1)
 
         loop = asyncio.new_event_loop()
+        stop_requested = []
+
+        def _handle_stop(sig):
+            stop_requested.append(sig)
+            loop.create_task(frood.shutdown())  # noqa: RUF006  (fire-and-forget shutdown task)
+
         if sys.platform != "win32":
             for sig in (signal.SIGINT, signal.SIGTERM):
-                loop.add_signal_handler(sig, lambda: loop.create_task(frood.shutdown()))
+                loop.add_signal_handler(sig, _handle_stop, sig)
 
         try:
             loop.run_until_complete(frood.start())
+        except asyncio.CancelledError:
+            if stop_requested:
+                logger.info("Frood stopped (signal)")
+                sys.exit(0)
+            logger.critical("Frood crashed: cancelled without a stop signal", exc_info=True)
+            sys.exit(1)
         except KeyboardInterrupt:
             loop.run_until_complete(frood.shutdown())
         except Exception as exc:

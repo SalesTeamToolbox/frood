@@ -11,11 +11,11 @@ Frood exposes the following unified endpoints on `:8002`:
 
 | Endpoint | Status |
 |---|---|
-| `POST /llm/v1/chat/completions` | ✅ Live — SSE streaming + tool-call passthrough, routes to Zen / NVIDIA / Anthropic / OpenAI based on model ID |
-| `POST /llm/v1/embeddings` | ✅ Live — passthrough to NVIDIA or OpenAI |
-| `POST /llm/v1/messages` | ✅ Live — Anthropic-compatible for Claude Code `/model` switching |
-| `GET /llm/v1/models` | ✅ Live — enumerates all PROVIDER_MODELS entries |
-| `GET /llm/config` | ✅ Live — client discovery metadata |
+| `POST /llm/v1/chat/completions` | ✅ Live — SSE streaming + tool-call passthrough, routes to Zen / NVIDIA / Anthropic / OpenAI based on model ID (gateway token required) |
+| `POST /llm/v1/embeddings` | ✅ Live — passthrough to NVIDIA or OpenAI (gateway token required) |
+| `POST /llm/v1/messages` | ✅ Live — Anthropic-compatible for Claude Code `/model` switching (gateway token required) |
+| `GET /llm/v1/models` | ✅ Live — enumerates all PROVIDER_MODELS entries (gateway token required) |
+| `GET /llm/config` | ✅ Live — client discovery metadata (gateway token required) |
 
 ### Working providers (verified 2026-04-14)
 

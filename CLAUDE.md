@@ -137,7 +137,7 @@ After task completes: `claude plugins disable "<name>@claude-plugins-official"`
 - `hooks-reference.md` — Full hook table, protocol, architecture diagram
 - `architecture-patterns.md` — Plugin architecture, tool/extension/skill patterns, MCP, security layers
 - `development-workflow.md` — Pre/post coding checklists, test writing rules
-- `pitfalls-archive.md` — All resolved pitfalls (1-124)
+- `pitfalls-archive.md` — All resolved pitfalls (1-129)
 - `project-structure.md` — Complete directory tree
 - `configuration.md` — All 80+ environment variables
 - `new-components.md` — Procedures for adding tools, skills, providers
