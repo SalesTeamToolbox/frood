@@ -48,10 +48,13 @@ PROVIDER_MODELS = {
         # Real NVIDIA build.nvidia.com catalog IDs — verified via /v1/models 2026-04-14.
         # The previous `:free` suffixes were fabricated and returned 404; the fake entries
         # are gone. All IDs below exist in NVIDIA's live catalog.
+        # The `coding` entry was replaced 2026-11-28: the retired coder model returns
+        # 410 Gone from integrate.api.nvidia.com/v1/chat/completions; it is now
+        # minimaxai/minimax-m3.1-flash.
         "fast": "meta/llama-3.2-3b-instruct",
         "general": "qwen/qwen3.5-397b-a17b",
         "reasoning": "qwen/qwq-32b",
-        "coding": "qwen/qwen3-coder-480b-a35b-instruct",
+        "coding": "minimaxai/minimax-m3.1-flash",
         "content": "writer/palmyra-creative-122b",
         "research": "deepseek-ai/deepseek-v3.2",
         "monitoring": "meta/llama-3.2-1b-instruct",
