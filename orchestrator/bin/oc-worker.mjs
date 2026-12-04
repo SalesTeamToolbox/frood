@@ -1812,7 +1812,7 @@ export async function runWorker(a) {
   fs.mkdirSync(path.dirname(out), { recursive: true });
   // Live registry for the dashboard: one file per running oc-worker, removed when it ends.
   // Register as "queued" before taking any slot, so the desk shows queued runs distinguishable from running.
-  const run = registerRun({ agent: a.agent, model, title, dir, out, started: Date.now(), queuedSince: Date.now(), idleMin: a.idleMin, timeoutMin: a.timeoutMin, stream: a.stream ?? null, session: a.session ?? null, state: "queued" });
+  const run = registerRun({ agent: a.agent, role: a.role ?? null, ticket: ticketIdOf(out), model, title, dir, out, started: Date.now(), queuedSince: Date.now(), idleMin: a.idleMin, timeoutMin: a.timeoutMin, stream: a.stream ?? null, session: a.session ?? null, state: "queued" });
   const kickTimer = setInterval(() => run.touch(), 20_000);
   // One stderr line when each wait begins and then at most once a minute, naming the slot holders.
   let waitLineAt = 0;
@@ -2699,6 +2699,7 @@ export function activeRuns(now = Date.now()) {
       pidAlive,
       elapsed: Number.isFinite(r.started) ? fmtDur(now - r.started) : "?",
       outAge: outAge == null ? null : fmtDur(outAge),
+      out_age_ms: outAge,
       state,
       detail,
     };
