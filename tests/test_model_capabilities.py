@@ -113,6 +113,8 @@ class TestProviderForModel:
         assert provider_for_model("o1") == "openai"
         assert provider_for_model("zen:qwen3.6-plus-free") == "opencode-go"
         assert provider_for_model("qwen3.6-plus-free") == "opencode-go"
+        assert provider_for_model("opencode-go/muse-spark-1.3-contributor") == "opencode-go"
+        assert provider_for_model("opencode-go:x") == "opencode-go"
 
     def test_unknown_returns_none(self):
         assert provider_for_model("no-such-model") is None
