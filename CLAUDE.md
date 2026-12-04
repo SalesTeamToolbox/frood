@@ -13,62 +13,42 @@ make check                       # Run lint + tests together
 
 ## Claude Code Provider Switching
 
-Frood provides easy switching between Claude Code subscription and Zen API (free models).
+`python frood-cc-launcher.py` launches terminal Claude Code through Frood's
+gateway at `http://127.0.0.1:8000/gw` with strict routing: the gateway serves
+the picked model exactly — never a silent substitution, never an early
+refusal.
 
 ### Prerequisites
 - Frood must be running: `python frood.py`
-- Zen API key configured in `.env` as `ZEN_API_KEY`
 
-### Usage
+### Modes
 
-Terminal Claude Code runs through Frood's gateway (`/frood-cc` slash command).
-Strict routing: the picked model is the served model.
+`python frood-cc-launcher.py <mode>` (run from the Frood repo root):
+
+- `all` (default) — Claude Code through the gateway with all connected providers/models discoverable in `/model` (recommended).
+- `go` — Claude Code using OpenCode Go models through the gateway.
+- `zen` — Claude Code using OpenCode Zen free models through the gateway.
+- `nvidia` — Claude Code using Nvidia models through the gateway.
+- `cc` — Claude Code on the normal Anthropic subscription (no gateway; clears tier vars).
+- `status` — Print one-line Frood health, gateway reachability/auth, tier ids, live providers, current mode.
+- `handover` — Move live desktop sessions to gateway terminals (one picker, no ids).
+
+### Examples
 
 ```bash
-# Direct launch (from the Frood repo root)
-python frood-cc-launcher.py go      # OpenCode Go (same allowance as oc-workers)
-python frood-cc-launcher.py zen     # OpenCode Zen (free models)
-python frood-cc-launcher.py nvidia  # Nvidia (free models)
-python frood-cc-launcher.py cc      # Claude Code subscription (default)
-
-# Check status
+python frood-cc-launcher.py        # all connected providers (default)
+python frood-cc-launcher.py go
+python frood-cc-launcher.py zen
+python frood-cc-launcher.py nvidia
+python frood-cc-launcher.py cc     # back to the Claude Code subscription
 python frood-cc-launcher.py status
 ```
 
-### Available Models
+### Switching models
 
-**Zen API (free):**
-- `qwen3.6-plus-free` - Fast/coding
-- `minimax-m2.5-free` - General/marketing
-- `nemotron-3-super-free` - Reasoning/analysis
-- `big-pickle` - Content
-
-**Claude Code (subscription):**
-- `claude-haiku-4-5-20251001` - Fast
-- `claude-sonnet-4-6-20260217` - General
-- `claude-opus-4-6-20260205` - Reasoning
-- `claude-sonnet-4-6-20260217` - Coding/content
-
-### Switching Models
-
-In Claude Code, use `/model <name>` to switch:
-```
-/model qwen3.6-plus-free
-/model claude-sonnet-4-6-20260217
-```
-
-### Quick Commands
-
-```bash
-# Launcher with menu (shows all available models)
-cc
-
-# Direct launch
-cc cc           # Claude Code subscription (default)
-cc zen          # Zen API (free models)
-cc or           # OpenRouter (paid)
-cc status       # Show current configuration
-```
+Inside Claude Code, use `/model <name>` to pick from the live tier ids listed
+in `/gw/v1/models`. Run `python frood-cc-launcher.py status` for the live
+provider and tier ids — they are not hard-coded here.
 
 ## Frood Desktop App — documented in README.md ("## 🖥️ Frood Desktop App"); kept out of CLAUDE.md since it is loaded on every session.
 
