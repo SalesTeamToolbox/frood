@@ -29,6 +29,10 @@ const GIT_TIMEOUT_MS = 10000;
 const STREAM_SECTION_MAX = 12;
 
 class Usage extends Error {}
+// Thrown when the dispatch binary itself cannot be spawned for a ticket (missing
+// binary, ENOENT, spawn timeout). A non-zero exit from a *running* binary is a
+// per-ticket failure instead and is reported on that ticket's own line.
+class DispatchBinaryDown extends Error {}
 const cut = (s, n) => String(s ?? "").slice(0, n);
 const durMs = (ms) => {
   if (!Number.isFinite(ms) || ms < 0) return "n/a";
@@ -44,7 +48,7 @@ const pctOrNa = (v) => (v == null ? "n/a" : `${v}%`);
 function repoRoot(cwd) {
   try {
     const c = execFileSync("git", ["-C", cwd, "rev-parse", "--show-toplevel"], {
-      encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+      encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS,
     }).trim();
     return c || null;
   } catch { return null; }
@@ -62,7 +66,7 @@ function planFirstLine(ticket) {
   const r = spawnSync(process.execPath, [DISPATCH_BIN, "plan", ticket], {
     encoding: "utf8", timeout: DISPATCH_TIMEOUT_MS, stdio: ["ignore", "pipe", "pipe"],
   });
-  if (r.error) throw new Error(r.error.code === "ETIMEDOUT" ? "dispatch timeout" : r.error.message);
+  if (r.error) throw new DispatchBinaryDown(r.error.code === "ETIMEDOUT" ? "dispatch timeout" : r.error.message);
   if (r.status !== 0) throw new Error(`dispatch exit ${r.status ?? r.signal ?? "non-zero"}`);
   return (String(r.stdout || "").split(/\r?\n/).filter(Boolean)[0] || "").trimEnd();
 }
@@ -172,7 +176,25 @@ async function goSection() {
 
 function heldLines(tickets) {
   const lines = [];
-  for (const id of tickets) lines.push(planLine(id, planFirstLine(id)));
+  let failures = 0;
+  let lastMsg = "";
+  for (const id of tickets) {
+    try {
+      lines.push(planLine(id, planFirstLine(id)));
+    } catch (e) {
+      failures++;
+      lastMsg = String(e.message ?? e).slice(0, 60);
+      if (!(e instanceof DispatchBinaryDown)) {
+        // A ticket whose plan could not be built (e.g. a mistyped id, exit 2)
+        // prints its own unavailable line instead of taking down the section.
+        lines.push(`${id}: unavailable (${lastMsg})`);
+      }
+    }
+  }
+  // The section fails as a whole only when the dispatch binary itself cannot run
+  // for every ticket (spawn failure on all of them). A single mistyped id does
+  // not hide the other tickets' answers.
+  if (failures === tickets.length && tickets.length > 0) throw new Error(lastMsg);
   return lines;
 }
 
@@ -231,6 +253,6 @@ async function main(argv) {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main(process.argv.slice(2)).then((code) => process.exit(code)).catch((e) => {
     console.error(`status: ${e instanceof Error ? e.message : e}`);
-    process.exit(2);
+    process.exit(e instanceof Usage ? 2 : 0);
   });
 }

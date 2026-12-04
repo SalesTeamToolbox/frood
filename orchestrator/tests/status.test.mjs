@@ -199,6 +199,24 @@ test("dispatch failure -> held: unavailable (...) and exit 0", () => {
   assert.match(r.stdout, /^held: unavailable \(dispatch exit 1\)$/m);
 });
 
+// One mistyped ticket id must not take down the whole held section: the other
+// ticket's go/held line still prints, and the failing ticket prints its own
+// unavailable line. Exit stays 0.
+test("one failing ticket prints its own unavailable line; the other ticket's line still shows", () => {
+  const s = sandbox();
+  const repo = gitRepo();
+  const bin = path.join(s.home, "fake-dispatch-per-ticket.mjs");
+  fs.writeFileSync(bin, `const t = process.argv[3];\n` +
+    `if (t === "t-ok") { console.log("group 1: t-ok t-other"); process.exit(0); }\n` +
+    `console.error("not a board ticket id or a plan file"); process.exit(2);\n`);
+  const r = run(["t-ok", "t-typo"], { cwd: repo, env: { ORCH_HOME: s.home, ORCH_DISPATCH_BIN: bin } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(sectionBody(r.stdout, "held:"), [
+    "t-ok go (group 1)",
+    "t-typo: unavailable (dispatch exit 2)",
+  ]);
+});
+
 test("--json shape", () => {
   const s = sandbox();
   usageFixture(s.home);
