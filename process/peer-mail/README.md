@@ -88,5 +88,11 @@ reads/acks (with a reply back to A), and session A's inbox shows the wake-up.
 ## Related
 
 - Orchestrator hook: `hooks/peer-mail-session-id.js` (in the orchestrator repo)
-  injects a session's id at SessionStart and lists unread subjects.
+  injects a session's id at SessionStart and lists unread subjects. That hook also
+  upserts the session into the mailbox `peers` table at SessionStart (harness
+  `claude`, `directory` = cwd, `branch` = the repo's branch) and refreshes
+  `last_seen` on each UserPromptSubmit, so every Claude Code session is
+  addressable by `peer_send` / `peer_sessions` from session start without ever
+  calling `peer_register`. `peer_register` is still how a session sets its
+  `title` (and branch); the hook keeps any existing non-empty title.
 - Peer-mail carries wake-ups and links between sessions, never dumps.
