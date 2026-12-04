@@ -182,3 +182,23 @@ stayed open and the board read "working" with no live run.
   `desk: <reason>` subject and the reason/Stream/Event body (the nested-parent copy keeps the
   override subject with a `[nested <stream>]` marker); digest queueing, the `Also pending:` drain
   and the once-only ledger are unchanged.
+
+## status.json — the daemon's status snapshot (so-view-status)
+
+`orchestrator/bin/desk.mjs buildStatus({ now, runs })` returns the schema-1 object: `daemon`
+(pid/by/heartbeat_s from `readOwner`), `streams[]` (from `readStream` + `streamOrphaned` +
+`openEscalations`: ticket from the newest `queued` event resolved through its ticket.json,
+`stage` from `<repo>/.opencode/board/tickets/<slug>.json`, `waiting_on` by `mailClass`/run/stage,
+`open_escalations`, `digest_queued` from `readDigestQueue`), and `runs[]` (from the in-process
+`activeRuns` import — never a child process — with title/stream/ticket/role/agent/model,
+`elapsed_min` from `started`, `out_age_min` from `out_age_ms`, and the mapped `watchdog`). A
+throwing registry yields `runs: []` plus `runs_error`. `writeStatus()` writes it atomically at the
+end of each `driveOnce` tick (`finally`, never throws), only when the object without `at`, the ages
+and `heartbeat_s` differs from the last write, or once a minute. `desk.mjs status --watch
+[--interval 5]` renders it as two tables (streams, runs) from the file only; a missing file prints
+`no status.json yet (is the desk daemon running?)` and keeps polling; Ctrl-C exits 0. `oc-worker.mjs`
+adds `role`/`ticket` to the registry info and `out_age_ms` to each `activeRuns` row (additive).
+
+trap: status.json is daemon-written and read-only for every other process — renderers (the
+terminal `--watch`, the later desktop panel) never write it and never spawn git/board work, and
+plain `desk status` output stays byte-identical.
