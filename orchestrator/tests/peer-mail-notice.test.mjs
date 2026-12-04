@@ -331,13 +331,13 @@ test("SessionStart registers a peers row; output is byte-identical", () => {
   const dir = tmpDir();
   const repo = path.join(dir, "repo");
   fs.mkdirSync(repo, { recursive: true });
-  execFileSync("git", ["init", "-q", "-b", "review"], { cwd: repo, stdio: "ignore" });
-  execFileSync("git", ["-C", repo, "config", "user.email", "t@t"], { stdio: "ignore" });
-  execFileSync("git", ["-C", repo, "config", "user.name", "t"], { stdio: "ignore" });
+  execFileSync("git", ["init", "-q", "-b", "review"], { cwd: repo, stdio: "ignore", timeout: 10_000 });
+  execFileSync("git", ["-C", repo, "config", "user.email", "t@t"], { stdio: "ignore", timeout: 10_000 });
+  execFileSync("git", ["-C", repo, "config", "user.name", "t"], { stdio: "ignore", timeout: 10_000 });
   fs.writeFileSync(path.join(repo, "f"), "hi\n");
-  execFileSync("git", ["-C", repo, "add", "-A"], { stdio: "ignore" });
-  execFileSync("git", ["-C", repo, "commit", "-qm", "init"], { stdio: "ignore" });
-  const branch = String(execFileSync("git", ["-C", repo, "rev-parse", "--abbrev-ref", "HEAD"], { encoding: "utf8" })).trim();
+  execFileSync("git", ["-C", repo, "add", "-A"], { stdio: "ignore", timeout: 10_000 });
+  execFileSync("git", ["-C", repo, "commit", "-qm", "init"], { stdio: "ignore", timeout: 10_000 });
+  const branch = String(execFileSync("git", ["-C", repo, "rev-parse", "--abbrev-ref", "HEAD"], { encoding: "utf8", timeout: 10_000 })).trim();
   assert.notEqual(branch, "");
 
   const mdb = path.join(dir, "mailbox.db");
@@ -355,6 +355,45 @@ test("SessionStart registers a peers row; output is byte-identical", () => {
   assert.equal(row.first_seen, row.last_seen, "first_seen == last_seen on first registration");
 });
 
+test("SessionStart with a non-git cwd: exit 0, empty stderr, stdout byte-identical", () => {
+  const dir = tmpDir();
+  const nogit = path.join(dir, "nogit");
+  fs.mkdirSync(nogit, { recursive: true });
+  // no .git here: git rev-parse must fail silently (no stderr noise)
+  const mdb = path.join(dir, "mailbox.db");
+  makeMailbox(mdb, []);
+  const id = "ses_cc_nogit";
+  const r = spawnHook({ hook_event_name: "SessionStart", session_id: id, cwd: nogit }, mdb);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(String(r.stderr || "").trim(), "", "no stderr from git in a non-git cwd");
+  assert.equal(String(r.stdout), sessionStartOut(id), "SessionStart stdout byte-identical");
+});
+
+test("SessionStart with missing cwd keeps the existing directory and branch", () => {
+  const dir = tmpDir();
+  const mdb = path.join(dir, "mailbox.db");
+  makeMailbox(mdb, []);
+  const id = "ses_cc_keep";
+  // seed a row as if peer_register or an earlier SessionStart set it
+  const { DatabaseSync } = require("node:sqlite");
+  const db = new DatabaseSync(mdb);
+  db.prepare(
+    "INSERT INTO peers (session_id, harness, title, directory, branch, first_seen, last_seen) VALUES (?, 'claude', 'kept title', '/seed-dir', 'main', 1000, 1000)",
+  ).run(id);
+  db.close();
+
+  const r = spawnHook({ hook_event_name: "SessionStart", session_id: id, cwd: "" }, mdb);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(String(r.stdout), sessionStartOut(id), "SessionStart stdout byte-identical");
+
+  const row = peersRow(mdb, id);
+  assert.ok(row);
+  assert.equal(row.directory, "/seed-dir", "directory kept when cwd is missing");
+  assert.equal(row.branch, "main", "branch kept when cwd is missing");
+  assert.equal(row.first_seen, 1000, "first_seen kept");
+  assert.ok(row.last_seen > 1000, "last_seen advanced");
+});
+
 test("the registered session is a valid recipient for peer_send", async () => {
   const dir = tmpDir();
   const mdb = path.join(dir, "mailbox.db");
@@ -365,6 +404,8 @@ test("the registered session is a valid recipient for peer_send", async () => {
   const { via, ok } = await isValidRecipient(mdb, id);
   // via is reported to the orchestrator run: dist/findPeer when the built peer-mail is present,
   // otherwise the exact SQL lookup peer_send uses.
+  console.log(`pass bar 2 via ${via}`);
+  assert.ok(["dist/findPeer", "sql SELECT 1 FROM peers"].includes(via), `via is ${via}`);
   assert.ok(ok, `session ${id} is a valid recipient (checked via ${via})`);
 });
 
@@ -483,6 +524,7 @@ test("locked db: exit 0 within 5 s, today's output", () => {
   const r = spawnHook({ hook_event_name: "SessionStart", session_id: id, cwd: dir }, mdb);
   const elapsed = Date.now() - start;
   lock.close();
+  assert.equal(peersRow(mdb, id), null, "no peers row written while the lock was held");
 
   // today's output given this mailbox: id line + unread listing (the held lock blocks the write,
   // but the read-only inbox listing still runs)

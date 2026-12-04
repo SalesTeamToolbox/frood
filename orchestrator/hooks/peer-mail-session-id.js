@@ -16,8 +16,9 @@
  * The session is also registered so other sessions can address it. On SessionStart the hook
  * opens the mailbox READ-WRITE and upserts the `peers` row with the same semantics as
  * opencode-peer-mail `registerPeer` — first_seen kept, last_seen = now, harness "claude",
- * directory = payload cwd, branch = `git -C <cwd> rev-parse --abbrev-ref HEAD` (2 s timeout,
- * else ""), title kept when an existing row has one, else "". The db and the `peers` table are
+ * directory = payload cwd else the existing row's directory (kept when cwd is missing),
+ * branch = `git -C <cwd> rev-parse --abbrev-ref HEAD` (2 s timeout, else the existing row's
+ * branch else ""), title kept when an existing row has one, else "". The db and the `peers`
  * never created by this hook: a missing db or missing table means no write. On UserPromptSubmit
  * the hook refreshes last_seen for the id, inserting the row if it is missing, so a session
  * that started before this change ships becomes addressable on its next prompt. Registration
@@ -113,6 +114,8 @@ function gitBranch(cwd, deadline) {
         encoding: "utf8",
         timeout: budget,
         windowsHide: true,
+        // a non-git cwd must print nothing to the hook's stderr
+        stdio: ["ignore", "pipe", "ignore"],
       }),
     ).trim() || "";
   } catch {
@@ -143,59 +146,58 @@ function withPeersDb(fn) {
   }
 }
 
-/** Upsert a peer row (registerPeer semantics): first_seen kept, last_seen refreshed. */
+/** Build a peers row for `id` (registerPeer semantics): first_seen and title are kept from an
+ * existing row; directory and branch fall back to the existing row's values when the new ones
+ * are empty (cwd missing or git fails), so an earlier `peer_register` or SessionStart is not
+ * overwritten by a later hook run with no cwd. */
+function buildPeerRow(db, id, cwd, deadline) {
+  const now = Date.now();
+  const existing = db.prepare("SELECT * FROM peers WHERE session_id = ?").get(id);
+  const directory = (typeof cwd === "string" && cwd) || existing?.directory || "";
+  const newBranch = directory ? gitBranch(directory, deadline) : "";
+  const branch = newBranch || existing?.branch || "";
+  return {
+    session_id: id,
+    harness: "claude",
+    title: existing && existing.title ? existing.title : "",
+    directory,
+    branch,
+    first_seen: existing ? existing.first_seen : now,
+    last_seen: now,
+  };
+}
+
+/** Write a full peers row (insert, or upsert refreshing last_seen on conflict). */
+function writePeerRow(db, deadline, row) {
+  db.exec(`PRAGMA busy_timeout = ${busyFor(deadline)};`);
+  db.prepare(
+    `INSERT INTO peers (session_id, harness, title, directory, branch, first_seen, last_seen)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(session_id) DO UPDATE SET
+       harness = excluded.harness, title = excluded.title,
+       directory = excluded.directory, branch = excluded.branch,
+       last_seen = excluded.last_seen`,
+  ).run(row.session_id, row.harness, row.title, row.directory, row.branch, row.first_seen, row.last_seen);
+}
+
+/** Upsert a peer row (SessionStart): registerPeer semantics — first_seen kept, last_seen refreshed. */
 function upsertPeer(id, cwd) {
   withPeersDb((db, deadline) => {
-    const now = Date.now();
-    const existing = db.prepare("SELECT * FROM peers WHERE session_id = ?").get(id);
-    const directory = typeof cwd === "string" && cwd ? cwd : "";
-    const branch = directory ? gitBranch(directory, deadline) : "";
-    const row = {
-      session_id: id,
-      harness: "claude",
-      title: existing && existing.title ? existing.title : "",
-      directory,
-      branch,
-      first_seen: existing ? existing.first_seen : now,
-      last_seen: now,
-    };
-    db.exec(`PRAGMA busy_timeout = ${busyFor(deadline)};`);
-    db.prepare(
-      `INSERT INTO peers (session_id, harness, title, directory, branch, first_seen, last_seen)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(session_id) DO UPDATE SET
-         harness = excluded.harness, title = excluded.title,
-         directory = excluded.directory, branch = excluded.branch,
-         last_seen = excluded.last_seen`,
-    ).run(row.session_id, row.harness, row.title, row.directory, row.branch, row.first_seen, row.last_seen);
+    writePeerRow(db, deadline, buildPeerRow(db, id, cwd, deadline));
   });
 }
 
-/** Refresh last_seen for an id; insert the full row when it is missing (same fields as SessionStart). */
+/** Refresh last_seen for an id; insert the full row when it is missing (same fields as SessionStart).
+ * An existing row is touched only on last_seen. */
 function refreshPeer(id, cwd) {
   withPeersDb((db, deadline) => {
-    const now = Date.now();
     const existing = db.prepare("SELECT * FROM peers WHERE session_id = ?").get(id);
     if (existing) {
       db.exec(`PRAGMA busy_timeout = ${busyFor(deadline)};`);
-      db.prepare("UPDATE peers SET last_seen = ? WHERE session_id = ?").run(now, id);
+      db.prepare("UPDATE peers SET last_seen = ? WHERE session_id = ?").run(Date.now(), id);
       return;
     }
-    const directory = typeof cwd === "string" && cwd ? cwd : "";
-    const branch = directory ? gitBranch(directory, deadline) : "";
-    const row = {
-      session_id: id,
-      harness: "claude",
-      title: "",
-      directory,
-      branch,
-      first_seen: now,
-      last_seen: now,
-    };
-    db.exec(`PRAGMA busy_timeout = ${busyFor(deadline)};`);
-    db.prepare(
-      "INSERT INTO peers (session_id, harness, title, directory, branch, first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?)",
-    ).run(row.session_id, row.harness, row.title, row.directory, row.branch, row.first_seen, row.last_seen);
+    writePeerRow(db, deadline, buildPeerRow(db, id, cwd, deadline));
   });
 }
 

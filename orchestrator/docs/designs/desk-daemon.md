@@ -98,8 +98,7 @@ nobody resolved) and no live session is working it: nobody holds it; or its hold
 than `ORCH_ORPHAN_MIN` (minutes, default 60); or it is held with no session id and the stream shows no activity
 (pointer timestamps, session claim, events, non-escalation acks) for that long. Session liveness is the newest of
 its peer-mail `peers.last_seen`, its OpenCode `session` row `time_updated`, and the stream's claim `at`
-(`peers.last_seen` moves only on peer-mail tool use, so alone it under-reports a busy Claude Code session). A
-session found in no store is judged by stream activity. Detection is `orphan.mjs` (`streamOrphaned`).
+(`peers.last_seen` moves on peer-mail tool use and, for Claude Code sessions, on every SessionStart and UserPromptSubmit — the session-id hook registers the session). A session found in no store is judged by stream activity. Detection is `orphan.mjs` (`streamOrphaned`).
 
 A stream held by a nested session (`handoff.mjs claim --parent <id>`, stored as `held_parent`) whose
 idle child still has a live parent never pages the owner: the daemon peer-mails the parent instead
