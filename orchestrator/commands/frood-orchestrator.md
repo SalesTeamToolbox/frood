@@ -19,7 +19,7 @@ Write the plan where the repo keeps plans (`.claude/plans/plan-<slug>.md`, or
 `.opencode/plans/plan-<slug>.md` if the repo already keeps them there) or, from a
 Plan-mode session, `~/.claude/plans/<slug>.md` (Claude Code) / `~/.opencode/plan/<slug>.md` (OpenCode).
 Either way the file must hold: backlog in build order, hard constraints, per-module
-pass bars, the repo's gates. New plans with real design choices get an EGM review
+pass bars, `Token surface:` per module (surfaces A–D, budget, cheaper option), the repo's gates. New plans with real design choices get an EGM review
 first (below). Present the plan, then build.
 
 ## 3. Execute
@@ -303,6 +303,9 @@ this session drives itself (its own critic and merge) gets `"driver": "session"`
    the repo has none — the line is still written. The critic holds the commit to it: a renamed, moved
    or reshaped symbol/route/page/model the map references without a same-commit map update is a major
    finding. `board.mjs create` refuses a Mandate without the line (board.md §create).
+   **Token surface (required):** every Mandate carries `Token surface: none | <surfaces + budget + cheaper
+   option>`; `board.mjs create` refuses one without it. The worker pastes `token-check` output; the critic
+   writes the TOKEN SURFACE section.
    **Process safety (required, verbatim in every Mandate):** every child process a test or tool starts has a
    timeout (`spawnSync(…, { timeout })`, `timeout <s>` around each test run) and no test leaves a process behind.
    Never `pkill`, `killall` or `kill $(pgrep -f …)` — a name pattern also matches oc-worker and the worker's own
