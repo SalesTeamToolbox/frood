@@ -750,6 +750,10 @@ test("real prior references still resolve under the recap rule", () => {
     "1. [major] r1#2 — FIXED: x",
     "1. [major] r1 #2 — FIXED: x",
     "1. [major] (r1#2) — FIXED: x",
+    // no status separator: only the recap rule (isResolvedRecap) can resolve these
+    "1. [major] r1#2 FIXED x",
+    "1. [major] r1 #2 FIXED x",
+    "1. [major] (r3 finding 5) FIXED x",
   ];
   for (const l of lines) {
     const r = gate(doc("APPROVED", "- a.py:1 — unchanged", l));
