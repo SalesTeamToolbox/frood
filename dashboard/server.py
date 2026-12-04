@@ -281,13 +281,19 @@ def _vision_key(provider: str, settings) -> str:
     }.get(provider, "")
 
 
-def _replace_image_blocks(message: dict, descriptions: list[str | None]) -> dict:
+def _replace_image_blocks(
+    message: dict, descriptions: list[str | None], *, start_index: int = 0
+) -> dict:
     """Replace each image block in *message* with a text placeholder.
 
     Descends one level into a ``tool_result`` block's ``content`` list, replacing
     image blocks in place there and keeping the ``tool_result`` block itself and
     every other key (``tool_use_id``, ``is_error``). Blocks are walked in the
     same depth-first order as :func:`extract_images_from_messages`.
+
+    Labels are numbered from ``start_index + 1`` so a caller writing back one
+    turn's messages can pass the running offset and get unique labels across
+    messages. The default ``start_index=0`` keeps the single-message numbering.
     """
     content = message.get("content")
     if not isinstance(content, list):
@@ -297,10 +303,11 @@ def _replace_image_blocks(message: dict, descriptions: list[str | None]) -> dict
     def _replacement() -> dict:
         nonlocal img_idx
         desc = descriptions[img_idx] if img_idx < len(descriptions) else None
+        label = start_index + img_idx + 1
         img_idx += 1
         if desc:
-            return {"type": "text", "text": f"[image {img_idx}: {desc}]"}
-        return {"type": "text", "text": _vision_placeholder(img_idx, "omitted")}
+            return {"type": "text", "text": f"[image {label}: {desc}]"}
+        return {"type": "text", "text": _vision_placeholder(label, "omitted")}
 
     def _replace_in_list(blocks: list) -> list:
         out: list = []
@@ -616,7 +623,9 @@ async def preprocess_vision_messages(messages: list[dict], model: str, settings)
         offset = 0
         for msg_index, count in per_message:
             new_messages[msg_index] = _replace_image_blocks(
-                new_messages[msg_index], descriptions[offset : offset + count]
+                new_messages[msg_index],
+                descriptions[offset : offset + count],
+                start_index=offset,
             )
             offset += count
         return new_messages

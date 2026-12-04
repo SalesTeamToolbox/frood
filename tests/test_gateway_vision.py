@@ -534,6 +534,79 @@ class TestPreprocessUnit:
             "desc" in b.get("text", "") for b in tool_msg["content"] if b.get("type") == "text"
         )
 
+    async def test_current_turn_labels_numbered_across_messages(self, monkeypatch):
+        # One image in the latest user message, another in a later role:"tool"
+        # message: both are described by a single vision call, both slots are
+        # replaced, and the labels run 1..N across the whole current turn (not
+        # restarting at 1 per message).
+        handler = _Handler(
+            httpx.Response(200, json={"choices": [{"message": {"content": "desc"}}]})
+        )
+        _install(monkeypatch, handler)
+        settings = _delegate_settings()
+        msgs = [
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": "look at this"}, IMG_BLOCK],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_xyz",
+                "content": [{"type": "text", "text": "tool result"}, IMG_BLOCK],
+            },
+        ]
+        out = await preprocess_vision_messages(msgs, NON_VISION_MODEL, settings)
+        assert len(handler.calls) == 1  # one call for the whole turn
+
+        user_texts = [b.get("text", "") for b in out[0]["content"] if b.get("type") == "text"]
+        assert any(t.startswith("[image 1:") and "desc" in t for t in user_texts), user_texts
+
+        tool_msg = out[1]
+        assert tool_msg["role"] == "tool"
+        assert tool_msg["tool_call_id"] == "call_xyz"
+        tool_texts = [b.get("text", "") for b in tool_msg["content"] if b.get("type") == "text"]
+        assert any(t.startswith("[image 2:") and "desc" in t for t in tool_texts), tool_texts
+
+        # No image block is left in either message.
+        for msg in out:
+            for block in msg["content"]:
+                assert block.get("type") not in ("image_url", "image"), block
+
+    async def test_current_turn_remote_tool_image_gets_omission_labelled_2(self, monkeypatch):
+        # Latest user message has one analysable image; the later tool message
+        # has a remote-URL image (not analysable). The user slot gets the
+        # description, the tool slot its own omission placeholder labelled
+        # image 2, and still exactly one vision call.
+        handler = _Handler(
+            httpx.Response(200, json={"choices": [{"message": {"content": "desc"}}]})
+        )
+        _install(monkeypatch, handler)
+        settings = _delegate_settings()
+        remote = {"type": "image_url", "image_url": {"url": "https://example.com/img.png"}}
+        msgs = [
+            {"role": "user", "content": [{"type": "text", "text": "look"}, IMG_BLOCK]},
+            {
+                "role": "tool",
+                "tool_call_id": "call_remote",
+                "content": [{"type": "text", "text": "result"}, remote],
+            },
+        ]
+        out = await preprocess_vision_messages(msgs, NON_VISION_MODEL, settings)
+        assert len(handler.calls) == 1  # only the inline image was sent to vision
+
+        user_texts = [b.get("text", "") for b in out[0]["content"] if b.get("type") == "text"]
+        assert any(t.startswith("[image 1:") and "desc" in t for t in user_texts), user_texts
+
+        tool_msg = out[1]
+        assert tool_msg["tool_call_id"] == "call_remote"
+        tool_texts = [b.get("text", "") for b in tool_msg["content"] if b.get("type") == "text"]
+        assert any(t.startswith("[image 2:") and "omitted" in t for t in tool_texts), tool_texts
+        assert not any("desc" in t for t in tool_texts), tool_texts
+
+        for msg in out:
+            for block in msg["content"]:
+                assert block.get("type") not in ("image_url", "image"), block
+
     # ── Item 3: unknown models are not vision-capable ──
     async def test_unknown_model_o1_openai_allowlisted_analysed(self, monkeypatch):
         # o1 is unknown to the registry, but it maps to openai; with openai in the
