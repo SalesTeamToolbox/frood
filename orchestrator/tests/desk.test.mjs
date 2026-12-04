@@ -1524,7 +1524,7 @@ test("completion wake-up: resume-worker, critic dispatch and an unheld stream ma
 test("completion wake-up: no desktop page for a held stream, an unheld stream, or a held stream with no mailbox", { skip: IS_WIN ? "notify-send stub is a POSIX script" : false }, () => {
   const ns = stubNotifySend();
   const saved = { ...process.env };
-  Object.assign(process.env, { ORCH_DAEMON_DRY_RUN: "1" }, ns.env);
+  Object.assign(process.env, { ORCH_DAEMON_DRY_RUN: "1", ORCH_TEST_ALLOW_NOTIFY: "1" }, ns.env);
   delete process.env.ORCH_NO_NOTIFY; // the gate must not hide a page: this asserts the code path, not the env
   try {
     // `outcome: "merge"` is the branch that actually reaches notifyHeldSession; a `paged` outcome returns
@@ -1556,7 +1556,7 @@ test("completion wake-up: no desktop page for a held stream, an unheld stream, o
     for (const d of decisions) inHome(gone.h, undefined, () => wakeHolder(gone.name, `run:${d}`, d, { outcome: "merge" }));
     assert.deepEqual(ns.reads(), [], "a held stream with no mailbox never pages the desktop either");
   } finally {
-    for (const k of ["ORCH_DAEMON_DRY_RUN", "ORCH_NO_NOTIFY", "PATH"]) {
+    for (const k of ["ORCH_DAEMON_DRY_RUN", "ORCH_NO_NOTIFY", "ORCH_TEST_ALLOW_NOTIFY", "PATH"]) {
       if (saved[k] === undefined) delete process.env[k];
       else process.env[k] = saved[k];
     }
@@ -1752,9 +1752,12 @@ async function waitForPage(ns, ms = 5000) {
 
 const orphanEnv = (h, extra = {}) => {
   const saved = { ...process.env };
-  const touched = ["ORCH_HOME", "ORCH_NO_NOTIFY", ...Object.keys(extra)];
+  const touched = ["ORCH_HOME", "ORCH_NO_NOTIFY", "ORCH_TEST_ALLOW_NOTIFY", ...Object.keys(extra)];
   delete process.env.ORCH_NO_NOTIFY;
-  Object.assign(process.env, { ORCH_HOME: h, ...extra });
+  // These tests assert the notice path itself from a temp ORCH_HOME. The production guard refuses notify-send
+  // under tmp ORCH_HOME; ORCH_TEST_ALLOW_NOTIFY is its explicit test-only opt-in (notify-guard.test.mjs covers
+  // the refusal with the opt-in absent).
+  Object.assign(process.env, { ORCH_HOME: h, ORCH_TEST_ALLOW_NOTIFY: "1", ...extra });
   return { saved, touched };
 };
 const restoreEnv = ({ saved, touched }) => {
@@ -1907,6 +1910,7 @@ test("dpage: a Claude Code holder is mailed, not paged; the desktop gets only wh
   const saved = { ...process.env };
   delete process.env.ORCH_DAEMON_DRY_RUN;
   delete process.env.ORCH_NO_NOTIFY; // assert the real page path, through the stub
+  process.env.ORCH_TEST_ALLOW_NOTIFY = "1"; // this test asserts the desktop path from a temp ORCH_HOME
   Object.assign(process.env, ns.env);
   const escalateSenior = async (s) => {
     inHome(s.h, undefined, () => {
@@ -1955,7 +1959,7 @@ test("dpage: a Claude Code holder is mailed, not paged; the desktop gets only wh
     assert.equal(ns.reads().length, 1, "an unheld stream -> one desktop page");
     assert.match(ns.reads()[0], /Open in CC \(Claude Code\)/, "the page carries harness choice actions");
   } finally {
-    for (const k of ["ORCH_DAEMON_DRY_RUN", "ORCH_NO_NOTIFY", "PATH"]) {
+    for (const k of ["ORCH_DAEMON_DRY_RUN", "ORCH_NO_NOTIFY", "ORCH_TEST_ALLOW_NOTIFY", "PATH"]) {
       if (saved[k] === undefined) delete process.env[k];
       else process.env[k] = saved[k];
     }

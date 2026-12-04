@@ -64,9 +64,13 @@ function t8Stream(name = "s1", ticket = "t8", max_rounds = 3) {
   return { h, name, runDir, ticket: t };
 }
 // Run fn with ORCH_HOME pointing at the temp home h, restored afterwards (sync or async fn).
+// ORCH_NO_NOTIFY=1 for the same window: dpage/orphanPage would otherwise launch a real desktop notice (and
+// the detached orphan-notice would run notify-send) as soon as a temp stream holds an escalation — that is
+// how a full test run used to page the owner.
 function inHome(h, fn) {
-  const saved = { ORCH_HOME: process.env.ORCH_HOME, ORCH_NOW_MS: process.env.ORCH_NOW_MS };
+  const saved = { ORCH_HOME: process.env.ORCH_HOME, ORCH_NOW_MS: process.env.ORCH_NOW_MS, ORCH_NO_NOTIFY: process.env.ORCH_NO_NOTIFY };
   process.env.ORCH_HOME = h;
+  process.env.ORCH_NO_NOTIFY = "1";
   const out = fn();
   const restore = () => {
     for (const [k, v] of Object.entries(saved)) {

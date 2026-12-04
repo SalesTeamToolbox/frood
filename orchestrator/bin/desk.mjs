@@ -101,6 +101,7 @@
 // ORCH_NOW_MS replaces the clock (tests).
 import "./no-window.mjs"; // hide console windows of every child process (Windows)
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
@@ -1132,9 +1133,31 @@ export function dpage(stream, key, reason) {
   if (holder) console.error(`daemon: escalation left for holder ${holder} (no reachable session): ${reason} (${stream} ${key})`);
 }
 
+// A real home is never under the OS temp dir: an ORCH_HOME there is a test fixture. A desktop notice from one
+// is a test leaking onto the owner's desktop, so notify-send is refused and one line is logged instead.
+// ORCH_TEST_ALLOW_NOTIFY=1 is the explicit opt-in for the few tests that assert the notice path itself.
+// orphan-notice.mjs carries the same guard (same env var) because it is the process that runs notify-send.
+export function notifyRefusedUnderTmp() {
+  if (process.env.ORCH_TEST_ALLOW_NOTIFY === "1") return false;
+  const real = (p) => {
+    try {
+      return fs.realpathSync(p);
+    } catch {
+      return path.resolve(p);
+    }
+  };
+  const tmp = real(os.tmpdir());
+  const home = real(orchRoot());
+  return home === tmp || home.startsWith(tmp + path.sep);
+}
+
 // A plain critical notice (no action) for an escalation no session can resume. dpage's ledger makes it once per key.
 function notifyDesktop(text) {
   if (process.env.ORCH_NO_NOTIFY === "1" || DAEMON_DRY()) return;
+  if (notifyRefusedUnderTmp()) {
+    console.log(`daemon: notify-send refused (ORCH_HOME under tmp): ${text}`);
+    return;
+  }
   try {
     execFileSync("notify-send", ["-u", "critical", "orchestrator desk", text], { stdio: "ignore", windowsHide: true });
   } catch {}
@@ -1209,6 +1232,12 @@ export function pageOrphanOrParent(stream) {
 // Dry-run and ORCH_NO_NOTIFY log instead of spawning; a dry run writes no ledger entry. Returns true when it paged.
 function orphanPage(stream) {
   try {
+    // One filtered count for the whole page path: openEscalations drops escalations whose board ticket is
+    // closed or shipped. A stream that lost its last open escalation between streamOrphaned's check and
+    // here (or whose rows all belong to resolved tickets) must not page, and must not launch a notice that
+    // would say "0 escalation(s)".
+    const escalations = openEscalations(stream);
+    if (!escalations.length) return false;
     const state = readDaemonState();
     const id = orphanLedgerKey(stream);
     if (state.orphaned.includes(id)) return false;
@@ -1235,7 +1264,6 @@ function orphanPage(stream) {
     const owner = readOwner();
     if (owner && owner.session && typeof owner.session === "string" && HELD_SESSION_RE.test(owner.session)) {
       const s = readStream(stream);
-      const escalations = openEscalations(stream);
       const reason = escalations.slice(0, 2).map((e) => String(e.reason).split(/\r?\n/)[0].slice(0, 110)).join("; ")
         + (escalations.length > 2 ? `; +${escalations.length - 2} more` : "");
       const cls = mailClass(reason);
@@ -1261,6 +1289,10 @@ function orphanPage(stream) {
       console.error(`daemon: failed to notify desk watcher ${owner.session}, falling back to desktop notice`);
     }
 
+    if (notifyRefusedUnderTmp()) {
+      console.log(`daemon: orphaned stream ${stream}: desktop notice refused (ORCH_HOME under tmp)`);
+      return true;
+    }
     console.log(`daemon: orphaned stream ${stream}: notice launched`);
     detached(process.execPath, [ORPHAN_NOTICE, stream]);
     return true;

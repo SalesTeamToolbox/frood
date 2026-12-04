@@ -475,6 +475,8 @@ async function pagedDesktop(h, held) {
   });
   const saved = { ...process.env };
   delete process.env.ORCH_NO_NOTIFY;
+  // This helper asserts the real desktop page path from a temp ORCH_HOME: opt in past the tmp-home guard.
+  process.env.ORCH_TEST_ALLOW_NOTIFY = "1";
   process.env.PATH = `${bin}${path.delimiter}${saved.PATH}`;
   const errs = [];
   const origErr = console.error;
@@ -487,6 +489,8 @@ async function pagedDesktop(h, held) {
     console.error = origErr;
     process.env.PATH = saved.PATH;
     if (saved.ORCH_NO_NOTIFY !== undefined) process.env.ORCH_NO_NOTIFY = saved.ORCH_NO_NOTIFY;
+    if (saved.ORCH_TEST_ALLOW_NOTIFY === undefined) delete process.env.ORCH_TEST_ALLOW_NOTIFY;
+    else process.env.ORCH_TEST_ALLOW_NOTIFY = saved.ORCH_TEST_ALLOW_NOTIFY;
   }
   // an orphan notice is a detached helper: wait (briefly) for it to reach the stub when one is expected
   if (held !== true) for (let i = 0; i < 100 && !fs.existsSync(log); i++) await new Promise((r) => setTimeout(r, 50));
