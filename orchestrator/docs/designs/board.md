@@ -160,7 +160,7 @@ Mandate stays the record, `create` only proves the question was answered. (atlas
 - **`round <id> --owner <s> --worker-receipt <path> [--critic-receipt <path>] [--native-critic <alias>] --findings <path>`**
   - Receipts are the `<out>.receipt.json` files `oc-worker` writes (paths, never inline JSON).
   - Worker outcome from the receipt: `exit 0` + first line `RESULT: DONE` ⇒ `done`; `RESULT: BLOCKED: question` ⇒
-    `blocked_question`; `exit "timeout"` ⇒ `timeout`; exit 3 ⇒ `no_output`; exit 6 / `no-healthy-pool` ⇒ `no_pool`;
+    `blocked_question`; `exit "timeout"` ⇒ `timeout`; exit 3 ⇒ `no_output`; exit 6 / `no-healthy-pool` / `cc-slot-timeout` ⇒ `no_pool`;
     anything else ⇒ `error`. Only `done` rounds count toward the cap; `timeout`/`no_output`/`error` are recorded
     uncounted (the orchestrator may retry them, max 2 uncounted in a row, then `blocked: manual`).
   - Critic: the board runs `verdict-gate` on `--findings` itself — never trusts a receipt's gate. Free-ness:
@@ -293,7 +293,7 @@ the wake-up line; the orchestrator sends it), per-repo `WORKER_SLOTS` (machine-w
 - **Repo root (major 3).** `git -C <cwd> rev-parse --path-format=absolute --git-common-dir`, root = its dirname.
   `claim --worktree W` is valid iff the same command run in W returns the same common dir.
 - **Worker outcome (B1)**, checked in this order on the receipt JSON: `exit === "timeout"` → timeout;
-  `exit === "no-healthy-pool"` → no_pool; `exit === 0 && out === null` → no_output;
+  `exit === "no-healthy-pool"` or `"cc-slot-timeout"` → no_pool; `exit === 0 && out === null` → no_output;
   status line = `verdict` if it starts `RESULT:`, else `first_line`; `exit === 0` and status line starts `RESULT: DONE` → done;
   starts `RESULT: BLOCKED: question` → blocked_question; anything else → error. (Receipts have no `status` field.)
 - **Round object (B4):** `{n, at, counted, worker: {outcome, agent, model, receipt_sha256}, critic: {source: receipt|native,

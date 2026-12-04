@@ -128,7 +128,7 @@
 //   --strict-mcp-config --allowedTools Bash --disallowedTools Edit,Write,NotebookEdit` in place of the writer tool
 //   flags, and no acceptEdits; they get the read-only guard (scratch footer, tamper and worktree check,
 //   readonly_violation) and the verdict gate like an OpenCode critic. A reader also gets its role contract:
-//   `--append-system-prompt-file <out>.contract.md` right after --settings, the body (frontmatter stripped) of
+//   `--append-system-prompt-file <out>.contract.md` (removed when the run ends) right after --settings, the body (frontmatter stripped) of
 //   <ORCH_HOME or home>/.claude/agents/<role>.md (cc-critic → critic.md, cc-senior → senior.md), and a read-only fence
 //   footer. A missing or empty contract file skips the hop (reason and receipt note `cc-no-contract: <file>`, no attempt
 //   used), so the chain falls back to the OpenCode reader; a reader never runs contract-less. Plus `--resume <id>` for --session and the
@@ -619,7 +619,7 @@ export function ccContract(agent) {
   } catch {
     return null;
   }
-  const m = text.match(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/);
+  const m = text.match(/^\uFEFF?---\r?\n(?:[\s\S]*?\r?\n)?---[ \t]*(?:\r?\n|$)/);
   const body = (m ? text.slice(m[0].length) : text).trim();
   return body ? body + "\n" : null;
 }
@@ -1934,6 +1934,7 @@ export async function runWorker(a) {
   run.touch({ state: "running", started: Date.now() });
   waitingForSlot = false; // both slots held: a signal from here on takes the killed/clean receipt path
   let scratchDir = null; // D1: in runWorker scope so the `finally` can remove the scratch dir even if setup throws
+  let contractFile = null; // a cc reader's <out>.contract.md: kept for every resume, removed in the `finally`
   try {
   // D1: the run's try starts right after both slots are held; startInhibitor is its first statement so a
   // throw in the setup gap (fs.createWriteStream, mkdirSync, atomicWrite, findMain, gitStatusZ, ...)
@@ -2010,7 +2011,6 @@ export async function runWorker(a) {
   // A cc reader is told to read, not "create and edit files" (the OpenCode readers keep the shared footer).
   const fenceFooter = ccReader ? `\nYour worktree is ${dir}. Read it; do not create or edit files in it.\n` : footer(dir, out, fenceMain);
   // The cc reader's contract goes to `claude` as an appended system prompt file beside the run's out file.
-  let contractFile = null;
   if (ccReader) {
     contractFile = out + ".contract.md";
     atomicWrite(contractFile, contract);
@@ -2518,6 +2518,9 @@ export async function runWorker(a) {
     run.end();
     release();
     for (const [n, h] of handlers) process.off(n, h);
+    if (contractFile) {
+      try { fs.rmSync(contractFile, { force: true }); } catch {} // a delete error is ignored
+    }
     // Clean up scratch dir for read-only roles
     if (scratchDir && fs.existsSync(scratchDir)) {
       try {

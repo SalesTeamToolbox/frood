@@ -21,7 +21,7 @@ import { fileURLToPath } from "node:url";
 import { orchDir, loadLimits } from "./usage.mjs";
 import { readLatest, readHistory } from "./cc-usage.mjs";
 import { listStreams } from "./handoff.mjs";
-import { DEFAULT_WEIGHTS, loadWeights, loadState as loadLedgerState, weighted, fit } from "./cc-ledger.mjs";
+import { DEFAULT_WEIGHTS, loadWeights, loadState as loadLedgerState, weightBetween, fit } from "./cc-ledger.mjs";
 import { shouldNotify, notifyNow } from "./session-pressure.mjs";
 
 const HOUR = 3600 * 1000;
@@ -139,20 +139,6 @@ export function statusLine(r) {
   return s.replace(/\s+/g, " ").slice(0, 100);
 }
 
-/** Σ w over ledger buckets whose start is in [t1, t2), each re-weighted from its raw counts (as cc-ledger fit does). */
-function ledgerW(buckets, weights, t1, t2) {
-  let w = 0;
-  for (const [b, fams] of Object.entries(buckets ?? {})) {
-    const t = Date.parse(b);
-    if (!Number.isFinite(t) || t < t1 || t >= t2 || !fams || typeof fams !== "object") continue;
-    for (const [f, c] of Object.entries(fams)) {
-      const v = weighted(c, f, weights);
-      if (Number.isFinite(v)) w += v;
-    }
-  }
-  return w;
-}
-
 /**
  * Shadow nowcast (A2), pure. r: a paceState result; ledgerState: cc-ledger state ({scanned_at, buckets});
  * snapshots: cc-usage records for the fit; cfg: a cc config (withDefaults applied here); now: ms.
@@ -170,8 +156,8 @@ export function ledgerShadow(r, ledgerState, snapshots, cfg, now) {
   const buckets = ledgerState.buckets && typeof ledgerState.buckets === "object" ? ledgerState.buckets : {};
   const f = fit(Array.isArray(snapshots) ? snapshots : [], buckets, { now, weights: c.weights });
   if (f.k == null || !Number.isFinite(f.k)) return null;
-  const since = ledgerW(buckets, c.weights, at, now + 1);
-  const day = ledgerW(buckets, c.weights, now - 24 * HOUR, now + 1);
+  const since = weightBetween(buckets, c.weights, at, now);
+  const day = weightBetween(buckets, c.weights, now - 24 * HOUR, now);
   return {
     k: f.k, rms: f.rms, pairs: f.pairs, unmetered: f.unmetered, scanned_at: ledgerState.scanned_at,
     nowcast_weekly: Math.max(r.weekly, r.weekly + f.k * since),

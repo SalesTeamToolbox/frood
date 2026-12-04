@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { fit, backtest, bucketOf, DEFAULT_WEIGHTS, fitLine, backtestLine } from "../bin/cc-ledger.mjs";
+import { fit, backtest, bucketOf, weightBetween, DEFAULT_WEIGHTS, fitLine, backtestLine } from "../bin/cc-ledger.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BIN = path.join(HERE, "..", "bin", "cc-ledger.mjs");
@@ -150,6 +150,30 @@ test("bar 8c: backtest fits k only on pairs ending at or before s_i (a later pai
   near(r.mae, 2);
   near(r.max_err, 4);
   assert.equal(r.under_predict, 1);
+});
+
+test("minors: backtest skips a scored pair more than 12 h apart (12 h itself is scored)", () => {
+  // The fixture (n=1) plus one later snapshot: its only s_i is hour 8.
+  const at = (h) => backtest([...FIX.snapshots, snap(h, 40)], usage(0, h, 1000), { now: BASE + h * H, weights: W });
+  assert.equal(at(8 + 12).n, 2);
+  assert.equal(at(8 + 12.5).n, 1);
+});
+
+test("minors: backtest skips a scored pair whose pct dropped (a reset pressed); a flat pair is scored", () => {
+  const run = (pct) => backtest([...FIX.snapshots, snap(10, pct)], usage(0, 10, 1000), { now: BASE + 10 * H, weights: W });
+  const last = FIX.snapshots.at(-1).weekly.pct;
+  assert.equal(run(last).n, 2);
+  assert.equal(run(last - 1).n, 1);
+  near(run(last - 1).mae, 0);
+});
+
+test("minors: weightBetween sums bucket starts in [t1, t2), re-weighted from raw counts", () => {
+  const buckets = usage(0, 2, 600); // 100 weighted tokens per 10-minute bucket
+  near(weightBetween(buckets, W, BASE, BASE + H), 600);
+  near(weightBetween(buckets, W, BASE + 1, BASE + H + 1), 600); // first excluded, the one at 1 h included
+  near(weightBetween(buckets, W, BASE, BASE), 0);
+  near(weightBetween(buckets, { ...W, opus: 2 }, BASE, BASE + H), 1200);
+  near(weightBetween(undefined, W, BASE, BASE + H), 0);
 });
 
 test("bar 9: weights change fit's dw even though the stored bucket w is unchanged", () => {

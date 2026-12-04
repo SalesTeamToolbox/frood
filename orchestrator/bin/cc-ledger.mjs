@@ -342,6 +342,11 @@ function bucketIndex(buckets, weights) {
   };
 }
 
+/** Σ w over ledger buckets whose start is in [t1, t2), re-weighted from raw counts: the same sum fit uses. */
+export function weightBetween(buckets, weights, t1, t2) {
+  return bucketIndex(buckets, weights)(t1, t2).w;
+}
+
 /** Valid pairs: consecutive snapshots, same window, 0.5 h <= dt <= 12 h, dpct >= 0. */
 function pairsOf(snaps, sumW) {
   const out = [];
@@ -390,6 +395,7 @@ export function fit(snapshots, buckets, opts = {}) {
 /**
  * Walk-forward backtest: for each snapshot s_j, s_i = the latest earlier snapshot in the same window with
  * s_j.at - s_i.at >= 2 h; k is fitted only on pairs ending at or before s_i.at. Predict s_i.pct + k·Δw(s_i→s_j).
+ * The scored pair must also pass fit's pair rules: Δt <= 12 h and Δpct >= 0 (a drop = a reset pressed), else skipped.
  * Returns {n, mae, max_err, under_predict (count of predictions below the actual)}; points without a valid k skip.
  */
 export function backtest(snapshots, buckets, opts = {}) {
@@ -405,7 +411,7 @@ export function backtest(snapshots, buckets, opts = {}) {
       if (snaps[i].resets !== sj.resets) break;
       if (sj.t - snaps[i].t >= BACKTEST_MIN_H * 3600e3) { si = snaps[i]; break; }
     }
-    if (!si) continue;
+    if (!si || sj.t - si.t > PAIR_MAX_H * 3600e3 || sj.pct - si.pct < 0) continue;
     const { k } = fitPairs(all, si.t);
     if (k == null) continue;
     const pred = si.pct + k * sumW(si.t, sj.t).w;
