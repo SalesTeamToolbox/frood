@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { READONLY_AGENT_RE, VERDICT_AGENT_RE, ccModels, isCcAgent, isCcReader, ccSlotKey, ccModelFor, ccToolArgs, capReader, paceDecision, gateFree, args as parseArgs } from "../bin/oc-worker.mjs";
+import { READONLY_AGENT_RE, VERDICT_AGENT_RE, ccModels, isCcAgent, isCcReader, ccSlotKey, ccModelFor, ccToolArgs, capReader, ccContract, paceDecision, gateFree, args as parseArgs } from "../bin/oc-worker.mjs";
 import { isCcPool } from "../bin/pool-health.mjs";
 import { installFixtureGuard } from "./fixtures/fixture-guard.mjs";
 
@@ -384,7 +384,7 @@ for (const [agent, role] of [["cc-critic", "critic"], ["cc-senior", "senior"]]) 
     assert.ok(i < argv.indexOf("--tools"));
     const file = argv[i + 1];
     assert.equal(file, r.out + ".contract.md", "the contract file sits beside the run's out file, not in the worktree");
-    const body = fs.readFileSync(file, "utf8");
+    const body = JSON.parse(fs.readFileSync(r.argsFile, "utf8")).contract; // read by the fake while the run was live
     assert.match(body, new RegExp(`^CONTRACT-MARKER-${role}: you are the ${role}\\.`));
     assert.doesNotMatch(body, /FRONTMATTER-MARKER|^---|model: sonnet/m);
     assert.doesNotMatch(argv[1], /Create and edit files/, "a cc reader is not told to create and edit files");
@@ -443,5 +443,52 @@ test("desk-shaped: --role critic on an under pace → cc-critic with its contrac
   assert.equal(receipt.cc_pace.role, "critic");
   assert.equal(receipt.gate?.effective, "APPROVED", JSON.stringify(receipt.gate));
   const argv = JSON.parse(fs.readFileSync(s.argvOut, "utf8"));
-  assert.match(fs.readFileSync(val(argv, "--append-system-prompt-file"), "utf8"), /CONTRACT-MARKER-critic/);
+  assert.ok(argv.includes("--append-system-prompt-file"));
+  assert.match(JSON.parse(fs.readFileSync(s.argsFile, "utf8")).contract, /CONTRACT-MARKER-critic/);
+});
+
+// ---- cc-pacing-v2-minors ----
+test("minors: empty frontmatter is stripped from a contract; a frontmatter-only file is still no contract", () => {
+  const home = tmp();
+  const prev = process.env.ORCH_HOME;
+  process.env.ORCH_HOME = home;
+  const file = path.join(home, ".claude", "agents", "critic.md");
+  try {
+    for (const [text, want] of [["---\n---\nBODY\n", "BODY\n"], ["---\r\n---\r\nBODY\r\n", "BODY\n"], ["---\n---\n", null], ["---\n---", null], ["---\nname: x\n---\n\n", null], ["---\nname: x\n---\nBODY\n---\nMORE\n", "BODY\n---\nMORE\n"]]) {
+      fs.writeFileSync(file, text);
+      assert.equal(ccContract("cc-critic"), want, JSON.stringify(text));
+    }
+  } finally {
+    if (prev === undefined) delete process.env.ORCH_HOME; else process.env.ORCH_HOME = prev;
+  }
+});
+
+test("minors: a cc critic --session run passes --append-system-prompt-file next to --resume; contract file removed after", () => {
+  const home = tmp();
+  const session = "7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f";
+  const r = runSync(home, "cc-critic", "res", ["--no-detach", "--session", session]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(val(r.argv, "--resume"), session);
+  assert.equal(val(r.argv, "--append-system-prompt-file"), r.out + ".contract.md");
+  assert.ok(fs.existsSync(r.out));
+  assert.ok(!fs.existsSync(r.out + ".contract.md"), "removed after a successful run");
+});
+
+test("minors: an automatic resume still finds the contract file; it is removed after the failed run", () => {
+  const home = tmp();
+  const r = runSync(home, "cc-critic", "auto", ["--no-detach", "--resume", "1", "--idle-min", "0.03"], { FAKE_CC_MODE: "hang", ORCH_RESUME_WAIT_MS: "10" });
+  assert.notEqual(r.status, 0);
+  assert.equal(r.receipt.resumed.length, 1, JSON.stringify(r.receipt));
+  const last = JSON.parse(fs.readFileSync(r.argsFile, "utf8")); // the resume invocation
+  assert.ok(last.argv.includes("--resume"));
+  assert.match(last.contract ?? "", /^CONTRACT-MARKER-critic/);
+  assert.ok(!fs.existsSync(r.out + ".contract.md"), "removed after a failed run");
+});
+
+test("minors: the contract file is removed after a timed-out run", () => {
+  const home = tmp();
+  const r = runSync(home, "cc-critic", "to", ["--no-detach", "--timeout-min", "0.03", "--grace-min", "0"], { FAKE_CC_MODE: "hang" });
+  assert.equal(r.receipt.exit, "timeout", r.stderr);
+  assert.match(JSON.parse(fs.readFileSync(r.argsFile, "utf8")).contract ?? "", /^CONTRACT-MARKER-critic/);
+  assert.ok(!fs.existsSync(r.out + ".contract.md"));
 });
