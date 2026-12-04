@@ -6,6 +6,7 @@
 //   drop         -> one text event, then an error event `read ECONNRESET`, exits 1
 //   drop-once    -> `drop` on the first call (marker file in FAKE_OC_STATE_DIR), normal finish on the resumed call;
 //                   every call's argv is appended to FAKE_OC_STATE_DIR/calls.jsonl
+//   once-rate429 -> an HTTP 429 rate-limit error before any output on the first call, normal finish after
 //   midrun-quota-once -> text + `text-then-quota`-style 429 on the first call, normal finish on the resumed call
 //   orphan       -> spawns a detached grandchild (sleeps 60 s, pid in FAKE_OC_STATE_DIR/grandchild.pid), waits
 //                   FAKE_OC_ORPHAN_WAIT ms (default 4000) so a watcher can see it, then finishes like `ok` and exits,
@@ -91,6 +92,15 @@ if (mode === "midrun-quota-once") {
   if (!fs.existsSync(marker)) {
     fs.writeFileSync(marker, "1");
     mode = "text-then-quota";
+  } else mode = "ok";
+}
+if (mode === "once-rate429") {
+  const dir = process.env.FAKE_OC_STATE_DIR;
+  fs.appendFileSync(path.join(dir, "calls.jsonl"), JSON.stringify(argv) + "\n");
+  const marker = path.join(dir, "limited");
+  if (!fs.existsSync(marker)) {
+    fs.writeFileSync(marker, "1");
+    mode = "rate429";
   } else mode = "ok";
 }
 if (mode === "drop-once") {

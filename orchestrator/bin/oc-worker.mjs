@@ -71,7 +71,9 @@
 //   id is resumed with --session after 30 s (ORCH_RESUME_WAIT_MS), inside the same slot: the manual "nudge it along",
 //   automatic. For `*-nvidia` agents the default is 3 instead of 1; explicit --resume always wins. After a
 //   quota/rate-limit death the wait is max(ORCH_RESUME_WAIT_MS, ORCH_RATE_LIMIT_WAIT_MS), the latter default
-//   60000: a 429 window is longer than a dropped socket. Deterministic failures (unknown/retired model, not-in-plan)
+//   60000: a 429 window is longer than a dropped socket. An Nvidia 429 BEFORE any output is also retried, fresh (the
+//   original prompt, no --session), after the same wait, inside the --resume budget — it is a momentary rate limit
+//   that recovers on its own, so the chain no longer hops off Nvidia (and marks it down) on the first one. Deterministic failures (unknown/retired model, not-in-plan)
 //   and clean finishes never resume. --timeout-min is one wall-clock budget for all attempts together. Receipt:
 //   resumed [{session, reason, seconds}] and attempts (spawns). On a resumed run, errors, first_line and verdict
 //   come from the last attempt only; tokens and cost are summed. stderr is always listed in errors but counts as
@@ -1236,7 +1238,7 @@ export function isQuotaError(receipt) {
 
 /** Classify-and-decide for the resume gate above: transient pool-side failures (quota, rate-limit,
  * dropped, provider-error), plus `truncated` for an output-token limit runWorker can resume past. */
-export function resumableReason(errors) {
+export function resumableReason(errors, model = null) {
   const text = errors.join("\n");
   // Output-token truncation (e.g. "Response still truncated after two output token limit
   // continuations") is a model output constraint, not a pool failure: its own resume reason
@@ -1244,7 +1246,9 @@ export function resumableReason(errors) {
   // are narrowed to the Mandate's truncation forms so a bare "truncated" error still takes its
   // quota/rate-limit classification via `classify`.
   if (/output.?token.?limit|output.?exceeded|truncat.{0,40}continuation/i.test(text)) return "truncated";
-  const r = classify(errors)?.reason;
+  // The model that was called: Nvidia's real 429 body names no model, so without it classify() reads the 429 as a
+  // 1-hour "quota" instead of the short "rate-limit" it is.
+  const r = classify(errors, model)?.reason;
   return r === "dropped" || r === "quota" || r === "rate-limit" || r === "provider-error" ? r : null;
 }
 
@@ -2303,7 +2307,7 @@ export async function runWorker(a) {
         errors.push(r.stderr.slice(-500));
         if (!clean) classifyErrors.push(r.stderr.slice(-500));
       }
-      const resumeReason = !clean && !r.killReason ? resumableReason(classifyErrors) : null;
+      const resumeReason = !clean && !r.killReason ? resumableReason(classifyErrors, wanted || (isNvidiaAgent(a.agent) ? `nvidia/${a.agent}` : null)) : null;
       // An Nvidia rate limit shrinks the machine-wide Nvidia cap for the next admissions (slots.mjs nvidiaCap).
       if (isNvidiaModel(wanted) && (resumeReason === "quota" || resumeReason === "rate-limit")) {
         try { recordNvidia429(slotDir()); } catch {}
@@ -2318,6 +2322,20 @@ export async function runWorker(a) {
       // resuming without one would start a fresh agent whose whole prompt is "Continue…" — it never saw the
       // Mandate. A dropped run also needs output. No session id => no resume (the run fails as stalled).
       const canResumeSilent = r.killReason === "stalled";
+      // An Nvidia 429 before any output is a momentary rate limit (other runs hold the key's budget), not an outage:
+      // it recovers on its own. Wait it out and start the SAME agent fresh (the original prompt; a "Continue…" resume
+      // would carry no Mandate) instead of marking Nvidia down and hopping to a pool that may really be exhausted.
+      // Counts against --resume (3 for *-nvidia), so a 429 that persists still ends here and the chain decides.
+      const freshRetry429 = !sig.name && resumeReason === "rate-limit" && (isNvidiaModel(wanted) || isNvidiaAgent(a.agent)) && !sum.all.trim()
+        && resumed.length < resumeMax && Date.now() + waitMs < effectiveDeadline;
+      if (freshRetry429) {
+        resumed.push({ session: sum.session || null, reason: "nvidia 429 before output — fresh retry", seconds: Math.round((Date.now() - t0) / 1000) });
+        progressEmit(`retry ${a.agent} (nvidia 429, waiting ${Math.round(waitMs / 1000)} s)`);
+        if (waitMs > 0) await new Promise((res) => { const t = setTimeout(res, waitMs); sig.wake = () => { clearTimeout(t); res(); }; });
+        sig.wake = null;
+        cli = cliFor(a.session, base);
+        continue;
+      }
       if (sig.name || !interrupted || (!sum.all.trim() && !canResumeSilent) || !sum.session || resumed.length >= resumeMax || Date.now() + waitMs >= effectiveDeadline) break;
       const why = r.killReason === "stalled" ? `no output for ${idleMin} min`
         : resumeReason === "truncated" ? "output token limit"

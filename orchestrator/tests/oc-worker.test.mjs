@@ -784,6 +784,33 @@ test("worker-nvidia nudge: a silent fake is nudged then finishes (resumed.length
   assert.ok(fs.existsSync(path.join(state, "nudged")), "nudged marker should exist after the resumed call");
 });
 
+test("worker-nvidia: a 429 before any output waits and retries Nvidia fresh — no hop, no pool-health mark", () => {
+  const state = tmp();
+  CLEAN.push(state);
+  const r = run({ FAKE_OC_MODE: "once-rate429", FAKE_OC_STATE_DIR: state, ORCH_RESUME_WAIT_MS: "0", ORCH_RATE_LIMIT_WAIT_MS: "0" },
+    "--agent", "worker-nvidia", "--fallback", "worker-free", "--timeout-min", "2");
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const receipt = JSON.parse(r.stdout.trim());
+  assert.equal(receipt.agent, "worker-nvidia", `stayed on Nvidia: ${r.stdout}`);
+  assert.deepEqual(receipt.repooled_from ?? [], [], "no fallback hop");
+  assert.equal(receipt.resumed.length, 1);
+  assert.match(receipt.resumed[0].reason, /nvidia 429 before output/);
+  const calls = fs.readFileSync(path.join(state, "calls.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(calls.length, 2);
+  assert.ok(!calls[1].includes("--session"), "the retry starts fresh, not a Continue… resume");
+  assert.equal(calls[1].at(-1), calls[0].at(-1), "the retry carries the original prompt");
+});
+
+test("non-nvidia agent: a 429 before any output still hops down the chain", () => {
+  const state = tmp();
+  CLEAN.push(state);
+  const r = run({ FAKE_OC_MODE: "once-rate429", FAKE_OC_STATE_DIR: state, ORCH_RESUME_WAIT_MS: "0", ORCH_RATE_LIMIT_WAIT_MS: "0" },
+    "--agent", "worker", "--fallback", "worker-free", "--timeout-min", "2");
+  const receipt = JSON.parse(r.stdout.trim());
+  assert.equal(receipt.agent, "worker-free", r.stdout);
+  assert.equal((receipt.repooled_from ?? []).length, 1);
+});
+
 test("non-nvidia agent keeps idle-min 20 / resume 1 defaults (no flags)", () => {
   const dir = tmp();
   const prompt = path.join(dir, "mandate.md");
@@ -2061,6 +2088,8 @@ test("resumableReason: output-token truncation is its own 'truncated' reason", (
   assert.equal(resumableReason(["Response still truncated after two output token limit continuations"]), "truncated");
   assert.equal(resumableReason(["the model output exceeded the output token limit"]), "truncated");
   assert.equal(resumableReason(["read ECONNRESET"]), "dropped");
+  const nv429 = 'Provider request failed with HTTP 429: {"status":429,"title":"Too Many Requests"}';
+  assert.equal(resumableReason([nv429], "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b"), "rate-limit", "Nvidia's 429 names no model: the called model decides");
 });
 
 test("truncation resume: the resume message tells the worker to split edits; ECONNRESET does not", () => {

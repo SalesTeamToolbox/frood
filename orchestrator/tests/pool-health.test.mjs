@@ -96,9 +96,12 @@ test("an Nvidia 429 marks only that model down, as a 5-minute rate limit — not
   const h = home();
   fs.writeFileSync(path.join(h, ".config", "opencode", "agents", "critic.md"), "---\ndescription: x\nmode: subagent\nmodel: nvidia/nvidia/nemotron-test\n---\nbody\n");
   const before = Date.now();
-  const r = run(h, { FAKE_OC_MODE: "rate429-critic" }, "--fallback", "critic-alt");
+  // A persistent 429: oc-worker first retries Nvidia fresh (an early Nvidia 429 is momentary), then hops.
+  const r = run(h, { FAKE_OC_MODE: "rate429-critic", ORCH_RESUME_WAIT_MS: "0", ORCH_RATE_LIMIT_WAIT_MS: "0" }, "--fallback", "critic-alt");
   assert.equal(r.status, 0, r.stdout + r.stderr);
-  assert.equal(JSON.parse(r.stdout.trim()).agent, "critic-alt");
+  const receipt = JSON.parse(r.stdout.trim());
+  assert.equal(receipt.agent, "critic-alt");
+  assert.match(JSON.stringify(receipt.repooled_from ?? []), /429/, "Nvidia was tried before the hop");
   process.env.ORCH_HOME = h;
   const down = isDown("nvidia/nvidia/nemotron-test");
   assert.equal(down.reason, "rate-limit");
