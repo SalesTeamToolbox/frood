@@ -4,7 +4,7 @@
 //   node bin/board.mjs <command> [args] [--repo <path>] [--expect-epoch <n>]
 //
 //   create <id> --mandate <path> --scope <a,b,...> [--title <t>] [--egm-trigger <name>]...
-//          (the Mandate needs >=1 blast-radius bullet AND an "Atlas refs consulted / updated?" line)
+//          (the Mandate needs >=1 blast-radius bullet, an "Atlas refs consulted / updated?" line and a "Token surface:" line)
 //   egm <id> approve --report <path> --by <who>  |  waive --reason <text> --by <who>
 //   egm <id> reopen --owner <s> --trigger <name>
 //   claim <id> --owner <s> --harness claude|opencode --worktree <path>
@@ -699,6 +699,25 @@ function parseAtlasRefs(md) {
   }
   return null;
 }
+// Token surface line: the Mandate states its token surface up front
+// ("Token surface: none | <surfaces + budget + cheaper option considered>").
+// Scan every line; strip `*`, trim, strip a leading `- `/`* ` bullet and a leading `#`-heading marker;
+// the line is a label line only when it matches ^token surface\b[^:?]{0,40}[:?] (case-insensitive) — the
+// label must END in `:` or `?`, so prose such as "Token surface check is the budget" is not a label;
+// the answer is the rest after that `:`/`?` and any dash/space. Return the FIRST NON-EMPTY answer across
+// all label lines (an earlier empty label does not refuse a later answered one); none → null. `none` is an
+// answer; any non-empty text counts — content is not judged.
+function parseTokenSurface(md) {
+  const lines = String(md).replace(/\r\n/g, "\n").split("\n");
+  for (const raw of lines) {
+    let line = raw.replace(/\*/g, "").trim().replace(/^[-*]\s+/, "").replace(/^#+\s*/, "");
+    if (!/^token surface\b[^:?]{0,40}[:?]/i.test(line)) continue;
+    const rest = line.replace(/^token surface[^:?]*[:?]/i, "").replace(/^[\s-]+/, "");
+    const answer = rest.trim();
+    if (answer) return answer;
+  }
+  return null;
+}
 // Only paths with a "/" after the first segment name a directory: a root-level file is not a module.
 function topDirs(scope) {
   const dirs = new Set();
@@ -849,6 +868,8 @@ function cmdCreate(ctx) {
   }
   // The Atlas line is the Mandate's map answer; `no map` is an answer, silence is not (atlas-m1).
   if (!parseAtlasRefs(mand)) throw new Refuse('mandate has no Atlas line ("Atlas refs consulted / updated?" — write "no map" when the repo has none)');
+  // Token surface: the Mandate states its token surface up front; `none` is an answer, silence is refused.
+  if (!parseTokenSurface(mand)) throw new Refuse('mandate has no Token surface line ("Token surface: none | <surfaces + budget>")');
   const want = one(o, "expect-epoch");
   if (want !== undefined && !/^\d+$/.test(want)) throw new Usage("--expect-epoch must be an integer");
   if (want !== undefined && want !== "0") throw new Conflict(`a new ticket is epoch 0, not ${want}`);

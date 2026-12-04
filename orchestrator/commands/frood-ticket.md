@@ -30,6 +30,7 @@ Write `<repo>/.opencode/reports/<id>/mandate.md` — the same shape `/frood-orch
   not after critic rounds and gates.
 - **Atlas refs consulted / updated?** — what the repo map said about these entry points and which map lines the
   diff must update. Write `no map` plainly when the repo has none; silence is refused.
+- **Token surface:** — `none`, or surfaces A–D added, budget, cheaper option; `create` refuses without it.
 - **Pass bars** — the exact gate commands and the expected output, plus the tests the diff must add or keep green.
   For a diff under orchestrator/, the review-round test command is `node orchestrator/bin/affected-tests.mjs --run`
   (plus any targeted test files the Mandate names). Never name the full orchestrator suite (`npm test`, or

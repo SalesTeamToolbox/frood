@@ -97,11 +97,21 @@ the answer after it (`**Atlas refs consulted / updated?** no map in this repo`) 
 valid answer, an empty value or a missing line ⇒ refuse. The parsed text is not stored on the ticket: the
 Mandate stays the record, `create` only proves the question was answered. (atlas-m1.)
 
+**Token surface line parsing (create):** the Mandate must carry a `Token surface:` line stating its token
+surface up front ("Token surface: none | <surfaces + budget + cheaper option considered>"). Scan every line;
+strip `*`, trim, strip a leading `- `/`* ` bullet and a leading `#`-heading marker; a line is a label line
+only when it matches `^token surface\b[^:?]{0,40}[:?]` (case-insensitive) — the label must END in `:` or `?`,
+so prose such as "Token surface check is pending" is not a label. The answer is the rest after that `:`/`?`
+and any dash/space. Return the FIRST non-empty answer across all label lines (an earlier empty label does not
+refuse a later answered one); none → null. `none` is an answer; any non-empty text counts — content is not
+judged. `create` refuses a Mandate without one right after the Atlas check; the parsed text is not stored on
+the ticket. (token-m1.)
+
 ## Stage machine — any pair not listed is refused (exit 1, no write)
 
 | Command | From → To | Guards |
 |---|---|---|
-| `create` | — → `queued` | valid id, Mandate exists with ≥1 blast-radius bullet and a non-empty `Atlas refs consulted / updated?` line, `--scope` given |
+| `create` | — → `queued` | valid id, Mandate exists with ≥1 blast-radius bullet, a non-empty `Atlas refs consulted / updated?` line and a non-empty `Token surface:` line (`none` counts), `--scope` given |
 | `claim` | `queued` → `working` | `egm.status` ≠ pending; no live lock; `--owner`, `--harness`, `--worktree` (exists, is a git worktree of this repo) |
 | `round` | `working` → `working` | owner; ≤3 counted rounds |
 | `round` (4th counted) | `working` → `blocked` | records nothing, `blocked.reason: rounds_exhausted` |
@@ -132,7 +142,8 @@ Mandate stays the record, `create` only proves the question was answered. (atlas
   `egm.triggers`: each `--egm-trigger` (orchestrator-declared: `new-module`, `public-interface`,
   `security`), plus `data-model` if any scope path matches `egm_paths`, plus `many-modules` if scope spans
   > 3 top-level directories. `egm.required = triggers.length > 0`. (Critic #4.) Refuses a Mandate with no
-  blast-radius bullet and one with no `Atlas refs consulted / updated?` line (atlas-m1).
+  blast-radius bullet, one with no `Atlas refs consulted / updated?` line (atlas-m1) and one with no
+  non-empty `Token surface:` line (`none` counts; token-m1).
 - **`egm <id> approve --report <path> --by <who>`** — report must exist; stores absolute path + sha256.
   **`egm <id> waive --reason <text> --by <who>`** — refused if `egm.required`; reason trimmed ≥ 20 chars.
   Both refused unless `egm.status == pending`.
@@ -258,7 +269,7 @@ the wake-up line; the orchestrator sends it), per-repo `WORKER_SLOTS` (machine-w
 ## Phases — each ends with `npm test` green and changes only inside the Files list
 
 1. Locations, adapter load, schema validate, id rule, locks, atomic write + epoch, `create` (blast-radius
-   parse, Atlas line, egm triggers), `egm approve|waive|reopen`, `claim`, `heartbeat`, `release`, `fail`, `unblock`, `status`,
+   parse, Atlas line, Token surface line, egm triggers), `egm approve|waive|reopen`, `claim`, `heartbeat`, `release`, `fail`, `unblock`, `status`,
    `quarantine`, `--help`.
 2. `round` (outcomes, re-gate, free rule, reviewed_sha, invalidation, senior recompute, cap), `signoff`, `gates`,
    `ready`, `verify`, `shipped`.
@@ -270,7 +281,10 @@ the wake-up line; the orchestrator sends it), per-repo `WORKER_SLOTS` (machine-w
    signoff critic → gates (`node -e 0`) → ready → verify(sha) 0 → shipped. 2. Invalid transition `queued→ready`
    → exit 1, file bytes unchanged. 3. Claim while egm pending → 1. 4. Waive when `egm.required` → 1; 19-char reason
    → 1. 5. Mandate without blast-radius bullets → create refused; 5b. Mandate without an `Atlas refs consulted /
-   updated?` answer → create refused (empty label too), both accepted shapes succeed. 6. 10 concurrent `claim` child processes →
+   updated?` answer → create refused (empty label too), both accepted shapes succeed; 5c. Mandate without a
+   `Token surface:` answer → create refused (prose without `:` too), `**Token surface:** none`, a bullet form and
+   `## Token surface: none` succeed, and an empty label followed by an answered one succeeds.
+   6. 10 concurrent `claim` child processes →
    exactly one exit 0. 7. Free critic (agent `critic-free`, receipt model `(agent default)`) → signoff free →
    ready refused; + human signoff same sha → ready ok. 8. Unknown model → free = true. 9. Commit after signoff →
    ready refused (HEAD ≠ reviewed_sha). 10. Round after signoff → signoff invalidated → ready refused. 11. 4th

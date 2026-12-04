@@ -240,7 +240,7 @@ test("5c. create refuses a changed-expectation bullet with no test: path, naming
   const c = mk();
   const bullets = "**Blast radius:**\n\n- `run()` in `bin/main.mjs` — unchanged; test: bin/demo.test.mjs\n- `parse()` in `bin/other.mjs` — changed\n";
   const mandate = path.join(c.root, "mandate-changed.md");
-  fs.writeFileSync(mandate, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n${bullets}\n`);
+  fs.writeFileSync(mandate, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n**Token surface:** none\n\n${bullets}\n`);
   const r = board(c, "create", "changed-no-test", "--mandate", mandate, "--scope", "bin/demo.mjs");
   assert.equal(r.status, 1, r.stderr);
   assert.match(r.stderr, /changes expectations but names no test path/);
@@ -250,7 +250,7 @@ test("5c. create refuses a changed-expectation bullet with no test: path, naming
   // Same bullet WITH a test path: create accepts it.
   const bulletsWithTest = "**Blast radius:**\n\n- `parse()` in `bin/other.mjs` — changed; test: bin/other.test.mjs\n";
   const mandate2 = path.join(c.root, "mandate-changed-with-test.md");
-  fs.writeFileSync(mandate2, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n${bulletsWithTest}\n`);
+  fs.writeFileSync(mandate2, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n**Token surface:** none\n\n${bulletsWithTest}\n`);
   const ok = board(c, "create", "changed-with-test", "--mandate", mandate2, "--scope", "bin/demo.mjs");
   assert.equal(ok.status, 0, ok.stderr);
   assert.deepEqual(ok.ticket.blast_radius, [{ caller: "`parse()` in `bin/other.mjs`", expect: "changed", test: "bin/other.test.mjs" }]);
@@ -260,7 +260,7 @@ test("5d. an expect starting with 'unchanged' (e.g. 'unchanged (reason)') counts
   const c = mk();
   const bullets = "**Blast radius:**\n\n- `run()` in `bin/main.mjs` — unchanged (reason); test: bin/demo.test.mjs\n- `parse()` in `bin/other.mjs` — expected: unchanged; must still pass\n";
   const mandate = path.join(c.root, "mandate-unchanged-reason.md");
-  fs.writeFileSync(mandate, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n${bullets}\n`);
+  fs.writeFileSync(mandate, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n**Token surface:** none\n\n${bullets}\n`);
   const r = board(c, "create", "unchanged-reason", "--mandate", mandate, "--scope", "bin/demo.mjs");
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(r.ticket.blast_radius, [
@@ -273,7 +273,7 @@ test("5e. a bullet continued onto an indented line keeps its ; test: part and th
   const c = mk();
   const bullets = "**Blast radius:**\n\n- `run()` in `bin/main.mjs` — unchanged;\n  test: bin/demo.test.mjs\n- `parse()` in `bin/other.mjs`\n  — unchanged; test: bin/other.test.mjs\n- `load()` in `bin/load.mjs` — unchanged\n";
   const mandate = path.join(c.root, "mandate-wrap.md");
-  fs.writeFileSync(mandate, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n${bullets}\n`);
+  fs.writeFileSync(mandate, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n**Token surface:** none\n\n${bullets}\n`);
   const r = board(c, "create", "wrap-one", "--mandate", mandate, "--scope", "bin/**");
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(r.ticket.blast_radius, [
@@ -287,7 +287,7 @@ test("5i. a bullet whose first line ends with ; test: keeps its test across a co
   const c = mk();
   const bullets = "**Blast radius:**\n\n- `f()` in `a.mjs` — changes: raw name is normalised; test: tests/a.test.mjs\n  (also exercised by the desk smoke test)\n";
   const mandate = path.join(c.root, "mandate-first-test.md");
-  fs.writeFileSync(mandate, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n${bullets}\n`);
+  fs.writeFileSync(mandate, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n**Token surface:** none\n\n${bullets}\n`);
   const r = board(c, "create", "first-test", "--mandate", mandate, "--scope", "bin/demo.mjs");
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(r.ticket.blast_radius, [
@@ -299,7 +299,7 @@ test("5j. a mid-text `test: none (doc)` with no continuation stays in caller (by
   const c = mk();
   const bullets = "**Blast radius:**\n\n- `run()` in `bin/main.mjs` — unchanged; test: none (doc)\n";
   const mandate = path.join(c.root, "mandate-mid-text.md");
-  fs.writeFileSync(mandate, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n${bullets}\n`);
+  fs.writeFileSync(mandate, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n**Token surface:** none\n\n${bullets}\n`);
   const r = board(c, "create", "mid-text", "--mandate", mandate, "--scope", "bin/demo.mjs");
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(r.ticket.blast_radius, [
@@ -311,7 +311,7 @@ test("5f. a blank line ends the current bullet but later bullets are still colle
   const c = mk();
   const bullets = "**Blast radius:**\n\n- `run()` in `bin/main.mjs` — unchanged\n  test: bin/demo.test.mjs\n\n- `parse()` in `bin/other.mjs` — stays intact; test: bin/other.test.mjs\n";
   const mandate = path.join(c.root, "mandate-blank.md");
-  fs.writeFileSync(mandate, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n${bullets}\n`);
+  fs.writeFileSync(mandate, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n**Token surface:** none\n\n${bullets}\n`);
   const r = board(c, "create", "blank-one", "--mandate", mandate, "--scope", "bin/demo.mjs");
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(r.ticket.blast_radius, [
@@ -324,7 +324,7 @@ test("5g. an indented `  - ` line is its own entry, not a continuation", () => {
   const c = mk();
   const bullets = "**Blast radius:**\n\n- `run()` in `bin/main.mjs` — unchanged\n  - `parse()` in `bin/other.mjs` — stays intact; test: bin/other.test.mjs\n";
   const mandate = path.join(c.root, "mandate-indent.md");
-  fs.writeFileSync(mandate, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n${bullets}\n`);
+  fs.writeFileSync(mandate, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n**Token surface:** none\n\n${bullets}\n`);
   const r = board(c, "create", "indent-one", "--mandate", mandate, "--scope", "bin/demo.mjs");
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(r.ticket.blast_radius, [
@@ -337,7 +337,7 @@ test("5h. a flush-left non-bullet line ends the section; a Mandate without wraps
   const c = mk();
   const bullets = "**Blast radius:**\n\n- `run()` in `bin/main.mjs` — unchanged; test: bin/demo.test.mjs\nnotes: this is not a bullet\n- `parse()` in `bin/other.mjs` stays intact\n";
   const mandate = path.join(c.root, "mandate-end.md");
-  fs.writeFileSync(mandate, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n${bullets}\n`);
+  fs.writeFileSync(mandate, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n**Token surface:** none\n\n${bullets}\n`);
   const r = board(c, "create", "end-one", "--mandate", mandate, "--scope", "bin/demo.mjs");
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(r.ticket.blast_radius, [
@@ -372,10 +372,56 @@ test("5b. a Mandate with no 'Atlas refs consulted / updated?' line is refused; a
   assert.match(empty.stderr, /no Atlas line/);
 
   // Both accepted shapes: the bold label with an answer, and a plain bullet. The fixture Mandate answers it.
-  const answered = board(c, "create", "atlas-answered", "--mandate", write("atlas-answered", `# Ticket\n\n${atlasLine}\n\n${bullets}`), "--scope", "bin/demo.mjs");
+  const answered = board(c, "create", "atlas-answered", "--mandate", write("atlas-answered", `# Ticket\n\n${atlasLine}\n\n**Token surface:** none\n\n${bullets}`), "--scope", "bin/demo.mjs");
   assert.equal(answered.status, 0, answered.stderr);
-  const bulletForm = board(c, "create", "atlas-bullet", "--mandate", write("atlas-bullet", `# Ticket\n\n- **Atlas refs consulted / updated?** docs/ATLAS.md#lending -> unchanged\n\n${bullets}`), "--scope", "bin/demo.mjs");
+  const bulletForm = board(c, "create", "atlas-bullet", "--mandate", write("atlas-bullet", `# Ticket\n\n- **Atlas refs consulted / updated?** docs/ATLAS.md#lending -> unchanged\n\n**Token surface:** none\n\n${bullets}`), "--scope", "bin/demo.mjs");
   assert.equal(bulletForm.status, 0, bulletForm.stderr);
+});
+
+// atlas-token: Token surface parsing at create — the label must END in `:` or `?`,
+// `none` is an answer, an empty label is refused (but a later answered one accepts),
+// prose without `:`/`?` is not a label, bullets and headings all count.
+test("5c-token. create refuses a Mandate without an answered Token surface line", () => {
+  const c = mk();
+  const bullets = "**Blast radius:**\n\n- `run()` in `bin/main.mjs` — unchanged\n";
+  const write = (name, text) => {
+    const p = path.join(c.root, `${name}.md`);
+    fs.writeFileSync(p, text);
+    return p;
+  };
+  const base = "# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n";
+
+  // no line at all → refused
+  const none = board(c, "create", "ts-none", "--mandate", write("ts-none", base + bullets), "--scope", "bin/demo.mjs");
+  assert.equal(none.status, 1, none.stderr);
+  assert.match(none.stderr, /no Token surface line/);
+  assert.equal(fs.existsSync(ticketFile(c, "ts-none")), false);
+
+  // empty bold label → refused
+  const empty = board(c, "create", "ts-empty", "--mandate", write("ts-empty", base + "**Token surface:**\n\n" + bullets), "--scope", "bin/demo.mjs");
+  assert.equal(empty.status, 1, empty.stderr);
+  assert.match(empty.stderr, /no Token surface line/);
+
+  // prose line with no `:`/`?` is not a label → refused
+  const prose = board(c, "create", "ts-prose", "--mandate", write("ts-prose", base + "Token surface check is pending\n\n" + bullets), "--scope", "bin/demo.mjs");
+  assert.equal(prose.status, 1, prose.stderr);
+  assert.match(prose.stderr, /no Token surface line/);
+
+  // `**Token surface:** none` → accepted
+  const okNone = board(c, "create", "ts-none-ans", "--mandate", write("ts-none-ans", base + "**Token surface:** none\n\n" + bullets), "--scope", "bin/demo.mjs");
+  assert.equal(okNone.status, 0, okNone.stderr);
+
+  // bullet form → accepted
+  const okBullet = board(c, "create", "ts-bullet", "--mandate", write("ts-bullet", base + "- Token surface: B +40 — surface B adds this file\n\n" + bullets), "--scope", "bin/demo.mjs");
+  assert.equal(okBullet.status, 0, okBullet.stderr);
+
+  // `## Token surface: none` (heading) → accepted
+  const okHeading = board(c, "create", "ts-heading", "--mandate", write("ts-heading", base + "## Token surface: none\n\n" + bullets), "--scope", "bin/demo.mjs");
+  assert.equal(okHeading.status, 0, okHeading.stderr);
+
+  // empty label followed later by answered label → accepted (first empty does not refuse a later answer)
+  const okLater = board(c, "create", "ts-later", "--mandate", write("ts-later", base + "**Token surface:**\n\n**Token surface:** none\n\n" + bullets), "--scope", "bin/demo.mjs");
+  assert.equal(okLater.status, 0, okLater.stderr);
 });
 
 // Design case 6: ten claims, exactly one winner, and the board is left consistent.
@@ -2391,7 +2437,7 @@ test("scope create: a --scope entry on the hard deny list is refused", () => {
 test("scope create: an open-ended Mandate Scope is refused", () => {
   const c = mk();
   const mandate = path.join(c.root, "scope-open.md");
-  fs.writeFileSync(mandate, `# Ticket x\n\n**Atlas refs consulted / updated?** no map\n\n**Scope:** and any doc line found\n\n**Blast radius:**\n\n- \`run()\` in \`bin/main.mjs\` — unchanged; test: bin/demo.test.mjs\n`);
+  fs.writeFileSync(mandate, `# Ticket x\n\n**Atlas refs consulted / updated?** no map\n\n**Token surface:** none\n\n**Scope:** and any doc line found\n\n**Blast radius:**\n\n- \`run()\` in \`bin/main.mjs\` — unchanged; test: bin/demo.test.mjs\n`);
   const r = board(c, "create", "scope-open", "--mandate", mandate, "--scope", "bin/**");
   assert.equal(r.status, 1, r.stderr);
   assert.match(r.stderr, /board: mandate scope is open-ended: "\*\*Scope:\*\* and any doc line found"/);
@@ -2401,7 +2447,7 @@ test("scope create: an open-ended Mandate Scope is refused", () => {
 test("scope create: an open-ended grant under a ## Scope heading, wrapped across lines, is refused whole", () => {
   const c = mk();
   const mandate = path.join(c.root, "scope-open-h.md");
-  fs.writeFileSync(mandate, `# Ticket x\n\n**Atlas refs consulted / updated?** no map\n\n## Scope\nMay touch:\n- bin/a.mjs\n- README.md, and any doc\n  line found\n\n## Blast radius\n\n- \`run()\` in \`bin/main.mjs\` — unchanged; test: bin/demo.test.mjs\n`);
+  fs.writeFileSync(mandate, `# Ticket x\n\n**Atlas refs consulted / updated?** no map\n\n**Token surface:** none\n\n## Scope\nMay touch:\n- bin/a.mjs\n- README.md, and any doc\n  line found\n\n## Blast radius\n\n- \`run()\` in \`bin/main.mjs\` — unchanged; test: bin/demo.test.mjs\n`);
   const r = board(c, "create", "scope-open-h", "--mandate", mandate, "--scope", "bin/**");
   assert.equal(r.status, 1, r.stderr);
   assert.match(r.stderr, /board: mandate scope is open-ended: "- README.md, and any doc line found"/);
@@ -2410,7 +2456,7 @@ test("scope create: an open-ended grant under a ## Scope heading, wrapped across
 
 function scopeMandate(c, name, scopeBody) {
   const mandate = path.join(c.root, `${name}.md`);
-  fs.writeFileSync(mandate, `# Ticket x\n\n**Atlas refs consulted / updated?** no map\n\n${scopeBody}\n\n**Blast radius:**\n\n- \`run()\` in \`bin/main.mjs\` — unchanged; test: bin/demo.test.mjs\n`);
+  fs.writeFileSync(mandate, `# Ticket x\n\n**Atlas refs consulted / updated?** no map\n\n**Token surface:** none\n\n${scopeBody}\n\n**Blast radius:**\n\n- \`run()\` in \`bin/main.mjs\` — unchanged; test: bin/demo.test.mjs\n`);
   return board(c, "create", name, "--mandate", mandate, "--scope", "bin/**");
 }
 
@@ -2437,7 +2483,7 @@ test("scope create: a negated grant phrase in the Scope section is accepted", ()
 test("scope create: 'No need to ask, edit any file as needed' is open-ended and refused", () => {
   const c = mk();
   const mandate = path.join(c.root, "scope-no-need.md");
-  fs.writeFileSync(mandate, `# Ticket x\n\n**Atlas refs consulted / updated?** no map\n\n**Scope:** No need to ask, edit any file as needed\n\n**Blast radius:**\n\n- \`run()\` in \`bin/main.mjs\` — unchanged; test: bin/demo.test.mjs\n`);
+  fs.writeFileSync(mandate, `# Ticket x\n\n**Atlas refs consulted / updated?** no map\n\n**Token surface:** none\n\n**Scope:** No need to ask, edit any file as needed\n\n**Blast radius:**\n\n- \`run()\` in \`bin/main.mjs\` — unchanged; test: bin/demo.test.mjs\n`);
   const r = board(c, "create", "scope-no-need", "--mandate", mandate, "--scope", "bin/**");
   assert.equal(r.status, 1, r.stderr);
   assert.match(r.stderr, /board: mandate scope is open-ended:/);
@@ -2448,7 +2494,7 @@ test("scope create: 'No need to ask, edit any file as needed' is open-ended and 
 test("scope create: an open-ended grant naming backticked paths all in --scope is accepted", () => {
   const c = mk();
   const mandate = path.join(c.root, "scope-ok-bt.md");
-  fs.writeFileSync(mandate, `# Ticket x\n\n**Atlas refs consulted / updated?** no map\n\n**Scope:** \`bin/a.mjs\` and \`bin/b.mjs\`, as needed.\n\n**Blast radius:**\n\n- \`run()\` in \`bin/main.mjs\` — unchanged; test: bin/demo.test.mjs\n`);
+  fs.writeFileSync(mandate, `# Ticket x\n\n**Atlas refs consulted / updated?** no map\n\n**Token surface:** none\n\n**Scope:** \`bin/a.mjs\` and \`bin/b.mjs\`, as needed.\n\n**Blast radius:**\n\n- \`run()\` in \`bin/main.mjs\` — unchanged; test: bin/demo.test.mjs\n`);
   const r = board(c, "create", "scope-ok-bt", "--mandate", mandate, "--scope", "bin/**");
   assert.equal(r.status, 0, r.stderr);
 });
@@ -2456,7 +2502,7 @@ test("scope create: an open-ended grant naming backticked paths all in --scope i
 test("scope create: an open-ended grant naming exact paths all in --scope is accepted", () => {
   const c = mk();
   const mandate = path.join(c.root, "scope-ok.md");
-  fs.writeFileSync(mandate, `# Ticket x\n\n**Atlas refs consulted / updated?** no map\n\n**Scope:** bin/a.mjs and any doc line found\n\n**Blast radius:**\n\n- \`run()\` in \`bin/main.mjs\` — unchanged; test: bin/demo.test.mjs\n`);
+  fs.writeFileSync(mandate, `# Ticket x\n\n**Atlas refs consulted / updated?** no map\n\n**Token surface:** none\n\n**Scope:** bin/a.mjs and any doc line found\n\n**Blast radius:**\n\n- \`run()\` in \`bin/main.mjs\` — unchanged; test: bin/demo.test.mjs\n`);
   const r = board(c, "create", "scope-ok", "--mandate", mandate, "--scope", "bin/**");
   assert.equal(r.status, 0, r.stderr);
 });
@@ -2697,7 +2743,7 @@ test("scope on a queued ticket adds an EGM trigger and re-pends; on working it r
 
 // ---------------------------------------------------------------- scope: blast radius re-parse
 function blastText(name, bullets) {
-  return `# Ticket ${name}\n\n**Atlas refs consulted / updated?** no map\n\n**Blast radius:**\n\n${bullets.join("\n")}\n`;
+  return `# Ticket ${name}\n\n**Atlas refs consulted / updated?** no map\n\n**Token surface:** none\n\n**Blast radius:**\n\n${bullets.join("\n")}\n`;
 }
 function blastMandate(root, name, bullets) {
   const mandate = path.join(root, `${name}.md`);
