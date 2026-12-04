@@ -12,6 +12,7 @@ Uses existing tools:
 import asyncio
 import json
 import logging
+import math
 import re
 import time
 from datetime import UTC, datetime
@@ -38,7 +39,11 @@ class ScheduledSecurityScanner:
         memory_store=None,
     ):
         self._workspace = workspace_path
-        self._interval = interval_seconds
+        if math.isfinite(interval_seconds):
+            self._interval = min(max(float(interval_seconds), 3600.0), 604800.0)
+        else:
+            # Non-finite (nan/inf) — safe default, silent; defence for direct callers.
+            self._interval = 28800.0
         self._min_severity = min_severity
         self._github_issues = github_issues_enabled
         self._notification_service = notification_service
@@ -46,8 +51,10 @@ class ScheduledSecurityScanner:
         self._running = False
         # Repo privacy state for the public guard (fail closed).
         # _repo_visibility / _repo_name hold the current scan's gh repo view result.
+        # _repo_slug is the checked repo's nameWithOwner, used to pin gh issue writes.
         self._repo_visibility: str | None = None
         self._repo_name: str = "unknown repo"
+        self._repo_slug: str | None = None
         self._repo_unavailable_reason: str | None = None
         # _scan_private is True only while _report_to_github is running on a
         # PRIVATE/INTERNAL repo; write methods reuse it and reset it after.
@@ -233,6 +240,7 @@ class ScheduledSecurityScanner:
         """
         self._repo_visibility = None
         self._repo_name = "unknown repo"
+        self._repo_slug = None
         self._repo_unavailable_reason = None
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -264,7 +272,19 @@ class ScheduledSecurityScanner:
             name = data.get("nameWithOwner") or "unknown repo"
             self._repo_name = str(name)
             self._repo_visibility = str(vis) if vis is not None else None
-            return self._repo_visibility in ("PRIVATE", "INTERNAL")
+            # Pin writes to this repo only when we have a usable nameWithOwner.
+            raw_name = data.get("nameWithOwner")
+            if isinstance(raw_name, str) and re.fullmatch(
+                r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", raw_name
+            ):
+                self._repo_slug = raw_name
+            if self._repo_visibility in ("PRIVATE", "INTERNAL"):
+                # Fail closed: a private repo with no usable name cannot be pinned.
+                if self._repo_slug is None:
+                    self._repo_unavailable_reason = "no repo name"
+                    return False
+                return True
+            return False
         except FileNotFoundError:
             self._repo_unavailable_reason = "gh not found"
             return False
@@ -281,7 +301,7 @@ class ScheduledSecurityScanner:
         """
         vis = self._repo_visibility
         name = self._repo_name
-        if vis in ("PRIVATE", "INTERNAL"):
+        if vis in ("PRIVATE", "INTERNAL") and self._repo_slug is not None:
             return False
         if vis is None:
             vis_label = f"UNKNOWN ({self._repo_unavailable_reason or 'unknown'})"
@@ -393,11 +413,16 @@ class ScheduledSecurityScanner:
 
     async def _get_existing_issue(self) -> int | None:
         """Find an existing open security-scan issue."""
+        if self._repo_slug is None:
+            # No checked repo to pin writes to — fail closed, no process spawned.
+            return None
         try:
             proc = await asyncio.create_subprocess_exec(
                 "gh",
                 "issue",
                 "list",
+                "--repo",
+                self._repo_slug,
                 "--label",
                 "security-scan",
                 "--state",
@@ -431,9 +456,22 @@ class ScheduledSecurityScanner:
 
     async def _create_issue(self, title: str, body: str, labels: list[str]) -> bool:
         """Create a GitHub issue via gh CLI. Returns True only on gh exit 0."""
+        if self._repo_slug is None:
+            # No checked repo to pin writes to — fail closed, no process spawned.
+            return False
         if not await self._repo_write_permitted():
             return False
-        cmd = ["gh", "issue", "create", "--title", title, "--body", body]
+        cmd = [
+            "gh",
+            "issue",
+            "create",
+            "--repo",
+            self._repo_slug,
+            "--title",
+            title,
+            "--body",
+            body,
+        ]
         for label in labels:
             cmd.extend(["--label", label])
         try:
@@ -465,6 +503,9 @@ class ScheduledSecurityScanner:
 
     async def _comment_on_issue(self, issue_number: int, body: str) -> bool:
         """Add a comment to an existing GitHub issue. Returns True only on gh exit 0."""
+        if self._repo_slug is None:
+            # No checked repo to pin writes to — fail closed, no process spawned.
+            return False
         if not await self._repo_write_permitted():
             return False
         try:
@@ -472,6 +513,8 @@ class ScheduledSecurityScanner:
                 "gh",
                 "issue",
                 "comment",
+                "--repo",
+                self._repo_slug,
                 str(issue_number),
                 "--body",
                 body,
@@ -501,6 +544,9 @@ class ScheduledSecurityScanner:
 
     async def _close_issue(self, issue_number: int, comment: str) -> bool:
         """Close a GitHub issue with a comment. Returns True only on gh exit 0."""
+        if self._repo_slug is None:
+            # No checked repo to pin writes to — fail closed, no process spawned.
+            return False
         if not await self._repo_write_permitted():
             return False
         try:
@@ -508,6 +554,8 @@ class ScheduledSecurityScanner:
                 "gh",
                 "issue",
                 "close",
+                "--repo",
+                self._repo_slug,
                 str(issue_number),
                 "--comment",
                 comment,
