@@ -50,6 +50,8 @@ Most mutating endpoints require a dashboard session (JWT cookie) or an admin tok
 
 ### LLM proxy
 
+All `/llm/*` routes and `/v1/messages` require the gateway token: `Authorization: Bearer <FROOD_GATEWAY_TOKEN>` or `x-api-key: <FROOD_GATEWAY_TOKEN>` (401 when missing or wrong, 503 when `FROOD_GATEWAY_TOKEN` is unset). Claude Code: use the `/gw` gateway (`python frood-cc-launcher.py`).
+
 | Endpoint | Method | Decides |
 |----------|--------|---------|
 | `/llm/chat/completions` | POST | Chat completion text (capability-ranked provider routing / passthrough) |

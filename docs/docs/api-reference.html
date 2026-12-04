@@ -199,6 +199,7 @@
 </tbody>
 </table>
 <h3 id="llm-proxy">LLM proxy</h3>
+<p>All `/llm/*` routes and `/v1/messages` require the gateway token: `Authorization: Bearer <FROOD_GATEWAY_TOKEN>` or `x-api-key: <FROOD_GATEWAY_TOKEN>` (401 when missing or wrong, 503 when `FROOD_GATEWAY_TOKEN` is unset). Claude Code: use the `/gw` gateway (`python frood-cc-launcher.py`).</p>
 <table>
 <thead>
 <tr>
