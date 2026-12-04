@@ -663,6 +663,10 @@ test("fixed-marked major: must stay OPEN (CHANGES_REQUESTED)", () => {
     "1. [major] X — fixed but regressed",
     "1. [major] X — fixed. still failing on Z",
     "1. [major] r1 finding 1 — NOT FIXED: still broken",
+    // critic finding 5: residual false-APPROVED wordings outside the mandated negation list stay open
+    "1. [major] X — fixed. Only on the read path; …",
+    "1. [major] X — fixed, except on Windows where it crashes",
+    "1. [major] X — resolved. Remaining: the upload path",
     // existing negations on the whole line win even when the tail looks fixed
     "1. [major] r2 finding 2 — FIXED: done, but not fixed on the edge case",
   ];

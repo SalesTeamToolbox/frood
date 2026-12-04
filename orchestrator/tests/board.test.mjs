@@ -283,6 +283,18 @@ test("5e. a bullet continued onto an indented line keeps its ; test: part and th
   ]);
 });
 
+test("5i. a bullet whose first line ends with ; test: keeps its test across a continuation", () => {
+  const c = mk();
+  const bullets = "**Blast radius:**\n\n- `f()` in `a.mjs` — changes: raw name is normalised; test: tests/a.test.mjs\n  (also exercised by the desk smoke test)\n";
+  const mandate = path.join(c.root, "mandate-first-test.md");
+  fs.writeFileSync(mandate, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n${bullets}\n`);
+  const r = board(c, "create", "first-test", "--mandate", mandate, "--scope", "bin/demo.mjs");
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.ticket.blast_radius, [
+    { caller: "`f()` in `a.mjs`", expect: "changes: raw name is normalised (also exercised by the desk smoke test)", test: "tests/a.test.mjs" },
+  ]);
+});
+
 test("5f. a blank line ends the current bullet but later bullets are still collected", () => {
   const c = mk();
   const bullets = "**Blast radius:**\n\n- `run()` in `bin/main.mjs` — unchanged\n  test: bin/demo.test.mjs\n\n- `parse()` in `bin/other.mjs` — stays intact; test: bin/other.test.mjs\n";

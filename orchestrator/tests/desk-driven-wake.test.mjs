@@ -483,15 +483,19 @@ const waitWithTimeout = (promise, ms, msg) => {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 };
 function startHook(over, stdin) {
-  const ps = spawn(process.execPath, [HOOK], {
-    env: {
-      ...process.env,
-      ...(over.orchHome ? { ORCH_HOME: over.orchHome } : {}),
-      ...(over.mailbox ? { PEER_MAIL_DB: over.mailbox } : {}),
-      PEER_WAKE_POLL_MS: String(over.pollMs ?? 50),
-      PEER_WAKE_MAX_MIN: String(over.maxMin ?? 1),
-    },
-  });
+  // The suite may itself run under `claude -p` (CLAUDE_CODE_SESSION_ATTENDED=0). The hook this
+  // test exercises exits at once in that case, so delete the variable unless a test sets it —
+  // mirroring envFor in peer-mail-wake.test.mjs.
+  const env = {
+    ...process.env,
+    ...(over.orchHome ? { ORCH_HOME: over.orchHome } : {}),
+    ...(over.mailbox ? { PEER_MAIL_DB: over.mailbox } : {}),
+    PEER_WAKE_POLL_MS: String(over.pollMs ?? 50),
+    PEER_WAKE_MAX_MIN: String(over.maxMin ?? 1),
+  };
+  delete env.CLAUDE_CODE_SESSION_ATTENDED;
+  if (over.attended !== undefined) env.CLAUDE_CODE_SESSION_ATTENDED = String(over.attended);
+  const ps = spawn(process.execPath, [HOOK], { env });
   if (stdin !== undefined) ps.stdin.write(stdin);
   ps.stdin.end();
   let stderr = "", stdout = "";

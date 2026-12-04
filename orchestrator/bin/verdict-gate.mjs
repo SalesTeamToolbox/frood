@@ -212,8 +212,10 @@ export function gate(text, { free = false } = {}) {
   const RESOLVED_FIXED = /^(?:still\s+|now\s+)?(?:\*\*|\*|_)?(fixed|resolved)(?:\*\*|\*|_)?(?::| — |\.|,|$)/i;
   // Negations that reopen a fixed-marked line, checked on the text after the tag, whole words,
   // any case. `still open` stays in the whole-line set (NEGATION); `still fails|failing|broken|crashes`
-  // live here. `regress*`/`reopen*` match regressed/reopened etc.
-  const AFTER_MARKER_NEG = /\bbut\b|\bhowever\b|\bnot\b|\bunfixed\b|\bunresolved\b|\bregress\w*|\breopen\w*|\bbroken\b|\bstill\s+(?:open|fails|failing|broken|crashes)\b/i;
+  // live here. `regress*`/`reopen*` match regressed/reopened etc. `only`/`except`/`remaining` reopen a
+  // fixed-marked line too (`fixed. Only on the read path`, `fixed, except on Windows`, `resolved.
+  // Remaining: the upload path`).
+  const AFTER_MARKER_NEG = /\bbut\b|\bhowever\b|\bnot\b|\bonly\b|\bexcept\b|\bremaining\b|\bunfixed\b|\bunresolved\b|\bregress\w*|\breopen\w*|\bbroken\b|\bstill\s+(?:open|fails|failing|broken|crashes)\b/i;
   const isResolvedFixedMarked = (l) => {
     const stripped = l.replace(/`[^`]*`/g, ""); // (a) code spans never count as negation
     if (NEGATION.test(stripped)) return false; // (c) whole line: existing negations

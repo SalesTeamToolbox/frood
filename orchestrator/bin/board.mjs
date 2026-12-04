@@ -656,13 +656,13 @@ function parseBlastRadius(md) {
       j++;
     }
     i = j - 1;
+    // A pinned `test: <path>` may sit on the first line and/or on a continuation line; after the join
+    // it is no longer end-anchored, so collect every `test: <path>` in the joined bullet and take the
+    // last one as the bullet's test (finding 3: a wrapped bullet keeps its pinned test instead of
+    // losing it to the join). Remove them all from the expect text.
     let test;
-    const tm = b.match(/(?:[;,]\s*|\s+)test:\s*(\S+)\s*$/i);
-    if (tm) {
-      test = tm[1];
-      b = b.slice(0, tm.index).trim().replace(/[;,]$/, "").trim();
-    }
-    const sep = b.indexOf(" — "); // the first " — " splits caller from expect; none means unchanged
+    b = b.replace(/(?:[;,]\s*|\s+)test:\s*(\S+)/gi, (_m, p1) => { test = p1; return ""; }).replace(/[;,]$/, "").trim();
+    let sep = b.indexOf(" — "); // the first " — " splits caller from expect; none means unchanged
     const entry = sep < 0
       ? { caller: b, expect: "unchanged" }
       : { caller: b.slice(0, sep).trim(), expect: b.slice(sep + 3).trim() };
