@@ -20,6 +20,7 @@ from scripts.setup_helpers import (
     read_hook_metadata,
     register_hooks,
     run_windows_setup,
+    run_windows_uninstall,
 )
 
 # ---------------------------------------------------------------------------
@@ -928,3 +929,56 @@ class TestWindowsSetupNoSetx:
             f"launcher guidance missing from output: {captured.out!r}"
         )
         assert "all|go|zen|nvidia|cc|status" in captured.out
+
+
+# ---------------------------------------------------------------------------
+# TestWindowsUninstall
+# ---------------------------------------------------------------------------
+
+
+class TestWindowsUninstall:
+    """gw-stale-defaults: windows-uninstall clears legacy ANTHROPIC_* variables
+    via empty-string setx and keeps launcher guidance."""
+
+    def test_windows_uninstall_clears_anthropic_vars_with_empty_setx(self, tmp_path, capsys):
+        """On win32, run_windows_uninstall setx's each ANTHROPIC_* var to "" and
+        prints the legacy-cleared message plus launcher guidance."""
+        setx_calls = []
+
+        def fake_run(args, **kwargs):
+            setx_calls.append((list(args), kwargs))
+            result = mock.MagicMock()
+            result.returncode = 0
+            result.stdout = ""
+            result.stderr = b""
+            return result
+
+        with (
+            mock.patch("scripts.setup_helpers.sys") as mock_sys,
+            mock.patch("scripts.setup_helpers.subprocess.run", side_effect=fake_run),
+            mock.patch("scripts.setup_helpers.setup_windows_service"),
+            mock.patch("scripts.setup_helpers.setup_n8n_service"),
+        ):
+            mock_sys.platform = "win32"
+            run_windows_uninstall(str(tmp_path))
+
+        anthropic_setx = [
+            (args, kwargs)
+            for args, kwargs in setx_calls
+            if len(args) >= 2 and args[0] == "setx" and args[1].startswith("ANTHROPIC_")
+        ]
+        cleared = sorted(args[1] for args, _ in anthropic_setx)
+        assert cleared == [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_MODEL",
+        ], f"expected all three ANTHROPIC_* vars cleared, got: {cleared}"
+        for args, kwargs in anthropic_setx:
+            assert args[2] == "", f"setx value must be empty string (cleanup), got: {args[2]!r}"
+            assert kwargs.get("timeout") == 30, (
+                f"setx call must carry timeout=30, got kwargs: {kwargs!r}"
+            )
+
+        captured = capsys.readouterr()
+        assert "legacy proxy env vars cleared" in captured.out
+        assert "frood-cc-launcher.py" in captured.out
