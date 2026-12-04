@@ -307,6 +307,9 @@ class ScheduledSecurityScanner:
             vis_label = f"UNKNOWN ({self._repo_unavailable_reason or 'unknown'})"
         else:
             vis_label = vis
+            if self._repo_slug is None:
+                # PRIVATE/INTERNAL but we could not pin a repo — name the cause.
+                vis_label = f"{vis} (no repo name)"
         key = (name, vis_label)
         if key not in self._warned_visibility:
             self._warned_visibility.add(key)

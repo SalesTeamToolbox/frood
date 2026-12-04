@@ -377,13 +377,22 @@ class TestConstructorAndSettings:
                 assert sc._github_issues is False
                 assert sc._interval == 6 * 3600
                 assert sc._min_severity == "high"
-                # The stub intercepted load_dotenv and no recorded call targeted
-                # the repo-root .env — the real env was not loaded. (The stub
-                # records Path objects, and a Path never compares equal to a str.)
-                repo_env = str(Path(__file__).resolve().parents[1] / ".env")
-                assert not any(call == repo_env for call in loaded)
+                # The stub intercepted load_dotenv (proving the import re-ran under
+                # the stub) and no recorded call resolved to an existing repo-root
+                # .env file, so the real .env was not loaded.
+                assert loaded, (
+                    "load_dotenv stub was never called — frood did not re-import under the stub"
+                )
+                repo_env = Path(__file__).resolve().parents[1] / ".env"
+                assert not any(
+                    Path(call).resolve() == repo_env and Path(call).resolve().exists()
+                    for call in loaded
+                )
             finally:
                 object.__setattr__(settings, "default_repo_path", orig_repo_path)
+                # Remove the freshly imported (stub-holding) frood module so it
+                # never leaks into sys.modules for later tests.
+                sys.modules.pop("frood", None)
         finally:
             for name, value in orig.items():
                 object.__setattr__(settings, name, value)
@@ -554,6 +563,8 @@ class TestRepoPin:
         assert mocker.issue_calls() == [], f"wrote without slug for nameWithOwner={name!r}"
         warns = _warning_messages(caplog)
         assert any("skipped" in w for w in warns), warns
+        # The warning names the cause: PRIVATE but no usable repo name.
+        assert any("no repo name" in w for w in warns), warns
         # Direct write methods also spawn nothing without a slug.
         assert await scanner._create_issue("t", "b", ["security-scan"]) is False
         assert mocker.issue_calls() == []

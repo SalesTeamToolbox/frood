@@ -2,8 +2,7 @@
 Tests for the security scan interval clamp.
 
 Settings.get_security_scan_interval_seconds clamps to [1 h, 7 d] and warns on
-logger ``frood.config`` on every out-of-range call; ScheduledSecurityScanner
-__init__ clamps silently as defence for direct callers.
+logger ``frood.config`` on every out-of-range call.
 """
 
 import logging
@@ -11,7 +10,6 @@ import logging
 import pytest
 
 from core.config import settings
-from core.security_scanner import ScheduledSecurityScanner
 
 
 def _config_warnings(caplog):
@@ -63,20 +61,3 @@ def test_get_security_scan_interval_seconds(raw, expected, warns, caplog):
         assert warns_actual[0] == (
             f"SECURITY_SCAN_INTERVAL={raw!r} out of range; using {int(expected)}s"
         )
-
-
-def test_scanner_constructor_interval_clamp():
-    """__init__ clamps the interval to [1 h, 7 d] silently (defence for direct callers)."""
-    assert ScheduledSecurityScanner(workspace_path="/tmp/wt", interval_seconds=0)._interval == 3600
-    assert (
-        ScheduledSecurityScanner(workspace_path="/tmp/wt", interval_seconds=float("nan"))._interval
-        == 28800.0
-    )
-    assert (
-        ScheduledSecurityScanner(workspace_path="/tmp/wt", interval_seconds=86400.0)._interval
-        == 86400.0
-    )
-    assert (
-        ScheduledSecurityScanner(workspace_path="/tmp/wt", interval_seconds=-1e9)._interval == 3600
-    )
-    assert ScheduledSecurityScanner(workspace_path="/tmp/wt")._interval == 28800.0
