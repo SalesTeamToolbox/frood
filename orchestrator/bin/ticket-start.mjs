@@ -56,10 +56,6 @@ function usage(msg) {
   console.error(`ticket-start: ${msg}`);
   process.exit(2);
 }
-function sleepMs(ms) {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
 // ---- small git / child helpers ---------------------------------------------
 function git(cwd, args, timeoutMs) {
   return execFileSync("git", ["-C", cwd, ...args], {
@@ -184,7 +180,8 @@ function dispatchCapBuild(repo, id) {
 
 // ---- step c: worktree ------------------------------------------------------
 function branchExists(repo, branch) {
-  return Boolean(tryGit(repo, ["show-ref", "--verify", `--refs/heads/${branch}`], 10_000));
+  const r = spawnSync("git", ["-C", repo, "show-ref", "--verify", "--quiet", `refs/heads/${branch}`], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 10_000 });
+  return r.status === 0;
 }
 function createWorktree(repo, id, baseRef, fetchBranch, branchPrefix) {
   git(repo, ["fetch", "origin", fetchBranch], FETCH_TIMEOUT_MS);
@@ -193,7 +190,7 @@ function createWorktree(repo, id, baseRef, fetchBranch, branchPrefix) {
   if (fs.existsSync(worktree)) existsExit(id, `worktree ${worktree}`);
   if (branchExists(repo, branch)) existsExit(id, `branch ${branch}`);
   try {
-    git(repo, ["worktree", "add", "--force", worktree, "-b", branch, baseRef], WORKTREE_TIMEOUT_MS);
+    git(repo, ["worktree", "add", worktree, "-b", branch, baseRef], WORKTREE_TIMEOUT_MS);
   } catch (e) {
     try { fs.rmSync(worktree, { recursive: true, force: true }); } catch {}
     throw new Error(`git worktree add failed: ${e.message}`);
@@ -213,7 +210,7 @@ function boardClaim(repo, id, owner, worktree) {
 }
 
 // ---- step g: launch worker, wait for queued --------------------------------
-function launchWorker(ocWorker, role, worktree, mandate, report, out, stream, id, owner) {
+async function launchWorker(ocWorker, role, worktree, mandate, report, out, stream, id, owner) {
   let childExited = null; // { code, signal }
   const child = spawn(process.execPath, [ocWorker,
     "--role", role,
@@ -246,7 +243,7 @@ function launchWorker(ocWorker, role, worktree, mandate, report, out, stream, id
     if (childExited !== null && !seen) {
       throw new Error(`worker exited ${childExited.code ?? childExited.signal} before appending a queued event`);
     }
-    sleepMs(POLL_MS);
+    await new Promise((resolve) => setTimeout(resolve, POLL_MS));
   }
   try { child.kill("SIGTERM"); } catch {} // launcher is ours; the detached worker keeps running
   if (!seen) {
@@ -269,7 +266,7 @@ function cleanup(repo, id, created) {
   }
   if (created.claimed) {
     try {
-      spawnSync(process.execPath, [BOARD, "release", id, "--owner", created.owner, "--repo", repo], { stdio: "ignore" });
+      spawnSync(process.execPath, [BOARD, "release", id, "--owner", created.owner, "--repo", repo], { stdio: "ignore", timeout: CLAIM_TIMEOUT_MS });
     } catch {}
   }
   if (created.worktree) {
@@ -311,7 +308,7 @@ async function main(argv) {
     const tout = path.join(runDir, "worker-r1.md");
     console.log("# dry-run: would run the following, changing nothing");
     console.log(`git -C ${repo} fetch origin ${fetchBranch}      (timeout 120s)`);
-    console.log(`git -C ${repo} worktree add --force ${worktree} -b ${branch} ${baseRef}`);
+    console.log(`git -C ${repo} worktree add ${worktree} -b ${branch} ${baseRef}`);
     console.log(`[${fs.existsSync(path.join(repo, ".venv")) ? "symlink" : "skip"}] ${worktree}/.venv -> ${repo}/.venv`);
     console.log(`node ${BOARD} claim ${o.id} --owner ${o.owner} --harness opencode --worktree ${worktree} --repo ${repo}`);
     console.log(`# write ${path.join(runDir, "ticket.json")} (never overwrite different content)`);
@@ -379,7 +376,7 @@ async function main(argv) {
 
   // step g
   try {
-    launchWorker(ocWorker, o.role, wt.worktree, mandate, report, out, o.stream, o.id, o.owner);
+    await launchWorker(ocWorker, o.role, wt.worktree, mandate, report, out, o.stream, o.id, o.owner);
   } catch (e) {
     cleanup(repo, o.id, created);
     failedExit(o.id, "worker", e.message);

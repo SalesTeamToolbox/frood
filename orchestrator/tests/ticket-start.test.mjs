@@ -123,6 +123,7 @@ function worktreePath(repo, id) {
   fs.mkdirSync(dir, { recursive: true });
   const code = `#!/usr/bin/env node
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 const args = process.argv.slice(2);
 const o = {};
@@ -130,7 +131,7 @@ for (let i = 0; i < args.length; i++) { if (args[i].startsWith("--")) o[args[i].
 const callsPath = o.out + ".calls";
 try { fs.appendFileSync(callsPath, JSON.stringify({ argv: args, at: new Date().toISOString() }) + "\\n"); } catch {}
 if (o.out) { try { fs.mkdirSync(path.dirname(o.out), { recursive: true }); } catch {} }
-const streamDir = path.join(process.env.ORCH_HOME || require("node:os").homedir(), ".config", "orchestrator", "streams");
+const streamDir = path.join(process.env.ORCH_HOME || os.homedir(), ".config", "orchestrator", "streams");
 try { fs.mkdirSync(streamDir, { recursive: true }); } catch {}
 const ev = { key: \`run:\${o.ticket}/worker-r1:queued\`, kind: "queued", run: \`\${o.ticket}/worker-r1\`, out: o.out, pid: process.pid, agent: "fake", ticket: path.join(path.dirname(o.out), "ticket.json") };
 if (process.env.TS_FAKE_WORKER_MODE === "fail") { process.exit(1); }
@@ -265,6 +266,29 @@ test("existing worktree -> exit 4 EXISTS unchanged", (t) => {
   assert.equal(readBoard(repo, id).assignment, null);
 });
 
+test("existing branch (no worktree) -> exit 4 EXISTS branch, unchanged", (t) => {
+  const h = home();
+  const { origin } = mkOrigin();
+  const repo = mkRepo(origin);
+  const id = "ticket-branch-exists";
+  setup({ h, repo, id });
+  // pre-create the branch before ticket-start runs; no worktree dir
+  const branch = `worktree/${id}`;
+  execFileSync("git", ["-C", repo, "checkout", "-q", "-b", branch, "origin/main"], { stdio: "ignore" });
+  execFileSync("git", ["-C", repo, "checkout", "-q", "main"], { stdio: "ignore" });
+  const before = fs.readFileSync(path.join(repo, ".opencode", "board", "tickets", `${id}.json`), "utf8");
+  const beforeSha = tryGit(repo, "rev-parse", branch);
+  const r = runTicketStart(h, repo, id);
+  assert.equal(r.status, 4, `stderr: ${r.stderr}`);
+  assert.match(r.stderr, /^EXISTS ticket-branch-exists branch/, `stderr: ${r.stderr}`);
+  // branch untouched (same sha), no worktree, board still queued
+  assert.equal(tryGit(repo, "rev-parse", branch), beforeSha, "branch sha unchanged");
+  assert.equal(fs.existsSync(worktreePath(repo, id)), false, "no worktree created");
+  assert.equal(readBoard(repo, id).stage, "queued", "stage unchanged");
+  assert.equal(readBoard(repo, id).assignment, null, "not claimed");
+  assert.equal(fs.readFileSync(path.join(repo, ".opencode", "board", "tickets", `${id}.json`), "utf8"), before, "ticket file unchanged");
+});
+
 test("existing ticket.json with different content -> exit 4, never overwritten", (t) => {
   const h = home();
   const { origin } = mkOrigin();
@@ -290,7 +314,10 @@ test("fake worker exits non-zero -> exit 5 and worktree/branch/claim are gone", 
   const repo = mkRepo(origin);
   const id = "ticket-fail";
   const { runDir } = setup({ h, repo, id });
+  const t0 = Date.now();
   const r = runTicketStart(h, repo, id, [], "fail");
+  const elapsed = Date.now() - t0;
+  assert.ok(elapsed < 20_000, `fail path returned in ${elapsed} ms, expected < 20 s`);
   assert.equal(r.status, 5, `stderr: ${r.stderr}`);
   assert.match(r.stderr, /^FAILED ticket-fail worker/, `stderr: ${r.stderr}`);
   assert.equal(fs.existsSync(worktreePath(repo, id)), false, "worktree removed on failure");
@@ -309,7 +336,8 @@ test("--dry-run runs (a)-(b) and prints commands (c)-(g), changing nothing", (t)
   assert.equal(r.status, 0, `stderr: ${r.stderr}`);
   assert.match(r.stdout, /^# dry-run:/m, `stdout: ${r.stdout}`);
   assert.match(r.stdout, /git -C .* fetch origin main/m, `stdout: ${r.stdout}`);
-  assert.match(r.stdout, /worktree add --force .* -b worktree\/ticket-dry origin\/main/m, `stdout: ${r.stdout}`);
+  assert.match(r.stdout, /worktree add .* -b worktree\/ticket-dry origin\/main/m, `stdout: ${r.stdout}`);
+  assert.ok(!r.stdout.includes("--force"), `no --force in dry-run: ${r.stdout}`);
   assert.match(r.stdout, /node .* claim ticket-dry --owner desk-daemon --harness opencode --worktree/m, `stdout: ${r.stdout}`);
   assert.match(r.stdout, /^STARTED ticket-dry worktree\/ticket-dry <base_sha> /m, `stdout: ${r.stdout}`);
   // nothing changed
