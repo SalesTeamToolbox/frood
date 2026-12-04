@@ -162,7 +162,8 @@ function stubs(printed) {
   return { bin, log, out };
 }
 function runNotice(h, st, env = {}) {
-  return spawnSync(process.execPath, [NOTICE, "hs"], { env: { ...process.env, ORCH_HOME: h, ORCH_NO_NOTIFY: "", PATH: `${st.bin}${path.delimiter}${process.env.PATH}`, ...env }, encoding: "utf8" });
+  // ORCH_TEST_ALLOW_NOTIFY opts past the tmp-ORCH_HOME guard so these tests can assert the notice path itself.
+  return spawnSync(process.execPath, [NOTICE, "hs"], { env: { ...process.env, ORCH_HOME: h, ORCH_NO_NOTIFY: "", ORCH_TEST_ALLOW_NOTIFY: "1", PATH: `${st.bin}${path.delimiter}${process.env.PATH}`, ...env }, encoding: "utf8" });
 }
 async function waitFor(file, ms = 5000) {
   for (let i = 0; i < ms / 50 && !fs.existsSync(file); i++) await new Promise((r) => setTimeout(r, 50));
@@ -206,4 +207,40 @@ test("main: choosing Other runs the custom launcher with {harness}=other, not cc
   assert.match(fs.readFileSync(st.log, "utf8"), /-A other=Open in Other \(Frood plugin\)/, "the Other button is offered");
   await waitFor(st.out);
   assert.equal(fs.readFileSync(st.out, "utf8").trim(), `args=hs other ses_live`, "Other launches the custom command with {harness}=other");
+});
+
+// ---- main: one filtered count, and the temp-home guard ---------------------------------------
+
+test("main: no open escalation -> no notice at all (never '0 escalation(s)')", () => {
+  const h = mkdtemp();
+  mkStream(h, "hs", { repo: h });
+  const st = stubs();
+  const r = runNotice(h, st);
+  assert.equal(r.status, 0);
+  assert.ok(!fs.existsSync(st.log), "notify-send never ran for a stream with nothing open");
+});
+
+test("main: an escalation whose board ticket is shipped -> no notice", () => {
+  const h = mkdtemp();
+  const repo = fs.realpathSync(mkdtemp());
+  const d = path.join(repo, ".opencode", "board", "tickets");
+  fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(d, "t9.json"), JSON.stringify({ id: "t9", stage: "shipped" }));
+  mkStream(h, "hs", { repo, held_at: iso(300) });
+  withHome(h, {}, () => appendAck("hs", "verdict:t9/worker-r2:done", "ESCALATE scope-loop bin/x.mjs /x/findings-r2.md"));
+  const st = stubs();
+  const r = runNotice(h, st);
+  assert.equal(r.status, 0);
+  assert.ok(!fs.existsSync(st.log), "a shipped ticket's escalation is not open, so no notice");
+});
+
+test("main: a temp ORCH_HOME (test fixture) refuses notify-send", () => {
+  const h = mkdtemp();
+  mkStream(h, "hs", { repo: h, held_at: iso(300) });
+  withHome(h, {}, () => appendAck("hs", "run:t1/worker-r1:done", "ESCALATE senior /x/run:t1/worker-r1:done"));
+  const st = stubs();
+  const r = runNotice(h, st, { ORCH_TEST_ALLOW_NOTIFY: "" });
+  assert.equal(r.status, 0);
+  assert.ok(!fs.existsSync(st.log), "notify-send is refused under a temp ORCH_HOME");
+  assert.match(r.stdout, /desktop notice refused \(ORCH_HOME under tmp\)/);
 });

@@ -290,7 +290,8 @@ function stubs(printed) {
   return { bin, log, rec, out };
 }
 function runNotice(h, st, env = {}) {
-  return spawnSync(process.execPath, [NOTICE, "hs"], { env: { ...process.env, ORCH_HOME: h, ORCH_NO_NOTIFY: "", PATH: `${st.bin}${path.delimiter}${process.env.PATH}`, ORCH_LAUNCH_CMD: `${st.rec} {stream} {harness}`, ...env }, encoding: "utf8" });
+  // ORCH_TEST_ALLOW_NOTIFY opts past the tmp-ORCH_HOME guard so these tests can assert the notice path itself.
+  return spawnSync(process.execPath, [NOTICE, "hs"], { env: { ...process.env, ORCH_HOME: h, ORCH_NO_NOTIFY: "", ORCH_TEST_ALLOW_NOTIFY: "1", PATH: `${st.bin}${path.delimiter}${process.env.PATH}`, ORCH_LAUNCH_CMD: `${st.rec} {stream} {harness}`, ...env }, encoding: "utf8" });
 }
 async function waitFor(file) {
   for (let i = 0; i < 100 && !fs.existsSync(file); i++) await new Promise((r) => setTimeout(r, 50));
@@ -530,6 +531,24 @@ test("openEscalations: escalation ack key without verdict/run prefix stays open"
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, "escalations.jsonl"), JSON.stringify({ stream: "s", key: "plain-key", reason: "r" }) + "\n");
   withHome(h, {}, () => assert.equal(openEscalations("s").length, 1));
+});
+
+// A stream whose only escalations belong to closed or shipped tickets has nothing open: it is not orphaned,
+// and the desk must not page for it (the "0 escalation(s)" notices came from a recount that ignored this).
+test("streamOrphaned: escalations of closed/shipped tickets do not orphan the stream", () => {
+  for (const stage of ["closed", "shipped"]) {
+    const h = mkdtemp();
+    mkStream(h, "s", { repo: h });
+    writeTicket(h, "t1", stage);
+    const dir = path.join(h, ".config", "orchestrator", "desk-daemon");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "escalations.jsonl"), JSON.stringify({ stream: "s", key: "verdict:t1/worker-r1:done", reason: "r" }) + "\n");
+    withHome(h, {}, () => {
+      const r = streamOrphaned("s");
+      assert.equal(r.orphaned, false, `${stage} ticket: the stream is not orphaned`);
+      assert.equal(r.escalations.length, 0, `${stage} ticket: its escalation is not open`);
+    });
+  }
 });
 
 test("ticketResolved: closed/shipped true, open false, missing ticket false", () => {

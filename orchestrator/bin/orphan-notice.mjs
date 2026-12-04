@@ -12,12 +12,16 @@
 //   ORCH_LAUNCH_CMD   overrides everything (= custom): template run via `sh -c`, `{stream}` and `{harness}` (cc | oc)
 //                     substituted, plus `{session}` (the holder session id; empty when there is no holder).
 //   ORCH_NO_NOTIFY=1  do nothing. Never throws, always exits 0.
+//   A temp ORCH_HOME (a test fixture — a real home is never under os.tmpdir()) refuses notify-send and logs
+//   one line instead, so a test can never pop a real desktop notice; ORCH_TEST_ALLOW_NOTIFY=1 is the explicit
+//   opt-in for the tests that assert this notice path. No open (`openEscalations`) escalation, no notice.
 import "./no-window.mjs";
 import fs from "node:fs";
+import os from "node:os";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
-import { readStream } from "./handoff.mjs";
+import { orchRoot, readStream } from "./handoff.mjs";
 import { openEscalations, holderSession } from "./orphan.mjs";
 import { effectiveLaunch } from "./launch-config.mjs";
 
@@ -93,12 +97,37 @@ function buildActions(holder) {
   return actions;
 }
 
+// True when the effective ORCH_HOME (this process's state root) sits under the OS temp dir: a test fixture,
+// never a real home. Same guard and opt-in as desk.mjs's notifyRefusedUnderTmp, so whichever side launches
+// the notice, a test cannot reach the owner's desktop. One line is logged instead of spawning notify-send.
+export function notifyRefusedUnderTmp() {
+  if (process.env.ORCH_TEST_ALLOW_NOTIFY === "1") return false;
+  const real = (p) => {
+    try {
+      return fs.realpathSync(p);
+    } catch {
+      return path.resolve(p);
+    }
+  };
+  const tmp = real(os.tmpdir());
+  const home = real(orchRoot());
+  return home === tmp || home.startsWith(tmp + path.sep);
+}
+
 export function main(stream) {
   try {
     if (process.env.ORCH_NO_NOTIFY === "1" || !NAME_RE.test(String(stream))) return;
     const s = readStream(stream);
+    // One filtered count, shared with the desk (streamOrphaned/orphanPage): closed and shipped tickets'
+    // escalations are not open ones. Nothing open means no notice at all (never "0 escalation(s)").
+    const escalations = openEscalations(stream);
+    if (!escalations.length) return;
+    if (notifyRefusedUnderTmp()) {
+      console.log(`orphan-notice: desktop notice refused (ORCH_HOME under tmp): ${stream}`);
+      return;
+    }
     const holder = holderSession(stream);
-    const text = noticeText(stream, openEscalations(stream), holder);
+    const text = noticeText(stream, escalations, holder);
     const actions = buildActions(holder);
     const actionArgs = actions.flatMap((a) => ["-A", `${a.id}=${a.label}`]);
     const r = spawnSync("notify-send", ["-u", "critical", ...actionArgs, "--wait", "orchestrator desk", text], { encoding: "utf8" });
