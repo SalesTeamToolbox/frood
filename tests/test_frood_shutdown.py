@@ -16,7 +16,7 @@ import signal
 import subprocess
 import sys
 import textwrap
-import time
+import threading
 
 import pytest
 
@@ -83,25 +83,49 @@ def _run_driver(tmp_path, sig=None, mode="wait"):
         text=True,
         env=env,
     )
-    if sig is not None:
-        # Wait for the READY sentinel on stdout before signalling.
-        deadline = time.time() + 30
-        ready = False
-        while time.time() < deadline:
-            line = proc.stdout.readline()
-            if not line:
-                break
+
+    stdout_lines: list[str] = []
+    stderr_lines: list[str] = []
+    ready_event = threading.Event()
+
+    def _read_stream(stream, sink):
+        for line in stream:
+            sink.append(line)
             if "READY" in line:
-                ready = True
-                break
-        assert ready, "driver never printed READY sentinel"
-        proc.send_signal(sig)
+                ready_event.set()
+
+    stdout_reader = threading.Thread(
+        target=_read_stream, args=(proc.stdout, stdout_lines), daemon=True
+    )
+    stderr_reader = threading.Thread(
+        target=_read_stream, args=(proc.stderr, stderr_lines), daemon=True
+    )
+    stdout_reader.start()
+    stderr_reader.start()
+
     try:
-        out, err = proc.communicate(timeout=30)
+        if sig is not None:
+            # Wait for the READY sentinel on stdout before signalling.
+            # Bounded wait: never block forever on a driver that hangs before
+            # printing READY; reap the driver in `finally` either way.
+            if not ready_event.wait(timeout=30):
+                raise AssertionError("driver never printed READY sentinel")
+            proc.send_signal(sig)
+        proc.wait(timeout=30)
     except subprocess.TimeoutExpired:
         proc.kill()
-        proc.communicate()
+        proc.wait()
         raise AssertionError("driver did not exit after signal")
+    finally:
+        # Reap the driver process on every exit path; never leave it behind.
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+        stdout_reader.join(timeout=10)
+        stderr_reader.join(timeout=10)
+
+    out = "".join(stdout_lines)
+    err = "".join(stderr_lines)
     return proc.returncode, out, err
 
 
