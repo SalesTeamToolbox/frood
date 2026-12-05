@@ -120,10 +120,10 @@ import { slotConfig, readSample, allowedSlots, heldCount } from "./slots.mjs";
 import { readPace } from "./pace-read.mjs";
 import { statusLine as paceStatusLine } from "./cc-pace.mjs";
 import { activeRuns } from "./oc-worker.mjs";
+import { ROUND_CAP, EXTEND_CAP, lapIndex, lapFloor, lapCounted, roundCap } from "./round-cap.mjs";
 
 const NEXT_CUT = 80;
 const DEFAULT_INTERVAL_S = 30;
-const ROUND_CAP = 3; // mirrors ticket.json max_rounds; only used when the ticket omits it
 // Derived from this module's location so the desk's resume line names the checkout it runs from.
 const ORPHAN_NOTICE = fileURLToPath(new URL("./orphan-notice.mjs", import.meta.url));
 // ORCH_OC_WORKER: tests point the daemon's spawns at a stub that records its argv.
@@ -1707,8 +1707,10 @@ function criticRound(lines, slug, run, runDir, ticket) {
 // boardRounds: reads the board ticket the way criticRound does (never throws; absent/unreadable -> null).
 // Mirrors board.mjs: `counted` is the cumulative number of rounds with counted: true across all laps
 // (board.mjs ~:436-438, the desk's own senior rule `counted > 2`); `lap` is the counted rounds in this
-// lap after the last reopen (board.mjs ~:994-996). `has(sha)` names a counted round already recorded
-// for a verdict's reviewed_sha. File names stay slots — counted/lap come only from the board ticket.
+// lap after the last reopen (board.mjs ~:994-996). `cap` is the shared round-cap.mjs roundCap() for this
+// ticket (max_rounds or ROUND_CAP, plus this lap's extensions); board and desk cannot disagree again.
+// `has(sha)` names a counted round already recorded for a verdict's reviewed_sha. File names stay slots —
+// counted/lap/cap come only from the board ticket.
 function boardRounds(ticket, slug) {
   if (!ticket || typeof ticket.repo !== "string" || !ticket.repo || !slug) return null;
   const boardFile = path.join(ticket.repo, ".opencode", "board", "tickets", `${slug}.json`);
@@ -1722,7 +1724,7 @@ function boardRounds(ticket, slug) {
   const counted = b.rounds.filter((r) => r.counted).length;
   const floor = Array.isArray(b.reopens) && b.reopens.length ? Number(b.reopens[b.reopens.length - 1].after_round) || 0 : 0;
   const lap = b.rounds.filter((r) => r.counted && Number(r.n) > floor).length;
-  return { counted, lap, has: (sha) => b.rounds.some((r) => r.counted && r.reviewed_sha === sha) };
+  return { counted, lap, cap: roundCap(b), has: (sha) => b.rounds.some((r) => r.counted && r.reviewed_sha === sha) };
 }
 
 // The board ticket for a desk run (slug + repo from its ticket.json), or null when it cannot be read.
@@ -2141,7 +2143,10 @@ export function decideStep(stream, key, events, lines) {
   const runDir = path.dirname(ticket.mandate);
   const out = ev.out ?? done?.out ?? queued?.out ?? "";
   const round = criticRound(lines, slug, run, runDir, ticket);
-  const max = Number.isInteger(ticket.max_rounds) ? ticket.max_rounds : ROUND_CAP;
+  const board = ticket && typeof ticket.repo === "string" ? boardRounds(ticket, slug) : null;
+  // Board wins: when a board ticket is readable its cap (max_rounds + this lap's extensions) is the
+  // authority; the desk's ticket.json max_rounds is ignored (board.mjs and desk.mjs share round-cap.mjs).
+  const max = board ? board.cap : (Number.isInteger(ticket.max_rounds) ? ticket.max_rounds : ROUND_CAP);
   const findings = ev.findings ?? path.join(runDir, `findings-r${round}.md`);
 
   if (ev.kind === "run-done") {
@@ -2152,7 +2157,6 @@ export function decideStep(stream, key, events, lines) {
       // is a board cap on counted rounds in this lap: page it only when lap >= max (board ticket readable).
       // Otherwise pick the next free findings slot even when its number is above max. File names stay slots;
       // the board's counted rounds decide exhaustion. Without a board ticket, today's slot-number rule stands.
-      const board = ticket && typeof ticket.repo === "string" ? boardRounds(ticket, slug) : null;
       let r = round;
       if (board) {
         if (board.lap >= max) {

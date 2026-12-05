@@ -20,6 +20,9 @@
 //                                      is written; refused on any other stage)
 //   release <id> --owner <s>   |   release <id> --force --by human --note <text>
 //   fail <id> --note <text>     |   unblock <id> --by human --note <text>
+//   extend <id> --by human --rounds 1|2 --note <text ≥20 chars>   (human-only: adds 1..2 counted rounds
+//                                                        to this lap's cap; from working stays working,
+//                                                        from blocked/rounds_exhausted -> queued; ≤2 per ticket)
 //   close <id> --by human --sha <sha> --note <text>   (human-only: queued|working|ready|blocked → closed,
 //                                                        refuses shipped/failed/closed, names the sha and both refs)
 //   watch [--now <iso>]
@@ -81,6 +84,7 @@ import { suiteLockState } from "./suite-lock-state.mjs";
 import { agentModel, isPolicyFree } from "./pool-health.mjs";
 import { matchAny, DENY, checkScope, diffFrom } from "./scope-check.mjs";
 import { sameStart } from "./proc-tree.mjs"; // process-start identity with a 3 s tolerance (design B7)
+import { ROUND_CAP, EXTEND_CAP, lapIndex, lapFloor, lapCounted, roundCap } from "./round-cap.mjs";
 class Refuse extends Error {} // exit 1: a rule said no, nothing was written
 class Usage extends Error {} // exit 2: usage, schema, or missing file
 class Conflict extends Error {} // exit 3: lock contention or epoch conflict — retry
@@ -91,7 +95,7 @@ const STAGES = ["queued", "working", "ready", "shipped", "blocked", "failed", "c
 const GLOBAL_LOCK_STALE_MS = 30_000; // a global lock older than this is a dead writer, not contention
 const BARE_LOCK_STALE_MS = 60_000; // a ticket lock dir with no owner.json is reclaimable after this
 const FUTURE_SKEW_MS = 60_000; // see the header: tolerated clock skew, not a licence for stale data
-const ROUND_CAP = 3; // counted rounds 1..3 are allowed; a 4th blocks the ticket (`rounds_exhausted`)
+// ROUND_CAP and EXTEND_CAP live in round-cap.mjs so board.mjs and desk.mjs share one rule (EGM B).
 const REOPEN_CAP = 2; // `reopen` laps per ticket; each lap gets its own ROUND_CAP, so the review spend stays bounded
 // Per adapter gate; a timeout is a failed gate, never a hang. BOARD_GATE_TIMEOUT_MS overrides it (tests use seconds,
 // so one stalled process spawn fails fast instead of holding the suite for 20 minutes — seen 2026-11-12).
@@ -115,6 +119,7 @@ const STAGE = {
   "egm reopen": { from: ["working"], to: "queued", phase: 1 },
   release: { from: ["working"], to: "queued", phase: 1 },
   unblock: { from: ["blocked"], to: "queued", phase: 1 },
+  extend: { from: ["working", "blocked"], to: null, phase: 2 }, // working stays working; blocked -> queued (claim re-takes the lock)
   fail: { from: ["queued", "working", "ready", "blocked"], to: "failed", phase: 1 },
   round: { from: ["working"], to: "working", phase: 2 },
   signoff: { from: ["working"], to: "working", phase: 2 },
@@ -327,6 +332,8 @@ const TICKET_RULES = [
   ["gates", isArr, "an array"],
   ["history", isArr, "an array"],
   ["senior", (v) => v && isBool(v.required) && isArr(v.reasons) && (v.skipped === undefined || isObjOrNull(v.skipped)), "{required, reasons, skipped?}"],
+  ["max_rounds", (v) => v === undefined || v === null || (Number.isInteger(v) && v >= 1 && v <= 5), "an integer 1..5 or null"],
+  ["extensions", (v) => v === undefined || isArr(v), "an array"],
   ["created", isIso, TS],
   ["updated", isIso, TS],
 ];
@@ -1074,6 +1081,46 @@ function cmdUnblock(ctx, id) {
   });
 }
 
+// ---------- extend: owner-granted extra counted rounds (human-only, like unblock/close)
+// Allowed from `working` (stays working, never touches the lock or assignment) and from
+// `blocked`/`rounds_exhausted` (-> queued: assignment = null, blocked = null, lock dropped;
+// claim re-takes the lock, then attach works). Any other stage or blocked reason is refused,
+// naming it. EXTEND_CAP counts ALL extensions on the ticket (per ticket, not per lap).
+function cmdExtend(ctx, id) {
+  const o = ctx.o;
+  if (one(o, "by") !== "human") throw new Usage("extend needs --by human");
+  const roundsText = one(o, "rounds");
+  if (roundsText === undefined) throw new Usage("--rounds 1|2 is required");
+  const rounds = Number(roundsText);
+  if (!Number.isInteger(rounds) || rounds < 1 || rounds > 2) throw new Refuse("--rounds must be 1 or 2");
+  const note = text(o, "note");
+  if (!note) throw new Usage("--note is required");
+  if (note.length < 20) throw new Refuse("extend needs --note of at least 20 characters");
+  return write(ctx, id, o, "extend", (t) => {
+    assertFrom("extend", t);
+    const stage = t.stage;
+    if (stage === "blocked") {
+      if (t.blocked == null || t.blocked.reason !== "rounds_exhausted") {
+        throw new Refuse(`extend from blocked needs reason rounds_exhausted, ticket is blocked: ${t.blocked ? t.blocked.reason : "n/a"}`);
+      }
+      if (readLock(ctx.root, id)) throw new Refuse(`ticket ${id} still has a lock — release it first`);
+      t.stage = "queued";
+      t.assignment = null;
+      t.blocked = null;
+    } else if (stage === "working") {
+      // stays working: never touches the lock or assignment
+    } else {
+      throw new Refuse(`extend needs stage working or blocked, ticket is ${stage}`);
+    }
+    const already = Array.isArray(t.extensions) ? t.extensions.length : 0;
+    if (already >= EXTEND_CAP) throw new Refuse(`ticket ${id} already has ${EXTEND_CAP} extensions — spend is bounded`);
+    const lap = lapIndex(t);
+    if (!isArr(t.extensions)) t.extensions = [];
+    t.extensions.push({ rounds, by: "human", note: String(note).trim().slice(0, 200), at: now(), after_round: t.rounds.length, lap });
+    if (stage === "working") t.blocked = null;
+  });
+}
+
 // ---------- close (phase 2 terminal exit, human-only)
 // A ticket that landed another way (desk ff-merge, superseded, abandoned) ends here instead of shipping or
 // failing. `--by human` and `--note` ≥ 10 chars follow the unblock rule; `--sha` must resolve and be an
@@ -1214,10 +1261,11 @@ function cmdRound(ctx, id) {
       // same sha carries new findings (a new review), so it still counts.
       const dup = t.rounds.find((r) => r.counted && r.reviewed_sha === reviewedArg && r.critic?.findings_sha256 === findingsSha);
       if (dup) return;
-      if (counted >= ROUND_CAP) {
+      const cap = roundCap(t);
+      if (counted >= cap) {
         // A listed transition (working -> blocked), so this succeeds and prints the blocked ticket. The round is
-        // not recorded: the 4th review is exactly the evidence the cap exists to stop.
-        blockTicket(t, "rounds_exhausted", `${counted} counted rounds already — a 4th round is refused`);
+        // not recorded: the round past the cap is exactly the evidence the cap exists to stop.
+        blockTicket(t, "rounds_exhausted", `${counted} counted rounds already — round ${counted + 1} is over the cap of ${cap}`);
         return DROP;
       }
       if (reviewedArg !== head) throw new Refuse(`--reviewed-sha ${reviewedArg} is not HEAD ${head}`);
@@ -1948,6 +1996,7 @@ const COMMANDS = {
   release: (ctx, id) => cmdRelease(ctx, id),
   fail: (ctx, id) => cmdFail(ctx, id),
   unblock: (ctx, id) => cmdUnblock(ctx, id),
+  extend: (ctx, id) => cmdExtend(ctx, id),
   close: (ctx, id) => cmdClose(ctx, id),
   quarantine: (ctx, id) => cmdQuarantine(ctx, id),
   round: (ctx, id) => cmdRound(ctx, id),

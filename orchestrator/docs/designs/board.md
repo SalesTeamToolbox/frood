@@ -76,8 +76,10 @@ locks/<id>.lock/    gitignored; mkdir lock, contains owner.json
 | `gates` | object[] | `{argv, exit, sha, at, log_path}` from the latest `board gates` run |
 | `blocked` | object\|null | `{reason: stale\|rounds_exhausted\|worker_question\|no_pool\|manual, note, at}` — a failed gate never changes stage |
 | `reopens` | object[]? | `{n, at, by, note, after_round, refused_sha}` per `reopen`; absent on tickets never reopened |
+| `extensions` | object[]? | `{rounds: 1\|2, by: "human", note, at, after_round, lap}` per `extend` (owner-granted extra counted rounds); `lap` is `lapIndex` at grant; `roundCap` sums only the current lap's. `EXTEND_CAP` (2) counts ALL extensions on the ticket, per ticket not per lap |
 | `history` | object[] | `{at, cmd, from, to, by, note}` on every write except heartbeat |
 | `created`, `updated` | ISO-8601 UTC | future timestamps are treated as invalid |
+| `max_rounds` | integer\|null | optional per-ticket counted-round cap authority (1..5); absent/null ⇒ `ROUND_CAP` (3); read by `roundCap` in round-cap.mjs, shared by board.mjs and desk.mjs |
 
 **Blast radius parsing (create, scope):** in the Mandate, a line matching `/^\s*\**blast radius\b/i`, then the
 following `- ` bullets until the next non-bullet, non-blank line. Each bullet → `{caller, expect}` split on the
@@ -128,6 +130,7 @@ the ticket. (token-m1.)
 | `reopen` | `ready` → `working` | the train refused the sha: `--owner --harness --note` (≥20 chars), worktree of this repo, no live lock; invalidates every live signoff, clears `gates`, takes the lock; round cap counts only rounds after the latest reopen; ≤2 per ticket |
 | `watch` | `working` → `blocked` | liveness rules below |
 | `unblock` | `blocked` → `queued` | `--by human --note` (≥10 chars); lock must be free |
+| `extend` | `working` → `working`; `blocked`/`rounds_exhausted` → `queued` | human-only: `--by human --rounds 1\|2 --note` (≥20 chars); from `working` stays working and never touches the lock or assignment; from `blocked`/`rounds_exhausted` → `queued` (assignment = null, blocked = null, lock dropped; claim re-takes the lock, then attach works); refuse if a lock is still held; any other blocked reason refused naming it; ≤2 extensions per ticket (`EXTEND_CAP`) |
 | `egm reopen` | `working` → `queued` | owner; sets `egm.status: pending`, releases lock (mid-ticket trigger) |
 | `release` | `working` → `queued` | owner; or `--force --note` (human) |
 | `scope` | `queued`/`working` → same | `--scope`, `--reason`, `--by` (all required); create-time checks on the normalised scope, senior-reason union, EGM-trigger rules; re-parses the Mandate's blast radius and replaces the stored list when it differs (create's refusals apply first; equal lists change nothing); refused on any other stage |

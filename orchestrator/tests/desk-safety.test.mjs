@@ -101,7 +101,7 @@ function gitRepo() {
 
 // A board root for a desk ticket: adapter.json plus one ticket file. The ticket carries no `rounds` key
 // unless the caller passes some, so boardRounds() reads it as "no board" by default.
-function boardRoot({ slug, owner = "s1", baseSha, worktree = null, scope = null, stage = "working", rounds = undefined, signoffs = [], guarded = ["ops/**"], egm = [] }) {
+function boardRoot({ slug, owner = "s1", baseSha, worktree = null, scope = null, stage = "working", rounds = undefined, signoffs = [], guarded = ["ops/**"], egm = [], max_rounds, extensions }) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "orch-safety-board-"));
   CLEAN.push(root);
   fs.mkdirSync(path.join(root, ".opencode", "board", "tickets"), { recursive: true });
@@ -113,6 +113,8 @@ function boardRoot({ slug, owner = "s1", baseSha, worktree = null, scope = null,
   if (rounds !== undefined) ticket.rounds = rounds;
   if (worktree) ticket.worktree = worktree;
   if (scope) ticket.scope = scope;
+  if (max_rounds !== undefined) ticket.max_rounds = max_rounds;
+  if (extensions !== undefined) ticket.extensions = extensions;
   fs.writeFileSync(path.join(root, ".opencode", "board", "tickets", `${slug}.json`), JSON.stringify(ticket, null, 2) + "\n");
   return root;
 }
@@ -470,6 +472,127 @@ test("board cap: the real board.mjs blocks at 3 counted rounds; the desk escalat
 
   const step = cliLines(h, ["step", stream, `verdict:${run}`]);
   assert.match(step.lines[0], /^ESCALATE board-round rounds_exhausted: /);
+});
+
+// ---------------------------------------------------------------- desk (f): board cap is the authority, not ticket.json max_rounds
+
+// Three counted rounds already recorded on the board ticket (lap 3). The desk's ticket.json still says
+// max_rounds: 3, but the board ticket's cap (max_rounds or extensions) decides.
+// - board max_rounds: 4 → cap 4 → lap 3 < 4 → verdict records round 4, no rounds-exhausted
+// - board one extension (+1) → cap 4 → lap 3 < 4 → verdict records round 4, no rounds-exhausted
+// - board neither → cap 3 → lap 3 >= 3 → verdict refuses with rounds-exhausted
+function capBoardTicket(root, slug, wt, { max_rounds, extensions } = {}) {
+  const g = (...args) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8" }).trim();
+  g("init", "-b", "main");
+  g("config", "user.email", "safety@example.test");
+  g("config", "user.name", "safety");
+  g("config", "commit.gpgsign", "false");
+  fs.writeFileSync(path.join(root, "README.md"), "cap repo\n");
+  g("add", "README.md");
+  g("commit", "-m", "init");
+  const baseSha = g("rev-parse", "main");
+  const now = new Date().toISOString();
+  const rounds = [1, 2, 3].map((n) => ({
+    n,
+    at: now,
+    counted: true,
+    worker: { outcome: "done", agent: "worker", model: "opencode-go/mimo-v2.6-flash", receipt_sha256: "0".repeat(64) },
+    critic: { source: "receipt", alias: "critic", model: "commandcode/claude-haiku-5-5", free: false, free_source: "model:commandcode/claude-haiku-5-5", critic_verdict: "APPROVED", effective: "APPROVED", reasons: [], findings_sha256: "0".repeat(64), receipt_sha256: "0".repeat(64) },
+    reviewed_sha: `00000000000000000000000000000000000000${n}`,
+    cost: 0,
+    senior_needed: false,
+  }));
+  fs.writeFileSync(
+    path.join(root, ".opencode", "board", "tickets", `${slug}.json`),
+    JSON.stringify({
+      schema: 1,
+      id: slug,
+      title: slug,
+      stage: "working",
+      epoch: 0,
+      mandate_path: "/tmp/orch-safety-cap/mandate.md",
+      scope: ["bin/**"],
+      blast_radius: [{ caller: "bin/x.mjs", expect: "unchanged" }],
+      egm: { required: false, triggers: [], status: "waived", reason: null, report_path: null, report_sha256: null, by: null, at: null },
+      worktree: wt,
+      base_sha: baseSha,
+      assignment: { owner: "s1" },
+      rounds,
+      signoffs: [],
+      gates: [],
+      history: [{ at: now, cmd: "create", from: null, to: "working", by: "s1", note: null }],
+      senior: { required: false, reasons: [] },
+      blocked: null,
+      closed: null,
+      created: now,
+      updated: now,
+      max_rounds,
+      extensions,
+    }, null, 2) + "\n",
+  );
+}
+
+test("desk cap (f): board max_rounds: 4 or one extension does not escalate at lap 3; neither does", () => {
+  const h = home();
+  const stream = "s1";
+  mkStream(h, stream);
+  const FIX = path.join(HERE, "fixtures", "board");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "orch-safety-cap-f-"));
+  CLEAN.push(root);
+  const g = (...args) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8" }).trim();
+  g("init", "-b", "main");
+  g("config", "user.email", "safety@example.test");
+  g("config", "user.name", "safety");
+  g("config", "commit.gpgsign", "false");
+  fs.mkdirSync(path.join(root, ".opencode", "board"), { recursive: true });
+  fs.writeFileSync(path.join(root, ".opencode", "board", "adapter.json"), JSON.stringify({ base: "main", branch_prefix: "feat/", gates: [["node", "-e", "0"]], guarded_paths: [], egm_paths: [], stale_minutes: 45 }));
+  fs.writeFileSync(path.join(root, "README.md"), "cap repo\n");
+  g("add", "README.md", ".opencode/board/adapter.json");
+  g("commit", "-m", "init");
+  const wt = path.join(root, "wt");
+  g("worktree", "add", "-b", "feat/t9", wt);
+  const wg = (...args) => execFileSync("git", ["-C", wt, ...args], { encoding: "utf8" }).trim();
+  fs.mkdirSync(path.join(wt, "bin"), { recursive: true });
+  fs.writeFileSync(path.join(wt, "bin", "work.mjs"), "export const n = 1;\n");
+  wg("add", "bin/work.mjs");
+  wg("commit", "-m", "ticket work");
+  const head = wg("rev-parse", "HEAD");
+  const baseSha = g("rev-parse", "main");
+  const approved = fs.readFileSync(path.join(FIX, "findings/approved.md"), "utf8");
+
+  const scenarios = [
+    { label: "max_rounds: 4", max_rounds: 4, extensions: undefined, expectEscalate: false },
+    { label: "one extension (+1)", max_rounds: undefined, extensions: [{ rounds: 1, by: "human", note: "owner approved the extra round in chat", at: new Date().toISOString(), after_round: 3, lap: 0 }], expectEscalate: false },
+    { label: "neither", max_rounds: undefined, extensions: undefined, expectEscalate: true },
+  ];
+
+  for (const sc of scenarios) {
+    const slug = `t9-${sc.label.replace(/[^a-z0-9-]/g, "-")}`;
+    const boardRoot2 = fs.mkdtempSync(path.join(os.tmpdir(), "orch-safety-board-f-"));
+    CLEAN.push(boardRoot2);
+    fs.mkdirSync(path.join(boardRoot2, ".opencode", "board", "tickets"), { recursive: true });
+    fs.writeFileSync(path.join(boardRoot2, ".opencode", "board", "adapter.json"), JSON.stringify({ base: "main", branch_prefix: "feat/", gates: [["node", "-e", "0"]], guarded_paths: [], egm_paths: [], stale_minutes: 45 }));
+    capBoardTicket(boardRoot2, slug, wt, { max_rounds: sc.max_rounds, extensions: sc.extensions });
+    const { runDir } = deskTicket(h, stream, slug, { worktree: wt, repo: boardRoot2, base: "main" });
+    const { run, findings } = reviewedRun(h, stream, slug, runDir);
+    fs.writeFileSync(findings, approved.replace("TESTS:", `TESTS: ${sc.label}`));
+
+    const v = cliLines(h, ["verdict", stream, run, "--findings", findings]);
+    assert.equal(v.status, 0, `${sc.label}: verdict status: ${v.stderr}`);
+    const stored = eventsOf(h, stream).find((e) => e.key === `verdict:${run}`);
+    if (sc.expectEscalate) {
+      assert.match(stored.boardRound, /^rounds_exhausted: /, `${sc.label}: verdict should refuse with rounds-exhausted`);
+      const step = cliLines(h, ["step", stream, `verdict:${run}`]);
+      assert.match(step.lines[0], /^ESCALATE board-round rounds_exhausted: /, `${sc.label}: step should escalate`);
+    } else {
+      // board cap (4) permits round 4: recordVerdictRound succeeds (boardRound null/absent — not a refusal),
+      // and the 4th round is recorded on the board ticket, which is not blocked.
+      assert.ok(!stored.boardRound || !/^rounds_exhausted/.test(String(stored.boardRound)), `${sc.label}: verdict should record round 4, not refuse; got ${stored.boardRound}`);
+      const after = JSON.parse(fs.readFileSync(path.join(boardRoot2, ".opencode", "board", "tickets", `${slug}.json`), "utf8"));
+      assert.equal(after.rounds.length, 4, `${sc.label}: round 4 recorded on the board ticket`);
+      assert.equal(after.stage, "working", `${sc.label}: ticket stays working after round 4`);
+    }
+  }
 });
 
 // ---------------------------------------------------------------- pass bar 4: doMerge never merges a guarded diff

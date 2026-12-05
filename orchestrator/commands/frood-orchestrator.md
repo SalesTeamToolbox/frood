@@ -194,6 +194,7 @@ fails; never block on it.
    - a **BLOCKED** or **NEEDS YOU** status;
    - the plan has no next module;
    - the critic's max rounds were reached;
+     - ask the owner; on yes, give them the exact command: `board.mjs extend <id> --by human --rounds 1|2 --note "<reason (≥20 chars)>"` — extends this lap's cap by 1..2 counted rounds, at most 2 extensions per ticket.
    - EGM is required and not approved.
    In those cases, and when the setting prints `false`, ask with the options below.
 
