@@ -62,8 +62,9 @@
 //   refuses unless the ticket is working, owned by --owner and past its EGM gate. A refusal exits 7 with nothing
 //   launched and no slot taken.
 // - Writes <out> (the agent's final text), <out>.events.jsonl (raw events), <out>.receipt.json
-//   ({agent, model, session, exit, seconds, tokens, cost, first_line, queued_s, …}); model is the pinned model
-//   of the agent when --model was not given. Prints the receipt JSON.
+//   ({agent, model, session, exit, seconds, tokens, cost, first_line, queued_s, stall, …}); model is the pinned model
+//   of the agent when --model was not given. Prints the receipt JSON. `stall` is "done-no-commit" when a writer
+//   worker's clean RESULT: DONE left HEAD unchanged and the tree clean (receipt exit "done-no-commit", status 5).
 // - --idle-min <n> (default 20, 0 disables): kills a run whose stdout has been silent for n minutes (a sleeping host
 //   never counts). For agents whose name ends `-nvidia` (worker-nvidia, critic-nvidia) the default is 6 instead
 //   of 20; explicit --idle-min always wins. Receipt exit "stalled", status 4, partial output kept like a timeout.
@@ -220,6 +221,16 @@ Run constraints (from the orchestrator):
 export const READONLY_AGENT_RE = /^(cc-)?(critic|senior|scout|explorer)(-|$)/;
 // Agents the verdict gate judges (OpenCode critic/senior and their headless Claude twins).
 export const VERDICT_AGENT_RE = /^(cc-)?(critic|senior)/;
+
+// A writer worker: not read-only (critic/senior/scout/explorer, with or without cc-), name matches
+// /^(cc-)?worker/ (desk.mjs isWorkerAgent), and the launch's --role if any is not a read-only role
+// (CHAINS.scout falls back to worker-nvidia, so a scout run on that agent stays exempt).
+export function isWriterWorkerAgent(agent, role) {
+  if (!agent || READONLY_AGENT_RE.test(agent)) return false;
+  if (!/^(cc-)?worker/.test(agent)) return false;
+  if (role && READONLY_AGENT_RE.test(role)) return false;
+  return true;
+}
 
 // Static list of known vision-capable models (must match router-health.mjs VISION_CAPABLE_MODELS)
 const VISION_CAPABLE_MODELS = new Set([
@@ -2288,6 +2299,7 @@ export async function runWorker(a) {
     let errors;
     let classifyErrors;
     let receiptExitOverride;
+    let stall = null; // "done-no-commit" when a writer worker's clean DONE left HEAD unchanged and the tree clean
     // Read-only guard pre-snapshot (inside try so errors is in scope)
     if (isReadOnly) {
       try {
@@ -2499,6 +2511,30 @@ export async function runWorker(a) {
       }
     }
     errors.push(...guardErrors);
+    // done-no-commit: a writer worker's clean RESULT: DONE that left HEAD unchanged and the tree clean.
+    // runChain breaks on a clean finish (no fallback hop, no pool-health down-mark); workerOutcome maps it to
+    // "error", so desk.mjs escalates it as `worker-error` — never resumed, never sent to a critic.
+    if (!receiptExitOverride && !killReason && code === 0 && isWriterWorkerAgent(a.agent, a.role)) {
+      const finalText = sum.final || "";
+      const firstLine = (finalText.split("\n").find((l) => l.trim()) || "").slice(0, 200);
+      let verdictText = statusLine(finalText);
+      if (!verdictText && a.report) verdictText = statusLine(readText(path.resolve(dir, a.report)));
+      verdictText = String(verdictText || "").trim();
+      // workerStatusLine rules: the verdict wins when it starts RESULT:, else first_line.
+      const doneLine = /^RESULT:/.test(verdictText) ? verdictText : firstLine;
+      if (doneLine.startsWith("RESULT: DONE")) {
+        const headAfter = gitOut(dir, ["rev-parse", "HEAD"]);
+        const tree = gitOut(dir, ["status", "--porcelain"]);
+        const clean = tree === "" || tree === "(clean)";
+        const headReal = wtHeadBefore != null && wtHeadBefore !== "(git unavailable)";
+        const headSame = headReal && headAfter !== "(git unavailable)" && headAfter === wtHeadBefore;
+        if (headReal && headSame && clean) {
+          receiptExitOverride = "done-no-commit";
+          stall = "done-no-commit";
+          errors.push(`done-no-commit: RESULT: DONE but HEAD unchanged (${headAfter}) and tree clean`);
+        }
+      }
+    }
     const readonlyViolation = tampered.length > 0 || worktreeChanged !== null;
     let gateResult = VERDICT_AGENT_RE.test(a.agent) && sum.final
       ? gate(sum.final, { free: gateFree(a) })
@@ -2525,6 +2561,7 @@ export async function runWorker(a) {
       ...(providerSlot && !isCc ? { provider_slot: `nvidia ${providerSlot.index}/${providerSlot.cap}` } : {}),
       ...(orphansKilled.length ? { orphans_killed: orphansKilled } : {}),
       ...(landed ? { landed } : {}),
+      ...(stall ? { stall } : {}),
       ...(extendedMin !== undefined ? { extended_min: extendedMin } : {}),
       slept_ms: totalSleptMs, // host-sleep time given back to the deadline (0 when none, capped at 2 h)
       // An orchestrator's own events do not include the subagents it spawned; price the whole tree.
@@ -2557,6 +2594,7 @@ export async function runWorker(a) {
     // an attempted-only escape (path recorded, no completed write) leaves exit
     // and status unchanged — it is a warning, not a failure.
     if (receipt.exit === "escaped-worktree" && !killedBySignal) receipt.status = 5;
+    if (receipt.exit === "done-no-commit" && !killedBySignal) receipt.status = 5;
     return receipt;
   } finally {
     clearInterval(kickTimer);
