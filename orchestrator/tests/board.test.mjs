@@ -1452,6 +1452,27 @@ test("extend: dup-after-extend — re-recording the same review after an extensi
   assert.equal(fourth.ticket.rounds.length, 4);
 });
 
+test("round: a board-ticket max_rounds: 4 is honoured (4th round records, 5th blocks) (f-board)", () => {
+  const c = mk();
+  workingTicket(c, "x-max4");
+  const sha = landBlastFile(c);
+  // Set max_rounds: 4 on the board ticket directly (schema allows 1..5).
+  editTicket(c, "x-max4", (t) => { t.max_rounds = 4; });
+  for (let i = 1; i <= 4; i++) {
+    const r = round(c, "x-max4", { findingsMarker: `r${i}`, reviewed: sha });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.ticket.rounds.length, i, `round ${i} records under max_rounds: 4`);
+  }
+  assert.equal(JSON.parse(bytes(ticketFile(c, "x-max4"))).rounds.length, 4);
+  // A 5th round is still over the cap of 4: blocks again.
+  const fifth = round(c, "x-max4", { findingsMarker: "r5", reviewed: sha });
+  assert.equal(fifth.status, 0, fifth.stderr);
+  assert.equal(fifth.ticket.stage, "blocked");
+  assert.equal(fifth.ticket.blocked.reason, "rounds_exhausted");
+  assert.equal(fifth.ticket.rounds.length, 4, "the refused 5th round is not recorded");
+  assert.match(fifth.ticket.blocked.note, /over the cap of 4/);
+});
+
 test("round: re-recording the same review (same sha + findings) adds no round and never caps", () => {
   const c = mk();
   workingTicket(c, "p2-dup");

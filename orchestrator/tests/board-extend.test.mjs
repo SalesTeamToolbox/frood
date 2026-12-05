@@ -6,8 +6,7 @@ import { fileURLToPath } from "node:url";
 
 const HERE = pathDir();
 const ROUND_CAP = path.join(HERE, "..", "bin", "round-cap.mjs");
-const ORCH = path.join(HERE, "..", "..", "..");
-const COMMANDS_MD = path.join(ORCH, "commands", "frood-orchestrator.md");
+const COMMANDS_MD = path.join(HERE, "..", "commands", "frood-orchestrator.md");
 
 function pathDir() {
   return path.dirname(fileURLToPath(import.meta.url));
@@ -55,7 +54,7 @@ test("round-cap: roundCap sums only this lap's extensions", async () => {
   };
   assert.equal(roundCap(withOne), 4, "one extension raises the cap to 4");
 
-  // Two extensions on lap 0 grant +2 → cap 5.
+  // Two extensions on lap 0 grant +1 and +2 → cap 6 (3 + 1 + 2).
   const withTwo = {
     ...base,
     extensions: [
@@ -63,7 +62,7 @@ test("round-cap: roundCap sums only this lap's extensions", async () => {
       { rounds: 2, by: "human", note: "x", at: "2026-12-03T00:00:00Z", after_round: 3, lap: 0 },
     ],
   };
-  assert.equal(roundCap(withTwo), 5, "two extensions raise the cap to 5");
+  assert.equal(roundCap(withTwo), 6, "two extensions raise the cap to 6");
 });
 
 test("round-cap: extensions from an earlier lap do not count after a reopen", async () => {
