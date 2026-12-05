@@ -115,9 +115,15 @@ test("unitPath: opencode not found still returns a PATH", async () => {
   assert.ok(p.includes("/bin"));
 });
 
-test("install: opencode missing still installs a PATH and warns", () => {
+test("install: opencode missing still installs a PATH and warns", (t) => {
   const INSTALL = path.join(DIR, "install.mjs");
   const nodeDir = path.dirname(process.execPath);
+  // PATH holds only node's own dir, so a system opencode (/usr/bin, /usr/local/bin) cannot make it "found".
+  // install.mjs needs nothing else from PATH here: systemd is off and its git sha read falls back on failure.
+  if (fs.existsSync(path.join(nodeDir, "opencode"))) {
+    t.skip(`opencode sits beside node in ${nodeDir}; cannot hide it from PATH`);
+    return;
+  }
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "orch-install-home-"));
   try {
     const res = spawnSync(process.execPath, [INSTALL], {
@@ -126,7 +132,7 @@ test("install: opencode missing still installs a PATH and warns", () => {
         ORCH_HOME: home,
         ORCH_LAUNCH_CMD: "",
         ORCH_INSTALL_NO_SYSTEMD: "1",
-        PATH: `${nodeDir}:/usr/local/bin:/usr/bin:/bin`,
+        PATH: nodeDir,
       },
       encoding: "utf8",
       timeout: 60000,
