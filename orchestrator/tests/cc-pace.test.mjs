@@ -274,6 +274,18 @@ test("CLI: unknown command or flag exits 2 with usage on stderr", () => {
   }
 });
 
+test("CLI: removed subcommands advise / reset-used exit 2 with usage and write nothing", () => {
+  const s = sandbox();
+  for (const args of [["advise"], ["reset-used", "full"]]) {
+    const r = s.run(args);
+    assert.equal(r.status, 2, args.join(" "));
+    assert.match(r.stderr, /usage:/, args.join(" "));
+    assert.equal(r.stdout, "", args.join(" "));
+  }
+  assert.equal(fs.existsSync(path.join(s.dir, "cc-advise-state.json")), false);
+  assert.equal(fs.existsSync(path.join(s.dir, "usage-limits.json")), false);
+});
+
 // ---------------------------------------------------------------- ledger shadow (cc-pacing-v2 A2)
 import { ledgerShadow, withDefaults, main as paceMain } from "../bin/cc-pace.mjs";
 import { DEFAULT_WEIGHTS } from "../bin/cc-ledger.mjs";

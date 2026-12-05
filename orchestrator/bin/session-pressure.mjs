@@ -209,7 +209,6 @@ function levelRank(l) {
 // Decide whether to notify now. Returns { notify, reason }.
 // Notifies when the level rises above the last observed level (ok included) or
 // every NOTIFY_MS while warn-or-above. ok never notifies.
-// intervalMs (optional, default NOTIFY_MS) is the repeat interval; the cc-pace reset advisor passes 24 h.
 export function shouldNotify(prev, nowMs, lvl, intervalMs = NOTIFY_MS) {
   const last = prev.lastLevel;
   const lastNotify = prev.lastNotifyMs;
