@@ -2513,7 +2513,7 @@ export async function runWorker(a) {
     errors.push(...guardErrors);
     // done-no-commit: a writer worker's clean RESULT: DONE that left HEAD unchanged and the tree clean.
     // runChain breaks on a clean finish (no fallback hop, no pool-health down-mark); workerOutcome maps it to
-    // "error", so desk.mjs resumes or escalates instead of sending the unchanged sha to a critic.
+    // "error", so desk.mjs escalates it as `worker-error` — never resumed, never sent to a critic.
     if (!receiptExitOverride && !killReason && code === 0 && isWriterWorkerAgent(a.agent, a.role)) {
       const finalText = sum.final || "";
       const firstLine = (finalText.split("\n").find((l) => l.trim()) || "").slice(0, 200);
