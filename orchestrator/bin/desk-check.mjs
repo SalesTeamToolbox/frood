@@ -26,6 +26,7 @@ import { statusRows, watchInfo } from "./desk.mjs";
 import { readService, syncAllStreamTitles } from "./session-title.mjs";
 import { importStatusline } from "./cc-usage.mjs";
 import { adviseTick } from "./cc-pace.mjs";
+import { handoverNotifyTick } from "./cc-handover-notify.mjs";
 import { scan as ledgerScan } from "./cc-ledger.mjs";
 import { weekBounds, periodBounds, goConfig } from "./go-pace.mjs";
 import { loadLimits, orchDir } from "./usage.mjs";
@@ -285,6 +286,9 @@ export async function main(argv) {
     } catch {}
     // Claude reset advice (cc-pace advise): silent, once-a-day desktop notice per advice; never pages, prints or fails.
     try { adviseTick(); } catch {}
+    // Claude weekly handover warning (cc-handover M2): one desktop notice with a "Move sessions to terminal"
+    // button at 95% and 99% weekly, once per threshold per weekly window; silent, never changes output or exit code.
+    try { handoverNotifyTick(); } catch {}
     // Claude transcript ledger: one capped incremental scan per tick; silent, never changes output or exit code.
     try { ledgerTick(); } catch {}
     // Go reset probe: one detached `router-health --probe` on the first tick after a Go

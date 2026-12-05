@@ -86,8 +86,8 @@ const SUBCOMMANDS = [
   },
   {
     name: 'cc',
-    description: 'Switch Claude Code LLM provider via Frood proxy (see frood-cc.md)',
-    usage: '/frood-cc <provider>', // zen, opencode, cmdcode, nvidia, openrouter, cc, status
+    description: 'Run terminal Claude Code through the Frood gateway (see .claude/commands/frood-cc.md)',
+    usage: '/frood-cc [all|go|zen|nvidia|cc|status|handover]',
     impl: ['python', path.join(WORKTREE_ROOT, 'frood-cc-launcher.py')],
   },
 ];

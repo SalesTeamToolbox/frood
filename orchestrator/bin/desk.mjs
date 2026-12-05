@@ -101,6 +101,7 @@
 // ORCH_NOW_MS replaces the clock (tests).
 import "./no-window.mjs"; // hide console windows of every child process (Windows)
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
@@ -118,10 +119,11 @@ import { chainFor } from "./chains.mjs";
 import { slotConfig, readSample, allowedSlots, heldCount } from "./slots.mjs";
 import { readPace } from "./pace-read.mjs";
 import { statusLine as paceStatusLine } from "./cc-pace.mjs";
+import { activeRuns } from "./oc-worker.mjs";
+import { ROUND_CAP, EXTEND_CAP, lapIndex, lapFloor, lapCounted, roundCap } from "./round-cap.mjs";
 
 const NEXT_CUT = 80;
 const DEFAULT_INTERVAL_S = 30;
-const ROUND_CAP = 3; // mirrors ticket.json max_rounds; only used when the ticket omits it
 // Derived from this module's location so the desk's resume line names the checkout it runs from.
 const ORPHAN_NOTICE = fileURLToPath(new URL("./orphan-notice.mjs", import.meta.url));
 // ORCH_OC_WORKER: tests point the daemon's spawns at a stub that records its argv.
@@ -828,6 +830,206 @@ export function statusRows(now = nowMs()) {
   return rows;
 }
 
+// ---------------------------------------------------------------- status.json (daemon-written snapshot)
+
+// The daemon's schema-1 status file, read-only to every other process. `buildStatus` is pure (file reads only,
+// no git, no spawn, no child `oc-worker active`) so a tick can always produce it; the run registry is read
+// in-process through `activeRuns` (the same import dispatch.mjs uses).
+const statusFile = () => path.join(orchRoot(), ".config", "orchestrator", "status.json");
+
+const WATCHDOG = {
+  RUNNING: "ok",
+  STARTING: "ok",
+  QUEUED: "ok",
+  QUIET: "idle",
+  OVERDUE: "overdue",
+  "HEARTBEAT-STALE": "stale",
+  STALE: "stale",
+};
+
+// A run registry row (activeRuns shape) as a status.json run row. No `pid` (EGM resolution 10).
+function statusRunRow(r, now) {
+  return {
+    title: r.title ?? null,
+    stream: r.stream ?? null,
+    ticket: r.ticket ?? null,
+    role: r.role ?? null,
+    agent: r.agent ?? null,
+    model: r.model ?? null,
+    elapsed_min: Number.isFinite(r.started) ? Math.max(0, Math.floor((now - r.started) / 60000)) : null,
+    out_age_min: Number.isFinite(r.out_age_ms) ? Math.max(0, Math.floor(r.out_age_ms / 60000)) : null,
+    watchdog: WATCHDOG[r.state] ?? "ok",
+  };
+}
+
+// The newest event key on a stream, or null. `readEvents` keeps the first line per key; "newest" is by `at`.
+function newestEventKey(events) {
+  let best = null;
+  let bestAt = -Infinity;
+  for (const e of events) {
+    const t = Date.parse(e?.at);
+    if (Number.isFinite(t) && t >= bestAt) {
+      bestAt = t;
+      best = typeof e.key === "string" ? e.key : null;
+    }
+  }
+  return best;
+}
+
+// The ticket slug of a run event: the `ticket` field is a path to ticket.json (oc-worker.mjs:1478); read its
+// `.ticket`, falling back to the run directory's basename exactly like ticketIdOf (missing/unreadable → dir name).
+function slugOfEvent(ev) {
+  let dir = null;
+  if (typeof ev?.ticket === "string" && ev.ticket) dir = path.dirname(path.resolve(ev.ticket));
+  else if (typeof ev?.out === "string" && ev.out) dir = path.dirname(path.resolve(ev.out));
+  if (!dir) return null;
+  try {
+    const t = JSON.parse(fs.readFileSync(path.join(dir, "ticket.json"), "utf8"));
+    if (t && typeof t === "object" && typeof t.ticket === "string" && t.ticket) return t.ticket;
+  } catch {
+    // missing or unreadable: the directory name still tells two tickets apart
+  }
+  return path.basename(dir);
+}
+
+// The stream's current ticket: the newest `queued` event's ticket slug (R3), else null.
+function streamTicket(events) {
+  let newest = null;
+  let newestAt = -Infinity;
+  for (const e of events) {
+    if (e?.kind !== "queued") continue;
+    const t = Date.parse(e.at);
+    if (Number.isFinite(t) && t >= newestAt) {
+      newestAt = t;
+      newest = e;
+    }
+  }
+  return newest ? slugOfEvent(newest) : null;
+}
+
+// The board ticket's `stage` verbatim, or null when the file is missing/unreadable/has no string stage (R7).
+function boardStage(repo, slug) {
+  if (!isStr(repo) || !repo || !isStr(slug) || !slug) return null;
+  try {
+    const t = JSON.parse(fs.readFileSync(path.join(repo, ".opencode", "board", "tickets", `${slug}.json`), "utf8"));
+    return typeof t?.stage === "string" ? t.stage : null;
+  } catch {
+    return null;
+  }
+}
+
+// `waiting_on` (R8), first match: owner (open now-class question/owner-signoff) → orchestrator (any other open
+// escalation) → worker (a run attributed to the stream) → train (stage ready) → desk (stage working) → none.
+function waitingOn({ escalations, liveRun, stage }) {
+  for (const e of escalations) {
+    if (mailClass(e.reason) !== "now") continue;
+    const token = String(e.reason ?? "").trim().split(/\s+/, 1)[0] ?? "";
+    if (token === "question" || token === "owner-signoff") return "owner";
+  }
+  if (escalations.length) return "orchestrator";
+  if (liveRun) return "worker";
+  if (stage === "ready") return "train";
+  if (stage === "working") return "desk";
+  return "none";
+}
+
+// The `daemon` block from the desk-watch lock owner (R4): pid, by, and seconds since its last heartbeat.
+function daemonBlock(now) {
+  const owner = readOwner();
+  if (!owner) return { pid: null, by: null, heartbeat_s: null };
+  const at = Date.parse(owner.at);
+  return {
+    pid: Number.isInteger(owner.pid) ? owner.pid : null,
+    by: owner.by ?? null,
+    heartbeat_s: Number.isFinite(at) ? Math.max(0, Math.floor((now - at) / 1000)) : null,
+  };
+}
+
+// The schema-1 snapshot. Seam (R6): `runs` may be an array of activeRuns-shaped rows (used instead of calling
+// activeRuns) or a function that throws, to exercise the failure path.
+export function buildStatus({ now = nowMs(), runs } = {}) {
+  const at = new Date(now).toISOString();
+  const daemon = daemonBlock(now);
+  let runRows;
+  let runsError;
+  try {
+    const src = typeof runs === "function" ? runs() : runs;
+    runRows = (src ?? activeRuns(now)).map((r) => statusRunRow(r, now));
+  } catch (e) {
+    runRows = [];
+    runsError = e && e.message ? e.message : String(e);
+  }
+  const digest = readDigestQueue();
+  const streams = [];
+  for (const s of listStreams(now)) {
+    if (s.status !== "active" && s.status !== "parked") continue;
+    let events = [];
+    try {
+      events = readEvents(s.name);
+    } catch {}
+    const ticket = streamTicket(events);
+    let escalations = [];
+    try {
+      escalations = openEscalations(s.name);
+    } catch {}
+    let orphaned = false;
+    try {
+      orphaned = Boolean(streamOrphaned(s.name, now).orphaned);
+    } catch {}
+    const digestQueued = digest.filter((it) => it && it.stream === s.name).length;
+    const stage = boardStage(s.repo, ticket);
+    const liveRun = runRows.some((r) => r.stream === s.name);
+    streams.push({
+      stream: s.name,
+      repo: isStr(s.repo) && s.repo ? s.repo : null,
+      held_by: s.held_by ?? null,
+      held_session: s.held_session ?? null,
+      orphaned,
+      ticket,
+      stage,
+      waiting_on: waitingOn({ escalations, liveRun, stage }),
+      last_event: newestEventKey(events),
+      open_escalations: escalations.length,
+      digest_queued: digestQueued,
+    });
+  }
+  const out = { schema: 1, at, daemon, streams, runs: runRows };
+  if (runsError !== undefined) out.runs_error = runsError;
+  return out;
+}
+
+// The change-detection clock (R12): compare against the last WRITTEN object, ignoring the fields that move every
+// tick, and rewrite anyway at least once a minute. Keyed by file so a scratch ORCH_HOME in one test cannot
+// suppress another's write.
+const STATUS_REFRESH_MS = 60_000;
+const statusMemory = new Map();
+
+function statusComparable(st) {
+  const { at, ...rest } = st;
+  const daemon = { ...rest.daemon };
+  delete daemon.heartbeat_s;
+  const runs = (rest.runs ?? []).map(({ elapsed_min, out_age_min, ...r }) => r);
+  return JSON.stringify({ ...rest, daemon, runs });
+}
+
+// Write status.json atomically, only on a real change or once a minute. Never throws out of the tick.
+export function writeStatus(now = nowMs()) {
+  try {
+    const st = buildStatus({ now });
+    const file = statusFile();
+    const body = statusComparable(st);
+    const prev = statusMemory.get(file);
+    const changed = !prev || prev.body !== body;
+    const due = !prev || now - prev.atMs >= STATUS_REFRESH_MS;
+    if (!changed && !due) return false;
+    atomicWrite(file, JSON.stringify(st) + "\n");
+    statusMemory.set(file, { body, atMs: now });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // Board tickets that carry a desktop session (board.mjs `session`), for the repo the desk is run from. A ticket
 // with no session, a missing board or an unreadable file contributes nothing: this only adds lines to `status`.
 export function ticketSessions(dir = process.cwd()) {
@@ -895,7 +1097,82 @@ function watchLine(w) {
   return `watch stale pid=${w.pid}${who ? ` (${who})` : ""} last heartbeat ${fmtAge(w.age_ms)} ago (${w.reason}) — safe to take: run watch again or add --takeover`;
 }
 
+function readStatusFile() {
+  try {
+    return JSON.parse(fs.readFileSync(statusFile(), "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+const statusMin = (m) => (m == null ? "-" : `${m}m`);
+
+// The `--watch` frame: two tables, one row per stream and one per run, from status.json only.
+function renderStatusFrame(st) {
+  const d = st.daemon ?? {};
+  const hb = d.heartbeat_s == null ? "?" : `${d.heartbeat_s}s`;
+  const lines = [`status.json at ${st.at ?? "?"} — daemon pid=${d.pid ?? "?"} by=${d.by ?? "?"} heartbeat ${hb} ago`];
+  const streams = Array.isArray(st.streams) ? st.streams : [];
+  lines.push(`streams (${streams.length})`);
+  lines.push("  STREAM  TICKET  STAGE  WAITING_ON  ESC  DIGEST");
+  for (const s of streams) {
+    lines.push(`  ${s.stream ?? "-"}  ${s.ticket ?? "-"}  ${s.stage ?? "-"}  ${s.waiting_on ?? "-"}  ${s.open_escalations ?? 0}  ${s.digest_queued ?? 0}`);
+  }
+  const runs = Array.isArray(st.runs) ? st.runs : [];
+  lines.push(`runs (${runs.length})${st.runs_error ? ` — runs_error: ${st.runs_error}` : ""}`);
+  lines.push("  TITLE  ROLE  MODEL  ELAPSED  OUT_AGE  WATCHDOG");
+  for (const r of runs) {
+    lines.push(`  ${r.title ?? "-"}  ${r.role ?? "-"}  ${r.model ?? "-"}  ${statusMin(r.elapsed_min)}  ${statusMin(r.out_age_min)}  ${r.watchdog ?? "-"}`);
+  }
+  return lines.join("\n");
+}
+
+// Resolves true when a signal arrived during the wait, so Ctrl-C exits 0 promptly.
+function waitOrStop(ms) {
+  return new Promise((resolve) => {
+    const cleanup = () => {
+      clearTimeout(timer);
+      process.removeListener("SIGINT", onSignal);
+      process.removeListener("SIGTERM", onSignal);
+    };
+    const onSignal = () => {
+      cleanup();
+      resolve(true);
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      resolve(false);
+    }, ms);
+    process.once("SIGINT", onSignal);
+    process.once("SIGTERM", onSignal);
+  });
+}
+
+// `status --watch [--interval 5]`: redraw from status.json only (no git, no board, no poll/driveOnce).
+async function cmdStatusWatch(opts) {
+  const interval = Number.isFinite(opts.interval) && opts.interval > 0 ? opts.interval : 5;
+  let stopping = false;
+  const stop = () => {
+    stopping = true;
+  };
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
+  try {
+    while (!stopping) {
+      const st = readStatusFile();
+      console.log(st ? renderStatusFrame(st) : "no status.json yet (is the desk daemon running?)");
+      if (opts.once) break;
+      if (await waitOrStop(interval * 1000)) break;
+    }
+  } finally {
+    process.removeListener("SIGINT", stop);
+    process.removeListener("SIGTERM", stop);
+  }
+  return 0;
+}
+
 function cmdStatus(opts) {
+  if (opts.watch) return cmdStatusWatch(opts);
   const info = watchInfo();
   const rows = statusRows();
   const tickets = ticketSessions();
@@ -1132,9 +1409,31 @@ export function dpage(stream, key, reason) {
   if (holder) console.error(`daemon: escalation left for holder ${holder} (no reachable session): ${reason} (${stream} ${key})`);
 }
 
+// A real home is never under the OS temp dir: an ORCH_HOME there is a test fixture. A desktop notice from one
+// is a test leaking onto the owner's desktop, so notify-send is refused and one line is logged instead.
+// ORCH_TEST_ALLOW_NOTIFY=1 is the explicit opt-in for the few tests that assert the notice path itself.
+// orphan-notice.mjs carries the same guard (same env var) because it is the process that runs notify-send.
+export function notifyRefusedUnderTmp() {
+  if (process.env.ORCH_TEST_ALLOW_NOTIFY === "1") return false;
+  const real = (p) => {
+    try {
+      return fs.realpathSync(p);
+    } catch {
+      return path.resolve(p);
+    }
+  };
+  const tmp = real(os.tmpdir());
+  const home = real(orchRoot());
+  return home === tmp || home.startsWith(tmp + path.sep);
+}
+
 // A plain critical notice (no action) for an escalation no session can resume. dpage's ledger makes it once per key.
 function notifyDesktop(text) {
   if (process.env.ORCH_NO_NOTIFY === "1" || DAEMON_DRY()) return;
+  if (notifyRefusedUnderTmp()) {
+    console.log(`daemon: notify-send refused (ORCH_HOME under tmp): ${text}`);
+    return;
+  }
   try {
     execFileSync("notify-send", ["-u", "critical", "orchestrator desk", text], { stdio: "ignore", windowsHide: true });
   } catch {}
@@ -1209,6 +1508,12 @@ export function pageOrphanOrParent(stream) {
 // Dry-run and ORCH_NO_NOTIFY log instead of spawning; a dry run writes no ledger entry. Returns true when it paged.
 function orphanPage(stream) {
   try {
+    // One filtered count for the whole page path: openEscalations drops escalations whose board ticket is
+    // closed or shipped. A stream that lost its last open escalation between streamOrphaned's check and
+    // here (or whose rows all belong to resolved tickets) must not page, and must not launch a notice that
+    // would say "0 escalation(s)".
+    const escalations = openEscalations(stream);
+    if (!escalations.length) return false;
     const state = readDaemonState();
     const id = orphanLedgerKey(stream);
     if (state.orphaned.includes(id)) return false;
@@ -1223,6 +1528,45 @@ function orphanPage(stream) {
     writeDaemonState(state);
     if (process.env.ORCH_NO_NOTIFY === "1") {
       console.log(`daemon: orphaned stream ${stream} (notify suppressed)`);
+      return true;
+    }
+
+    // First, try to notify the active desk watcher (orchestrator session) via peer-mail.
+    // The desk watch lock tracks the active watcher with its session ID. The mail honours the same
+    // rules as every other desk mail: mailClass classifies the reason (digest-class is queued, queued
+    // counts as mailed), the `notice:` subject is only read by CC relays (noticeAllowed), and the
+    // Resolve with: text names a real escalation key. Suppression (ORCH_NO_NOTIFY, handled above) and
+    // no double-notify (return true after a sent mail, else fall through) are unchanged.
+    const owner = readOwner();
+    if (owner && owner.session && typeof owner.session === "string" && HELD_SESSION_RE.test(owner.session)) {
+      const s = readStream(stream);
+      const reason = escalations.slice(0, 2).map((e) => String(e.reason).split(/\r?\n/)[0].slice(0, 110)).join("; ")
+        + (escalations.length > 2 ? `; +${escalations.length - 2} more` : "");
+      const cls = mailClass(reason);
+      // Digest-class mail is queued like any other desk digest (EGM F): one item per open escalation,
+      // and a queued mail counts as mailed — no desktop notice follows.
+      if (cls === "digest" && digestIsEnabled()) {
+        const items = readDigestQueue();
+        for (const e of escalations) items.push({ at: nowMs(), stream, key: e.key, reason: e.reason, parent: false });
+        writeDigestQueue(items);
+        console.log(`daemon: orphaned stream ${stream}: queued desk watcher digest ${owner.session}`);
+        return true;
+      }
+      const by = (s && s.held_by === "cc") ? "cc" : "oc";
+      const subject = noticeAllowed(owner.session, s)
+        ? `notice: desk: orphaned stream ${stream}`
+        : `desk: orphaned stream ${stream}`;
+      const key = escalations[0]?.key ?? stream;
+      const body = `Stream ${stream} has ${escalations.length} open escalation(s) with no live holder:\n${reason}\n\nResolve with:\n  node ${SELF_BIN} step ${stream} ${key} --by ${by}\n  node ${SELF_BIN} resolve ${stream} ${key} --note "<what you did>"`;
+      if (sendDeskMail(owner.session, subject, body)) {
+        console.log(`daemon: orphaned stream ${stream}: notified active desk watcher ${owner.session}`);
+        return true;
+      }
+      console.error(`daemon: failed to notify desk watcher ${owner.session}, falling back to desktop notice`);
+    }
+
+    if (notifyRefusedUnderTmp()) {
+      console.log(`daemon: orphaned stream ${stream}: desktop notice refused (ORCH_HOME under tmp)`);
       return true;
     }
     console.log(`daemon: orphaned stream ${stream}: notice launched`);
@@ -1363,8 +1707,10 @@ function criticRound(lines, slug, run, runDir, ticket) {
 // boardRounds: reads the board ticket the way criticRound does (never throws; absent/unreadable -> null).
 // Mirrors board.mjs: `counted` is the cumulative number of rounds with counted: true across all laps
 // (board.mjs ~:436-438, the desk's own senior rule `counted > 2`); `lap` is the counted rounds in this
-// lap after the last reopen (board.mjs ~:994-996). `has(sha)` names a counted round already recorded
-// for a verdict's reviewed_sha. File names stay slots — counted/lap come only from the board ticket.
+// lap after the last reopen (board.mjs ~:994-996). `cap` is the shared round-cap.mjs roundCap() for this
+// ticket (max_rounds or ROUND_CAP, plus this lap's extensions); board and desk cannot disagree again.
+// `has(sha)` names a counted round already recorded for a verdict's reviewed_sha. File names stay slots —
+// counted/lap/cap come only from the board ticket.
 function boardRounds(ticket, slug) {
   if (!ticket || typeof ticket.repo !== "string" || !ticket.repo || !slug) return null;
   const boardFile = path.join(ticket.repo, ".opencode", "board", "tickets", `${slug}.json`);
@@ -1378,7 +1724,7 @@ function boardRounds(ticket, slug) {
   const counted = b.rounds.filter((r) => r.counted).length;
   const floor = Array.isArray(b.reopens) && b.reopens.length ? Number(b.reopens[b.reopens.length - 1].after_round) || 0 : 0;
   const lap = b.rounds.filter((r) => r.counted && Number(r.n) > floor).length;
-  return { counted, lap, has: (sha) => b.rounds.some((r) => r.counted && r.reviewed_sha === sha) };
+  return { counted, lap, cap: roundCap(b), has: (sha) => b.rounds.some((r) => r.counted && r.reviewed_sha === sha) };
 }
 
 // The board ticket for a desk run (slug + repo from its ticket.json), or null when it cannot be read.
@@ -1797,7 +2143,10 @@ export function decideStep(stream, key, events, lines) {
   const runDir = path.dirname(ticket.mandate);
   const out = ev.out ?? done?.out ?? queued?.out ?? "";
   const round = criticRound(lines, slug, run, runDir, ticket);
-  const max = Number.isInteger(ticket.max_rounds) ? ticket.max_rounds : ROUND_CAP;
+  const board = ticket && typeof ticket.repo === "string" ? boardRounds(ticket, slug) : null;
+  // Board wins: when a board ticket is readable its cap (max_rounds + this lap's extensions) is the
+  // authority; the desk's ticket.json max_rounds is ignored (board.mjs and desk.mjs share round-cap.mjs).
+  const max = board ? board.cap : (Number.isInteger(ticket.max_rounds) ? ticket.max_rounds : ROUND_CAP);
   const findings = ev.findings ?? path.join(runDir, `findings-r${round}.md`);
 
   if (ev.kind === "run-done") {
@@ -1808,7 +2157,6 @@ export function decideStep(stream, key, events, lines) {
       // is a board cap on counted rounds in this lap: page it only when lap >= max (board ticket readable).
       // Otherwise pick the next free findings slot even when its number is above max. File names stay slots;
       // the board's counted rounds decide exhaustion. Without a board ticket, today's slot-number rule stands.
-      const board = ticket && typeof ticket.repo === "string" ? boardRounds(ticket, slug) : null;
       let r = round;
       if (board) {
         if (board.lap >= max) {
@@ -3309,6 +3657,7 @@ export async function driveOnce(ctx, opts = {}) {
     if (digestEnabled) {
       try { flushDigestQueue(); } catch {} // a throwing handler must not skip the flush
     }
+    writeStatus(); // status.json: daemon-written once per tick, never throws out of the tick
   }
 }
 
@@ -3657,6 +4006,7 @@ function parse(argv, { allowArgs = false, cmd = null } = {}) {
     if (k === "--json") opts.json = true;
     else if (k === "--events") opts.events = true;
     else if (k === "--once") opts.once = true;
+    else if (k === "--watch") opts.watch = true;
     else if (k === "--takeover") opts.takeover = true;
     else if (k === "--wait-lock") opts.waitLock = true;
     else if (k === "--interval") opts.interval = Number(argv[++i]);

@@ -76,15 +76,19 @@ locks/<id>.lock/    gitignored; mkdir lock, contains owner.json
 | `gates` | object[] | `{argv, exit, sha, at, log_path}` from the latest `board gates` run |
 | `blocked` | object\|null | `{reason: stale\|rounds_exhausted\|worker_question\|no_pool\|manual, note, at}` — a failed gate never changes stage |
 | `reopens` | object[]? | `{n, at, by, note, after_round, refused_sha}` per `reopen`; absent on tickets never reopened |
+| `extensions` | object[]? | `{rounds: 1\|2, by: "human", note, at, after_round, lap}` per `extend` (owner-granted extra counted rounds); `lap` is `lapIndex` at grant; `roundCap` sums only the current lap's. `EXTEND_CAP` (2) counts ALL extensions on the ticket, per ticket not per lap |
 | `history` | object[] | `{at, cmd, from, to, by, note}` on every write except heartbeat |
 | `created`, `updated` | ISO-8601 UTC | future timestamps are treated as invalid |
+| `max_rounds` | integer\|null | optional per-ticket counted-round cap authority (1..5); absent/null ⇒ `ROUND_CAP` (3); read by `roundCap` in round-cap.mjs, shared by board.mjs and desk.mjs |
 
 **Blast radius parsing (create, scope):** in the Mandate, a line matching `/^\s*\**blast radius\b/i`, then the
 following `- ` bullets until the next non-bullet, non-blank line. Each bullet → `{caller, expect}` split on the
-first ` — ` (no separator ⇒ `expect: "unchanged"`); an optional trailing `test: <path>` ⇒ `test`. Zero
-bullets ⇒ refuse. `create` stores the list as `ticket.blast_radius`; `scope` re-parses the same section and,
-when the list differs from the stored one, applies create's refusals (no bullets; a changed-expectation bullet
-with no `test`) before any mutation and replaces the stored list. Equal lists ⇒ nothing about the blast radius
+first ` — ` (no separator ⇒ `expect: "unchanged"`); an optional trailing `test: <path>` ⇒ `test`. An indented
+continuation line directly after a bullet (whitespace-start, trimmed form not beginning with `-`) is joined to
+that bullet with one space; a `test: <path>` on any physical line of the bullet is kept as its `test` (the last
+one wins). Zero bullets ⇒ refuse. `create` stores the list as `ticket.blast_radius`; `scope` re-parses the same
+section and, when the list differs from the stored one, applies create's refusals (no bullets; a changed-expectation
+bullet with no `test`) before any mutation and replaces the stored list. Equal lists ⇒ nothing about the blast radius
 is checked or written, so an unrelated scope amend on a ticket whose stored list predates a create rule keeps
 working exactly as before. (Readiness #17, critic #5.)
 
@@ -95,11 +99,21 @@ the answer after it (`**Atlas refs consulted / updated?** no map in this repo`) 
 valid answer, an empty value or a missing line ⇒ refuse. The parsed text is not stored on the ticket: the
 Mandate stays the record, `create` only proves the question was answered. (atlas-m1.)
 
+**Token surface line parsing (create):** the Mandate must carry a `Token surface:` line stating its token
+surface up front ("Token surface: none | <surfaces + budget + cheaper option considered>"). Scan every line;
+strip `*`, trim, strip a leading `- `/`* ` bullet and a leading `#`-heading marker; a line is a label line
+only when it matches `^token surface\b[^:?]{0,40}[:?]` (case-insensitive) — the label must END in `:` or `?`,
+so prose such as "Token surface check is pending" is not a label. The answer is the rest after that `:`/`?`
+and any dash/space. Return the FIRST non-empty answer across all label lines (an earlier empty label does not
+refuse a later answered one); none → null. `none` is an answer; any non-empty text counts — content is not
+judged. `create` refuses a Mandate without one right after the Atlas check; the parsed text is not stored on
+the ticket. (token-m1.)
+
 ## Stage machine — any pair not listed is refused (exit 1, no write)
 
 | Command | From → To | Guards |
 |---|---|---|
-| `create` | — → `queued` | valid id, Mandate exists with ≥1 blast-radius bullet and a non-empty `Atlas refs consulted / updated?` line, `--scope` given |
+| `create` | — → `queued` | valid id, Mandate exists with ≥1 blast-radius bullet, a non-empty `Atlas refs consulted / updated?` line and a non-empty `Token surface:` line (`none` counts), `--scope` given |
 | `claim` | `queued` → `working` | `egm.status` ≠ pending; no live lock; `--owner`, `--harness`, `--worktree` (exists, is a git worktree of this repo) |
 | `round` | `working` → `working` | owner; ≤3 counted rounds |
 | `round` (4th counted) | `working` → `blocked` | records nothing, `blocked.reason: rounds_exhausted` |
@@ -116,6 +130,7 @@ Mandate stays the record, `create` only proves the question was answered. (atlas
 | `reopen` | `ready` → `working` | the train refused the sha: `--owner --harness --note` (≥20 chars), worktree of this repo, no live lock; invalidates every live signoff, clears `gates`, takes the lock; round cap counts only rounds after the latest reopen; ≤2 per ticket |
 | `watch` | `working` → `blocked` | liveness rules below |
 | `unblock` | `blocked` → `queued` | `--by human --note` (≥10 chars); lock must be free |
+| `extend` | `working` → `working`; `blocked`/`rounds_exhausted` → `queued` | human-only: `--by human --rounds 1\|2 --note` (≥20 chars); from `working` stays working and never touches the lock or assignment; from `blocked`/`rounds_exhausted` → `queued` (assignment = null, blocked = null, lock dropped; claim re-takes the lock, then attach works); refuse if a lock is still held; any other blocked reason refused naming it; ≤2 extensions per ticket (`EXTEND_CAP`) |
 | `egm reopen` | `working` → `queued` | owner; sets `egm.status: pending`, releases lock (mid-ticket trigger) |
 | `release` | `working` → `queued` | owner; or `--force --note` (human) |
 | `scope` | `queued`/`working` → same | `--scope`, `--reason`, `--by` (all required); create-time checks on the normalised scope, senior-reason union, EGM-trigger rules; re-parses the Mandate's blast radius and replaces the stored list when it differs (create's refusals apply first; equal lists change nothing); refused on any other stage |
@@ -130,7 +145,8 @@ Mandate stays the record, `create` only proves the question was answered. (atlas
   `egm.triggers`: each `--egm-trigger` (orchestrator-declared: `new-module`, `public-interface`,
   `security`), plus `data-model` if any scope path matches `egm_paths`, plus `many-modules` if scope spans
   > 3 top-level directories. `egm.required = triggers.length > 0`. (Critic #4.) Refuses a Mandate with no
-  blast-radius bullet and one with no `Atlas refs consulted / updated?` line (atlas-m1).
+  blast-radius bullet, one with no `Atlas refs consulted / updated?` line (atlas-m1) and one with no
+  non-empty `Token surface:` line (`none` counts; token-m1).
 - **`egm <id> approve --report <path> --by <who>`** — report must exist; stores absolute path + sha256.
   **`egm <id> waive --reason <text> --by <who>`** — refused if `egm.required`; reason trimmed ≥ 20 chars.
   Both refused unless `egm.status == pending`.
@@ -160,7 +176,7 @@ Mandate stays the record, `create` only proves the question was answered. (atlas
 - **`round <id> --owner <s> --worker-receipt <path> [--critic-receipt <path>] [--native-critic <alias>] --findings <path>`**
   - Receipts are the `<out>.receipt.json` files `oc-worker` writes (paths, never inline JSON).
   - Worker outcome from the receipt: `exit 0` + first line `RESULT: DONE` ⇒ `done`; `RESULT: BLOCKED: question` ⇒
-    `blocked_question`; `exit "timeout"` ⇒ `timeout`; exit 3 ⇒ `no_output`; exit 6 / `no-healthy-pool` ⇒ `no_pool`;
+    `blocked_question`; `exit "timeout"` ⇒ `timeout`; exit 3 ⇒ `no_output`; exit 6 / `no-healthy-pool` / `cc-slot-timeout` ⇒ `no_pool`;
     anything else ⇒ `error`. Only `done` rounds count toward the cap; `timeout`/`no_output`/`error` are recorded
     uncounted (the orchestrator may retry them, max 2 uncounted in a row, then `blocked: manual`).
   - Critic: the board runs `verdict-gate` on `--findings` itself — never trusts a receipt's gate. Free-ness:
@@ -256,7 +272,7 @@ the wake-up line; the orchestrator sends it), per-repo `WORKER_SLOTS` (machine-w
 ## Phases — each ends with `npm test` green and changes only inside the Files list
 
 1. Locations, adapter load, schema validate, id rule, locks, atomic write + epoch, `create` (blast-radius
-   parse, Atlas line, egm triggers), `egm approve|waive|reopen`, `claim`, `heartbeat`, `release`, `fail`, `unblock`, `status`,
+   parse, Atlas line, Token surface line, egm triggers), `egm approve|waive|reopen`, `claim`, `heartbeat`, `release`, `fail`, `unblock`, `status`,
    `quarantine`, `--help`.
 2. `round` (outcomes, re-gate, free rule, reviewed_sha, invalidation, senior recompute, cap), `signoff`, `gates`,
    `ready`, `verify`, `shipped`.
@@ -268,7 +284,10 @@ the wake-up line; the orchestrator sends it), per-repo `WORKER_SLOTS` (machine-w
    signoff critic → gates (`node -e 0`) → ready → verify(sha) 0 → shipped. 2. Invalid transition `queued→ready`
    → exit 1, file bytes unchanged. 3. Claim while egm pending → 1. 4. Waive when `egm.required` → 1; 19-char reason
    → 1. 5. Mandate without blast-radius bullets → create refused; 5b. Mandate without an `Atlas refs consulted /
-   updated?` answer → create refused (empty label too), both accepted shapes succeed. 6. 10 concurrent `claim` child processes →
+   updated?` answer → create refused (empty label too), both accepted shapes succeed; 5c. Mandate without a
+   `Token surface:` answer → create refused (prose without `:` too), `**Token surface:** none`, a bullet form and
+   `## Token surface: none` succeed, and an empty label followed by an answered one succeeds.
+   6. 10 concurrent `claim` child processes →
    exactly one exit 0. 7. Free critic (agent `critic-free`, receipt model `(agent default)`) → signoff free →
    ready refused; + human signoff same sha → ready ok. 8. Unknown model → free = true. 9. Commit after signoff →
    ready refused (HEAD ≠ reviewed_sha). 10. Round after signoff → signoff invalidated → ready refused. 11. 4th
@@ -293,7 +312,7 @@ the wake-up line; the orchestrator sends it), per-repo `WORKER_SLOTS` (machine-w
 - **Repo root (major 3).** `git -C <cwd> rev-parse --path-format=absolute --git-common-dir`, root = its dirname.
   `claim --worktree W` is valid iff the same command run in W returns the same common dir.
 - **Worker outcome (B1)**, checked in this order on the receipt JSON: `exit === "timeout"` → timeout;
-  `exit === "no-healthy-pool"` → no_pool; `exit === 0 && out === null` → no_output;
+  `exit === "no-healthy-pool"` or `"cc-slot-timeout"` → no_pool; `exit === 0 && out === null` → no_output;
   status line = `verdict` if it starts `RESULT:`, else `first_line`; `exit === 0` and status line starts `RESULT: DONE` → done;
   starts `RESULT: BLOCKED: question` → blocked_question; anything else → error. (Receipts have no `status` field.)
 - **Round object (B4):** `{n, at, counted, worker: {outcome, agent, model, receipt_sha256}, critic: {source: receipt|native,

@@ -6,6 +6,7 @@ All settings are validated at import time so failures surface early.
 
 import json
 import logging
+import math
 import os
 import secrets
 from dataclasses import dataclass
@@ -213,6 +214,11 @@ class Settings:
     # Vision / image analysis
     vision_max_image_mb: int = 10
     vision_model: str = ""  # Override model for vision tasks (empty = auto-detect)
+    # Gateway vision auto-delegation: describe an image with a vision model and
+    # continue the original request with a text placeholder. Disabled by default;
+    # images are only delegated to a provider named in the allowlist.
+    vision_delegation_enabled: bool = False
+    vision_delegation_providers: str = ""  # Comma-separated allowlist of providers
 
     # Chat sessions
     chat_sessions_dir: str = ".frood/chat_sessions"
@@ -362,13 +368,10 @@ class Settings:
         "minimaxai/minimax-m3.1-flash,nvidia/nemotron-3.5-lightning-30b-a3b,"
         "nvidia/nemotron-3.5-super-vl-120b-a12b"
     )
-    gateway_go_fallback: str = (
-        "kimi-k3=minimaxai/minimax-m3.1-flash,"
-        "glm-5.3-flash=minimaxai/minimax-m3.1-flash,"
-        "deepseek-v4.1-flash=nvidia/nemotron-3.5-lightning-30b-a3b"
-    )
     gateway_go_pace_max_pct: float = 90
     gateway_go_usage_path: str = "~/.config/orchestrator/go-usage.jsonl"
+    gateway_zen_base_url: str = "https://opencode.ai/zen/v1"
+    gateway_zen_models: str = "qwen3.6-plus-free,minimax-m2.5-free,nemotron-3-super-free,big-pickle"
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -622,6 +625,9 @@ class Settings:
             # Vision / image analysis
             vision_max_image_mb=int(os.getenv("VISION_MAX_IMAGE_MB", "10")),
             vision_model=os.getenv("VISION_MODEL", ""),
+            vision_delegation_enabled=os.getenv("VISION_DELEGATION_ENABLED", "false").lower()
+            in ("true", "1", "yes"),
+            vision_delegation_providers=os.getenv("VISION_DELEGATION_PROVIDERS", ""),
             # Chat sessions
             chat_sessions_dir=os.getenv("CHAT_SESSIONS_DIR", ".frood/chat_sessions"),
             # Projects
@@ -718,11 +724,10 @@ class Settings:
                 "minimaxai/minimax-m3.1-flash,nvidia/nemotron-3.5-lightning-30b-a3b,"
                 "nvidia/nemotron-3.5-super-vl-120b-a12b",
             ),
-            gateway_go_fallback=os.getenv(
-                "GATEWAY_GO_FALLBACK",
-                "kimi-k3=minimaxai/minimax-m3.1-flash,"
-                "glm-5.3-flash=minimaxai/minimax-m3.1-flash,"
-                "deepseek-v4.1-flash=nvidia/nemotron-3.5-lightning-30b-a3b",
+            gateway_zen_base_url=os.getenv("GATEWAY_ZEN_BASE_URL", "https://opencode.ai/zen/v1"),
+            gateway_zen_models=os.getenv(
+                "GATEWAY_ZEN_MODELS",
+                "qwen3.6-plus-free,minimax-m2.5-free,nemotron-3-super-free,big-pickle",
             ),
             gateway_go_pace_max_pct=float(os.getenv("GATEWAY_GO_PACE_MAX_PCT", "90")),
             gateway_go_usage_path=os.getenv(
@@ -818,20 +823,62 @@ class Settings:
         return [int(p.strip()) for p in self.tunnel_allowed_ports.split(",") if p.strip()]
 
     def get_security_scan_interval_seconds(self) -> float:
-        """Parse security scan interval string to seconds (e.g. '8h' -> 28800)."""
-        s = self.security_scan_interval.strip().lower()
+        """Parse security scan interval string to seconds (e.g. '8h' -> 28800).
+
+        Clamped to [1 h, 7 d]. Empty/unset returns 8 h silently. Unparseable or
+        non-finite values (junk, nan, inf, 1e400, ...) return 8 h with a warning.
+        Out-of-range values are clamped to the nearest bound with a warning.
+        Warns on logger ``frood.config`` on every out-of-range call.
+        """
+        MIN_SECONDS = 3600.0  # 1 h
+        MAX_SECONDS = 604800.0  # 7 d
+        DEFAULT_SECONDS = 28800.0  # 8 h
+
+        raw = self.security_scan_interval
+        s = raw.strip().lower()
+        if not s:
+            # Unset — use the default silently.
+            return DEFAULT_SECONDS
         try:
             if s.endswith("h"):
-                return float(s[:-1]) * 3600
+                v = float(s[:-1]) * 3600
             elif s.endswith("m"):
-                return float(s[:-1]) * 60
+                v = float(s[:-1]) * 60
             elif s.endswith("d"):
-                return float(s[:-1]) * 86400
+                v = float(s[:-1]) * 86400
             elif s.endswith("s"):
-                return float(s[:-1])
-            return float(s)
+                v = float(s[:-1])
+            else:
+                v = float(s)
         except ValueError:
-            return 28800.0  # Default: 8 hours
+            logger.warning(
+                "SECURITY_SCAN_INTERVAL=%r out of range; using %ds",
+                raw,
+                int(DEFAULT_SECONDS),
+            )
+            return DEFAULT_SECONDS
+        if not math.isfinite(v):
+            logger.warning(
+                "SECURITY_SCAN_INTERVAL=%r out of range; using %ds",
+                raw,
+                int(DEFAULT_SECONDS),
+            )
+            return DEFAULT_SECONDS
+        if v < MIN_SECONDS:
+            logger.warning(
+                "SECURITY_SCAN_INTERVAL=%r out of range; using %ds",
+                raw,
+                int(MIN_SECONDS),
+            )
+            return MIN_SECONDS
+        if v > MAX_SECONDS:
+            logger.warning(
+                "SECURITY_SCAN_INTERVAL=%r out of range; using %ds",
+                raw,
+                int(MAX_SECONDS),
+            )
+            return MAX_SECONDS
+        return v
 
     def validate_dashboard_auth(self) -> list[str]:
         """Validate dashboard auth configuration. Returns list of warnings."""

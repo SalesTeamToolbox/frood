@@ -54,7 +54,7 @@ test("precedence: ORCH_LAUNCH_CMD > launch.json > detected", () => {
     assert.deepEqual(effectiveLaunch(), { mode: "terminal", source: "config" });
     process.env.ORCH_LAUNCH_CMD = "my-launcher {stream}";
     assert.deepEqual(effectiveLaunch(), { mode: "custom", cmd: "my-launcher {stream}", source: "env" });
-    assert.deepEqual(launchPlan("s1", {}).shell, "my-launcher s1");
+    assert.deepEqual(launchPlan("s1", {}, null, "cc").shell, "my-launcher s1");
   });
   fs.writeFileSync(cfgFile(h), "not json");
   withEnv({ ORCH_HOME: h, ORCH_LAUNCH_CMD: undefined, PATH: path1 }, () => assert.equal(readLaunchConfig(), null));
@@ -64,7 +64,7 @@ test("custom mode in launch.json runs its cmd via sh with substitutions", () => 
   const h = mkdtemp();
   withEnv({ ORCH_HOME: h, ORCH_LAUNCH_CMD: undefined }, () => {
     writeLaunchConfig({ mode: "custom", cmd: "run {stream} {harness}" });
-    assert.equal(launchPlan("s1", { held_by: "oc" }).shell, "run s1 oc");
+    assert.equal(launchPlan("s1", { held_by: "oc" }, null, "oc").shell, "run s1 oc");
   });
 });
 
@@ -73,9 +73,9 @@ test("ORCH_LAUNCH_CMD substitutes {stream}, {harness} and {session} (session emp
   withEnv({ ORCH_HOME: h, ORCH_LAUNCH_CMD: undefined }, () => {
     process.env.ORCH_LAUNCH_CMD = "go {stream} {harness} {session}";
     try {
-      const held = launchPlan("my-stream", { repo: mkdtemp(), held_by: "cc", held_session: "ses_x" }, { id: "ses_x" });
+      const held = launchPlan("my-stream", { repo: mkdtemp(), held_by: "cc", held_session: "ses_x" }, { id: "ses_x" }, "cc");
       assert.equal(held.shell, "go my-stream cc ses_x");
-      const free = launchPlan("my-stream", { repo: mkdtemp(), held_by: "cc", held_session: null }, undefined);
+      const free = launchPlan("my-stream", { repo: mkdtemp(), held_by: "cc", held_session: null }, null, "cc");
       assert.equal(free.shell, "go my-stream cc ");
     } finally {
       delete process.env.ORCH_LAUNCH_CMD;
@@ -83,20 +83,46 @@ test("ORCH_LAUNCH_CMD substitutes {stream}, {harness} and {session} (session emp
   });
 });
 
+test("launchPlan: omitted harness defaults to held_by (oc -> oc, anything else -> cc)", () => {
+  const h = mkdtemp();
+  const repo = fs.realpathSync(mkdtemp());
+  const cfgDir = path.join(h, ".config", "orchestrator");
+  fs.mkdirSync(cfgDir, { recursive: true });
+  fs.writeFileSync(path.join(cfgDir, "launch.json"), '{"mode":"terminal"}');
+  const saved = process.env.ORCH_HOME;
+  process.env.ORCH_HOME = h;
+  try {
+    // an OpenCode-held stream gets OC by default (the old held_by === "oc" rule, restored as a default)
+    const oc = launchPlan("s1", { repo, held_by: "oc", held_session: "ses_x" }, { id: "ses_x" });
+    assert.deepEqual(oc.argv, ["xdg-terminal-exec", "--", "opencode", "--session", "ses_x"]);
+    // a CC-held stream with no session, and an unheld stream, default to CC
+    const cc = launchPlan("s1", { repo, held_by: "cc", held_session: null }, null);
+    assert.deepEqual(cc.argv, ["xdg-terminal-exec", "--", "claude", "/frood-next s1"]);
+    const unheld = launchPlan("s1", { repo }, null);
+    assert.deepEqual(unheld.argv, ["xdg-terminal-exec", "--", "claude", "/frood-next s1"]);
+    // an explicit harness still wins over the default
+    const forced = launchPlan("s1", { repo, held_by: "oc", held_session: "ses_x" }, { id: "ses_x" }, "cc");
+    assert.deepEqual(forced.argv, ["xdg-terminal-exec", "--", "claude", "--resume", "ses_x"]);
+  } finally {
+    if (saved === undefined) delete process.env.ORCH_HOME;
+    else process.env.ORCH_HOME = saved;
+  }
+});
+
 test("desktop mode: exact xdg-open argv; oc-held stays on the terminal; missing repo omits folder", () => {
   const h = mkdtemp();
   const repo = mkdtemp();
   withEnv({ ORCH_HOME: h, ORCH_LAUNCH_CMD: undefined }, () => {
     writeLaunchConfig({ mode: "desktop" });
-    const p = launchPlan("my-stream", { repo, held_by: "cc" });
+    const p = launchPlan("my-stream", { repo, held_by: "cc" }, null, "cc");
     assert.deepEqual(p.argv, ["xdg-open", `claude://code/new?q=%2Ffrood-next%20my-stream&folder=${encodeURIComponent(repo)}`]);
     assert.equal(p.cwd, repo);
-    assert.deepEqual(launchPlan("my-stream", { repo }).argv, p.argv); // unheld
-    assert.deepEqual(launchPlan("my-stream", { repo, held_by: "oc" }).argv, ["xdg-terminal-exec", "--", "opencode", "--prompt", "/frood-next my-stream"]);
-    assert.deepEqual(launchPlan("my-stream", { repo: path.join(h, "gone") }).argv, ["xdg-open", "claude://code/new?q=%2Ffrood-next%20my-stream"]);
-    assert.deepEqual(launchPlan("my-stream", undefined).argv, ["xdg-open", "claude://code/new?q=%2Ffrood-next%20my-stream"]);
+    assert.deepEqual(launchPlan("my-stream", { repo }, null, "cc").argv, p.argv); // unheld
+    assert.deepEqual(launchPlan("my-stream", { repo, held_by: "oc" }, null, "oc").argv, ["xdg-terminal-exec", "--", "opencode", "--prompt", "/frood-next my-stream"]);
+    assert.deepEqual(launchPlan("my-stream", { repo: path.join(h, "gone") }, null, "cc").argv, ["xdg-open", "claude://code/new?q=%2Ffrood-next%20my-stream"]);
+    assert.deepEqual(launchPlan("my-stream", undefined, null, "cc").argv, ["xdg-open", "claude://code/new?q=%2Ffrood-next%20my-stream"]);
     writeLaunchConfig({ mode: "terminal" });
-    assert.deepEqual(launchPlan("my-stream", { repo }).argv, ["xdg-terminal-exec", "--", "claude", "/frood-next my-stream"]);
+    assert.deepEqual(launchPlan("my-stream", { repo }, null, "cc").argv, ["xdg-terminal-exec", "--", "claude", "/frood-next my-stream"]);
   });
 });
 

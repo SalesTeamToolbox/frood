@@ -475,6 +475,8 @@ async function pagedDesktop(h, held) {
   });
   const saved = { ...process.env };
   delete process.env.ORCH_NO_NOTIFY;
+  // This helper asserts the real desktop page path from a temp ORCH_HOME: opt in past the tmp-home guard.
+  process.env.ORCH_TEST_ALLOW_NOTIFY = "1";
   process.env.PATH = `${bin}${path.delimiter}${saved.PATH}`;
   const errs = [];
   const origErr = console.error;
@@ -487,6 +489,8 @@ async function pagedDesktop(h, held) {
     console.error = origErr;
     process.env.PATH = saved.PATH;
     if (saved.ORCH_NO_NOTIFY !== undefined) process.env.ORCH_NO_NOTIFY = saved.ORCH_NO_NOTIFY;
+    if (saved.ORCH_TEST_ALLOW_NOTIFY === undefined) delete process.env.ORCH_TEST_ALLOW_NOTIFY;
+    else process.env.ORCH_TEST_ALLOW_NOTIFY = saved.ORCH_TEST_ALLOW_NOTIFY;
   }
   // an orphan notice is a detached helper: wait (briefly) for it to reach the stub when one is expected
   if (held !== true) for (let i = 0; i < 100 && !fs.existsSync(log); i++) await new Promise((r) => setTimeout(r, 50));
@@ -504,14 +508,14 @@ test("escalation on an unheld stream pages the desktop", async () => {
   assert.match(pages, /orchestrator desk/);
   // The notice cuts each reason at 110 chars (orphan-notice.mjs:37), so pin the escalation kind at the start of the reason, not a phrase whose position depends on the tmp path length.
   assert.match(pages, /verdict-failed/);
-  assert.match(pages, /Resolve in new session/);
+  assert.match(pages, /Open in CC \(Claude Code\)/);
 });
 
 test("escalation on a done stream gets a plain desktop page with no resolve action", async () => {
   const { pages } = await pagedDesktop(home(), "done");
   assert.match(pages, /orchestrator desk/);
   assert.match(pages, /lacks worktree/);
-  assert.doesNotMatch(pages, /Resolve in new session/);
+  assert.doesNotMatch(pages, /Open in CC \(Claude Code\)/);
 });
 
 test("driveOnce: a verdict that cannot run pages exactly once, naming the fix", async () => {

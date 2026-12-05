@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { summarize, acquireSlot, slotDir, prio, args, FOOTER, sleepGapMs, sleepExtensionMs, resumableReason } from "../bin/oc-worker.mjs";
+import { summarize, acquireSlot, slotDir, prio, args, FOOTER, sleepGapMs, sleepExtensionMs, resumableReason, resumeMessage, READONLY_AGENT_RE } from "../bin/oc-worker.mjs";
 import { workerOutcome } from "../bin/outcome.mjs";
 import { CHAINS } from "../bin/chains.mjs";
 import { installFixtureGuard, fixtureChildren, reapFixtureChildren } from "./fixtures/fixture-guard.mjs";
@@ -782,6 +782,52 @@ test("worker-nvidia nudge: a silent fake is nudged then finishes (resumed.length
   assert.ok(receipt.resumed.some((x) => /no output for/.test(x.reason)), `resumed reason should mention stall: ${JSON.stringify(receipt.resumed)}`);
   // The marker file proves the resumed call was handled differently from the first
   assert.ok(fs.existsSync(path.join(state, "nudged")), "nudged marker should exist after the resumed call");
+});
+
+test("worker-nvidia: a 429 before any output waits and retries Nvidia fresh — no hop, no pool-health mark", () => {
+  const state = tmp();
+  CLEAN.push(state);
+  const r = run({ FAKE_OC_MODE: "once-rate429", FAKE_OC_STATE_DIR: state, ORCH_RESUME_WAIT_MS: "0", ORCH_RATE_LIMIT_WAIT_MS: "0" },
+    "--agent", "worker-nvidia", "--fallback", "worker-free", "--timeout-min", "2");
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const receipt = JSON.parse(r.stdout.trim());
+  assert.equal(receipt.agent, "worker-nvidia", `stayed on Nvidia: ${r.stdout}`);
+  assert.deepEqual(receipt.repooled_from ?? [], [], "no fallback hop");
+  assert.equal(receipt.resumed.length, 1);
+  assert.match(receipt.resumed[0].reason, /nvidia 429 before output/);
+  const calls = fs.readFileSync(path.join(state, "calls.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(calls.length, 2);
+  assert.ok(!calls[1].includes("--session"), "the retry starts fresh, not a Continue… resume");
+  assert.equal(calls[1].at(-1), calls[0].at(-1), "the retry carries the original prompt");
+});
+
+test("worker-nvidia: OpenCode's own retry 429s reach the machine-wide Nvidia cap, throttled per run", async () => {
+  const { readNvidiaState, nvidiaCap } = await import("../bin/slots.mjs");
+  const stateOf = (r) => readNvidiaState(path.join(r.dir, ".config", "orchestrator", "slots"));
+  // default throttle (60 s): three retries in one run are one record
+  const one = run({ FAKE_OC_RETRY429: "3" }, "--agent", "worker-nvidia");
+  assert.equal(one.status, 0, one.stdout + one.stderr);
+  assert.equal(stateOf(one)?.strikes, 1, "recorded once although the attempt finished cleanly");
+  // no throttle: every retry is a strike, and the cap for the next admission drops to the floor of 2
+  const three = run({ FAKE_OC_RETRY429: "3", ORCH_NVIDIA_RETRY_RECORD_MS: "0" }, "--agent", "worker-nvidia");
+  assert.equal(three.status, 0, three.stdout + three.stderr);
+  const st = stateOf(three);
+  assert.equal(st?.strikes, 3);
+  assert.equal(nvidiaCap({ env: {}, now: st.last429, state: st }).cap, 2);
+  // a non-Nvidia agent's retries never touch the Nvidia cap
+  const other = run({ FAKE_OC_RETRY429: "3", ORCH_NVIDIA_RETRY_RECORD_MS: "0" });
+  assert.equal(other.status, 0, other.stdout + other.stderr);
+  assert.equal(stateOf(other), null);
+});
+
+test("non-nvidia agent: a 429 before any output still hops down the chain", () => {
+  const state = tmp();
+  CLEAN.push(state);
+  const r = run({ FAKE_OC_MODE: "once-rate429", FAKE_OC_STATE_DIR: state, ORCH_RESUME_WAIT_MS: "0", ORCH_RATE_LIMIT_WAIT_MS: "0" },
+    "--agent", "worker", "--fallback", "worker-free", "--timeout-min", "2");
+  const receipt = JSON.parse(r.stdout.trim());
+  assert.equal(receipt.agent, "worker-free", r.stdout);
+  assert.equal((receipt.repooled_from ?? []).length, 1);
 });
 
 test("non-nvidia agent keeps idle-min 20 / resume 1 defaults (no flags)", () => {
@@ -2266,6 +2312,8 @@ test("resumableReason: output-token truncation is its own 'truncated' reason", (
   assert.equal(resumableReason(["Response still truncated after two output token limit continuations"]), "truncated");
   assert.equal(resumableReason(["the model output exceeded the output token limit"]), "truncated");
   assert.equal(resumableReason(["read ECONNRESET"]), "dropped");
+  const nv429 = 'Provider request failed with HTTP 429: {"status":429,"title":"Too Many Requests"}';
+  assert.equal(resumableReason([nv429], "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b"), "rate-limit", "Nvidia's 429 names no model: the called model decides");
 });
 
 test("truncation resume: the resume message tells the worker to split edits; ECONNRESET does not", () => {
@@ -2305,6 +2353,166 @@ test("truncation resume: the resume message tells the worker to split edits; ECO
   const droppedMsg = calls2[calls2.length - 1].argv[calls2[calls2.length - 1].argv.length - 1];
   assert.ok(!droppedMsg.includes("split the remaining edit into smaller pieces"), "ECONNRESET resume must not carry the split line: " + droppedMsg);
   assert.ok(!droppedMsg.includes("output token limit"), "ECONNRESET resume must not mention the output cap: " + droppedMsg);
+});
+
+// ---------------------------------------------------------------- resume message contents
+
+test("resumeMessage: non-empty log shows the git log header and lines; empty log shows (no commits yet)", () => {
+  const withLog = resumeMessage({
+    why: "read ECONNRESET",
+    status: "M  a.txt\n?? b.txt",
+    diffStat: " a.txt | 2 +-\n1 file changed, 1 insertion(+), 1 deletion(-)",
+    log: "git log --oneline a1b2c3d..HEAD:\nabc1234 commit as you go\n",
+    hungToolChild: null,
+    idleMin: 20,
+    truncated: false,
+  });
+  assert.ok(withLog.includes("git log --oneline"), "message carries the log header: " + withLog);
+  assert.ok(withLog.includes("abc1234 commit as you go"), "message carries the log lines: " + withLog);
+  assert.ok(withLog.includes("do not re-read files you already read earlier in this session"), "no-re-read line present: " + withLog);
+  assert.ok(withLog.includes("Commit each coherent piece as soon as its tests pass"), "commit-as-you-go line present: " + withLog);
+  assert.ok(!withLog.includes("(no commits yet)"), "no '(no commits yet)' when there are commits: " + withLog);
+
+  const withoutLog = resumeMessage({
+    why: "dropped",
+    status: "(clean)",
+    diffStat: "",
+    log: null,
+    hungToolChild: null,
+    idleMin: 20,
+    truncated: false,
+  });
+  assert.ok(withoutLog.includes("(no commits yet)"), "empty log prints '(no commits yet)': " + withoutLog);
+  assert.ok(!withoutLog.includes("git log --oneline"), "no log header when there are no commits: " + withoutLog);
+  assert.ok(withoutLog.includes("do not re-read files you already read earlier in this session"), "no-re-read line present even with no commits: " + withoutLog);
+});
+
+test("resumeMessage: writer agents keep the commit-as-you-go clause; read-only agents do not", () => {
+  const base = {
+    why: "dropped",
+    status: "(clean)",
+    diffStat: "",
+    log: null,
+    hungToolChild: null,
+    idleMin: 20,
+    truncated: false,
+  };
+  // Writer agent: full clause present, including the commit line.
+  const writer = resumeMessage({ ...base, readOnly: false });
+  assert.ok(writer.includes("do not re-read files you already read earlier in this session"), "no-re-read line present for writer: " + writer);
+  assert.ok(writer.includes("Commit each coherent piece as soon as its tests pass"), "commit-as-you-go line present for writer: " + writer);
+
+  // Read-only agents (cc- and plain variants): no commit line, but keep no-re-read.
+  for (const agent of ["critic", "senior", "scout", "explorer", "cc-critic", "cc-senior"]) {
+    const readOnly = READONLY_AGENT_RE.test(agent);
+    assert.ok(readOnly, `${agent} must match READONLY_AGENT_RE`);
+    const msg = resumeMessage({ ...base, readOnly });
+    assert.ok(msg.includes("do not re-read files you already read earlier in this session"), `${agent}: no-re-read line kept: ` + msg);
+    assert.ok(!msg.includes("Commit each coherent piece as soon as its tests pass"), `${agent}: commit line must be absent: ` + msg);
+  }
+  // A non-read-only worker variant keeps the commit line.
+  const workerMsg = resumeMessage({ ...base, readOnly: false });
+  assert.ok(workerMsg.includes("Commit each coherent piece as soon as its tests pass"), "worker keeps commit line: " + workerMsg);
+});
+
+test("resume message shows commits since base and tells the worker not to re-read", () => {
+  const { h, sd } = streamHome();
+  const workdir = tmp(); CLEAN.push(workdir);
+  const git = (...args) => spawnSync("git", ["-C", workdir, ...args], { encoding: "utf8" });
+  const ran = (...args) => { const r = git(...args); assert.equal(r.status, 0, `git ${args.join(" ")}: ${r.stderr}`); return r.stdout.trim(); };
+  assert.equal(ran("init", "-b", "main").length > 0, true, "git init");
+  ran("config", "user.email", "t@t");
+  ran("config", "user.name", "t");
+  fs.writeFileSync(path.join(workdir, ".gitignore"), "run/\n"); // the run dir (ticket.json, out) is not part of the tree
+  fs.writeFileSync(path.join(workdir, "a.txt"), "a\n");
+  ran("add", ".gitignore", "a.txt");
+  ran("commit", "-m", "base");
+  const base = ran("rev-parse", "HEAD");
+  fs.writeFileSync(path.join(workdir, "b.txt"), "b\n");
+  ran("add", "b.txt");
+  ran("commit", "-m", "commit as you go: the second commit");
+  const subject = ran("log", "-1", "--format=%s");
+
+  const state = tmp(); CLEAN.push(state);
+  const prompt = path.join(workdir, "mandate.md");
+  fs.writeFileSync(prompt, "Do the thing.");
+  ran("add", prompt);
+  ran("commit", "-m", "prompt");
+  const runDir = path.join(workdir, "run");
+  fs.mkdirSync(runDir, { recursive: true });
+  fs.writeFileSync(path.join(runDir, "ticket.json"), JSON.stringify({ ticket: "m6a", worktree: runDir, base }));
+  const out = path.join(runDir, "worker-r1.md");
+  const argsFile = path.join(workdir, "args.json");
+  const r = spawnSync(process.execPath, [BIN, "--agent", "worker", "--dir", workdir, "--prompt", prompt, "--out", out, "--stream", "m6a", "--resume", "1"], {
+    env: { ...process.env, OPENCODE_BIN: FAKE, ORCH_NO_PROCTREE: "1", ORCH_HOME: h, FAKE_OC_MODE: "drop-once", FAKE_OC_STATE_DIR: state, FAKE_OC_ARGS_FILE: argsFile, ORCH_RESUME_WAIT_MS: "0" },
+    encoding: "utf8",
+    timeout: 60000,
+  });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const receipt = JSON.parse(r.stdout.trim());
+  assert.equal(receipt.resumed.length, 1, `expected one resume, got ${JSON.stringify(receipt.resumed)}`);
+  assert.equal(receipt.attempts, 2);
+  const calls = fs.readFileSync(path.join(state, "calls.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(calls.length, 2, "first (dropped) call plus one resumed call");
+  const msg = calls[1].at(-1);
+  assert.ok(msg.includes(subject), `resumed message contains the commit subject '${subject}':\n${msg}`);
+  assert.ok(msg.includes("do not re-read files you already read"), "resumed message carries the no-re-read line:\n" + msg);
+  assert.ok(msg.includes("Commit each coherent piece as soon as its tests pass"), "resumed message carries the commit-as-you-go line:\n" + msg);
+  assert.ok(msg.includes("git log --oneline"), "resumed message carries the git log header:\n" + msg);
+});
+
+test("resume log: empty base..HEAD prints (no commits yet), no merge-base fallback", () => {
+  const { h, sd } = streamHome();
+  const workdir = tmp(); CLEAN.push(workdir);
+  const originDir = tmp(); CLEAN.push(originDir);
+  const git = (...args) => spawnSync("git", ["-C", workdir, ...args], { encoding: "utf8" });
+  const orig = (...args) => spawnSync("git", ["-C", originDir, ...args], { encoding: "utf8" });
+  const ran = (...args) => { const r = git(...args); assert.equal(r.status, 0, `git ${args.join(" ")}: ${r.stderr}`); return r.stdout.trim(); };
+  assert.equal(ran("init", "-b", "main").length > 0, true, "git init");
+  ran("config", "user.email", "t@t");
+  ran("config", "user.name", "t");
+  fs.writeFileSync(path.join(workdir, ".gitignore"), "run/\n");
+  fs.writeFileSync(path.join(workdir, "a.txt"), "a\n");
+  ran("add", ".gitignore", "a.txt");
+  ran("commit", "-m", "ancestor");
+  const ancestor = ran("rev-parse", "HEAD");
+  fs.writeFileSync(path.join(workdir, "b.txt"), "b\n");
+  fs.writeFileSync(path.join(workdir, "mandate.md"), "Do the thing.\n");
+  ran("add", "b.txt", "mandate.md");
+  ran("commit", "-m", "base");
+  const base = ran("rev-parse", "HEAD");
+  assert.notEqual(base, ancestor, "base differs from ancestor");
+  assert.equal(ran("rev-parse", "HEAD"), base, "HEAD is the ticket base (empty base..HEAD)");
+  // origin/main points at the ancestor (strict ancestor of base), so merge-base resolves and
+  // `mergeBase..HEAD` would be non-empty. The resume must NOT fall back to it.
+  const bare = spawnSync("git", ["init", "--bare", originDir], { encoding: "utf8" });
+  assert.equal(bare.status, 0, `git init --bare ${originDir}: ${bare.stderr}`);
+  ran("remote", "add", "origin", originDir);
+  // Point origin/main at the strict ancestor directly (no push/fetch needed for this assertion).
+  assert.equal(ran("update-ref", "refs/remotes/origin/main", ancestor).length === 0, true, "origin/main set to the ancestor");
+  assert.equal(ran("merge-base", "HEAD", "origin/main"), ancestor, "merge-base resolves to the ancestor");
+
+  const state = tmp(); CLEAN.push(state);
+  const prompt = path.join(workdir, "mandate.md");
+  const runDir = path.join(workdir, "run");
+  fs.mkdirSync(runDir, { recursive: true });
+  fs.writeFileSync(path.join(runDir, "ticket.json"), JSON.stringify({ ticket: "m6a", worktree: runDir, base }));
+  const out = path.join(runDir, "worker-r1.md");
+  const argsFile = path.join(workdir, "args.json");
+  const r = spawnSync(process.execPath, [BIN, "--agent", "worker", "--dir", workdir, "--prompt", prompt, "--out", out, "--stream", "m6a", "--resume", "1"], {
+    env: { ...process.env, OPENCODE_BIN: FAKE, ORCH_NO_PROCTREE: "1", ORCH_HOME: h, FAKE_OC_MODE: "drop-once", FAKE_OC_STATE_DIR: state, FAKE_OC_ARGS_FILE: argsFile, ORCH_RESUME_WAIT_MS: "0" },
+    encoding: "utf8",
+    timeout: 60000,
+  });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const receipt = JSON.parse(r.stdout.trim());
+  assert.equal(receipt.resumed.length, 1, `expected one resume, got ${JSON.stringify(receipt.resumed)}`);
+  const calls = fs.readFileSync(path.join(state, "calls.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(calls.length, 2, "first (dropped) call plus one resumed call");
+  const msg = calls[1].at(-1);
+  assert.ok(msg.includes("(no commits yet)"), `resumed message prints '(no commits yet)' for empty base..HEAD:\n${msg}`);
+  assert.ok(!msg.includes("git log --oneline"), "no merge-base log section when base..HEAD is empty:\n" + msg);
+  assert.ok(msg.includes("do not re-read files you already read"), "no-re-read line present:\n" + msg);
 });
 
 test("--stream queued event carries slots (queue-time snapshot)", () => {
@@ -2556,6 +2764,8 @@ test("nvidia cap: admission is by live-holder count, not slot index (cap 1, slot
   CLEAN.push(process.env.ORCH_HOME);
   delete process.env.NVIDIA_SLOTS;
   process.env.NVIDIA_SLOTS_MAX = "2"; // a 429 halves 2 -> 1
+  const savedMin = process.env.NVIDIA_SLOTS_MIN;
+  process.env.NVIDIA_SLOTS_MIN = "1"; // the default floor is 2
   try {
     const { acquireProviderSlot } = await import("../bin/oc-worker.mjs");
     const { nvidiaCapNow, recordNvidia429 } = await import("../bin/slots.mjs");
@@ -2589,6 +2799,8 @@ test("nvidia cap: admission is by live-holder count, not slot index (cap 1, slot
     if (savedSlots !== undefined) process.env.NVIDIA_SLOTS = savedSlots;
     if (savedMax === undefined) delete process.env.NVIDIA_SLOTS_MAX;
     else process.env.NVIDIA_SLOTS_MAX = savedMax;
+    if (savedMin === undefined) delete process.env.NVIDIA_SLOTS_MIN;
+    else process.env.NVIDIA_SLOTS_MIN = savedMin;
   }
 });
 
@@ -2683,9 +2895,10 @@ test("nvidia cap: a 429 inside the cooldown halves the cap (max 2 -> 1)", async 
   fs.mkdirSync(slotDir_(home), { recursive: true });
   fs.writeFileSync(path.join(slotDir_(home), "provider-nvidia.state.json"), JSON.stringify({ last429: Date.now() }));
   // NVIDIA_SLOTS_MAX=2: a 429 halves it to 1, so the second run must wait.
-  const a = startNvidia(home, "a", { delay: 1200, extraEnv: { NVIDIA_SLOTS_MAX: "2" } });
+  // NVIDIA_SLOTS_MIN=1: the default floor of 2 would keep the cap at 2.
+  const a = startNvidia(home, "a", { delay: 1200, extraEnv: { NVIDIA_SLOTS_MAX: "2", NVIDIA_SLOTS_MIN: "1" } });
   await sleep(400);
-  const b = startNvidia(home, "b", { delay: 100, extraEnv: { NVIDIA_SLOTS_MAX: "2" } });
+  const b = startNvidia(home, "b", { delay: 100, extraEnv: { NVIDIA_SLOTS_MAX: "2", NVIDIA_SLOTS_MIN: "1" } });
   await sleep(500);
   assert.ok(a.started());
   assert.ok(!b.started(), "b waits: the cap is 1 inside the cooldown");

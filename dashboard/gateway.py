@@ -1,21 +1,29 @@
-"""Claude Code gateway (/gw) — tier routing over OpenCode Go and Nvidia.
+"""Claude Code gateway (/gw) — strict per-provider routing over OpenCode
+Go, Zen and Nvidia.
 
 Terminal Claude Code talks native Anthropic Messages (streaming + tool use)
-to ``POST /gw/v1/messages``. A Go-routed id is forwarded unchanged (except
-``model``, rewritten to the routed upstream id) to the OpenCode Go endpoint
-``<GATEWAY_GO_BASE_URL>/messages``; an Nvidia-routed id is translated to
-OpenAI Chat Completions (``dashboard/gateway_translate.py``) and served from
-``<GATEWAY_NVIDIA_BASE_URL>/chat/completions``. When the Go pace guard reads
-``over`` — or a Go attempt fails before any response byte reaches the
-client — the request falls back to its mapped Nvidia id.
+to ``POST /gw/v1/messages``. The requested model id is served by exactly the
+provider it names — never substituted, never pre-refused. A Go-routed id is
+forwarded unchanged (except ``model``, rewritten to the routed upstream id)
+to the OpenCode Go endpoint ``<GATEWAY_GO_BASE_URL>/messages``; a Zen- or
+Nvidia-routed id is translated to OpenAI Chat Completions
+(``dashboard/gateway_translate.py``) and served from its own
+``/chat/completions`` endpoint. The subscription is used until it is gone:
+Go's own 429/402/5xx answers pass through unchanged, so an exhausted
+allowance surfaces as the upstream's refusal (pick another ``/model``).
+The pace snapshot (``read_go_state``) is informational only — shown in
+``GET /gw/v1/routes`` so callers can see pressure coming — and never blocks
+a request. Subagent tiers are pointed at other providers by the launcher
+(``CLAUDE_CODE_SUBAGENT_MODEL``), never by silent substitution here.
 
 Security properties (see Mandates gw-t1, gw-t3):
 - Fail closed: an empty/non-str token refuses every request with 503.
 - Loopback only: served only when DASHBOARD_HOST is loopback, and only to
   loopback clients.
 - No secrets are ever logged; httpx/httpcore DEBUG output is suppressed so
-  request headers cannot leak through their loggers. Nvidia gets its own
-  header builder so no Go key or ``anthropic-*`` header can reach it.
+  request headers cannot leak through their loggers. Each OpenAI upstream
+  (Zen, Nvidia) gets its own header builder so no Go key or
+  ``anthropic-*`` header can reach it.
 """
 
 from __future__ import annotations
@@ -48,26 +56,33 @@ from dashboard.gateway_translate import (
 
 logger = logging.getLogger("frood.gateway")
 
-GATEWAY_VERSION = "0.4.0"
+GATEWAY_VERSION = "0.5.0"
 
 DEFAULT_GO_BASE_URL = "https://opencode.ai/zen/go/v1"
 DEFAULT_GO_MODELS = (
     "deepseek-v4.1-flash,glm-5.3-flash,kimi-k3,minimax-m3,qwen3.8-flash,kimi-k2.7-code,glm-5.3"
 )
+DEFAULT_ZEN_BASE_URL = "https://opencode.ai/zen/v1"
+DEFAULT_ZEN_MODELS = "qwen3.6-plus-free,minimax-m2.5-free,nemotron-3-super-free,big-pickle"
 DEFAULT_NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
 DEFAULT_NVIDIA_MODELS = (
     "minimaxai/minimax-m3.1-flash,nvidia/nemotron-3.5-lightning-30b-a3b,"
     "nvidia/nemotron-3.5-super-vl-120b-a12b"
 )
-DEFAULT_GO_FALLBACK = (
-    "kimi-k3=minimaxai/minimax-m3.1-flash,"
-    "glm-5.3-flash=minimaxai/minimax-m3.1-flash,"
-    "deepseek-v4.1-flash=nvidia/nemotron-3.5-lightning-30b-a3b"
-)
 DEFAULT_GO_PACE_MAX_PCT = 90.0
 DEFAULT_GO_USAGE_PATH = "~/.config/orchestrator/go-usage.jsonl"
 GO_STATE_CACHE_TTL_S = 60.0
 GO_STATE_STALE_S = 6 * 3600.0
+
+# Dynamic model discovery caches (per provider, TTL-bounded).
+# Fallback to hardcoded DEFAULT_* lists when the provider API is unreachable.
+_GO_MODELS_CACHE: list[str] | None = None
+_GO_MODELS_CACHE_TIME: float = 0.0
+_ZEN_MODELS_CACHE: list[str] | None = None
+_ZEN_MODELS_CACHE_TIME: float = 0.0
+_NVIDIA_MODELS_CACHE: list[str] | None = None
+_NVIDIA_MODELS_CACHE_TIME: float = 0.0
+MODELS_CACHE_TTL_S = 300.0  # 5 minutes
 DEFAULT_TIMEOUT_S = 600.0
 CONNECT_TIMEOUT_S = 10.0
 
@@ -95,16 +110,23 @@ def _as_str(value: object, default: str = "") -> str:
 
 
 # Claude Code's /model picker keeps only gateway ids that contain "claude".
-# Each routed Nvidia id is also listed and routed as ``nv-claude/<id>`` so it
-# shows up there. No ``/`` segment starts with "claude", so is_claude_model
-# still refuses real claude-* ids first; an alias routes to Nvidia only (never
-# Go, never a fallback target).
+# Every routed id is therefore also listed and routed as
+# ``<provider>-claude/<id>`` so it shows up there. No ``/`` segment starts
+# with "claude", so is_claude_model still refuses real claude-* ids first;
+# an alias routes to its own provider only (never a substitute).
+GO_PICKER_PREFIX = "go-claude/"
+ZEN_PICKER_PREFIX = "zen-claude/"
 NVIDIA_PICKER_PREFIX = "nv-claude/"
+
+
+def picker_aliases(ids: list[str], prefix: str) -> dict[str, str]:
+    """{alias: id} for each routed id, in order."""
+    return {f"{prefix}{nid}": nid for nid in ids}
 
 
 def nvidia_picker_aliases(nvidia_ids: list[str]) -> dict[str, str]:
     """{alias: nvidia_id} for each routed Nvidia id, in order."""
-    return {f"{NVIDIA_PICKER_PREFIX}{nid}": nid for nid in nvidia_ids}
+    return picker_aliases(nvidia_ids, NVIDIA_PICKER_PREFIX)
 
 
 def build_route_table(models_csv: str) -> dict[str, str]:
@@ -148,22 +170,20 @@ def is_claude_model(model_id: str) -> bool:
     return any(seg.lower().startswith("claude") for seg in model_id.split("/"))
 
 
-def parse_go_fallback(fallback_csv: object, default: str = DEFAULT_GO_FALLBACK) -> dict[str, str]:
-    """Parse the Go -> Nvidia fallback map (``go_id=nvidia_id`` pairs).
+# A routing candidate: (provider, upstream_model), provider is
+# "go"|"zen"|"nvidia".
+Candidate = tuple[str, str]
 
-    An explicitly empty string means no fallback. A non-str value (e.g. a
-    mocked settings object) falls back to the default map.
-    """
-    if not isinstance(fallback_csv, str):
-        fallback_csv = default
-    mapping: dict[str, str] = {}
-    for part in fallback_csv.split(","):
-        go_id, sep, nvidia_id = part.partition("=")
-        go_id = go_id.strip()
-        nvidia_id = nvidia_id.strip()
-        if sep and go_id and nvidia_id and go_id not in mapping:
-            mapping[go_id] = nvidia_id
-    return mapping
+
+@dataclass(frozen=True)
+class RouteTables:
+    """The tables plan_route consults. Built once per router from settings."""
+
+    go: dict[str, str] = field(default_factory=dict)
+    zen: dict[str, str] = field(default_factory=dict)
+    nvidia: dict[str, str] = field(default_factory=dict)
+    zen_key: str = ""
+    nvidia_key: str = ""
 
 
 # Go pace-guard state cache: {(path, max_pct): (now, state)}. The read runs
@@ -257,8 +277,8 @@ def read_go_state(
     ``resets_at`` still in the future. "unknown" for a missing/unparsable
     file, a snapshot without a parseable ``at``, or a snapshot older than
     6 h (staleness uses the snapshot's ``at``, not the file mtime).
-    "unknown" counts as allowed: Go itself refuses with 429 when it is
-    really out, and the pre-stream fallback below handles that. A window
+    "unknown" is just another reading: pace never blocks a request, it
+    only feeds the informational ``go_state`` in GET /gw/v1/routes. A window
     with a missing or non-number ``pct`` is skipped. Cached for 60 s on
     the injected clock (``now``); ``now`` defaults to ``time.time()``.
     """
@@ -280,18 +300,9 @@ def read_go_state(
     return state
 
 
-# A routing candidate: (provider, upstream_model), provider is "go"|"nvidia".
+# A routing candidate: (provider, upstream_model), provider is
+# "go"|"zen"|"nvidia". Strict: exactly one candidate, never substituted.
 Candidate = tuple[str, str]
-
-
-@dataclass(frozen=True)
-class RouteTables:
-    """The tables plan_route consults. Built once per router from settings."""
-
-    go: dict[str, str] = field(default_factory=dict)
-    nvidia: dict[str, str] = field(default_factory=dict)
-    fallback: dict[str, str] = field(default_factory=dict)
-    nvidia_key: str = ""
 
 
 @dataclass(frozen=True)
@@ -304,37 +315,17 @@ class PlanError:
     headers: dict[str, str] = field(default_factory=dict)
 
 
-def _nvidia_fallback_for(tables: RouteTables, model_id: str) -> Candidate | None:
-    """The Nvidia candidate for a Go id, or None when there is none.
-
-    An empty fallback map means no fallback is configured at all
-    (``GATEWAY_GO_FALLBACK=`` opts out); the first-Nvidia-id default applies
-    only when a map is configured but has no entry for this id.
-    """
-    if not tables.nvidia_key:
-        return None
-    fallback = tables.fallback if isinstance(tables.fallback, dict) else {}
-    if not fallback:
-        return None
-    upstream = fallback.get(model_id)
-    if upstream is None and tables.nvidia:
-        upstream = next(iter(tables.nvidia.values()))
-    if upstream is None:
-        return None
-    return ("nvidia", upstream)
-
-
-def plan_route(
-    model_id: str, tables: RouteTables, go_state: str
-) -> tuple[list[Candidate], PlanError | None]:
-    """Route one model id to ordered upstream candidates.
+def plan_route(model_id: str, tables: RouteTables) -> tuple[list[Candidate], PlanError | None]:
+    """Route one model id to its single upstream candidate.
 
     Pure: no I/O. ``claude*`` is refused (403) before anything else, for
-    every provider. A Go-routed id gives ``[go, (nvidia fallback)]``; when
-    ``go_state == "over"`` the Go candidate is dropped so Nvidia goes first,
-    and when that leaves no candidate the plan is a 429. An Nvidia-routed
-    id gives ``[nvidia]`` (503 with an empty Nvidia key). Unknown ids give
-    404. When an id is in both tables, Go wins.
+    every provider. Each routed id gives exactly its own provider — a
+    Go-routed id always gives ``[go]``; the pace snapshot never blocks, so
+    the subscription is used until Go itself refuses (its 429/402/5xx pass
+    through unchanged). A Zen-routed id gives ``[zen]`` (503 with an empty
+    Zen key); an Nvidia-routed id gives ``[nvidia]`` (503 with an empty
+    Nvidia key). Unknown ids give 404 pointing at ``/gw/v1/models``. When an
+    id is in more than one table, Go wins, then Zen.
     """
     if is_claude_model(model_id):
         return (
@@ -342,38 +333,26 @@ def plan_route(
             PlanError(
                 403,
                 "permission_error",
-                "gateway: claude-* models are never sent to OpenCode Go",
+                "gateway: claude-* models are never sent to an upstream",
             ),
         )
     go_table = tables.go if isinstance(tables.go, dict) else {}
+    zen_table = tables.zen if isinstance(tables.zen, dict) else {}
     nvidia_table = tables.nvidia if isinstance(tables.nvidia, dict) else {}
-    # A non-str key counts as empty (e.g. a mocked settings object); same for
-    # a non-dict fallback map.
-    key = tables.nvidia_key if isinstance(tables.nvidia_key, str) else ""
-    fallback_map = tables.fallback if isinstance(tables.fallback, dict) else {}
-    keyed = RouteTables(go=go_table, nvidia=nvidia_table, fallback=fallback_map, nvidia_key=key)
+    # A non-str key counts as empty (e.g. a mocked settings object).
+    zen_key = tables.zen_key if isinstance(tables.zen_key, str) else ""
+    nv_key = tables.nvidia_key if isinstance(tables.nvidia_key, str) else ""
     if model_id in go_table:
-        if go_state == "over":
-            fallback = _nvidia_fallback_for(keyed, model_id)
-            if fallback is not None:
-                return ([fallback], None)
+        return ([("go", go_table[model_id])], None)
+    if model_id in zen_table:
+        if not zen_key:
             return (
                 [],
-                PlanError(
-                    429,
-                    "rate_limit_error",
-                    "gateway: OpenCode Go allowance is nearly spent "
-                    "and no Nvidia fallback is configured",
-                    {"x-should-retry": "false"},
-                ),
+                PlanError(503, "api_error", "gateway: no ZEN_API_KEY"),
             )
-        candidates: list[Candidate] = [("go", go_table[model_id])]
-        fallback = _nvidia_fallback_for(keyed, model_id)
-        if fallback is not None:
-            candidates.append(fallback)
-        return (candidates, None)
+        return ([("zen", zen_table[model_id])], None)
     if model_id in nvidia_table:
-        if not key:
+        if not nv_key:
             return (
                 [],
                 PlanError(503, "api_error", "gateway: no NVIDIA_API_KEY"),
@@ -381,28 +360,35 @@ def plan_route(
         return ([("nvidia", nvidia_table[model_id])], None)
     return (
         [],
-        PlanError(404, "not_found_error", f"gateway: model '{model_id}' is not routed"),
+        PlanError(
+            404,
+            "not_found_error",
+            f"gateway: model '{model_id}' is not routed (see /gw/v1/models)",
+        ),
     )
 
 
 def build_route_view(tables: RouteTables) -> dict[str, list[str]]:
-    """Static route table for GET /gw/v1/routes: no secrets, no go_state."""
-    keyed = RouteTables(
-        go=tables.go if isinstance(tables.go, dict) else {},
-        nvidia=tables.nvidia if isinstance(tables.nvidia, dict) else {},
-        fallback=tables.fallback if isinstance(tables.fallback, dict) else {},
-        nvidia_key=tables.nvidia_key if isinstance(tables.nvidia_key, str) else "",
-    )
+    """Static route table for GET /gw/v1/routes: no secrets, no go_state.
+
+    Each id maps to its single serving provider. Provider sections appear
+    only when that provider has a key.
+    """
+    go_table = tables.go if isinstance(tables.go, dict) else {}
+    zen_table = tables.zen if isinstance(tables.zen, dict) else {}
+    nvidia_table = tables.nvidia if isinstance(tables.nvidia, dict) else {}
+    zen_key = tables.zen_key if isinstance(tables.zen_key, str) else ""
+    nv_key = tables.nvidia_key if isinstance(tables.nvidia_key, str) else ""
     view: dict[str, list[str]] = {}
-    for model_id, upstream in keyed.go.items():
-        entry = [f"go:{upstream}"]
-        fallback = _nvidia_fallback_for(keyed, model_id)
-        if fallback is not None:
-            entry.append(f"{fallback[0]}:{fallback[1]}")
-        view[model_id] = entry
-    if keyed.nvidia_key:
-        for model_id, upstream in keyed.nvidia.items():
+    for model_id, upstream in go_table.items():
+        view[model_id] = [f"go:{upstream}"]
+    if zen_key:
+        for model_id, upstream in zen_table.items():
             if model_id not in view:  # Go wins when an id is in both tables.
+                view[model_id] = [f"zen:{upstream}"]
+    if nv_key:
+        for model_id, upstream in nvidia_table.items():
+            if model_id not in view:  # Go, then Zen, wins overlaps.
                 view[model_id] = [f"nvidia:{upstream}"]
     return view
 
@@ -542,6 +528,19 @@ def read_go_key_sync(db_path: str | Path | None = None) -> str | None:
     return read_opencode_key_sync("opencode-go", db_path)
 
 
+def read_zen_key_sync(db_path: str | Path | None = None) -> str | None:
+    """Return the Zen key, or None when unavailable.
+
+    ``ZEN_API_KEY`` wins; else a read-only sqlite read of the active
+    ``opencode`` credential row. Any error gives None. Never raises, never
+    logs key material. Successful db reads are cached per resolved db path.
+    """
+    from_env = os.environ.get("ZEN_API_KEY", "")
+    if from_env:
+        return from_env
+    return read_opencode_key_sync("opencode", db_path)
+
+
 def read_nvidia_key_sync(db_path: str | Path | None = None) -> str | None:
     """Return the Nvidia key, or None when unavailable.
 
@@ -562,9 +561,100 @@ async def read_go_key(db_path: str | Path | None = None) -> str | None:
     return await asyncio.to_thread(read_go_key_sync, db_path)
 
 
+async def read_zen_key(db_path: str | Path | None = None) -> str | None:
+    """Async wrapper: the (possibly blocking) sqlite read runs in a thread."""
+    return await asyncio.to_thread(read_zen_key_sync, db_path)
+
+
 async def read_nvidia_key(db_path: str | Path | None = None) -> str | None:
     """Async wrapper: the (possibly blocking) sqlite read runs in a thread."""
     return await asyncio.to_thread(read_nvidia_key_sync, db_path)
+
+
+# --- Dynamic model discovery -------------------------------------------------
+
+
+async def _fetch_provider_models(
+    provider: str,
+    api_key: str,
+    base_url: str,
+    fallback: tuple[str, ...],
+) -> list[str]:
+    """Fetch model ids from a provider's OpenAI-compatible /models endpoint.
+
+    Uses a module-level cache with TTL; falls back to the hardcoded
+    ``fallback`` list when the API is unreachable or returns unexpected data.
+    Never logs key material.
+    """
+    global _GO_MODELS_CACHE, _GO_MODELS_CACHE_TIME
+    global _ZEN_MODELS_CACHE, _ZEN_MODELS_CACHE_TIME
+    global _NVIDIA_MODELS_CACHE, _NVIDIA_MODELS_CACHE_TIME
+
+    now = time.time()
+
+    # Select cache vars by provider.
+    if provider == "go":
+        cache_var = "_GO_MODELS_CACHE"
+        cache_time_var = "_GO_MODELS_CACHE_TIME"
+    elif provider == "zen":
+        cache_var = "_ZEN_MODELS_CACHE"
+        cache_time_var = "_ZEN_MODELS_CACHE_TIME"
+    else:
+        cache_var = "_NVIDIA_MODELS_CACHE"
+        cache_time_var = "_NVIDIA_MODELS_CACHE_TIME"
+
+    cache = globals().get(cache_var)
+    cache_time = globals().get(cache_time_var, 0.0)
+    if cache and (now - cache_time) < MODELS_CACHE_TTL_S:
+        return list(cache)
+
+    models_url = f"{base_url.rstrip('/')}/models"
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            headers = {"Authorization": f"Bearer {api_key}"}
+            resp = await client.get(models_url, headers=headers)
+            resp.raise_for_status()
+            data = resp.json()
+
+        raw = data.get("data", data) if isinstance(data, dict) else data
+        if not isinstance(raw, list):
+            raise ValueError(f"{provider}: /models did not return a list")
+
+        fetched: list[str] = []
+        for m in raw:
+            mid = m.get("id") if isinstance(m, dict) else str(m)
+            if isinstance(mid, str) and mid:
+                fetched.append(mid)
+
+        if fetched:
+            globals()[cache_var] = fetched
+            globals()[cache_time_var] = now
+            return fetched
+        raise ValueError(f"{provider}: /models returned no model ids")
+    except Exception as exc:
+        logger.warning(f"failed to fetch {provider} models, using defaults: {exc}")
+        # Fallback is a comma-separated string (or tuple of strings); split into ids.
+        if isinstance(fallback, str):
+            return [m.strip() for m in fallback.split(",") if m.strip()]
+        if isinstance(fallback, tuple):
+            out: list[str] = []
+            for part in fallback:
+                if isinstance(part, str):
+                    out.extend(m.strip() for m in part.split(",") if m.strip())
+            return out
+        return list(fallback)
+
+
+async def _fetch_go_models(api_key: str, base_url: str = DEFAULT_GO_BASE_URL) -> list[str]:
+    return await _fetch_provider_models("go", api_key, base_url, DEFAULT_GO_MODELS)
+
+
+async def _fetch_zen_models(api_key: str, base_url: str = DEFAULT_ZEN_BASE_URL) -> list[str]:
+    return await _fetch_provider_models("zen", api_key, base_url, DEFAULT_ZEN_MODELS)
+
+
+async def _fetch_nvidia_models(api_key: str, base_url: str = DEFAULT_NVIDIA_BASE_URL) -> list[str]:
+    return await _fetch_provider_models("nvidia", api_key, base_url, DEFAULT_NVIDIA_MODELS)
 
 
 def _upstream_host(base_url: str) -> str:
@@ -586,9 +676,11 @@ def build_gateway_router(
     test_client_host: str | None = None,
     nvidia_base_url: object = DEFAULT_NVIDIA_BASE_URL,
     nvidia_models: object = DEFAULT_NVIDIA_MODELS,
-    go_fallback: object = DEFAULT_GO_FALLBACK,
+    zen_base_url: object = DEFAULT_ZEN_BASE_URL,
+    zen_models: object = DEFAULT_ZEN_MODELS,
     go_pace_max_pct: object = DEFAULT_GO_PACE_MAX_PCT,
     go_usage_path: object = DEFAULT_GO_USAGE_PATH,
+    zen_key: object = "",
     nvidia_key: object = "",
     sleeper: Callable[[float], Awaitable[None]] | None = None,
 ) -> APIRouter:
@@ -615,23 +707,32 @@ def build_gateway_router(
     if not nvidia_routed:
         logger.warning("gateway: no Nvidia models routed (GATEWAY_NVIDIA_MODELS is empty)")
     nvidia_table = build_route_table(",".join(nvidia_routed))
-    picker_aliases = nvidia_picker_aliases(nvidia_routed)
-    for alias, upstream in picker_aliases.items():
+    for alias, upstream in picker_aliases(nvidia_routed, NVIDIA_PICKER_PREFIX).items():
         nvidia_table.setdefault(alias, upstream)
-    fallback_map = parse_go_fallback(go_fallback)
+    zen_base = _as_str(zen_base_url, DEFAULT_ZEN_BASE_URL).rstrip("/") or DEFAULT_ZEN_BASE_URL
+    zen_routed = parse_routed_models(zen_models, default=DEFAULT_ZEN_MODELS)
+    if not zen_routed:
+        logger.warning("gateway: no Zen models routed (GATEWAY_ZEN_MODELS is empty)")
+    zen_table = build_route_table(",".join(zen_routed))
+    for alias, upstream in picker_aliases(zen_routed, ZEN_PICKER_PREFIX).items():
+        zen_table.setdefault(alias, upstream)
+    for alias, upstream in picker_aliases(routed_models, GO_PICKER_PREFIX).items():
+        route_table.setdefault(alias, upstream)
     try:
         pace_max = float(go_pace_max_pct)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         pace_max = DEFAULT_GO_PACE_MAX_PCT
     usage_path = _as_str(go_usage_path, DEFAULT_GO_USAGE_PATH) or DEFAULT_GO_USAGE_PATH
-    # A non-str key counts as empty: no Nvidia routes, never a 500.
+    # A non-str key counts as empty: no routes for that provider, never a 500.
+    zen_key_str = zen_key if isinstance(zen_key, str) else ""
     nvidia_key_str = nvidia_key if isinstance(nvidia_key, str) else ""
-    # Nvidia 429 waits use asyncio.sleep unless a test injects a sleeper.
+    # OpenAI-upstream 429 waits use asyncio.sleep unless a test injects a sleeper.
     sleep = sleeper if sleeper is not None else asyncio.sleep
     tables = RouteTables(
         go=route_table,
+        zen=zen_table,
         nvidia=nvidia_table,
-        fallback=fallback_map,
+        zen_key=zen_key_str,
         nvidia_key=nvidia_key_str,
     )
     try:
@@ -717,17 +818,18 @@ def build_gateway_router(
         headers.update(filter_anthropic_beta(request.headers.get("anthropic-beta")))
         return headers
 
-    def _nvidia_headers(nvidia_key: str) -> dict[str, str]:
-        """Headers for the Nvidia OpenAI-compatible endpoint.
+    def _openai_headers(openai_key: str) -> dict[str, str]:
+        """Headers for an OpenAI-compatible endpoint (Zen, Nvidia).
 
         Separate from _upstream_headers on purpose: no Go key, no
-        ``anthropic-*`` headers and no session header may ever reach Nvidia.
+        ``anthropic-*`` headers and no session header may ever reach an
+        OpenAI upstream.
         """
         return {
             "content-type": "application/json",
             "accept": "application/json",
             "accept-encoding": "identity",
-            "authorization": f"Bearer {nvidia_key}",
+            "authorization": f"Bearer {openai_key}",
             "user-agent": f"frood-gateway/{version}",
         }
 
@@ -749,12 +851,14 @@ def build_gateway_router(
             return error_response(502, "api_error", f"gateway: upstream unreachable ({host})")
         return error_response(504, "api_error", f"gateway: upstream timed out ({host})")
 
-    def _nvidia_error(status: int, raw: bytes, upstream_headers: httpx.Headers) -> JSONResponse:
-        """Map an Nvidia OpenAI-style error body with its status code.
+    def _openai_error(
+        provider: str, status: int, raw: bytes, upstream_headers: httpx.Headers
+    ) -> JSONResponse:
+        """Map an OpenAI-style error body with its status code.
 
         A 429 keeps ``retry-after`` when present but never carries
-        ``x-should-retry``: Nvidia 429s are retried inside the gateway first,
-        and the survivor is left for Claude Code's own backoff.
+        ``x-should-retry``: 429s are retried inside the gateway first, and
+        the survivor is left for Claude Code's own backoff.
         """
         content = openai_error_to_anthropic(status, raw)
         headers: dict[str, str] = {}
@@ -764,17 +868,17 @@ def build_gateway_router(
                 headers["retry-after"] = retry_after
         return JSONResponse(status_code=status, content=content, headers=headers)
 
-    # Nvidia 429 handling: wait and retry the same model (at most 3 retries,
-    # at most 30 s of waiting in total) before any response byte reaches the
-    # client. ``retry-after`` wins when present (capped at 20 s), else the
-    # 2/4/8 s backoff.
-    NVIDIA_429_MAX_RETRIES = 3
-    NVIDIA_429_MAX_WAIT_S = 30.0
-    NVIDIA_429_RETRY_AFTER_CAP_S = 20.0
-    NVIDIA_429_BACKOFF_S = (2.0, 4.0, 8.0)
+    # OpenAI-upstream 429 handling: wait and retry the same model (at most
+    # 3 retries, at most 30 s of waiting in total) before any response byte
+    # reaches the client. ``retry-after`` wins when present (capped at 20 s),
+    # else the 2/4/8 s backoff.
+    OPENAI_429_MAX_RETRIES = 3
+    OPENAI_429_MAX_WAIT_S = 30.0
+    OPENAI_429_RETRY_AFTER_CAP_S = 20.0
+    OPENAI_429_BACKOFF_S = (2.0, 4.0, 8.0)
 
-    def _nvidia_429_wait_s(upstream_headers: httpx.Headers, retry_index: int) -> float:
-        """Wait before Nvidia 429 retry ``retry_index`` (1-based)."""
+    def _openai_429_wait_s(upstream_headers: httpx.Headers, retry_index: int) -> float:
+        """Wait before the OpenAI-upstream 429 retry ``retry_index`` (1-based)."""
         raw = upstream_headers.get("retry-after") if upstream_headers is not None else None
         if raw is not None:
             try:
@@ -782,14 +886,10 @@ def build_gateway_router(
             except (TypeError, ValueError):
                 parsed = None
             if parsed is not None and parsed >= 0:
-                return min(parsed, NVIDIA_429_RETRY_AFTER_CAP_S)
-        if 1 <= retry_index <= len(NVIDIA_429_BACKOFF_S):
-            return NVIDIA_429_BACKOFF_S[retry_index - 1]
-        return NVIDIA_429_BACKOFF_S[-1]
-
-    def _go_retry_status(status: int) -> bool:
-        """Pre-stream Go statuses worth falling back on: 429, 402 or 5xx."""
-        return status == 429 or status == 402 or 500 <= status <= 599
+                return min(parsed, OPENAI_429_RETRY_AFTER_CAP_S)
+        if 1 <= retry_index <= len(OPENAI_429_BACKOFF_S):
+            return OPENAI_429_BACKOFF_S[retry_index - 1]
+        return OPENAI_429_BACKOFF_S[-1]
 
     def _with_route(response: Response, provider: str, upstream_model: str) -> Response:
         """Stamp every served response with its route. Never raises."""
@@ -803,13 +903,11 @@ def build_gateway_router(
         url: str,
         stream: bool,
         client: httpx.AsyncClient,
-    ) -> tuple[str, object, object]:
-        """Try the Go candidate once.
+    ):
+        """Try the Go candidate once; return the starlette response to send.
 
-        Returns ``("response", starlette_response, None)`` to send, or
-        ``("fallback", label, terminal_response)``: the caller logs one INFO
-        line and tries the next candidate, or sends ``terminal_response``
-        (today's error, unchanged) when none remains.
+        Strict: every outcome is terminal — errors are passed through
+        unchanged (429 keeps ``x-should-retry: false``), never substituted.
         """
         if stream:
             try:
@@ -818,16 +916,12 @@ def build_gateway_router(
                     stream=True,
                 )
             except httpx.TransportError as exc:
-                return ("fallback", type(exc).__name__, _upstream_failure(exc))
-            except Exception as exc:
-                return (
-                    "fallback",
-                    type(exc).__name__,
-                    error_response(
-                        502,
-                        "api_error",
-                        f"gateway: upstream unreachable ({_upstream_host(base_url)})",
-                    ),
+                return _upstream_failure(exc)
+            except Exception:
+                return error_response(
+                    502,
+                    "api_error",
+                    f"gateway: upstream unreachable ({_upstream_host(base_url)})",
                 )
             if upstream.status_code >= 400:
                 status = upstream.status_code
@@ -839,28 +933,23 @@ def build_gateway_router(
                         await upstream.aclose()
                     except Exception:
                         pass
-                    return (
-                        "fallback",
-                        "read-error",
-                        error_response(
-                            502,
-                            "api_error",
-                            f"gateway: upstream error body unreadable ({_upstream_host(base_url)})",
-                        ),
+                    return error_response(
+                        502,
+                        "api_error",
+                        f"gateway: upstream error body unreadable ({_upstream_host(base_url)})",
                     )
                 try:
                     await upstream.aclose()
                 except Exception:
                     pass
                 terminal = _error_passthrough(status, raw, upstream_headers)
-                if _go_retry_status(status):
-                    return ("fallback", str(status), terminal)
-                logger.warning(
-                    "gateway upstream error status=%s host=%s",
-                    status,
-                    _upstream_host(base_url),
-                )
-                return ("response", terminal, None)
+                if status not in (429, 402) and not 500 <= status <= 599:
+                    logger.warning(
+                        "gateway upstream error status=%s host=%s",
+                        status,
+                        _upstream_host(base_url),
+                    )
+                return terminal
 
             async def _relay():
                 try:
@@ -873,73 +962,63 @@ def build_gateway_router(
                         pass
 
             content_type = upstream.headers.get("content-type", "text/event-stream")
-            return (
-                "response",
-                StreamingResponse(
-                    _relay(),
-                    status_code=upstream.status_code,
-                    headers={
-                        "content-type": content_type,
-                        "cache-control": "no-cache",
-                        "x-accel-buffering": "no",
-                    },
-                ),
-                None,
+            return StreamingResponse(
+                _relay(),
+                status_code=upstream.status_code,
+                headers={
+                    "content-type": content_type,
+                    "cache-control": "no-cache",
+                    "x-accel-buffering": "no",
+                },
             )
         try:
             upstream = await client.post(url, headers=headers, json=out_body)
         except httpx.TransportError as exc:
-            return ("fallback", type(exc).__name__, _upstream_failure(exc))
-        except Exception as exc:
-            return (
-                "fallback",
-                type(exc).__name__,
-                error_response(
-                    502,
-                    "api_error",
-                    f"gateway: upstream unreachable ({_upstream_host(base_url)})",
-                ),
+            return _upstream_failure(exc)
+        except Exception:
+            return error_response(
+                502,
+                "api_error",
+                f"gateway: upstream unreachable ({_upstream_host(base_url)})",
             )
         if upstream.status_code >= 400:
             terminal = _error_passthrough(upstream.status_code, upstream.content, upstream.headers)
-            if _go_retry_status(upstream.status_code):
-                return ("fallback", str(upstream.status_code), terminal)
-            logger.warning(
-                "gateway upstream error status=%s host=%s",
-                upstream.status_code,
-                _upstream_host(base_url),
-            )
-            return ("response", terminal, None)
+            if upstream.status_code not in (429, 402) and not 500 <= upstream.status_code <= 599:
+                logger.warning(
+                    "gateway upstream error status=%s host=%s",
+                    upstream.status_code,
+                    _upstream_host(base_url),
+                )
+            return terminal
         content_type = upstream.headers.get("content-type", "application/json")
-        return (
-            "response",
-            Response(
-                content=upstream.content,
-                status_code=upstream.status_code,
-                headers={"content-type": content_type},
-            ),
-            None,
+        return Response(
+            content=upstream.content,
+            status_code=upstream.status_code,
+            headers={"content-type": content_type},
         )
 
-    async def _attempt_nvidia(
+    async def _attempt_openai(
+        provider: str,
+        openai_base: str,
         requested_model: str,
         candidate_upstream: str,
         body: dict,
         stream: bool,
         client: httpx.AsyncClient,
-        nvidia_key: str,
-    ) -> tuple[str, object, object]:
-        """Try the Nvidia candidate (same contract as _attempt_go).
+        openai_key: str,
+    ):
+        """Try one OpenAI-compatible candidate (``provider`` is zen|nvidia).
 
-        A 429 waits and retries the same model (at most 3 retries, at most
-        30 s of waiting) before any response byte reaches the client; the
-        survivor keeps ``retry-after`` but never ``x-should-retry``.
+        Same terminal contract as _attempt_go: a 429 waits and retries the
+        same model (at most 3 retries, at most 30 s of waiting) before any
+        response byte reaches the client; the survivor keeps
+        ``retry-after`` but never ``x-should-retry``.
         """
         openai_body, warnings = anthropic_to_openai(body, candidate_upstream)
-        logger.debug("gateway nvidia translation warnings=%d", len(warnings))
-        headers = _nvidia_headers(nvidia_key)
-        url = nvidia_base + "/chat/completions"
-        host = _upstream_host(nvidia_base)
+        logger.debug("gateway %s translation warnings=%d", provider, len(warnings))
+        headers = _openai_headers(openai_key)
+        url = openai_base + "/chat/completions"
+        host = _upstream_host(openai_base)
         if stream:
             waited = 0.0
             attempt = 0
@@ -951,12 +1030,10 @@ def build_gateway_router(
                         stream=True,
                     )
                 except httpx.TransportError as exc:
-                    return ("fallback", type(exc).__name__, _upstream_failure(exc, host))
-                except Exception as exc:
-                    return (
-                        "fallback",
-                        type(exc).__name__,
-                        error_response(502, "api_error", f"gateway: upstream unreachable ({host})"),
+                    return _upstream_failure(exc, host)
+                except Exception:
+                    return error_response(
+                        502, "api_error", f"gateway: upstream unreachable ({host})"
                     )
                 if upstream.status_code != 429:
                     break
@@ -968,27 +1045,25 @@ def build_gateway_router(
                         await upstream.aclose()
                     except Exception:
                         pass
-                    return (
-                        "fallback",
-                        "read-error",
-                        error_response(
-                            502,
-                            "api_error",
-                            f"gateway: upstream error body unreadable ({host})",
-                        ),
+                    return error_response(
+                        502,
+                        "api_error",
+                        f"gateway: upstream error body unreadable ({host})",
                     )
                 try:
                     await upstream.aclose()
                 except Exception:
                     pass
-                if attempt > NVIDIA_429_MAX_RETRIES:
-                    return ("fallback", "429", _nvidia_error(429, raw, upstream_headers))
-                wait = _nvidia_429_wait_s(upstream_headers, attempt)
-                if waited + wait > NVIDIA_429_MAX_WAIT_S:
-                    return ("fallback", "429", _nvidia_error(429, raw, upstream_headers))
+                if attempt > OPENAI_429_MAX_RETRIES:
+                    return _openai_error(provider, 429, raw, upstream_headers)
+                wait = _openai_429_wait_s(upstream_headers, attempt)
+                if waited + wait > OPENAI_429_MAX_WAIT_S:
+                    return _openai_error(provider, 429, raw, upstream_headers)
                 logger.info(
-                    "gateway nvidia retry status=%s provider=nvidia attempt=%s",
+                    "gateway %s retry status=%s provider=%s attempt=%s",
+                    provider,
                     upstream.status_code,
+                    provider,
                     attempt,
                 )
                 await sleep(wait)
@@ -1003,33 +1078,26 @@ def build_gateway_router(
                         await upstream.aclose()
                     except Exception:
                         pass
-                    return (
-                        "fallback",
-                        "read-error",
-                        error_response(
-                            502,
-                            "api_error",
-                            f"gateway: upstream error body unreadable ({host})",
-                        ),
+                    return error_response(
+                        502,
+                        "api_error",
+                        f"gateway: upstream error body unreadable ({host})",
                     )
                 try:
                     await upstream.aclose()
                 except Exception:
                     pass
-                terminal = _nvidia_error(status, raw, upstream_headers)
-                if _go_retry_status(status):
-                    return ("fallback", str(status), terminal)
-                return ("response", terminal, None)
+                return _openai_error(provider, status, raw, upstream_headers)
             translator = StreamTranslator(requested_model)
 
-            async def _nvidia_relay():
+            async def _openai_relay():
                 try:
                     async for chunk in upstream.aiter_bytes():
                         out = translator.feed(chunk)
                         if out:
                             yield out
                 except Exception:
-                    tail = translator.error("gateway: nvidia stream interrupted")
+                    tail = translator.error(f"gateway: {provider} stream interrupted")
                     if tail:
                         yield tail
                 else:
@@ -1042,18 +1110,14 @@ def build_gateway_router(
                     except Exception:
                         pass
 
-            return (
-                "response",
-                StreamingResponse(
-                    _nvidia_relay(),
-                    status_code=200,
-                    headers={
-                        "content-type": "text/event-stream",
-                        "cache-control": "no-cache",
-                        "x-accel-buffering": "no",
-                    },
-                ),
-                None,
+            return StreamingResponse(
+                _openai_relay(),
+                status_code=200,
+                headers={
+                    "content-type": "text/event-stream",
+                    "cache-control": "no-cache",
+                    "x-accel-buffering": "no",
+                },
             )
         waited = 0.0
         attempt = 0
@@ -1062,56 +1126,41 @@ def build_gateway_router(
             try:
                 upstream = await client.post(url, headers=headers, json=openai_body)
             except httpx.TransportError as exc:
-                return ("fallback", type(exc).__name__, _upstream_failure(exc, host))
-            except Exception as exc:
-                return (
-                    "fallback",
-                    type(exc).__name__,
-                    error_response(502, "api_error", f"gateway: upstream unreachable ({host})"),
-                )
+                return _upstream_failure(exc, host)
+            except Exception:
+                return error_response(502, "api_error", f"gateway: upstream unreachable ({host})")
             if upstream.status_code != 429:
                 break
-            if attempt > NVIDIA_429_MAX_RETRIES:
-                return (
-                    "fallback",
-                    "429",
-                    _nvidia_error(upstream.status_code, upstream.content, upstream.headers),
+            if attempt > OPENAI_429_MAX_RETRIES:
+                return _openai_error(
+                    provider, upstream.status_code, upstream.content, upstream.headers
                 )
-            wait = _nvidia_429_wait_s(upstream.headers, attempt)
-            if waited + wait > NVIDIA_429_MAX_WAIT_S:
-                return (
-                    "fallback",
-                    "429",
-                    _nvidia_error(upstream.status_code, upstream.content, upstream.headers),
+            wait = _openai_429_wait_s(upstream.headers, attempt)
+            if waited + wait > OPENAI_429_MAX_WAIT_S:
+                return _openai_error(
+                    provider, upstream.status_code, upstream.content, upstream.headers
                 )
             logger.info(
-                "gateway nvidia retry status=%s provider=nvidia attempt=%s",
+                "gateway %s retry status=%s provider=%s attempt=%s",
+                provider,
                 upstream.status_code,
+                provider,
                 attempt,
             )
             await sleep(wait)
             waited += wait
         if upstream.status_code >= 400:
-            terminal = _nvidia_error(upstream.status_code, upstream.content, upstream.headers)
-            if _go_retry_status(upstream.status_code):
-                return ("fallback", str(upstream.status_code), terminal)
-            return ("response", terminal, None)
+            return _openai_error(provider, upstream.status_code, upstream.content, upstream.headers)
         try:
             data = upstream.json()
         except Exception:
-            return (
-                "response",
-                error_response(502, "api_error", f"gateway: invalid Nvidia response ({host})"),
-                None,
+            return error_response(
+                502, "api_error", f"gateway: invalid {provider} response ({host})"
             )
         if isinstance(data, dict) and "error" in data:
             mapped = openai_error_to_anthropic(502, upstream.content)
-            return ("response", JSONResponse(status_code=502, content=mapped), None)
-        return (
-            "response",
-            JSONResponse(status_code=200, content=openai_to_anthropic(data, requested_model)),
-            None,
-        )
+            return JSONResponse(status_code=502, content=mapped)
+        return JSONResponse(status_code=200, content=openai_to_anthropic(data, requested_model))
 
     @router.post("/v1/messages")
     async def gateway_messages(request: Request):
@@ -1127,19 +1176,24 @@ def build_gateway_router(
         model_id = body.get("model", "")
         if not isinstance(model_id, str) or not model_id:
             return error_response(400, "invalid_request_error", "gateway: missing model")
-        go_state = await asyncio.to_thread(read_go_state, usage_path, pace_max, time.time())
-        # Resolve the Nvidia key lazily at request time, once, then cached:
-        # configured value (build-time) > env NVIDIA_API_KEY > credential db
-        # row ``integration_id = 'nvidia' AND active = 1``. Never logged.
+        # The pace snapshot never gates: Go itself refuses when the
+        # allowance is really spent, and its answer passes through unchanged.
+        # Resolve the OpenAI-upstream keys lazily at request time, once, then
+        # cached: configured value (build-time) > env *_API_KEY > credential
+        # db row (``integration_id`` 'opencode' for Zen, 'nvidia' for
+        # Nvidia, ``AND active = 1``). Never logged.
+        zen_configured = tables.zen_key if isinstance(tables.zen_key, str) else ""
+        effective_zen_key = zen_configured or await read_zen_key(db_path)
         nvidia_configured = tables.nvidia_key if isinstance(tables.nvidia_key, str) else ""
         effective_nvidia_key = nvidia_configured or await read_nvidia_key(db_path)
         keyed = RouteTables(
             go=tables.go,
+            zen=tables.zen,
             nvidia=tables.nvidia,
-            fallback=tables.fallback,
+            zen_key=effective_zen_key or "",
             nvidia_key=effective_nvidia_key or "",
         )
-        candidates, plan_error = plan_route(model_id, keyed, go_state)
+        candidates, plan_error = plan_route(model_id, keyed)
         if plan_error is not None:
             # Pre-route refusals name no provider or upstream.
             headers = dict(plan_error.headers or {})
@@ -1150,53 +1204,59 @@ def build_gateway_router(
                 plan_error.message,
                 headers=headers,
             )
-        go_key: str | None = None
-        if any(provider == "go" for provider, _ in candidates):
-            go_key = await _read_go_key()
-            if not go_key:
-                # Missing Go key drops the Go candidate; Nvidia serves when
-                # one is mapped, else today's 503 (GW-10c pins the message).
-                candidates = [
-                    (provider, upstream) for provider, upstream in candidates if provider != "go"
-                ]
-                if not candidates:
-                    return error_response(503, "api_error", "gateway: no OpenCode Go key")
+        # Strict: exactly one candidate, served as named, never substituted.
+        provider, candidate_upstream = candidates[0]
         stream = body.get("stream") is True
         session_id = derive_session_id(body, request.headers.get("x-claude-code-session-id"))
         client = _get_client()
-        pending = list(candidates)
-        nvidia_key = effective_nvidia_key or ""
-        while pending:
-            provider, candidate_upstream = pending.pop(0)
-            if provider == "go":
-                if go_key is None:
-                    # Defensive: never assert here; drop a keyless Go candidate
-                    # and try the next (or refuse when none remains).
-                    if pending:
-                        logger.info("gateway fallback provider=go status=missing-key")
-                        continue
-                    return error_response(503, "api_error", "gateway: no OpenCode Go key")
-                out_body = dict(body)
-                out_body["model"] = candidate_upstream
-                kind, first, second = await _attempt_go(
-                    candidate_upstream,
-                    out_body,
-                    _upstream_headers(request, go_key, session_id),
-                    base_url + "/messages",
-                    stream,
-                    client,
+        if provider == "go":
+            go_key = await _read_go_key()
+            if not go_key:
+                return error_response(
+                    503,
+                    "api_error",
+                    "gateway: no OpenCode Go key",
+                    headers={"x-frood-route": "none"},
                 )
-            else:
-                kind, first, second = await _attempt_nvidia(
-                    model_id, candidate_upstream, body, stream, client, nvidia_key
+            out_body = dict(body)
+            out_body["model"] = candidate_upstream
+            response = await _attempt_go(
+                candidate_upstream,
+                out_body,
+                _upstream_headers(request, go_key, session_id),
+                base_url + "/messages",
+                stream,
+                client,
+            )
+        elif provider == "zen":
+            zen_key = effective_zen_key or ""
+            if not zen_key:  # Defensive: plan_route already refused keyless Zen.
+                return error_response(
+                    503, "api_error", "gateway: no ZEN_API_KEY", headers={"x-frood-route": "none"}
                 )
-            if kind == "response":
-                return _with_route(first, provider, candidate_upstream)  # type: ignore[return-value]
-            if pending:
-                logger.info("gateway fallback provider=%s status=%s", provider, first)
-                continue
-            return _with_route(second, provider, candidate_upstream)  # type: ignore[return-value]
-        return error_response(503, "api_error", "gateway: no route available")
+            response = await _attempt_openai(
+                "zen", zen_base, model_id, candidate_upstream, body, stream, client, zen_key
+            )
+        else:
+            nvidia_key = effective_nvidia_key or ""
+            if not nvidia_key:  # Defensive: plan_route already refused keyless Nvidia.
+                return error_response(
+                    503,
+                    "api_error",
+                    "gateway: no NVIDIA_API_KEY",
+                    headers={"x-frood-route": "none"},
+                )
+            response = await _attempt_openai(
+                "nvidia",
+                nvidia_base,
+                model_id,
+                candidate_upstream,
+                body,
+                stream,
+                client,
+                nvidia_key,
+            )
+        return _with_route(response, provider, candidate_upstream)
 
     @router.post("/v1/messages/count_tokens")
     async def gateway_count_tokens(request: Request):
@@ -1210,20 +1270,55 @@ def build_gateway_router(
         denied = _preflight(request)
         if denied is not None:
             return denied
-        listed = list(routed_models)
-        effective = tables.nvidia_key if isinstance(tables.nvidia_key, str) else ""
-        if not effective:
-            effective = await read_nvidia_key(db_path) or ""
-        if effective:
-            listed.extend(nvidia_id for nvidia_id in nvidia_routed if nvidia_id not in listed)
-            listed.extend(alias for alias in picker_aliases if alias not in listed)
+        # Dynamic provider discovery: fetch each connected provider's full model
+        # catalog from its API, so CC's /model picker shows every model OpenCode
+        # can serve — not just a hardcoded subset. Falls back to the DEFAULT_*
+        # lists when a provider API is unreachable. Route tables are updated so
+        # discovered models are routable (plan_route can find them).
+        listed: list[str] = []
+        names: dict[str, str] = {}
+
+        def _add_models(provider: str, model_ids: list[str], table: dict, prefix: str, label: str):
+            # Store just the upstream model id; build_route_view adds the
+            # provider prefix when rendering /gw/v1/routes.
+            for model_id in model_ids:
+                if model_id not in listed:
+                    listed.append(model_id)
+                    names[model_id] = model_id
+                    table[model_id] = model_id
+            for mid in model_ids:
+                alias = f"{prefix}{mid}"
+                if alias not in listed:
+                    listed.append(alias)
+                    names[alias] = f"{label} {mid}"
+                    table[alias] = mid
+
+        # --- Go (fail-closed: only list/fetch when routed_models is non-empty) ---
+        go_key = await _read_go_key()
+        if go_key and routed_models:
+            go_models = await _fetch_go_models(go_key)
+            _add_models("go", go_models, tables.go, GO_PICKER_PREFIX, "Go")
+
+        # --- Zen (fail-closed: only list/fetch when zen_routed is non-empty) ---
+        zen_effective = tables.zen_key if isinstance(tables.zen_key, str) else ""
+        if not zen_effective:
+            zen_effective = await read_zen_key(db_path) or ""
+        if zen_effective and zen_routed:
+            zen_models = await _fetch_zen_models(zen_effective)
+            _add_models("zen", zen_models, tables.zen, ZEN_PICKER_PREFIX, "Zen")
+
+        # --- Nvidia (fail-closed: only list/fetch when nvidia_routed is non-empty) ---
+        nvidia_effective = tables.nvidia_key if isinstance(tables.nvidia_key, str) else ""
+        if not nvidia_effective:
+            nvidia_effective = await read_nvidia_key(db_path) or ""
+        if nvidia_effective and nvidia_routed:
+            nvidia_models = await _fetch_nvidia_models(nvidia_effective)
+            _add_models("nvidia", nvidia_models, tables.nvidia, NVIDIA_PICKER_PREFIX, "Nvidia")
         data = [
             {
                 "type": "model",
                 "id": model_id,
-                "display_name": (
-                    f"Nvidia {picker_aliases[model_id]}" if model_id in picker_aliases else model_id
-                ),
+                "display_name": names.get(model_id, model_id),
                 "created_at": "1970-01-01T00:00:00Z",
             }
             for model_id in listed
@@ -1242,14 +1337,18 @@ def build_gateway_router(
         if denied is not None:
             return denied
         go_state = await asyncio.to_thread(read_go_state, usage_path, pace_max, time.time())
-        effective = tables.nvidia_key if isinstance(tables.nvidia_key, str) else ""
-        if not effective:
-            effective = await read_nvidia_key(db_path) or ""
+        zen_effective = tables.zen_key if isinstance(tables.zen_key, str) else ""
+        if not zen_effective:
+            zen_effective = await read_zen_key(db_path) or ""
+        nvidia_effective = tables.nvidia_key if isinstance(tables.nvidia_key, str) else ""
+        if not nvidia_effective:
+            nvidia_effective = await read_nvidia_key(db_path) or ""
         keyed = RouteTables(
             go=tables.go,
+            zen=tables.zen,
             nvidia=tables.nvidia,
-            fallback=tables.fallback,
-            nvidia_key=effective,
+            zen_key=zen_effective,
+            nvidia_key=nvidia_effective,
         )
         # The table only: no keys, no tokens, no other secrets.
         return JSONResponse(

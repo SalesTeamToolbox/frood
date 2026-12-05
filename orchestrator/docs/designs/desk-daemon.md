@@ -98,8 +98,7 @@ nobody resolved) and no live session is working it: nobody holds it; or its hold
 than `ORCH_ORPHAN_MIN` (minutes, default 60); or it is held with no session id and the stream shows no activity
 (pointer timestamps, session claim, events, non-escalation acks) for that long. Session liveness is the newest of
 its peer-mail `peers.last_seen`, its OpenCode `session` row `time_updated`, and the stream's claim `at`
-(`peers.last_seen` moves only on peer-mail tool use, so alone it under-reports a busy Claude Code session). A
-session found in no store is judged by stream activity. Detection is `orphan.mjs` (`streamOrphaned`).
+(`peers.last_seen` moves on peer-mail tool use and, for Claude Code sessions, on every SessionStart and UserPromptSubmit — the session-id hook registers the session). A session found in no store is judged by stream activity. Detection is `orphan.mjs` (`streamOrphaned`).
 
 A stream held by a nested session (`handoff.mjs claim --parent <id>`, stored as `held_parent`) whose
 idle child still has a live parent never pages the owner: the daemon peer-mails the parent instead
@@ -119,7 +118,7 @@ prunes entries that can no longer page anything, so the ledger does not grow for
 pointer file (deleted), is done or parked (nothing to resume), or whose `<held_at>` part is not the stream's current
 claim (superseded — the newer claim has its own key); plus the original rule, an entry whose stream has no open
 escalation left. `parent:` entries prune by the same rules. A live orphaned stream's current entry is kept, which is what makes the page once-only. It spawns
-`orphan-notice.mjs <stream>` detached: `notify-send -u critical -A resolve="Resolve in new session" --wait`; on click it opens a session on `/frood-next <stream>` in the stream's repo. How is `~/.config/orchestrator/launch.json`
+`orphan-notice.mjs <stream>` detached only when the desk watcher has no owner or the watcher peer-mail fails; otherwise the watcher is peer-mailed first (`desk.mjs orphanPage`, `notice:`/`desk:` subject gated by `noticeAllowed`, real escalation key in `Resolve with:`). The notice offers four actions -- cc, oc, other, cancel -- chosen by click, and `orphan-notice.mjs launchPlan(stream, s, holder, harness)` opens a session on `/frood-next <stream>` in the stream's repo. How is `~/.config/orchestrator/launch.json`
 (`bin/launch-config.mjs`; chosen at setup, `--set` to change): `desktop` hands `claude://code/new?q=...&folder=...` to
 `xdg-open` (the Claude desktop app); `terminal` runs `claude` via `xdg-terminal-exec`. An OpenCode holder always gets
 `opencode --prompt` in a terminal. Precedence: `ORCH_LAUNCH_CMD` (`sh -c`, `{stream}` and `{harness}` substituted) >

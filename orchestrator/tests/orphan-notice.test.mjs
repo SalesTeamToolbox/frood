@@ -74,14 +74,14 @@ test("noticeText: multiple escalations, truncated reasons", () => {
   assert.match(t, /; \+1 more/);
 });
 
-function terminalLaunchPlan(h, stream, s, holder) {
+function terminalLaunchPlan(h, stream, s, holder, harness) {
   const cfgDir = path.join(h, ".config", "orchestrator");
   fs.mkdirSync(cfgDir, { recursive: true });
   fs.writeFileSync(path.join(cfgDir, "launch.json"), '{"mode":"terminal"}');
   const saved = process.env.ORCH_HOME;
   process.env.ORCH_HOME = h;
   try {
-    return launchPlan(stream, s, holder);
+    return launchPlan(stream, s, holder, harness);
   } finally {
     if (saved === undefined) delete process.env.ORCH_HOME;
     else process.env.ORCH_HOME = saved;
@@ -91,7 +91,7 @@ test("launchPlan: holder cc terminal resumes with --resume", () => {
   const h = mkdtemp();
   const repo = fs.realpathSync(mkdtemp());
   const s = { repo, held_by: "cc", held_session: "ses_x" };
-  const p = terminalLaunchPlan(h, "my-stream", s, { id: "ses_x" });
+  const p = terminalLaunchPlan(h, "my-stream", s, { id: "ses_x" }, "cc");
   assert.deepEqual(p.argv, ["xdg-terminal-exec", "--", "claude", "--resume", "ses_x"]);
   assert.equal(p.cwd, repo);
 });
@@ -99,7 +99,7 @@ test("launchPlan: holder oc terminal uses --session", () => {
   const h = mkdtemp();
   const repo = fs.realpathSync(mkdtemp());
   const s = { repo, held_by: "oc", held_session: "ses_x" };
-  const p = terminalLaunchPlan(h, "my-stream", s, { id: "ses_x" });
+  const p = terminalLaunchPlan(h, "my-stream", s, { id: "ses_x" }, "oc");
   assert.deepEqual(p.argv, ["xdg-terminal-exec", "--", "opencode", "--session", "ses_x"]);
   assert.equal(p.cwd, repo);
 });
@@ -113,7 +113,7 @@ test("launchPlan: no holder -> today's behaviour (claude /frood-next)", () => {
   process.env.ORCH_HOME = h;
   try {
     const s = { repo, held_by: "cc", held_session: null };
-    const p = launchPlan("my-stream", s);
+    const p = launchPlan("my-stream", s, null, "cc");
     assert.deepEqual(p.argv, ["xdg-terminal-exec", "--", "claude", "/frood-next my-stream"]);
     assert.equal(p.cwd, repo);
   } finally {
@@ -131,7 +131,7 @@ test("launchPlan: no holder -> oc uses --prompt", () => {
   process.env.ORCH_HOME = h;
   try {
     const s = { repo, held_by: "oc", held_session: null };
-    const p = launchPlan("my-stream", s);
+    const p = launchPlan("my-stream", s, null, "oc");
     assert.deepEqual(p.argv, ["xdg-terminal-exec", "--", "opencode", "--prompt", "/frood-next my-stream"]);
   } finally {
     if (saved === undefined) delete process.env.ORCH_HOME;
@@ -142,9 +142,9 @@ test("launchPlan: ORCH_LAUNCH_CMD substitutes {session} with a holder and emptie
   const s = { repo: "/repo", held_by: "cc", held_session: "ses_x" };
   process.env.ORCH_LAUNCH_CMD = "go {stream} {harness} {session}";
   try {
-    const p1 = launchPlan("my-stream", s, { id: "ses_x" });
+    const p1 = launchPlan("my-stream", s, { id: "ses_x" }, "cc");
     assert.equal(p1.shell, "go my-stream cc ses_x");
-    const p2 = launchPlan("my-stream", s);
+    const p2 = launchPlan("my-stream", s, null, "cc");
     assert.equal(p2.shell, "go my-stream cc ");
   } finally {
     delete process.env.ORCH_LAUNCH_CMD;
@@ -162,31 +162,85 @@ function stubs(printed) {
   return { bin, log, out };
 }
 function runNotice(h, st, env = {}) {
-  return spawnSync(process.execPath, [NOTICE, "hs"], { env: { ...process.env, ORCH_HOME: h, ORCH_NO_NOTIFY: "", PATH: `${st.bin}${path.delimiter}${process.env.PATH}`, ...env }, encoding: "utf8" });
+  // ORCH_TEST_ALLOW_NOTIFY opts past the tmp-ORCH_HOME guard so these tests can assert the notice path itself.
+  return spawnSync(process.execPath, [NOTICE, "hs"], { env: { ...process.env, ORCH_HOME: h, ORCH_NO_NOTIFY: "", ORCH_TEST_ALLOW_NOTIFY: "1", PATH: `${st.bin}${path.delimiter}${process.env.PATH}`, ...env }, encoding: "utf8" });
+}
+async function waitFor(file, ms = 5000) {
+  for (let i = 0; i < ms / 50 && !fs.existsSync(file); i++) await new Promise((r) => setTimeout(r, 50));
+  if (!fs.existsSync(file)) throw new Error(`expected ${file} to be written`);
 }
 
-test("main: holder session -> button 'Open session', waiting-on-you text", () => {
+test("main: holder session -> buttons for harness choices, waiting-on-you text", () => {
   const h = mkdtemp();
   const repo = fs.realpathSync(mkdtemp());
   holderSessionFile(h, "ses_live", { idleMin: 10 });
   mkStream(h, "hs", { repo, held_by: "cc", held_session: "ses_live", held_at: iso(300) });
   withHome(h, {}, () => appendAck("hs", "run:t1/worker-r1:done", "ESCALATE senior /x/run:t1/worker-r1:done"));
-  const st = stubs("Open session");
+  const st = stubs("cc");
   const r = runNotice(h, st, { ORCH_LAUNCH_CMD: `${path.join(st.bin, "rec.sh")} {stream} {harness} {session}` });
   assert.equal(r.status, 0);
   const said = fs.readFileSync(st.log, "utf8");
-  assert.match(said, /-A resolve=Open session/);
+  assert.match(said, /-A cc=Open in CC -A oc=Open in OC -A other=Open in Other \(Frood plugin\) -A cancel=Cancel/);
   assert.match(said, /waiting on you/);
 });
-test("main: no holder session -> button 'Resolve in new session', today's text", () => {
+test("main: no holder session -> buttons for harness choices, today's text", () => {
   const h = mkdtemp();
   const repo = fs.realpathSync(mkdtemp());
   mkStream(h, "hs", { repo, held_by: "oc", held_at: iso(300) });
   withHome(h, {}, () => appendAck("hs", "run:t1/worker-r1:done", "ESCALATE senior /x/run:t1/worker-r1:done"));
-  const st = stubs("Resolve in new session");
+  const st = stubs("cc");
   const r = runNotice(h, st, { ORCH_LAUNCH_CMD: `${path.join(st.bin, "rec.sh")} {stream} {harness} {session}` });
   assert.equal(r.status, 0);
   const said = fs.readFileSync(st.log, "utf8");
-  assert.match(said, /-A resolve=Resolve in new session/);
+  assert.match(said, /-A cc=Open in CC \(Claude Code\) -A oc=Open in OC \(OpenCode\) -A other=Open in Other \(Frood plugin\) -A cancel=Cancel/);
   assert.match(said, /unknown session/);
+});
+test("main: choosing Other runs the custom launcher with {harness}=other, not cc", async () => {
+  const h = mkdtemp();
+  const repo = fs.realpathSync(mkdtemp());
+  holderSessionFile(h, "ses_live", { idleMin: 10 });
+  mkStream(h, "hs", { repo, held_by: "cc", held_session: "ses_live", held_at: iso(300) });
+  withHome(h, {}, () => appendAck("hs", "run:t1/worker-r1:done", "ESCALATE senior /x/run:t1/worker-r1:done"));
+  const st = stubs("other");
+  const r = runNotice(h, st, { ORCH_LAUNCH_CMD: `${path.join(st.bin, "rec.sh")} {stream} {harness} {session}` });
+  assert.equal(r.status, 0);
+  assert.match(fs.readFileSync(st.log, "utf8"), /-A other=Open in Other \(Frood plugin\)/, "the Other button is offered");
+  await waitFor(st.out);
+  assert.equal(fs.readFileSync(st.out, "utf8").trim(), `args=hs other ses_live`, "Other launches the custom command with {harness}=other");
+});
+
+// ---- main: one filtered count, and the temp-home guard ---------------------------------------
+
+test("main: no open escalation -> no notice at all (never '0 escalation(s)')", () => {
+  const h = mkdtemp();
+  mkStream(h, "hs", { repo: h });
+  const st = stubs();
+  const r = runNotice(h, st);
+  assert.equal(r.status, 0);
+  assert.ok(!fs.existsSync(st.log), "notify-send never ran for a stream with nothing open");
+});
+
+test("main: an escalation whose board ticket is shipped -> no notice", () => {
+  const h = mkdtemp();
+  const repo = fs.realpathSync(mkdtemp());
+  const d = path.join(repo, ".opencode", "board", "tickets");
+  fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(d, "t9.json"), JSON.stringify({ id: "t9", stage: "shipped" }));
+  mkStream(h, "hs", { repo, held_at: iso(300) });
+  withHome(h, {}, () => appendAck("hs", "verdict:t9/worker-r2:done", "ESCALATE scope-loop bin/x.mjs /x/findings-r2.md"));
+  const st = stubs();
+  const r = runNotice(h, st);
+  assert.equal(r.status, 0);
+  assert.ok(!fs.existsSync(st.log), "a shipped ticket's escalation is not open, so no notice");
+});
+
+test("main: a temp ORCH_HOME (test fixture) refuses notify-send", () => {
+  const h = mkdtemp();
+  mkStream(h, "hs", { repo: h, held_at: iso(300) });
+  withHome(h, {}, () => appendAck("hs", "run:t1/worker-r1:done", "ESCALATE senior /x/run:t1/worker-r1:done"));
+  const st = stubs();
+  const r = runNotice(h, st, { ORCH_TEST_ALLOW_NOTIFY: "" });
+  assert.equal(r.status, 0);
+  assert.ok(!fs.existsSync(st.log), "notify-send is refused under a temp ORCH_HOME");
+  assert.match(r.stdout, /desktop notice refused \(ORCH_HOME under tmp\)/);
 });

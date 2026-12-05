@@ -135,53 +135,53 @@ FROOD_WORKSPACE=/path/to/workspace python mcp_server.py
 
 #### 🎯 Claude Code Provider Switching (frood-cc-launcher.py)
 
-The `frood-cc-launcher.py` script lets you seamlessly switch between LLM providers **from within Claude Code** without restarting your session or manually editing config files.
+The `frood-cc-launcher.py` script launches terminal Claude Code through Frood's
+gateway at `http://127.0.0.1:8000/gw` — every provider connected in OpenCode
+(Go, Zen, Nvidia) is listed in `/gw/v1/models` and pickable via `/model`.
 
 ```bash
-# Interactive menu (shows all available models per provider)
-python frood-cc-launcher.py
-
-# Direct launch with specific provider
-python frood-cc-launcher.py zen         # Zen API (free: Qwen, MiniMax, Nemotron)
-python frood-cc-launcher.py opencode    # OpenCode Go ($10-40/mo)
-python frood-cc-launcher.py cmdcode     # CommandCode GOAT ($10/mo)
-python frood-cc-launcher.py nvidia      # Nvidia (free: Nemotron, Qwen, DeepSeek)
-python frood-cc-launcher.py openrouter  # OpenRouter (200+ models)
-python frood-cc-launcher.py cc          # Claude Code subscription (default)
-python frood-cc-launcher.py status      # Show current configuration
+# Direct launch with a specific provider
+python frood-cc-launcher.py all        # All connected providers (default, recommended)
+python frood-cc-launcher.py go         # OpenCode Go (same allowance as oc-workers)
+python frood-cc-launcher.py zen        # OpenCode Zen (free)
+python frood-cc-launcher.py nvidia     # Nvidia (free)
+python frood-cc-launcher.py cc         # Claude Code subscription (default)
+python frood-cc-launcher.py status     # Health, tier ids, live providers
+python frood-cc-launcher.py handover   # Move live desktop sessions to gateway terminals
 ```
 
-**How it works:** The launcher sets `ANTHROPIC_BASE_URL` and `ANTHROPIC_API_KEY` environment variables before launching Claude Code, routing requests through Frood's unified proxy. Switching providers is instant — just re-run with a different flag.
+**Strict routing:** the gateway serves the picked model exactly — never a silent
+substitution, never an early refusal. The subscription is used until the upstream
+itself refuses (then pick another `/model`); subagents run on another provider via
+`CLAUDE_CODE_SUBAGENT_MODEL`, never by quiet substitution.
 
 **Available providers:**
 
-| Provider | Command | Cost | Models |
-|----------|---------|------|--------|
-| **Zen** | `zen` / `z` | Free | Qwen, MiniMax, Nemotron-3-Super |
-| **OpenCode Go** | `opencode` / `oc` | $10-40/mo | MiMo, Muse |
-| **CommandCode** | `cmdcode` / `cmd` | $10/mo | Haiku, Sonnet, Opus |
-| **Nvidia** | `nvidia` / `nv` | Free | Nemotron, Qwen, DeepSeek |
-| **OpenRouter** | `openrouter` / `or` | Pay | 200+ models |
-| **CC Subscription** | `cc` / `c` | Your plan | Opus 5.5, Sonnet 4.5, Haiku 4.5 |
+| Provider | Command | Cost | Tier models (opus / sonnet / haiku) |
+|----------|---------|------|--------------------------------------|
+| **OpenCode Go** | `go` | metered | go-claude/kimi-k3 / go-claude/glm-5.3-flash / go-claude/deepseek-v4.1-flash |
+| **Zen** | `zen` | Free | zen-claude/nemotron-3-super-free / zen-claude/qwen3.6-plus-free / zen-claude/minimax-m2.5-free |
+| **Nvidia** | `nvidia` | Free | nv-claude/minimax-m3.1-flash / nv-claude/minimax-m3.1-flash / nv-claude/nemotron-3.5-lightning |
+| **CC Subscription** | `cc` | Your plan | native subscription models |
 
 **Switch back to CC subscription anytime:**
 ```bash
 python frood-cc-launcher.py cc
-# Or interactive menu > option 1
 ```
 
 **Slash command (in Claude Code):**
 ```
-/frood-cc zen           # Zen API (free)
-/frood-cc opencode      # OpenCode Go ($10-40/mo)
-/frood-cc cmdcode       # CommandCode GOAT ($10/mo)
-/frood-cc nvidia        # Nvidia (free)
-/frood-cc openrouter    # OpenRouter (200+ models)
+/frood-cc               # All connected providers (default, recommended)
+/frood-cc all           # Same as default
+/frood-cc go            # Force OpenCode Go tiers
+/frood-cc zen           # Force Zen tiers
+/frood-cc nvidia        # Force Nvidia tiers
 /frood-cc cc            # Switch back to CC subscription
 /frood-cc status        # Show current configuration
+/frood-cc handover      # Move live desktop sessions to gateway terminals
 ```
 
-This clears the custom `ANTHROPIC_BASE_URL` and uses your native Claude Code subscription.
+`cc` mode clears the custom `ANTHROPIC_BASE_URL` and tier variables so Claude Code uses your native Claude Code subscription.
 
 ### Full Setup (The Works)
 
@@ -646,6 +646,66 @@ frood/
 | **Routing Analytics** | `http://localhost:8000/routing` |
 | **Settings** | `http://localhost:8000/settings` |
 | **WebSocket Events** | `ws://localhost:8000/ws` |
+
+---
+
+## 🖥️ Frood Desktop App — *Your Towel in the System Tray*
+
+The **Frood Desktop App** is a system tray application that manages your Frood gateway connection automatically. It runs on Wayland (Hyprland, GNOME, KDE) and X11.
+
+### Features
+
+| Feature | Description |
+|---------|-------------|
+| **🔄 Auto-Switch** | Detects gateway up/down, toggles OpenCode `api_base` to the Frood gateway |
+| **🚀 Auto-Launch** | Starts `python frood.py` if the gateway is down and auto-start is enabled |
+| **📊 Live Status** | Tray icon: ● green (healthy), ◐ amber (degraded), ● red (down) |
+| **🎛️ Manual Controls** | Start/Stop/Restart Frood, toggle gateway mode, open dashboard |
+
+### Quick Start
+
+```bash
+# 1. Install (one-time setup)
+./install_desktop_app.sh
+
+# 2. Start now
+systemctl --user start frood-desktop
+
+# 3. Auto-starts on graphical login (Wayland/X11)
+# App appears in system tray (top/bottom panel)
+```
+
+### Manual Run
+
+```bash
+# From graphical session (required for tray)
+python3 frood_desktop.py
+```
+
+### What Happens Automatically
+
+| Scenario | Action |
+|----------|--------|
+| Gateway comes up | OpenCode `api_base` set to `http://127.0.0.1:8000/gw` |
+| Gateway goes down | OpenCode `api_base` removed (direct mode) |
+| Frood not running | Starts `python frood.py` (if auto-start enabled) |
+| User clicks tray | Opens menu: status, providers, controls, dashboard link |
+
+### Configuration (Tray Menu)
+
+- **Auto-start Frood** — Launch gateway on app start
+- **Auto-switch on failure** — Toggle gateway/direct mode automatically
+- **Gateway Mode: ON/OFF** — Manual override (OpenCode `api_base` only)
+
+### Requirements
+
+- **Linux** with Wayland (Hyprland, GNOME, KDE) or X11
+- **Python 3.11+** with `pystray`, `pillow` (install once, e.g. `pip install --user pystray pillow`)
+- **libappindicator-gtk3** (for Wayland tray support)
+
+### API Keys
+
+Set your provider keys (`ZEN_API_KEY`, `NVIDIA_API_KEY`, `OPENAI_API_KEY`, …) in your environment. On each start, `frood.py` copies any keys missing from `.env` into `.env` (mode 0600); keys already in `.env` are never overwritten. The tray app never reads or writes API keys — it only toggles the OpenCode config (`api_base`) and never writes key values anywhere.
 
 ---
 

@@ -13,7 +13,20 @@
  * `(+N notices in notices.jsonl)` line when any notices were skipped. UserPromptSubmit lists
  * unread non-notice mail only and never prints the notices count line.
  *
- * Never breaks a prompt: any failure exits 0 with no output.
+ * The session is also registered so other sessions can address it. On SessionStart the hook
+ * opens the mailbox READ-WRITE and upserts the `peers` row with the same semantics as
+ * opencode-peer-mail `registerPeer` — first_seen kept, last_seen = now, harness "claude",
+ * directory = payload cwd else the existing row's directory (kept when cwd is missing),
+ * branch = `git -C <cwd> rev-parse --abbrev-ref HEAD` (2 s timeout, else the existing row's
+ * branch else ""), title kept when an existing row has one, else "". The db and the `peers`
+ * never created by this hook: a missing db or missing table means no write. On UserPromptSubmit
+ * the hook refreshes last_seen for the id, inserting the row if it is missing, so a session
+ * that started before this change ships becomes addressable on its next prompt. Registration
+ * never changes the hook's output.
+ *
+ * Never breaks a prompt: the registration write path is inside try/catch and the hook always
+ * exits 0. Total extra work stays under 3 s worst case: the git wait (≤ 2 s) and the db busy
+ * wait (≤ 2 s) would otherwise stack, so both are clamped to what is left of WRITE_BUDGET_MS.
  */
 const os = require("node:os");
 const path = require("node:path");
@@ -23,6 +36,15 @@ const fs = require("node:fs");
 // whitespace. Mirrors peer-mail-wake.js's NOTICE_PREFIX so both hooks agree on what is a notice.
 const NOTICE_WHERE = "LTRIM(subject, ' '||char(9)||char(10)||char(13)) NOT LIKE 'notice:%'";
 const NOTICE_LIKE = "LTRIM(subject, ' '||char(9)||char(10)||char(13)) LIKE 'notice:%'";
+
+const DB_BUSY_TIMEOUT_MS = 2000;
+const GIT_TIMEOUT_MS = 2000;
+const WRITE_BUDGET_MS = 2500; // wall-clock cap on everything the registration path adds
+
+/** A wait inside the write path, clamped to what is left of the write budget. */
+function busyFor(deadline) {
+  return Math.max(0, Math.min(DB_BUSY_TIMEOUT_MS, deadline - Date.now()));
+}
 
 function mailboxDb() {
   return (process.env.PEER_MAIL_DB || "").trim() ||
@@ -81,6 +103,104 @@ function noticeFor(id) {
   }
 }
 
+function gitBranch(cwd, deadline) {
+  if (typeof cwd !== "string" || !cwd) return "";
+  const budget = Math.min(GIT_TIMEOUT_MS, deadline - Date.now());
+  if (budget <= 0) return "";
+  try {
+    const { execFileSync } = require("node:child_process");
+    return String(
+      execFileSync("git", ["-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"], {
+        encoding: "utf8",
+        timeout: budget,
+        windowsHide: true,
+        // a non-git cwd must print nothing to the hook's stderr
+        stdio: ["ignore", "pipe", "ignore"],
+      }),
+    ).trim() || "";
+  } catch {
+    return "";
+  }
+}
+
+/** Open the mailbox read-write only when it already exists and has a `peers` table, then run `fn`.
+ * Never creates the db or the table; every error is swallowed so a prompt is never delayed. */
+function withPeersDb(fn) {
+  const dbPath = mailboxDb();
+  if (!fs.existsSync(dbPath)) return; // missing db: no write, and never create it
+  process.emitWarning = () => {}; // node:sqlite prints an ExperimentalWarning otherwise
+  const { DatabaseSync } = require("node:sqlite");
+  const db = new DatabaseSync(dbPath); // read-write
+  const deadline = Date.now() + WRITE_BUDGET_MS;
+  try {
+    db.exec(`PRAGMA busy_timeout = ${busyFor(deadline)};`);
+    const hasPeers = db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'peers'")
+      .get();
+    if (!hasPeers) return; // table missing: no write, never create it
+    fn(db, deadline);
+  } catch {
+    // never break a prompt: swallow every write-path error
+  } finally {
+    db.close();
+  }
+}
+
+/** Build a peers row for `id` (registerPeer semantics): first_seen and title are kept from an
+ * existing row; directory and branch fall back to the existing row's values when the new ones
+ * are empty (cwd missing or git fails), so an earlier `peer_register` or SessionStart is not
+ * overwritten by a later hook run with no cwd. */
+function buildPeerRow(db, id, cwd, deadline) {
+  const now = Date.now();
+  const existing = db.prepare("SELECT * FROM peers WHERE session_id = ?").get(id);
+  const directory = (typeof cwd === "string" && cwd) || existing?.directory || "";
+  const newBranch = directory ? gitBranch(directory, deadline) : "";
+  const branch = newBranch || existing?.branch || "";
+  return {
+    session_id: id,
+    harness: "claude",
+    title: existing && existing.title ? existing.title : "",
+    directory,
+    branch,
+    first_seen: existing ? existing.first_seen : now,
+    last_seen: now,
+  };
+}
+
+/** Write a full peers row (insert, or upsert refreshing last_seen on conflict). */
+function writePeerRow(db, deadline, row) {
+  db.exec(`PRAGMA busy_timeout = ${busyFor(deadline)};`);
+  db.prepare(
+    `INSERT INTO peers (session_id, harness, title, directory, branch, first_seen, last_seen)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(session_id) DO UPDATE SET
+       harness = excluded.harness, title = excluded.title,
+       directory = excluded.directory, branch = excluded.branch,
+       last_seen = excluded.last_seen`,
+  ).run(row.session_id, row.harness, row.title, row.directory, row.branch, row.first_seen, row.last_seen);
+}
+
+/** Upsert a peer row (SessionStart): registerPeer semantics — first_seen kept, last_seen refreshed. */
+function upsertPeer(id, cwd) {
+  withPeersDb((db, deadline) => {
+    writePeerRow(db, deadline, buildPeerRow(db, id, cwd, deadline));
+  });
+}
+
+/** Refresh last_seen for an id; insert the full row when it is missing (same fields as SessionStart).
+ * An existing row is touched only on last_seen. */
+function refreshPeer(id, cwd) {
+  withPeersDb((db, deadline) => {
+    const existing = db.prepare("SELECT * FROM peers WHERE session_id = ?").get(id);
+    if (existing) {
+      db.exec(`PRAGMA busy_timeout = ${busyFor(deadline)};`);
+      db.prepare("UPDATE peers SET last_seen = ? WHERE session_id = ?").run(Date.now(), id);
+      return;
+    }
+    writePeerRow(db, deadline, buildPeerRow(db, id, cwd, deadline));
+  });
+}
+
 let raw = "";
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (d) => (raw += d));
@@ -90,16 +210,28 @@ process.stdin.on("end", () => {
     const event = payload && typeof payload === "object" ? payload.hook_event_name : null;
     const id = payload && typeof payload.session_id === "string" ? payload.session_id : null;
     if (typeof id !== "string" || !id) process.exit(0);
+    const cwd = typeof payload.cwd === "string" ? payload.cwd : "";
 
     if (event === "UserPromptSubmit") {
+      try {
+        refreshPeer(id, cwd);
+      } catch {
+        // never break a prompt
+      }
       const ctx = noticeFor(id);
       if (ctx) process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: ctx } }));
       process.exit(0);
       return;
     }
 
-    // SessionStart: id line, then unread non-notice mail, plus a single notices count line when
-    // any notices were skipped (printed here, never at UserPromptSubmit).
+    // SessionStart: register presence (never changes output), then the id line, unread
+    // non-notice mail, plus a single notices count line when any notices were skipped
+    // (printed here, never at UserPromptSubmit).
+    try {
+      upsertPeer(id, cwd);
+    } catch {
+      // never break session start
+    }
     let ctx =
       `peer-mail: your session id for the peer_* messaging tools is ${id}. ` +
       `Pass it as from_session_id / for_session_id; other sessions address you by it ([claude] in peer_sessions).`;

@@ -13,60 +13,44 @@ make check                       # Run lint + tests together
 
 ## Claude Code Provider Switching
 
-Frood provides easy switching between Claude Code subscription and Zen API (free models).
+`python frood-cc-launcher.py` launches terminal Claude Code through Frood's
+gateway at `http://127.0.0.1:8000/gw` with strict routing: the gateway serves
+the picked model exactly — never a silent substitution, never an early
+refusal.
 
 ### Prerequisites
 - Frood must be running: `python frood.py`
-- Zen API key configured in `.env` as `ZEN_API_KEY`
 
-### Usage
+### Modes
+
+`python frood-cc-launcher.py <mode>` (run from the Frood repo root):
+
+- `all` (default) — Claude Code through the gateway with all connected providers/models discoverable in `/model` (recommended).
+- `go` — Claude Code using OpenCode Go models through the gateway.
+- `zen` — Claude Code using OpenCode Zen free models through the gateway.
+- `nvidia` — Claude Code using Nvidia models through the gateway.
+- `cc` — Claude Code on the normal Anthropic subscription (no gateway; clears tier vars).
+- `status` — Print one-line Frood health, gateway reachability/auth, tier ids, live providers, current mode.
+- `handover` — Move live desktop sessions to gateway terminals (one picker, no ids).
+
+### Examples
 
 ```bash
-# Interactive menu (auto-detects Frood)
-python frood-cc-launcher.py
-
-# Direct launch
-python frood-cc-launcher.py zen    # Zen API (free models)
-python frood-cc-launcher.py cc     # Claude Code subscription (default)
-
-# Check status
+python frood-cc-launcher.py        # all connected providers (default)
+python frood-cc-launcher.py go
+python frood-cc-launcher.py zen
+python frood-cc-launcher.py nvidia
+python frood-cc-launcher.py cc     # back to the Claude Code subscription
 python frood-cc-launcher.py status
 ```
 
-### Available Models
+### Switching models
 
-**Zen API (free):**
-- `qwen3.6-plus-free` - Fast/coding
-- `minimax-m2.5-free` - General/marketing
-- `nemotron-3-super-free` - Reasoning/analysis
-- `big-pickle` - Content
+Inside Claude Code, use `/model <name>` to pick from the live tier ids listed
+in `/gw/v1/models`. Run `python frood-cc-launcher.py status` for the live
+provider and tier ids — they are not hard-coded here.
 
-**Claude Code (subscription):**
-- `claude-haiku-4-5-20251001` - Fast
-- `claude-sonnet-4-6-20260217` - General
-- `claude-opus-4-6-20260205` - Reasoning
-- `claude-sonnet-4-6-20260217` - Coding/content
-
-### Switching Models
-
-In Claude Code, use `/model <name>` to switch:
-```
-/model qwen3.6-plus-free
-/model claude-sonnet-4-6-20260217
-```
-
-### Quick Commands
-
-```bash
-# Launcher with menu (shows all available models)
-cc
-
-# Direct launch
-cc cc           # Claude Code subscription (default)
-cc zen          # Zen API (free models)
-cc or           # OpenRouter (paid)
-cc status       # Show current configuration
-```
+## Frood Desktop App — documented in README.md ("## 🖥️ Frood Desktop App"); kept out of CLAUDE.md since it is loaded on every session.
 
 ## Key Rules
 
@@ -153,7 +137,7 @@ After task completes: `claude plugins disable "<name>@claude-plugins-official"`
 - `hooks-reference.md` — Full hook table, protocol, architecture diagram
 - `architecture-patterns.md` — Plugin architecture, tool/extension/skill patterns, MCP, security layers
 - `development-workflow.md` — Pre/post coding checklists, test writing rules
-- `pitfalls-archive.md` — All resolved pitfalls (1-124)
+- `pitfalls-archive.md` — All resolved pitfalls (1-129)
 - `project-structure.md` — Complete directory tree
 - `configuration.md` — All 80+ environment variables
 - `new-components.md` — Procedures for adding tools, skills, providers

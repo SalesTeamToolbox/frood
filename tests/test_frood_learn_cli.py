@@ -22,6 +22,7 @@ pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="node not i
 def run(args, home, cwd=None, script=SCRIPT, extra_env=None):
     env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home)}
     env.pop("OPENCODE_SESSION_ID", None)
+    env.pop("CLAUDE_CODE_SESSION_ID", None)
     env.update(extra_env or {})
     return subprocess.run(
         ["node", str(script), *args],
@@ -2305,18 +2306,25 @@ def _normalise_home(obj, home):
 
 
 def test_sweep_flags_require_dump_timeline(sweep_home):
-    """New sweep flags without --dump-timeline print the one-line hint and
-    exit 2; the old code paths are untouched."""
+    """Sweep flags without --dump-timeline now start a sweep that prints the
+    human summary (exit 0), per the EGM contract; --format json yields JSON."""
     home = sweep_home
     for args in (
         ["--since", "24h"],
         ["--since", "24h", "--until", "48h"],
         ["--include-scratch"],
-        ["--format", "json"],
     ):
         r = run(args, home)
-        assert r.returncode == 2, (args, r.stdout, r.stderr)
-        assert "sweep detectors land in M2; use --dump-timeline" in r.stdout, r.stdout
+        assert r.returncode == 0, (args, r.stdout, r.stderr)
+        assert "== /frood learn — sweep ==" in r.stdout, r.stdout
+        assert "Events:" in r.stdout, r.stdout
+        assert "Coverage:" in r.stdout, r.stdout
+    # --format json (no stream) forces machine-readable JSON output.
+    r = run(["--format", "json"], home)
+    assert r.returncode == 0, r.stderr
+    d = json.loads(r.stdout)
+    assert set(d) == {"schema", "window", "timeline", "graph", "coverage"}
+    assert d["schema"] == 1
 
 
 def test_sweep_dump_timeline_without_since(sweep_home):
@@ -2351,11 +2359,156 @@ def test_sweep_flag_without_value_exits_2(sweep_home):
 
 
 def test_sweep_unsupported_format_exits_2(sweep_home):
-    """An unsupported --format value exits 2 with a one-line message."""
+    """An unsupported --format value exits 2 with a one-line message, on both
+    the --dump-timeline path and the plain sweep path."""
     home = sweep_home
-    r = run(["--dump-timeline", "--since", "24h", "--format", "xml"], home)
-    assert r.returncode == 2, (r.stdout, r.stderr)
-    assert "unsupported --format" in r.stderr, r.stderr
+    for args in (
+        ["--dump-timeline", "--since", "24h", "--format", "xml"],
+        ["--since", "24h", "--format", "xml"],
+    ):
+        r = run(args, home)
+        assert r.returncode == 2, (args, r.stdout, r.stderr)
+        assert "unsupported --format" in r.stderr, r.stderr
+
+
+def test_sweep_window_positional_72h(sweep_home):
+    """A first positional that looks like a time window (`72h`) and names no
+    existing stream starts a sweep and prints the human summary (exit 0)."""
+    home = sweep_home
+    r = run(["72h"], home)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert "== /frood learn — sweep ==" in r.stdout, r.stdout
+    assert "Events:" in r.stdout, r.stdout
+
+
+def test_sweep_since_default_summary(sweep_home):
+    """`--since 24h` without --dump-timeline prints the human summary with
+    stable, locale-independent lines (no emoji, no toLocaleTimeString)."""
+    home = sweep_home
+    r = run(["--since", "24h", "--format", "text"], home)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert "== /frood learn — sweep ==" in r.stdout
+    assert "Window:" in r.stdout
+    assert "Events:" in r.stdout
+    assert "Coverage:" in r.stdout
+
+
+def test_sweep_format_json_parses(sweep_home):
+    """`--format json` on a sweep prints machine-readable JSON that parses."""
+    home = sweep_home
+    r = run(["--since", "24h", "--format", "json"], home)
+    assert r.returncode == 0, r.stderr
+    d = json.loads(r.stdout)
+    assert d["schema"] == 1
+    assert set(d) == {"schema", "window", "timeline", "graph", "coverage"}
+    assert isinstance(d["timeline"], list)
+    assert isinstance(d["graph"]["nodes"], list)
+    assert isinstance(d["graph"]["edges"], list)
+
+
+def test_sweep_empty_window_does_not_throw(sweep_home):
+    """A window that matches no events still exits 0 with an empty summary."""
+    home = sweep_home
+    r = run(["--since", "2099-01-01T00:00:00Z", "--until", "2099-01-02T00:00:00Z"], home)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert "== /frood learn — sweep ==" in r.stdout
+    assert "Events:     0 total" in r.stdout
+
+
+def test_sweep_existing_stream_not_sweep(sweep_home):
+    """A positional naming an existing stream (`fx`) is a stream review, never
+    a sweep — no sweep summary is printed."""
+    home = sweep_home
+    r = run(
+        ["fx", "--phase", "1", "--no-mcp", "--report", str(home / "out.json")],
+        home,
+    )
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert "== /frood learn — Phase 1" in r.stdout, r.stdout
+    assert "== /frood learn — sweep ==" not in r.stdout, r.stdout
+
+
+def test_sweep_window_named_stream_reviewed(sweep_home):
+    """A positional matching the window pattern but naming an existing stream
+    (`24h`) is reviewed as a stream, never swept — per the EGM contract both
+    halves are guarded."""
+    home = sweep_home
+    (home / ".config" / "orchestrator" / "streams" / "24h.json").write_text(
+        (home / ".config" / "orchestrator" / "streams" / "fx.json").read_text()
+    )
+    out = home / "out.json"
+    r = run(
+        ["24h", "--phase", "1", "--no-mcp", "--report", str(out)],
+        home,
+    )
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert "== /frood learn — Phase 1" in r.stdout, r.stdout
+    assert "== /frood learn — sweep ==" not in r.stdout, r.stdout
+
+
+def test_sweep_window_positional_conflict_exits_2(sweep_home):
+    """A window positional combined with --since/--until/--phase/--lens exits 2
+    instead of silently ignoring the explicit flags."""
+    home = sweep_home
+    for args in (
+        ["72h", "--since", "24h"],
+        ["72h", "--until", "48h"],
+        ["72h", "--phase", "1"],
+        ["72h", "--lens", "peer-mail"],
+    ):
+        r = run(args, home)
+        assert r.returncode == 2, (args, r.stdout, r.stderr)
+        assert "cannot be combined" in r.stderr, r.stderr
+
+
+def test_dump_timeline_always_json(sweep_home):
+    """`--dump-timeline` always prints parseable JSON, never the summary:
+    with no --format, with --format text, and with a window positional."""
+    home = sweep_home
+    for args in (
+        ["--dump-timeline"],
+        ["--dump-timeline", "--format", "text"],
+        ["72h", "--dump-timeline"],
+    ):
+        r = run(args, home)
+        assert r.returncode == 0, (args, r.stdout, r.stderr)
+        d = json.loads(r.stdout)
+        assert set(d) == {"schema", "window", "timeline", "graph", "coverage"}, r.stdout
+        assert d["schema"] == 1
+
+
+def test_sweep_plain_format_text_summary(sweep_home):
+    """A plain sweep (window positional) with --format text prints the human
+    summary (default summary output), not JSON."""
+    home = sweep_home
+    r = run(["72h", "--format", "text"], home)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert "== /frood learn — sweep ==" in r.stdout, r.stdout
+    assert "Events:" in r.stdout, r.stdout
+    assert "Coverage:" in r.stdout, r.stdout
+
+
+def test_sweep_summary_on_synthetic_window(sweep_home):
+    """`printSweepSummary` on the real sweep fixture (no --dump-timeline,
+    plain SWEEP_SINCE/SWEEP_UNTIL window) prints stable, locale-independent
+    lines: header, window, event count, coverage row per source, graph
+    sessions/edges, desk escalation, board action, peer-mail."""
+    home = sweep_home
+    r = run(["--since", SWEEP_SINCE, "--until", SWEEP_UNTIL], home)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert "== /frood learn — sweep ==" in r.stdout, r.stdout
+    assert "Window:     2026-01-01T00:00:00.000Z → 2026-01-02T00:00:00.000Z" in r.stdout, r.stdout
+    assert "Events:     15 total" in r.stdout, r.stdout
+    assert "Coverage:" in r.stdout, r.stdout
+    # One coverage row per source, each status ok.
+    for src in sorted(SWEEP_SOURCES):
+        assert f"  {src:<8} ok" in r.stdout, (src, r.stdout)
+    assert "Sessions (graph nodes): 8" in r.stdout, r.stdout
+    assert "  By harness: claude-code=3, unknown=4, opencode=1" in r.stdout, r.stdout
+    assert "  Edges:      4 (" in r.stdout, r.stdout
+    assert "Desk escalations: 1" in r.stdout, r.stdout
+    assert "Board actions: 1" in r.stdout, r.stdout
+    assert "Peer-mail messages: 1" in r.stdout, r.stdout
 
 
 def test_sweep_dump_timeline_golden(sweep_home):
@@ -2397,3 +2550,258 @@ def test_sweep_dump_timeline_golden(sweep_home):
 
     golden = json.loads(SWEEP_GOLDEN.read_text())
     assert actual == golden, f"{SWEEP_GOLDEN} is out of date (run with LEARN_GOLDEN_UPDATE=1)"
+
+
+# ------------------------------------------------------------------ auto-detect stream
+
+
+def _stream_home(tmp_path, streams):
+    """A temp HOME with streams/<name>.json for each {name: state} dict, plus a
+    desk-daemon log and a proj dir the streams point at. Never the real home."""
+    home = tmp_path / "home"
+    orch = home / ".config" / "orchestrator"
+    (orch / "streams").mkdir(parents=True)
+    (orch / "desk-daemon").mkdir(parents=True)
+    (orch / "desk-daemon" / "daemon.log").write_text("t1 verdict-failed ticket-a\n")
+    proj = home / "proj"
+    proj.mkdir(parents=True)
+    for name, state in streams.items():
+        state = dict(state)
+        state.setdefault("name", name)
+        state.setdefault("repo", str(proj))
+        (orch / "streams" / f"{name}.json").write_text(json.dumps(state) + "\n")
+    return home, proj
+
+
+def test_auto_detect_claude_code_session_holds_its_own_stream(tmp_path):
+    """CLAUDE_CODE_SESSION_ID (no OPENCODE_SESSION_ID) auto-detects the stream
+    whose held_session matches, even when another stream for the same repo exists
+    and would win the repo fallback (it has a newer written_at)."""
+    home, proj = _stream_home(
+        tmp_path,
+        {
+            "mine": {
+                "status": "active",
+                "waiting": "",
+                "next": "M2",
+                "held_session": "cc-id-mine",
+                "written_at": "2026-01-01T00:00:00Z",
+            },
+            "other": {
+                "status": "active",
+                "waiting": "",
+                "next": "M3",
+                "held_session": "cc-id-other",
+                # Newer written_at so the repo fallback would deterministically
+                # pick "other" if the session-id step did not take precedence.
+                "written_at": "2026-06-01T00:00:00Z",
+            },
+        },
+    )
+    out = home / "out.json"
+    env = {"CLAUDE_CODE_SESSION_ID": "cc-id-mine"}
+    r = run(["--phase", "1", "--no-mcp", "--report", str(out)], home, cwd=proj, extra_env=env)
+    assert r.returncode == 0, r.stderr
+    assert "Detected: mine" in r.stdout, r.stdout
+    assert json.loads(out.read_text())["stream"] == "mine", out.read_text()
+
+
+def test_auto_detect_matches_claim_session(tmp_path):
+    """findStreamBySession also matches claim.session (claim is {session, at,
+    taken_from}), via --session and via CLAUDE_CODE_SESSION_ID."""
+    home, proj = _stream_home(
+        tmp_path,
+        {
+            "mine": {
+                "status": "active",
+                "waiting": "",
+                "next": "M2",
+                "claim": {"session": "cc-claim", "at": "2026-01-01T00:00:00Z", "taken_from": None},
+            }
+        },
+    )
+    out = home / "out.json"
+    r = run(
+        ["--session", "cc-claim", "--phase", "1", "--no-mcp", "--report", str(out)], home, cwd=proj
+    )
+    assert r.returncode == 0, r.stderr
+    assert json.loads(out.read_text())["stream"] == "mine"
+    r2 = run(
+        ["--phase", "1", "--no-mcp", "--report", str(out)],
+        home,
+        cwd=proj,
+        extra_env={"CLAUDE_CODE_SESSION_ID": "cc-claim"},
+    )
+    assert r2.returncode == 0, r2.stderr
+    assert json.loads(out.read_text())["stream"] == "mine"
+
+
+def _handoff_report(home, stream_name, phase, state):
+    orch = home / ".config" / "orchestrator"
+    (orch / "streams").mkdir(parents=True)
+    (orch / "desk-daemon").mkdir(parents=True)
+    (orch / "desk-daemon" / "daemon.log").write_text("t1 verdict-failed ticket-a\n")
+    _write_stream(orch, stream_name, state)
+    out = home / "out.json"
+    r = run(
+        [
+            stream_name,
+            "--phase",
+            str(phase),
+            "--lens",
+            "handoff-quality",
+            "--no-mcp",
+            "--report",
+            str(out),
+        ],
+        home,
+        cwd=home,
+    )
+    assert r.returncode == 0, r.stderr
+    return json.loads(out.read_text())
+
+
+def _hq_findings(rep):
+    return [f for f in rep["findings"] if f["area"] == "handoff-quality"]
+
+
+def test_handoff_waiting_empty_is_not_a_finding(tmp_path):
+    """waiting: "" means nothing waits on the owner: no handoff-quality finding."""
+    home = tmp_path / "home"
+    rep = _handoff_report(
+        home,
+        "fx",
+        1,
+        {"name": "fx", "status": "active", "waiting": "", "next": "M2"},
+    )
+    assert _hq_findings(rep) == [], _hq_findings(rep)
+
+
+def test_handoff_missing_waiting_key_is_a_finding(tmp_path):
+    """An absent waiting key on a non-done stream is a real gap."""
+    home = tmp_path / "home"
+    rep = _handoff_report(
+        home,
+        "fx",
+        1,
+        {"name": "fx", "status": "active", "next": "M2"},
+    )
+    hq = _hq_findings(rep)
+    assert len(hq) == 1, hq
+    assert "missing the 'waiting' field" in hq[0]["detail"], hq[0]
+
+
+def test_handoff_done_stream_next_names_running_work(tmp_path):
+    """A done stream whose next still says a worker is running gives one finding."""
+    home = tmp_path / "home"
+    rep = _handoff_report(
+        home,
+        "fx",
+        1,
+        {
+            "name": "fx",
+            "status": "done",
+            "waiting": "",
+            "next": "worker-r1 running (desk follows)…",
+            "noted_at": "2026-12-01T00:00:00Z",
+        },
+    )
+    hq = _hq_findings(rep)
+    assert len(hq) == 1, hq
+    assert "live work in 'next'" in hq[0]["detail"], hq[0]
+
+
+def test_handoff_stale_from_noted_at_older_than_48h(tmp_path):
+    """A stream noted more than 48 h ago gives a stale finding (judged from
+    the timestamps, not from free-text 'next')."""
+    home = tmp_path / "home"
+    noted = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(hours=49)).isoformat()
+    rep = _handoff_report(
+        home,
+        "fx",
+        1,
+        {"name": "fx", "status": "active", "waiting": "", "next": "M2", "noted_at": noted},
+    )
+    hq = _hq_findings(rep)
+    assert len(hq) == 1, hq
+    assert "stale" in hq[0]["detail"] and "48 h" in hq[0]["detail"], hq[0]
+
+
+def test_handoff_stale_ignores_garbage_timestamp(tmp_path):
+    """One unparsable timestamp must not hide a valid old one: garbage + a
+    49 h-old noted_at still yields a stale finding."""
+    home = tmp_path / "home"
+    noted = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(hours=49)).isoformat()
+    rep = _handoff_report(
+        home,
+        "fx",
+        1,
+        {
+            "name": "fx",
+            "status": "active",
+            "waiting": "",
+            "next": "M2",
+            "noted_at": "not-a-timestamp",
+            "written_at": noted,
+        },
+    )
+    hq = _hq_findings(rep)
+    assert len(hq) == 1, hq
+    assert "stale" in hq[0]["detail"] and "48 h" in hq[0]["detail"], hq[0]
+
+
+def test_handoff_not_done_no_timestamps_no_stale_finding(tmp_path):
+    """Missing timestamps -> no stale finding (next free text is ignored)."""
+    home = tmp_path / "home"
+    rep = _handoff_report(
+        home,
+        "fx",
+        1,
+        {"name": "fx", "status": "active", "waiting": "", "next": "2020-01-01T00:00:00Z"},
+    )
+    assert _hq_findings(rep) == [], _hq_findings(rep)
+
+
+# ------------------------------------------------------------------ phase-3 handoff-quality
+
+
+def test_handoff_phase3_waiting_empty_is_not_a_finding(tmp_path):
+    """Phase 3: waiting: "" means nothing waits on the owner: no finding."""
+    home = tmp_path / "home"
+    rep = _handoff_report(
+        home,
+        "fx",
+        3,
+        {"name": "fx", "status": "active", "waiting": "", "next": "M2"},
+    )
+    assert _hq_findings(rep) == [], _hq_findings(rep)
+
+
+def test_handoff_phase3_stale_from_written_at_older_than_72h(tmp_path):
+    """Phase 3: a stream noted more than 72 h ago gives one finding mentioning
+    72 h (judged from the timestamps, not from free-text next)."""
+    home = tmp_path / "home"
+    noted = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(hours=73)).isoformat()
+    rep = _handoff_report(
+        home,
+        "fx",
+        3,
+        {"name": "fx", "status": "active", "waiting": "", "next": "M2", "written_at": noted},
+    )
+    hq = _hq_findings(rep)
+    assert len(hq) == 1, hq
+    assert "stale" in hq[0]["detail"] and "72 h" in hq[0]["detail"], hq[0]
+
+
+def test_handoff_parked_not_stale_even_when_old(tmp_path):
+    """Parked streams are not watched for staleness (same as done): a parked
+    stream noted 49 h ago gives no stale finding."""
+    home = tmp_path / "home"
+    noted = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(hours=49)).isoformat()
+    rep = _handoff_report(
+        home,
+        "fx",
+        1,
+        {"name": "fx", "status": "parked", "waiting": "", "next": "M2", "written_at": noted},
+    )
+    assert _hq_findings(rep) == [], _hq_findings(rep)

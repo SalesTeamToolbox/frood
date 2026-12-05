@@ -30,7 +30,7 @@ import path from "path";
 import { fileURLToPath } from "url";
 import { spawnSync } from "child_process";
 import readline from "readline";
-import { isoToMs } from "./learn/util.mjs";
+import { isoToMs, sweepTrace } from "./learn/util.mjs";
 import {
   CHILD_ROLES,
   readClaudeCodeJSONL,
@@ -47,6 +47,7 @@ import { readDeskDaemonLogs, readStreamEscalations } from "./learn/desk.mjs";
 import { readStreamState, readStreamEvents, readStreamHandoffs } from "./learn/stream.mjs";
 import { readWorkerReceipts } from "./learn/receipts.mjs";
 import { streamBoardIntegrityFindings } from "./learn/board.mjs";
+import { writeJson } from "./learn/jsonout.mjs";
 
 // ---------------------------------------------------------------------------
 // Phase / lens definitions — PROCESS-ORIENTED
@@ -97,6 +98,10 @@ const SESSION_RE = /^ses_[A-Za-z0-9_-]+$/;
 const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 // Valid harnesses a child event may record.
 const CHILD_HARNESSES = ["opencode", "claude-code"];
+// 'next' wording that still describes live work on a done stream. 'next' is
+// free text (a sentence), never a timestamp, so staleness is judged from the
+// stream's timestamps instead (noted_at / written_at / consumed_at).
+const RUNNING_WORK_RE = /\b(running|in progress|desk follows|worker-r\d+)\b/i;
 
 // Where child transcripts are copied for retention (outside every repo, so
 // transcripts that can hold secrets never reach .opencode/reports and a commit).
@@ -106,6 +111,19 @@ const LEARNINGS_ROOT = path.join(
   "orchestrator",
   "learnings",
 );
+
+// A first positional that looks like a relative time window (`72h`, `24h`,
+// `7d`, …) starts a sweep — unless a stream of that exact name exists, in
+// which case it is a stream review, never a sweep.
+const WINDOW_RE = /^\d+[hdw]$/;
+
+function streamExists(name) {
+  try {
+    return fs.existsSync(path.join(orchRoot(), "streams", `${name}.json`));
+  } catch {
+    return false;
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Argument parsing
@@ -171,20 +189,30 @@ function autoDetectStream(args) {
     if (streamFromSession) return streamFromSession;
   }
 
-  // 2. Check OPENCODE_SESSION_ID env var
+  // 2. Check OPENCODE_SESSION_ID env var (OpenCode harness)
   const sessionId = process.env.OPENCODE_SESSION_ID;
   if (sessionId) {
     const streamFromSession = findStreamBySession(sessionId);
     if (streamFromSession) return streamFromSession;
   }
 
-  // 3. Check current working directory for git repo and recent streams
+  // 3. Check CLAUDE_CODE_SESSION_ID env var (Claude Code harness). A Claude
+  // Code session id is its peer-mail id (the transcript UUID), which equals
+  // the stream's held_session / claim.session, so this is the session's own
+  // stream — never "any stream for this repo".
+  const ccSessionId = process.env.CLAUDE_CODE_SESSION_ID;
+  if (ccSessionId) {
+    const streamFromSession = findStreamBySession(ccSessionId);
+    if (streamFromSession) return streamFromSession;
+  }
+
+  // 4. Check current working directory for git repo and recent streams
   const cwd = process.cwd();
   const repoName = path.basename(cwd);
   const streamFromRepo = findStreamByRepo(cwd, repoName);
   if (streamFromRepo) return streamFromRepo;
 
-  // 4. Check for recent active streams
+  // 5. Check for recent active streams
   const recentStream = findRecentActiveStream();
   if (recentStream) return recentStream;
 
@@ -200,7 +228,7 @@ function findStreamBySession(sessionId) {
     try {
       const streamPath = path.join(streamsDir, file);
       const stream = JSON.parse(fs.readFileSync(streamPath, "utf8"));
-      if (stream.held_session === sessionId || stream.claim === sessionId) {
+      if (stream.held_session === sessionId || stream.claim?.session === sessionId) {
         return stream.name;
       }
     } catch {}
@@ -1262,16 +1290,59 @@ function analyzeCommunicationPatterns(stream, args) {
 
   // Handoff quality -> handoff-quality lens
   if (handoff) {
-    const missingWaiting = !handoff.waiting || handoff.waiting.trim() === "";
-    const staleNext = handoff.next && (Date.now() - new Date(handoff.next).getTime()) > 48 * 3600 * 1000;
-    if (missingWaiting || staleNext) {
+    const done = handoff.status === "done";
+
+    // `waiting: ""` means "nothing waits on the owner" (the documented
+    // handoff.mjs write --waiting "") and is not a gap. Only an absent key
+    // on a non-done stream is a real finding.
+    if (handoff.waiting === undefined && !done) {
       findings.push({
         area: "handoff-quality",
         focus: "stream handoff completeness",
         lens: "handoff-quality",
         status: "analyzed",
-        detail: `Handoff ${missingWaiting ? "missing 'waiting' field" : ""} ${staleNext ? "stale 'next' pointer" : ""}.`,
-        recommendation: "Add handoff validation gate in desk.mjs; require 'waiting' field for non-done states.",
+        detail: `Handoff on non-done stream "${args.stream}" is missing the 'waiting' field.`,
+        recommendation: "Add handoff validation gate in desk.mjs; require 'waiting' for non-done states (use --waiting \"\" when nothing waits on the owner).",
+        evidence: [".config/orchestrator/streams/*.json", "bin/handoff.mjs"],
+        source: "session-data",
+      });
+    }
+
+    // Stale: newest of noted_at / written_at / consumed_at older than the
+    // threshold on a non-done, non-parked stream (parked streams are not
+    // watched for staleness, same as done). Missing timestamps -> no stale
+    // finding. 'next' is free text (a sentence), never a timestamp.
+    if (!done && handoff.status !== "parked") {
+      const stamps = [handoff.noted_at, handoff.written_at, handoff.consumed_at].filter(
+        (s) => typeof s === "string" && s,
+      );
+      const stampMs = stamps.map((s) => Date.parse(s)).filter((m) => Number.isFinite(m));
+      const newestMs = stampMs.length ? Math.max(...stampMs) : NaN;
+      if (Number.isFinite(newestMs) && Date.now() - newestMs > 48 * 3600 * 1000) {
+        const ageH = Math.floor((Date.now() - newestMs) / 3600_000);
+        findings.push({
+          area: "handoff-quality",
+          focus: "stream handoff completeness",
+          lens: "handoff-quality",
+          status: "analyzed",
+          detail: `Handoff on stream "${args.stream}" is stale: newest of noted_at/written_at/consumed_at is ${ageH} h old (older than 48 h).`,
+          recommendation: "Touch the stream (handoff.mjs note/write) so its timestamps are fresh, or mark it done/parked.",
+          evidence: [".config/orchestrator/streams/*.json", "bin/handoff.mjs"],
+          source: "session-data",
+        });
+      }
+    }
+
+    // A done stream whose 'next' still names live work is worth a finding:
+    // it was marked done while work was still in flight.
+    if (done && handoff.next && RUNNING_WORK_RE.test(handoff.next)) {
+      findings.push({
+        area: "handoff-quality",
+        focus: "stream handoff completeness",
+        lens: "handoff-quality",
+        status: "analyzed",
+        detail: `Done stream "${args.stream}" still has live work in 'next' (${String(handoff.next).slice(0, 120)}).`,
+        recommendation: "Close out 'next' when marking a stream done, or reopen it if the work is still in flight.",
         evidence: [".config/orchestrator/streams/*.json", "bin/handoff.mjs"],
         source: "session-data",
       });
@@ -1422,16 +1493,59 @@ function analyzeCoordinationPatterns(stream, args) {
 
   // Handoff quality -> handoff-quality lens
   if (streamState2) {
-    const missingWaiting = !streamState2.waiting || streamState2.waiting.trim() === "";
-    const staleNext = streamState2.next && (Date.now() - new Date(streamState2.next).getTime()) > 72 * 3600 * 1000;
-    if (missingWaiting || staleNext) {
+    const done = streamState2.status === "done";
+
+    // `waiting: ""` means "nothing waits on the owner" (the documented
+    // handoff.mjs write --waiting "") and is not a gap. Only an absent key
+    // on a non-done stream is a real finding.
+    if (streamState2.waiting === undefined && !done) {
       findings.push({
         area: "handoff-quality",
         focus: "stream handoff fidelity",
         lens: "handoff-quality",
         status: "analyzed",
-        detail: `Handoff ${missingWaiting ? "missing 'waiting' field" : ""} ${staleNext ? "stale 'next' pointer" : ""}.`,
-        recommendation: "Add handoff validation in bin/handoff.mjs claim; require 'waiting' for non-done states.",
+        detail: `Handoff on non-done stream "${args.stream}" is missing the 'waiting' field.`,
+        recommendation: "Add handoff validation in bin/handoff.mjs claim; require 'waiting' for non-done states (use --waiting \"\" when nothing waits on the owner).",
+        evidence: [".config/orchestrator/streams/*.json", "bin/handoff.mjs"],
+        source: "session-data",
+      });
+    }
+
+    // Stale: newest of noted_at / written_at / consumed_at older than the
+    // threshold on a non-done, non-parked stream (parked streams are not
+    // watched for staleness, same as done). Missing timestamps -> no stale
+    // finding. 'next' is free text (a sentence), never a timestamp.
+    if (!done && streamState2.status !== "parked") {
+      const stamps = [streamState2.noted_at, streamState2.written_at, streamState2.consumed_at].filter(
+        (s) => typeof s === "string" && s,
+      );
+      const stampMs = stamps.map((s) => Date.parse(s)).filter((m) => Number.isFinite(m));
+      const newestMs = stampMs.length ? Math.max(...stampMs) : NaN;
+      if (Number.isFinite(newestMs) && Date.now() - newestMs > 72 * 3600 * 1000) {
+        const ageH = Math.floor((Date.now() - newestMs) / 3600_000);
+        findings.push({
+          area: "handoff-quality",
+          focus: "stream handoff fidelity",
+          lens: "handoff-quality",
+          status: "analyzed",
+          detail: `Handoff on stream "${args.stream}" is stale: newest of noted_at/written_at/consumed_at is ${ageH} h old (older than 72 h).`,
+          recommendation: "Touch the stream (handoff.mjs note/write) so its timestamps are fresh, or mark it done/parked.",
+          evidence: [".config/orchestrator/streams/*.json", "bin/handoff.mjs"],
+          source: "session-data",
+        });
+      }
+    }
+
+    // A done stream whose 'next' still names live work is worth a finding:
+    // it was marked done while work was still in flight.
+    if (done && streamState2.next && RUNNING_WORK_RE.test(streamState2.next)) {
+      findings.push({
+        area: "handoff-quality",
+        focus: "stream handoff fidelity",
+        lens: "handoff-quality",
+        status: "analyzed",
+        detail: `Done stream "${args.stream}" still has live work in 'next' (${String(streamState2.next).slice(0, 120)}).`,
+        recommendation: "Close out 'next' when marking a stream done, or reopen it if the work is still in flight.",
         evidence: [".config/orchestrator/streams/*.json", "bin/handoff.mjs"],
         source: "session-data",
       });
@@ -1933,6 +2047,97 @@ function printSummary(args, mcpResult, findings) {
 }
 
 // ---------------------------------------------------------------------------
+// Sweep summary (human-readable) — M1c-iii
+//
+// printSweepSummary(result) prints the human view of a runSweep() result.
+// It reads buildGraph's real shapes (graph.nodes / graph.edges are arrays,
+// see bin/learn/graph.mjs:206) and timeline.mjs's real row fields
+// (at, source, session, harness, repo, stream, kind, data, ref — there is no
+// top-level `reason` or `duration_s`: desk escalations carry data.key, run
+// rows carry data.seconds). Arrays are iterated with length counts; missing
+// or empty timeline/graph/coverage never throws (exit 0). Output is
+// deterministic: no emoji, no locale-dependent time formatting.
+// ---------------------------------------------------------------------------
+
+function printSweepSummary(result) {
+  const { window, timeline, graph, coverage } = result || {};
+  const rows = Array.isArray(timeline) ? timeline : [];
+  const nodes = graph && Array.isArray(graph.nodes) ? graph.nodes : [];
+  const edges = graph && Array.isArray(graph.edges) ? graph.edges : [];
+  const cov = Array.isArray(coverage) ? coverage : [];
+  const since = window && window.since ? new Date(window.since).toISOString() : "beginning";
+  const until = window && window.until ? new Date(window.until).toISOString() : "now";
+
+  console.log(`\n== /frood learn — sweep ==`);
+  console.log(`Window:     ${since} → ${until}`);
+  console.log(`Events:     ${rows.length} total`);
+
+  console.log(`\nCoverage:`);
+  for (const c of cov) {
+    const range = c.from && c.to ? ` (${c.from} → ${c.to})` : "";
+    console.log(`  ${String(c.source).padEnd(8)} ${c.status ?? "unknown"}${range}${c.note ? ` — ${c.note}` : ""}`);
+  }
+
+  // Graph: nodes by harness, edges by kind.
+  const byHarness = {};
+  for (const n of nodes) {
+    const h = n.harness || "unknown";
+    byHarness[h] = (byHarness[h] || 0) + 1;
+  }
+  const byKind = {};
+  for (const e of edges) {
+    byKind[e.kind] = (byKind[e.kind] || 0) + 1;
+  }
+  console.log(`\nSessions (graph nodes): ${nodes.length}`);
+  console.log(`  By harness: ${Object.entries(byHarness).map(([k, v]) => `${k}=${v}`).join(", ") || "none"}`);
+  console.log(`  Edges:      ${edges.length} (${Object.entries(byKind).map(([k, v]) => `${k}=${v}`).join(", ") || "none"})`);
+
+  // Timeline by source.
+  const bySource = {};
+  for (const r of rows) {
+    const src = r.source ?? "unknown";
+    bySource[src] = (bySource[src] || 0) + 1;
+  }
+  console.log(`\nTimeline by source:`);
+  for (const [src, count] of Object.entries(bySource).sort((a, b) => b[1] - a[1])) {
+    console.log(`  ${String(src).padEnd(8)} ${count}`);
+  }
+
+  // Key events: desk escalations (source desk, kind escalation), board
+  // actions (source board), long runs (stream run_done with data.seconds >
+  // 600s), peer-mail (source peer, data.to).
+  const escalations = rows.filter((r) => r.source === "desk" && r.kind === "escalation");
+  const boardActions = rows.filter((r) => r.source === "board");
+  const longRuns = rows.filter(
+    (r) => r.source === "stream" && r.kind === "run_done" && r.data && r.data.seconds && r.data.seconds > 600,
+  );
+  const peerMail = rows.filter((r) => r.source === "peer");
+
+  if (escalations.length) {
+    console.log(`\nDesk escalations: ${escalations.length}`);
+    for (const e of escalations.slice(0, 5)) {
+      console.log(`    ${e.stream || "?"} — ${e.data && e.data.key ? String(e.data.key) : "?"} @ ${e.at || "-"}`);
+    }
+    if (escalations.length > 5) console.log(`    ... and ${escalations.length - 5} more`);
+  }
+  if (boardActions.length) {
+    console.log(`\nBoard actions: ${boardActions.length}`);
+  }
+  if (longRuns.length) {
+    console.log(`\nLong runs (>10min): ${longRuns.length}`);
+    for (const r of longRuns.slice(0, 3)) {
+      const mins = Math.round((r.data && r.data.seconds || 0) / 60);
+      console.log(`    ${r.stream || "?"} — ${mins}m @ ${r.at || "-"}`);
+    }
+  }
+  if (peerMail.length) {
+    console.log(`\nPeer-mail messages: ${peerMail.length}`);
+  }
+
+  console.log(`\nUse --format json for full machine-readable output (timeline + graph + coverage).`);
+}
+
+// ---------------------------------------------------------------------------
 // Finding categorization: Frood code vs Local environment
 // ---------------------------------------------------------------------------
 
@@ -2378,7 +2583,7 @@ async function saveLocalLearnings(findings, args) {
 // ---------------------------------------------------------------------------
 
 function printUsage() {
-  console.log(`Usage: frood-learn [<stream|session-id>] [options]`);
+  console.log(`Usage: frood-learn [<stream|session-id|time-window>] [options]`);
   console.log(``);
   console.log(`Options:`);
   console.log(`  --phase <1|2|3|4|5>  Learning phase (default: 1)`);
@@ -2389,6 +2594,11 @@ function printUsage() {
   console.log(`  --apply, -a           Interactive mode: apply fixes or create PRs`);
   console.log(`  --auto, -A            QUICK: phase 5 + apply + no-mcp (current session)`);
   console.log(`  --auto-detect         Auto-detect stream from current context (default when <stream> omitted)`);
+  console.log(`  --since <window>      Time window start (72h, 24h, 1d, 3d, 7d, or ISO time)`);
+  console.log(`  --until <window>      Time window end (same formats)`);
+  console.log(`  --format <json|text>  Sweep output format (json: machine-readable; text: human summary; default: summary)`);
+  console.log(`  --include-scratch     Include scratch/excluded paths in sweep`);
+  console.log(`  --dump-timeline       Dump raw timeline events as JSON (always JSON, never the summary)`);
   console.log(`  --session <id>        Explicit OpenCode session ID (for phase 5)`);
   console.log(`  --no-children         Skip collecting/reviewing the stream's child sessions`);
   console.log(`  --help, -h            Show this help`);
@@ -2399,6 +2609,14 @@ function printUsage() {
   console.log(`  3  coordination & sync         lenses: process-coordination, cross-harness-sync, handoff-quality, process-metrics`);
   console.log(`  4  work logic & code quality   lenses: async-patterns, file-ops, sandbox-compliance, deployment-drift, atlas-adherence`);
   console.log(`  5  OpenCode session analysis   lenses: session-summary, error-patterns, tool-efficiency, frood-code-changes, local-code-changes, session-length`);
+  console.log(``);
+  console.log(`Sweep mode (time window as first argument, no phase):`);
+  console.log(`  frood-learn 72h                  # all sessions last 72 hours (human summary)`);
+  console.log(`  frood-learn --since 24h          # last 24 hours (human summary)`);
+  console.log(`  frood-learn 72h --format json    # machine-readable output`);
+  console.log(`  frood-learn --dump-timeline      # raw timeline JSON (never the summary)`);
+  console.log(`  frood-learn fx                   # stream review: a stream named like a window (e.g. 24h)
+                                   # is reviewed as a stream, never swept`);
   console.log(``);
   console.log(`Quick start (current session):`);
   console.log(`  frood-learn -a          # analyze current session, interactive, no MCP`);
@@ -2422,6 +2640,22 @@ function printUsage() {
 async function main() {
   const args = parseArgs(process.argv.slice(2));
 
+  // Remember which window flags were given explicitly on the command line, so
+  // a window positional can't silently override them (conflict check below).
+  const sinceFromFlag = args.since;
+  const untilFromFlag = args.until;
+
+  // A first positional that looks like a time window (`72h`, `24h`, `7d`)
+  // starts a sweep unless a stream of that exact name exists — then it is a
+  // stream review, never a sweep (`frood-learn 24h` sweeps, `frood-learn fx`
+  // reviews stream fx even with --format).
+  let windowFromPositional = false;
+  if (args.stream && WINDOW_RE.test(args.stream) && !streamExists(args.stream)) {
+    args.since = args.stream;
+    args.stream = null;
+    windowFromPositional = true;
+  }
+
   // Sweep mode (M1c-ii): --since/--until/--dump-timeline/--format/--include-scratch
   // route to bin/learn/sweep.mjs (timeline -> graph + coverage). With none of
   // these flags the rest of main() is unchanged (M0 golden, byte-identical).
@@ -2429,14 +2663,18 @@ async function main() {
     args.since != null ||
     args.until != null ||
     args.dumpTimeline ||
-    args.format != null ||
-    args.includeScratch;
+    args.includeScratch ||
+    (args.format != null && args.stream == null);
   if (sweepRequested) {
-    if (!args.dumpTimeline) {
-      console.log("sweep detectors land in M2; use --dump-timeline");
+    const { runSweep, parseWindow } = await import("./learn/sweep.mjs");
+    // A window positional conflicts with an explicit --since/--until or with
+    // --phase/--lens (those only apply to a stream review): error out rather
+    // than silently ignoring them.
+    if (windowFromPositional &&
+        (sinceFromFlag != null || untilFromFlag != null || args.phase != null || args.lens != null)) {
+      console.error(`frood-learn: a time-window positional cannot be combined with --since/--until/--phase/--lens`);
       process.exit(2);
     }
-    const { runSweep, parseWindow } = await import("./learn/sweep.mjs");
     // Validate window/format flags before running: an unparseable --since or
     // --until, or an unsupported --format, exits 2 with a one-line message.
     if (args.since != null) {
@@ -2453,7 +2691,7 @@ async function main() {
         process.exit(2);
       }
     }
-    if (args.format != null && args.format !== "json") {
+    if (args.format != null && args.format !== "json" && args.format !== "text") {
       console.error(`frood-learn: unsupported --format value: ${args.format}`);
       process.exit(2);
     }
@@ -2465,7 +2703,18 @@ async function main() {
       // full path OR its basename, so pass the names through unchanged.
       metaExclusions: META_REVIEW_EXCLUSION,
     });
-    console.log(JSON.stringify(result, null, 2));
+    // --dump-timeline always emits JSON (never the summary), whatever flags
+    // accompany it. Without --dump-timeline, --format json emits JSON and
+    // anything else (default, --format text) emits the human summary.
+    if (args.dumpTimeline || args.format === "json") {
+      // Write incrementally (no single giant string) so a slow pipe never
+      // buffers the whole document; output is byte-identical to
+      // JSON.stringify + "\n".
+      await writeJson(result);
+    } else {
+      printSweepSummary(result);
+    }
+    sweepTrace("output", result.timeline != null ? result.timeline.length : 0);
     // Return instead of process.exit(0): a forced exit can drop the tail of
     // large stdout when it is piped (short writes to a pipe are not retried);
     // letting main() return lets Node flush stdout on normal exit.

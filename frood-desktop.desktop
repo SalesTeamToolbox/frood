@@ -1,0 +1,14 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Frood Desktop
+GenericName=Frood Gateway Manager
+Comment=Manage Frood gateway connection and auto-switch AI provider configs
+Exec=python3 @FROOD_ROOT@/frood_desktop.py
+Icon=@FROOD_ROOT@/dashboard/frontend/dist/assets/icons/icon-512.png
+Terminal=false
+Categories=Development;Network;System;
+StartupNotify=true
+X-GNOME-Autostart-enabled=true
+Keywords=AI;LLM;gateway;proxy;OpenCode;Claude;
+StartupWMClass=FroodDesktop

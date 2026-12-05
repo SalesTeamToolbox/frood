@@ -102,6 +102,20 @@ test("checkScope: a renamed file is checked by its old and new paths", () => {
   assert.ok(!r.outOfScope.includes("bin/new.mjs"), `bin/new.mjs is in scope, got ${JSON.stringify(r.outOfScope)}`);
 });
 
+test("checkScope: a rename into an out-of-scope path is caught by its new path", () => {
+  const { repo } = mkRepo();
+  const base = commit(repo, { "bin/a.mjs": "a\n" }, "base");
+  fs.mkdirSync(path.join(repo, "other"), { recursive: true });
+  git(repo, "mv", "bin/a.mjs", "other/a.mjs");
+  git(repo, "commit", "-m", "rename bin/a.mjs to other/a.mjs");
+  const after = git(repo, "rev-parse", "HEAD");
+  // Old path in scope, new path out of scope: the new path must be flagged too.
+  const r = checkScope({ repo, base, sha: after, scope: ["bin/**"] });
+  assert.equal(r.ok, false);
+  assert.ok(r.outOfScope.includes("other/a.mjs"), `expected other/a.mjs in outOfScope, got ${JSON.stringify(r.outOfScope)}`);
+  assert.ok(!r.outOfScope.includes("bin/a.mjs"), `bin/a.mjs no longer exists, got ${JSON.stringify(r.outOfScope)}`);
+});
+
 test("checkScope: a non-ASCII deny-listed path is denied, not hidden by git's path quoting", () => {
   const { repo } = mkRepo();
   const base = commit(repo, { "bin/a.mjs": "a\n" }, "base");

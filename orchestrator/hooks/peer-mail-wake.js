@@ -189,6 +189,15 @@ process.stdin.on("end", () => {
     const payload = JSON.parse(raw || "{}");
     const session = typeof payload.session_id === "string" && payload.session_id ? payload.session_id : null;
     if (!session) { process.exit(0); return; }
+    // Headless runs (claude -p): CC exposes CLAUDE_CODE_SESSION_ATTENDED=0 in the hook env;
+    // the interactive desktop session has 1. Exit at once: no pid file, no polling.
+    // Unset or any other value keeps today's behaviour (wait for mail until MAX_MIN).
+    if (process.env.CLAUDE_CODE_SESSION_ATTENDED === "0") {
+      try { fs.mkdirSync(stateDir(), { recursive: true }); } catch { /* stay put */ }
+      try { fs.appendFileSync(logFile(), `${new Date().toISOString()} headless (CLAUDE_CODE_SESSION_ATTENDED=0): exit\n`); } catch { /* never throw */ }
+      process.exit(0);
+      return;
+    }
     run(session);
   } catch { process.exit(0); }
 });

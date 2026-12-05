@@ -9,7 +9,7 @@
 //                        message per content block, then "msg-2"), never a `result` event, then sleeps (token fallback)
 //   edit              -> writes fake-edit.txt in its cwd (a write a read-only role must not make), then as success
 // FAKE_CC_ARGV_OUT, when set, gets the argv as a JSON array at start. FAKE_CC_TEXT, when set, is the success reply text.
-// Every invocation writes FAKE_CC_ARGS_FILE ({argv, cwd, pid, ppid, peerWakeMaxMin}) at start, so a test sees when the
+// Every invocation writes FAKE_CC_ARGS_FILE ({argv, cwd, pid, ppid, peerWakeMaxMin, contract}) at start, so a test sees when the
 // run began, which pid to check afterwards, who its parent is and the PEER_WAKE_MAX_MIN it got. The session is the --resume value, else FAKE_CC_SESSION, else
 // "cc-ses-fake123".
 //
@@ -22,7 +22,10 @@ const argv = process.argv.slice(2);
 const maxTimer = setTimeout(() => process.exit(124), Number(process.env.FAKE_CC_MAX_MS || 300000));
 maxTimer.unref();
 const session = argv.includes("--resume") ? argv[argv.indexOf("--resume") + 1] : process.env.FAKE_CC_SESSION || "cc-ses-fake123";
-if (process.env.FAKE_CC_ARGS_FILE) fs.writeFileSync(process.env.FAKE_CC_ARGS_FILE, JSON.stringify({ argv, cwd: process.cwd(), pid: process.pid, ppid: process.ppid, peerWakeMaxMin: process.env.PEER_WAKE_MAX_MIN ?? null }));
+const contractAt = argv.indexOf("--append-system-prompt-file");
+let contract = null; // the appended system prompt file's text as this invocation saw it (oc-worker removes it after the run)
+try { if (contractAt >= 0) contract = fs.readFileSync(argv[contractAt + 1], "utf8"); } catch {}
+if (process.env.FAKE_CC_ARGS_FILE) fs.writeFileSync(process.env.FAKE_CC_ARGS_FILE, JSON.stringify({ argv, cwd: process.cwd(), pid: process.pid, ppid: process.ppid, peerWakeMaxMin: process.env.PEER_WAKE_MAX_MIN ?? null, contract }));
 if (process.env.FAKE_CC_ARGV_OUT) fs.writeFileSync(process.env.FAKE_CC_ARGV_OUT, JSON.stringify(argv));
 const mode = process.env.FAKE_CC_MODE || "success";
 const ev = (o) => process.stdout.write(JSON.stringify({ session_id: session, ...o }) + "\n");

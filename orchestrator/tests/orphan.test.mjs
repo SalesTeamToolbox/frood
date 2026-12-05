@@ -290,7 +290,8 @@ function stubs(printed) {
   return { bin, log, rec, out };
 }
 function runNotice(h, st, env = {}) {
-  return spawnSync(process.execPath, [NOTICE, "hs"], { env: { ...process.env, ORCH_HOME: h, ORCH_NO_NOTIFY: "", PATH: `${st.bin}${path.delimiter}${process.env.PATH}`, ORCH_LAUNCH_CMD: `${st.rec} {stream} {harness}`, ...env }, encoding: "utf8" });
+  // ORCH_TEST_ALLOW_NOTIFY opts past the tmp-ORCH_HOME guard so these tests can assert the notice path itself.
+  return spawnSync(process.execPath, [NOTICE, "hs"], { env: { ...process.env, ORCH_HOME: h, ORCH_NO_NOTIFY: "", ORCH_TEST_ALLOW_NOTIFY: "1", PATH: `${st.bin}${path.delimiter}${process.env.PATH}`, ORCH_LAUNCH_CMD: `${st.rec} {stream} {harness}`, ...env }, encoding: "utf8" });
 }
 async function waitFor(file) {
   for (let i = 0; i < 100 && !fs.existsSync(file); i++) await new Promise((r) => setTimeout(r, 50));
@@ -301,13 +302,13 @@ test("notice helper: choosing the action launches the command in the stream's re
   const repo = fs.realpathSync(mkdtemp());
   mkStream(h, "hs", { repo, held_by: "oc", held_at: iso(300) });
   withHome(h, {}, () => escalate("hs"));
-  const st = stubs("resolve");
-  const r = runNotice(h, st);
+  const st = stubs("cc");
+  const r = runNotice(h, st, { ORCH_LAUNCH_CMD: `${st.rec} {stream} {harness}` });
   assert.equal(r.status, 0);
   const said = fs.readFileSync(st.log, "utf8");
-  assert.match(said, /-u critical -A resolve=Resolve in new session --wait orchestrator desk hs: 1 escalation\(s\), unknown session/);
+  assert.match(said, /-u critical -A cc=Open in CC \(Claude Code\) -A oc=Open in OC \(OpenCode\) -A other=Open in Other \(Frood plugin\) -A cancel=Cancel --wait orchestrator desk hs: 1 escalation\(s\), unknown session/);
   await waitFor(st.out);
-  assert.equal(fs.readFileSync(st.out, "utf8").trim(), `cwd=${repo} args=hs oc`);
+  assert.equal(fs.readFileSync(st.out, "utf8").trim(), `cwd=${repo} args=hs cc`);
 });
 
 test("notice helper: dismissing the notice launches nothing; a missing launcher never throws", async () => {
@@ -324,9 +325,10 @@ test("notice helper: dismissing the notice launches nothing; a missing launcher 
 
 test("notice helper: default launch is the terminal wrapper running claude (cc/unheld) or opencode --prompt (oc)", async () => {
   const h = mkdtemp();
+  // Test CC held_by
   mkStream(h, "hs", { held_by: "cc", held_at: iso(300) });
   withHome(h, {}, () => escalate("hs"));
-  const st = stubs("resolve");
+  const st = stubs("cc");
   fs.mkdirSync(path.join(h, ".config", "orchestrator"), { recursive: true });
   fs.writeFileSync(path.join(h, ".config", "orchestrator", "launch.json"), '{"mode":"terminal"}');
   // a stub terminal on PATH records its argv
@@ -335,10 +337,13 @@ test("notice helper: default launch is the terminal wrapper running claude (cc/u
   await waitFor(st.out);
   assert.equal(fs.readFileSync(st.out, "utf8").trim(), "-- claude /frood-next hs");
   fs.rmSync(st.out);
+  // Test OC held_by
   mkStream(h, "hs", { held_by: "oc", held_at: iso(300) });
-  runNotice(h, st, { ORCH_LAUNCH_CMD: "" });
-  await waitFor(st.out);
-  assert.equal(fs.readFileSync(st.out, "utf8").trim(), "-- opencode --prompt /frood-next hs");
+  const st2 = stubs("oc");
+  fs.writeFileSync(path.join(st2.bin, "xdg-terminal-exec"), `#!/bin/sh\necho "$@" >> "${st2.out}"\n`, { mode: 0o755 });
+  runNotice(h, st2, { ORCH_LAUNCH_CMD: "" });
+  await waitFor(st2.out);
+  assert.equal(fs.readFileSync(st2.out, "utf8").trim(), "-- opencode --prompt /frood-next hs");
 });
 
 test("notice helper: ORCH_NO_NOTIFY=1 does nothing", () => {
@@ -526,6 +531,24 @@ test("openEscalations: escalation ack key without verdict/run prefix stays open"
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, "escalations.jsonl"), JSON.stringify({ stream: "s", key: "plain-key", reason: "r" }) + "\n");
   withHome(h, {}, () => assert.equal(openEscalations("s").length, 1));
+});
+
+// A stream whose only escalations belong to closed or shipped tickets has nothing open: it is not orphaned,
+// and the desk must not page for it (the "0 escalation(s)" notices came from a recount that ignored this).
+test("streamOrphaned: escalations of closed/shipped tickets do not orphan the stream", () => {
+  for (const stage of ["closed", "shipped"]) {
+    const h = mkdtemp();
+    mkStream(h, "s", { repo: h });
+    writeTicket(h, "t1", stage);
+    const dir = path.join(h, ".config", "orchestrator", "desk-daemon");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "escalations.jsonl"), JSON.stringify({ stream: "s", key: "verdict:t1/worker-r1:done", reason: "r" }) + "\n");
+    withHome(h, {}, () => {
+      const r = streamOrphaned("s");
+      assert.equal(r.orphaned, false, `${stage} ticket: the stream is not orphaned`);
+      assert.equal(r.escalations.length, 0, `${stage} ticket: its escalation is not open`);
+    });
+  }
 });
 
 test("ticketResolved: closed/shipped true, open false, missing ticket false", () => {

@@ -240,7 +240,7 @@ test("5c. create refuses a changed-expectation bullet with no test: path, naming
   const c = mk();
   const bullets = "**Blast radius:**\n\n- `run()` in `bin/main.mjs` — unchanged; test: bin/demo.test.mjs\n- `parse()` in `bin/other.mjs` — changed\n";
   const mandate = path.join(c.root, "mandate-changed.md");
-  fs.writeFileSync(mandate, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n${bullets}\n`);
+  fs.writeFileSync(mandate, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n**Token surface:** none\n\n${bullets}\n`);
   const r = board(c, "create", "changed-no-test", "--mandate", mandate, "--scope", "bin/demo.mjs");
   assert.equal(r.status, 1, r.stderr);
   assert.match(r.stderr, /changes expectations but names no test path/);
@@ -250,7 +250,7 @@ test("5c. create refuses a changed-expectation bullet with no test: path, naming
   // Same bullet WITH a test path: create accepts it.
   const bulletsWithTest = "**Blast radius:**\n\n- `parse()` in `bin/other.mjs` — changed; test: bin/other.test.mjs\n";
   const mandate2 = path.join(c.root, "mandate-changed-with-test.md");
-  fs.writeFileSync(mandate2, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n${bulletsWithTest}\n`);
+  fs.writeFileSync(mandate2, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n**Token surface:** none\n\n${bulletsWithTest}\n`);
   const ok = board(c, "create", "changed-with-test", "--mandate", mandate2, "--scope", "bin/demo.mjs");
   assert.equal(ok.status, 0, ok.stderr);
   assert.deepEqual(ok.ticket.blast_radius, [{ caller: "`parse()` in `bin/other.mjs`", expect: "changed", test: "bin/other.test.mjs" }]);
@@ -260,13 +260,95 @@ test("5d. an expect starting with 'unchanged' (e.g. 'unchanged (reason)') counts
   const c = mk();
   const bullets = "**Blast radius:**\n\n- `run()` in `bin/main.mjs` — unchanged (reason); test: bin/demo.test.mjs\n- `parse()` in `bin/other.mjs` — expected: unchanged; must still pass\n";
   const mandate = path.join(c.root, "mandate-unchanged-reason.md");
-  fs.writeFileSync(mandate, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n${bullets}\n`);
+  fs.writeFileSync(mandate, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n**Token surface:** none\n\n${bullets}\n`);
   const r = board(c, "create", "unchanged-reason", "--mandate", mandate, "--scope", "bin/demo.mjs");
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(r.ticket.blast_radius, [
     { caller: "`run()` in `bin/main.mjs`", expect: "unchanged (reason)", test: "bin/demo.test.mjs" },
     { caller: "`parse()` in `bin/other.mjs`", expect: "expected: unchanged; must still pass" },
   ]);
+});
+
+test("5e. a bullet continued onto an indented line keeps its ; test: part and the ` — ` split", () => {
+  const c = mk();
+  const bullets = "**Blast radius:**\n\n- `run()` in `bin/main.mjs` — unchanged;\n  test: bin/demo.test.mjs\n- `parse()` in `bin/other.mjs`\n  — unchanged; test: bin/other.test.mjs\n- `load()` in `bin/load.mjs` — unchanged\n";
+  const mandate = path.join(c.root, "mandate-wrap.md");
+  fs.writeFileSync(mandate, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n**Token surface:** none\n\n${bullets}\n`);
+  const r = board(c, "create", "wrap-one", "--mandate", mandate, "--scope", "bin/**");
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.ticket.blast_radius, [
+    { caller: "`run()` in `bin/main.mjs`", expect: "unchanged", test: "bin/demo.test.mjs" },
+    { caller: "`parse()` in `bin/other.mjs`", expect: "unchanged", test: "bin/other.test.mjs" },
+    { caller: "`load()` in `bin/load.mjs`", expect: "unchanged" },
+  ]);
+});
+
+test("5i. a bullet whose first line ends with ; test: keeps its test across a continuation", () => {
+  const c = mk();
+  const bullets = "**Blast radius:**\n\n- `f()` in `a.mjs` — changes: raw name is normalised; test: tests/a.test.mjs\n  (also exercised by the desk smoke test)\n";
+  const mandate = path.join(c.root, "mandate-first-test.md");
+  fs.writeFileSync(mandate, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n**Token surface:** none\n\n${bullets}\n`);
+  const r = board(c, "create", "first-test", "--mandate", mandate, "--scope", "bin/demo.mjs");
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.ticket.blast_radius, [
+    { caller: "`f()` in `a.mjs`", expect: "changes: raw name is normalised (also exercised by the desk smoke test)", test: "tests/a.test.mjs" },
+  ]);
+});
+
+test("5j. a mid-text `test: none (doc)` with no continuation stays in caller (byte-identical to origin)", () => {
+  const c = mk();
+  const bullets = "**Blast radius:**\n\n- `run()` in `bin/main.mjs` — unchanged; test: none (doc)\n";
+  const mandate = path.join(c.root, "mandate-mid-text.md");
+  fs.writeFileSync(mandate, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n**Token surface:** none\n\n${bullets}\n`);
+  const r = board(c, "create", "mid-text", "--mandate", mandate, "--scope", "bin/demo.mjs");
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.ticket.blast_radius, [
+    { caller: "`run()` in `bin/main.mjs`", expect: "unchanged; test: none (doc)" },
+  ]);
+});
+
+test("5f. a blank line ends the current bullet but later bullets are still collected", () => {
+  const c = mk();
+  const bullets = "**Blast radius:**\n\n- `run()` in `bin/main.mjs` — unchanged\n  test: bin/demo.test.mjs\n\n- `parse()` in `bin/other.mjs` — stays intact; test: bin/other.test.mjs\n";
+  const mandate = path.join(c.root, "mandate-blank.md");
+  fs.writeFileSync(mandate, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n**Token surface:** none\n\n${bullets}\n`);
+  const r = board(c, "create", "blank-one", "--mandate", mandate, "--scope", "bin/demo.mjs");
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.ticket.blast_radius, [
+    { caller: "`run()` in `bin/main.mjs`", expect: "unchanged", test: "bin/demo.test.mjs" },
+    { caller: "`parse()` in `bin/other.mjs`", expect: "stays intact", test: "bin/other.test.mjs" },
+  ]);
+});
+
+test("5g. an indented `  - ` line is its own entry, not a continuation", () => {
+  const c = mk();
+  const bullets = "**Blast radius:**\n\n- `run()` in `bin/main.mjs` — unchanged\n  - `parse()` in `bin/other.mjs` — stays intact; test: bin/other.test.mjs\n";
+  const mandate = path.join(c.root, "mandate-indent.md");
+  fs.writeFileSync(mandate, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n**Token surface:** none\n\n${bullets}\n`);
+  const r = board(c, "create", "indent-one", "--mandate", mandate, "--scope", "bin/demo.mjs");
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.ticket.blast_radius, [
+    { caller: "`run()` in `bin/main.mjs`", expect: "unchanged" },
+    { caller: "`parse()` in `bin/other.mjs`", expect: "stays intact", test: "bin/other.test.mjs" },
+  ]);
+});
+
+test("5h. a flush-left non-bullet line ends the section; a Mandate without wraps parses as before", () => {
+  const c = mk();
+  const bullets = "**Blast radius:**\n\n- `run()` in `bin/main.mjs` — unchanged; test: bin/demo.test.mjs\nnotes: this is not a bullet\n- `parse()` in `bin/other.mjs` stays intact\n";
+  const mandate = path.join(c.root, "mandate-end.md");
+  fs.writeFileSync(mandate, `# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n**Token surface:** none\n\n${bullets}\n`);
+  const r = board(c, "create", "end-one", "--mandate", mandate, "--scope", "bin/demo.mjs");
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.ticket.blast_radius, [
+    { caller: "`run()` in `bin/main.mjs`", expect: "unchanged", test: "bin/demo.test.mjs" },
+  ]);
+  // the fixture Mandate (no continuation lines) parses exactly as before
+  const fixed = created(c, "as-before", "--title", "as before");
+  assert.equal(fixed.blast_radius.length, 3);
+  assert.deepEqual(fixed.blast_radius[0], { caller: "`run()` in `bin/main.mjs`", expect: "unchanged", test: "bin/demo.test.mjs" });
+  assert.equal(fixed.blast_radius[1].expect, "unchanged");
+  assert.equal(fixed.blast_radius[2].expect, "new caller only");
 });
 
 // atlas-m1: the Mandate's map answer. A repo without a map still answers ("no map"); silence is refused.
@@ -290,10 +372,56 @@ test("5b. a Mandate with no 'Atlas refs consulted / updated?' line is refused; a
   assert.match(empty.stderr, /no Atlas line/);
 
   // Both accepted shapes: the bold label with an answer, and a plain bullet. The fixture Mandate answers it.
-  const answered = board(c, "create", "atlas-answered", "--mandate", write("atlas-answered", `# Ticket\n\n${atlasLine}\n\n${bullets}`), "--scope", "bin/demo.mjs");
+  const answered = board(c, "create", "atlas-answered", "--mandate", write("atlas-answered", `# Ticket\n\n${atlasLine}\n\n**Token surface:** none\n\n${bullets}`), "--scope", "bin/demo.mjs");
   assert.equal(answered.status, 0, answered.stderr);
-  const bulletForm = board(c, "create", "atlas-bullet", "--mandate", write("atlas-bullet", `# Ticket\n\n- **Atlas refs consulted / updated?** docs/ATLAS.md#lending -> unchanged\n\n${bullets}`), "--scope", "bin/demo.mjs");
+  const bulletForm = board(c, "create", "atlas-bullet", "--mandate", write("atlas-bullet", `# Ticket\n\n- **Atlas refs consulted / updated?** docs/ATLAS.md#lending -> unchanged\n\n**Token surface:** none\n\n${bullets}`), "--scope", "bin/demo.mjs");
   assert.equal(bulletForm.status, 0, bulletForm.stderr);
+});
+
+// atlas-token: Token surface parsing at create — the label must END in `:` or `?`,
+// `none` is an answer, an empty label is refused (but a later answered one accepts),
+// prose without `:`/`?` is not a label, bullets and headings all count.
+test("5c-token. create refuses a Mandate without an answered Token surface line", () => {
+  const c = mk();
+  const bullets = "**Blast radius:**\n\n- `run()` in `bin/main.mjs` — unchanged\n";
+  const write = (name, text) => {
+    const p = path.join(c.root, `${name}.md`);
+    fs.writeFileSync(p, text);
+    return p;
+  };
+  const base = "# Ticket\n\n**Atlas refs consulted / updated?** no map\n\n";
+
+  // no line at all → refused
+  const none = board(c, "create", "ts-none", "--mandate", write("ts-none", base + bullets), "--scope", "bin/demo.mjs");
+  assert.equal(none.status, 1, none.stderr);
+  assert.match(none.stderr, /no Token surface line/);
+  assert.equal(fs.existsSync(ticketFile(c, "ts-none")), false);
+
+  // empty bold label → refused
+  const empty = board(c, "create", "ts-empty", "--mandate", write("ts-empty", base + "**Token surface:**\n\n" + bullets), "--scope", "bin/demo.mjs");
+  assert.equal(empty.status, 1, empty.stderr);
+  assert.match(empty.stderr, /no Token surface line/);
+
+  // prose line with no `:`/`?` is not a label → refused
+  const prose = board(c, "create", "ts-prose", "--mandate", write("ts-prose", base + "Token surface check is pending\n\n" + bullets), "--scope", "bin/demo.mjs");
+  assert.equal(prose.status, 1, prose.stderr);
+  assert.match(prose.stderr, /no Token surface line/);
+
+  // `**Token surface:** none` → accepted
+  const okNone = board(c, "create", "ts-none-ans", "--mandate", write("ts-none-ans", base + "**Token surface:** none\n\n" + bullets), "--scope", "bin/demo.mjs");
+  assert.equal(okNone.status, 0, okNone.stderr);
+
+  // bullet form → accepted
+  const okBullet = board(c, "create", "ts-bullet", "--mandate", write("ts-bullet", base + "- Token surface: B +40 — surface B adds this file\n\n" + bullets), "--scope", "bin/demo.mjs");
+  assert.equal(okBullet.status, 0, okBullet.stderr);
+
+  // `## Token surface: none` (heading) → accepted
+  const okHeading = board(c, "create", "ts-heading", "--mandate", write("ts-heading", base + "## Token surface: none\n\n" + bullets), "--scope", "bin/demo.mjs");
+  assert.equal(okHeading.status, 0, okHeading.stderr);
+
+  // empty label followed later by answered label → accepted (first empty does not refuse a later answer)
+  const okLater = board(c, "create", "ts-later", "--mandate", write("ts-later", base + "**Token surface:**\n\n**Token surface:** none\n\n" + bullets), "--scope", "bin/demo.mjs");
+  assert.equal(okLater.status, 0, okLater.stderr);
 });
 
 // Design case 6: ten claims, exactly one winner, and the board is left consistent.
@@ -1147,6 +1275,204 @@ test("phase 2 case 11: the 4th counted round blocks rounds_exhausted and records
   assert.match(after.stderr, /round needs stage working, ticket is blocked/);
 });
 
+test("extend: no extension → the 4th counted round still blocks rounds_exhausted (a)", () => {
+  const c = mk();
+  workingTicket(c, "x-no-ext");
+  const sha = landBlastFile(c);
+  for (let i = 1; i <= 3; i++) {
+    const r = round(c, "x-no-ext", { findingsMarker: `r${i}`, reviewed: sha });
+    assert.equal(r.status, 0, r.stderr);
+  }
+  const before = JSON.parse(bytes(ticketFile(c, "x-no-ext")));
+  assert.equal(before.senior.required, true, "a third counted round requires senior review");
+  const fourth = round(c, "x-no-ext", { findingsMarker: "r4", reviewed: sha });
+  assert.equal(fourth.status, 0, fourth.stderr);
+  assert.equal(fourth.ticket.stage, "blocked");
+  assert.equal(fourth.ticket.blocked.reason, "rounds_exhausted");
+  assert.equal(fourth.ticket.rounds.length, 3, "the refused 4th round is not recorded");
+  assert.equal(fs.existsSync(lockDir(c, "x-no-ext")), false, "leaving working drops the lock");
+});
+
+test("extend: blocked/rounds_exhausted → queued, claim again → round 4 records, senior still required → ready (b)+(g)", () => {
+  const c = mk();
+  workingTicket(c, "x-ext");
+  const sha = landBlastFile(c);
+  for (let i = 1; i <= 3; i++) {
+    const r = round(c, "x-ext", { findingsMarker: `r${i}`, reviewed: sha });
+    assert.equal(r.status, 0, r.stderr);
+  }
+  const blocked = round(c, "x-ext", { findingsMarker: "r4", reviewed: sha });
+  assert.equal(blocked.status, 0, blocked.stderr);
+  assert.equal(blocked.ticket.stage, "blocked");
+  assert.equal(blocked.ticket.blocked.reason, "rounds_exhausted");
+
+  // Owner grants one extra counted round from blocked: ticket -> queued, assignment + blocked cleared.
+  const ext = board(c, "extend", "x-ext", "--by", "human", "--rounds", "1", "--note", "owner approved the extra round in chat");
+  assert.equal(ext.status, 0, ext.stderr);
+  assert.equal(ext.ticket.stage, "queued", "extend from blocked goes to queued (EGM A)");
+  assert.equal(ext.ticket.assignment, null, "extend from blocked clears assignment");
+  assert.equal(ext.ticket.blocked, null, "extend from blocked clears blocked");
+  assert.equal(fs.existsSync(lockDir(c, "x-ext")), false, "extend from blocked drops the lock");
+  assert.equal(ext.ticket.extensions.length, 1);
+  assert.equal(ext.ticket.extensions[0].rounds, 1);
+  assert.equal(ext.ticket.extensions[0].by, "human");
+  assert.equal(ext.ticket.extensions[0].lap, 0);
+  assert.match(ext.ticket.extensions[0].note, /owner approved the extra round/);
+
+  // Claim re-takes the lock; the cap is now 4 so round 4 records.
+  const claimed = claim(c, "x-ext", "s1");
+  assert.equal(claimed.status, 0, claimed.stderr);
+  assert.equal(claimed.ticket.stage, "working");
+  assert.equal(fs.existsSync(lockDir(c, "x-ext")), true, "claim re-took the lock");
+
+  const fourth = round(c, "x-ext", { findingsMarker: "r4-after-ext", reviewed: sha });
+  assert.equal(fourth.status, 0, fourth.stderr);
+  assert.equal(fourth.ticket.rounds.length, 4, "round 4 is recorded after the extension");
+  assert.equal(fourth.ticket.rounds[3].counted, true);
+  assert.equal(fourth.ticket.stage, "working");
+  // Senior is still required (counted rounds 4 > 2); extension never waives it (g).
+  assert.equal(fourth.ticket.senior.required, true, "senior still required after extension");
+  assert.ok(fourth.ticket.senior.reasons.includes("counted rounds 4 > 2"), JSON.stringify(fourth.ticket.senior.reasons));
+
+  // Usual signoff/gates/ready path: senior signoff (paid) at the round-4 sha.
+  const sen = board(c, "signoff", "x-ext", "--by", "senior", "--owner", "s1", "--findings", fixture(c, "findings/senior.md"), "--receipt", fixture(c, "receipts/senior-paid.json"));
+  assert.equal(sen.status, 0, sen.stderr);
+  gatesOk(c, "x-ext");
+  const ok = board(c, "ready", "x-ext", "--owner", "s1");
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(ok.ticket.stage, "ready");
+  const lines = ok.stdout.trim().split("\n");
+  assert.equal(lines.length, 2, "ready prints the ticket, then the wake-up line");
+});
+
+test("extend: a 5th round after +1 blocks again (c)", () => {
+  const c = mk();
+  workingTicket(c, "x-ext5");
+  const sha = landBlastFile(c);
+  for (let i = 1; i <= 3; i++) assert.equal(round(c, "x-ext5", { findingsMarker: `r${i}`, reviewed: sha }).status, 0);
+  const blocked = round(c, "x-ext5", { findingsMarker: "r4", reviewed: sha });
+  assert.equal(blocked.ticket.stage, "blocked");
+  board(c, "extend", "x-ext5", "--by", "human", "--rounds", "1", "--note", "one more round, owner said yes in chat");
+  claim(c, "x-ext5", "s1");
+  // Round 4 records (cap now 4).
+  const fourth = round(c, "x-ext5", { findingsMarker: "r4-after-ext", reviewed: sha });
+  assert.equal(fourth.status, 0, fourth.stderr);
+  assert.equal(fourth.ticket.rounds.length, 4);
+  // A 5th round is still over the cap: blocks again.
+  const fifth = round(c, "x-ext5", { findingsMarker: "r5", reviewed: sha });
+  assert.equal(fifth.status, 0, fifth.stderr);
+  assert.equal(fifth.ticket.stage, "blocked");
+  assert.equal(fifth.ticket.blocked.reason, "rounds_exhausted");
+  assert.equal(fifth.ticket.rounds.length, 4, "the refused 5th round is not recorded");
+});
+
+test("extend: a 3rd extend is refused (d)", () => {
+  const c = mk();
+  workingTicket(c, "x-ext3");
+  const sha = landBlastFile(c);
+  for (let i = 1; i <= 3; i++) assert.equal(round(c, "x-ext3", { findingsMarker: `r${i}`, reviewed: sha }).status, 0);
+  round(c, "x-ext3", { findingsMarker: "r4", reviewed: sha }); // -> blocked
+  board(c, "extend", "x-ext3", "--by", "human", "--rounds", "1", "--note", "first extension, owner said yes");
+  claim(c, "x-ext3", "s1");
+  round(c, "x-ext3", { findingsMarker: "r4-after-ext", reviewed: sha }); // cap now 4, round 4 records
+  round(c, "x-ext3", { findingsMarker: "r5", reviewed: sha }); // -> blocked again (5th over cap of 4)
+  board(c, "extend", "x-ext3", "--by", "human", "--rounds", "1", "--note", "second extension, owner said yes again");
+  claim(c, "x-ext3", "s1");
+  round(c, "x-ext3", { findingsMarker: "r5-after-ext2", reviewed: sha }); // cap now 5, round 5 records
+  assert.equal(JSON.parse(bytes(ticketFile(c, "x-ext3"))).extensions.length, 2);
+  // A 3rd extend is refused: EXTEND_CAP counts ALL extensions per ticket.
+  const third = board(c, "extend", "x-ext3", "--by", "human", "--rounds", "1", "--note", "a third extension, owner said yes yet again");
+  assert.equal(third.status, 1, third.stderr);
+  assert.match(third.stderr, /already has 2 extensions/);
+  assert.equal(JSON.parse(bytes(ticketFile(c, "x-ext3"))).extensions.length, 2, "the refused 3rd extend is not recorded");
+});
+
+test("extend: refused without --by human, with a short note, and from ready (e)", () => {
+  const c = mk();
+  workingTicket(c, "x-ref");
+  const sha = landBlastFile(c);
+  round(c, "x-ref", { findingsMarker: "r1", reviewed: sha });
+  round(c, "x-ref", { findingsMarker: "r2", reviewed: sha });
+  round(c, "x-ref", { findingsMarker: "r3", reviewed: sha }); // cap reached
+
+  // Without --by human is a usage error (exit 2).
+  const noBy = board(c, "extend", "x-ref", "--rounds", "1", "--note", "owner approved the extra round in chat");
+  assert.equal(noBy.status, 2, noBy.stderr);
+
+  // Short note (< 20 chars) is refused (exit 1).
+  const short = board(c, "extend", "x-ref", "--by", "human", "--rounds", "1", "--note", "too short");
+  assert.equal(short.status, 1, short.stderr);
+  assert.match(short.stderr, /at least 20 characters/);
+
+  // --rounds 3 is refused.
+  const badRounds = board(c, "extend", "x-ref", "--by", "human", "--rounds", "3", "--note", "owner approved the extra round in chat");
+  assert.equal(badRounds.status, 1, badRounds.stderr);
+
+  // From ready is refused naming the stage.
+  editTicket(c, "x-ref", (t) => { t.stage = "ready"; });
+  const fromReady = board(c, "extend", "x-ref", "--by", "human", "--rounds", "1", "--note", "owner approved the extra round in chat");
+  assert.equal(fromReady.status, 1, fromReady.stderr);
+  assert.match(fromReady.stderr, /ticket is ready/);
+});
+
+test("extend: from working keeps the lock and assignment", () => {
+  const c = mk();
+  workingTicket(c, "x-work");
+  const before = JSON.parse(bytes(ticketFile(c, "x-work")));
+  assert.equal(before.stage, "working");
+  assert.equal(before.assignment.owner, "s1");
+  assert.equal(fs.existsSync(lockDir(c, "x-work")), true);
+  const ext = board(c, "extend", "x-work", "--by", "human", "--rounds", "2", "--note", "owner approved two extra rounds in chat");
+  assert.equal(ext.status, 0, ext.stderr);
+  assert.equal(ext.ticket.stage, "working", "extend from working stays working");
+  assert.equal(ext.ticket.assignment.owner, "s1", "extend from working keeps the assignment");
+  assert.equal(fs.existsSync(lockDir(c, "x-work")), true, "extend from working keeps the lock");
+  assert.equal(ext.ticket.extensions.length, 1);
+  assert.equal(ext.ticket.extensions[0].rounds, 2);
+  assert.equal(ext.ticket.extensions[0].lap, 0);
+});
+
+test("extend: dup-after-extend — re-recording the same review after an extension adds no round", () => {
+  const c = mk();
+  workingTicket(c, "x-dup-ext");
+  const sha = landBlastFile(c);
+  round(c, "x-dup-ext", { findingsMarker: "r1", reviewed: sha });
+  round(c, "x-dup-ext", { findingsMarker: "r2", reviewed: sha });
+  round(c, "x-dup-ext", { findingsMarker: "r3", reviewed: sha }); // at cap
+  board(c, "extend", "x-dup-ext", "--by", "human", "--rounds", "1", "--note", "owner approved the extra round in chat");
+  claim(c, "x-dup-ext", "s1");
+  // Re-record round 3 (same sha + findings) — the dup path runs before the cap check, so it succeeds.
+  const again = round(c, "x-dup-ext", { findingsMarker: "r3", reviewed: sha });
+  assert.equal(again.status, 0, again.stderr);
+  assert.equal(again.ticket.rounds.length, 3, "the dup adds no round");
+  assert.equal(again.ticket.stage, "working");
+  // A genuinely new review (round 4) records normally now that the cap is 4.
+  const fourth = round(c, "x-dup-ext", { findingsMarker: "r4-new", reviewed: sha });
+  assert.equal(fourth.status, 0, fourth.stderr);
+  assert.equal(fourth.ticket.rounds.length, 4);
+});
+
+test("round: a board-ticket max_rounds: 4 is honoured (4th round records, 5th blocks) (f-board)", () => {
+  const c = mk();
+  workingTicket(c, "x-max4");
+  const sha = landBlastFile(c);
+  // Set max_rounds: 4 on the board ticket directly (schema allows 1..5).
+  editTicket(c, "x-max4", (t) => { t.max_rounds = 4; });
+  for (let i = 1; i <= 4; i++) {
+    const r = round(c, "x-max4", { findingsMarker: `r${i}`, reviewed: sha });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.ticket.rounds.length, i, `round ${i} records under max_rounds: 4`);
+  }
+  assert.equal(JSON.parse(bytes(ticketFile(c, "x-max4"))).rounds.length, 4);
+  // A 5th round is still over the cap of 4: blocks again.
+  const fifth = round(c, "x-max4", { findingsMarker: "r5", reviewed: sha });
+  assert.equal(fifth.status, 0, fifth.stderr);
+  assert.equal(fifth.ticket.stage, "blocked");
+  assert.equal(fifth.ticket.blocked.reason, "rounds_exhausted");
+  assert.equal(fifth.ticket.rounds.length, 4, "the refused 5th round is not recorded");
+  assert.match(fifth.ticket.blocked.note, /over the cap of 4/);
+});
+
 test("round: re-recording the same review (same sha + findings) adds no round and never caps", () => {
   const c = mk();
   workingTicket(c, "p2-dup");
@@ -1450,6 +1776,47 @@ test("phase 2 case 13: senior is required by a critic, by a third counted round,
   assert.equal(r3.status, 0, r3.stderr);
   assert.equal(r3.ticket.senior.required, true);
   assert.ok(r3.ticket.senior.reasons.includes("guarded path: ops/release.sh"), JSON.stringify(r3.ticket.senior.reasons));
+});
+
+test("round: renaming a guarded file to an unguarded path still flags the old guarded path", () => {
+  // ops/release.sh is on main (adapter.base) before claim -> in base_sha; scope bin/** has no guarded path.
+  const c = mk();
+  commitInRepo(c, "ops/release.sh", "#!/bin/sh\nexit 0\n", "main: guarded file before claim");
+  workingTicket(c, "p2-rename");
+  git(c.wt, "merge", "-q", "main");
+  fs.mkdirSync(path.join(c.wt, "tools"), { recursive: true });
+  git(c.wt, "mv", "ops/release.sh", "tools/release.sh");
+  git(c.wt, "add", "-A");
+  git(c.wt, "commit", "-m", "rename ops/release.sh to tools/release.sh");
+  const sha = head(c);
+  const r = round(c, "p2-rename", { reviewed: sha });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.ticket.senior.required, true, JSON.stringify(r.ticket.senior.reasons));
+  assert.ok(r.ticket.senior.reasons.includes("guarded path: ops/release.sh"), JSON.stringify(r.ticket.senior.reasons));
+});
+
+test("round: deleting a guarded file still flags its old path", () => {
+  const c = mk();
+  commitInRepo(c, "ops/release.sh", "#!/bin/sh\nexit 0\n", "main: guarded file before claim");
+  workingTicket(c, "p2-delete");
+  git(c.wt, "merge", "-q", "main");
+  git(c.wt, "rm", "-q", "ops/release.sh");
+  git(c.wt, "commit", "-m", "delete ops/release.sh");
+  const sha = head(c);
+  const r = round(c, "p2-delete", { reviewed: sha });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.ticket.senior.required, true, JSON.stringify(r.ticket.senior.reasons));
+  assert.ok(r.ticket.senior.reasons.includes("guarded path: ops/release.sh"), JSON.stringify(r.ticket.senior.reasons));
+});
+
+test("round: a non-ASCII guarded path is matched unquoted", () => {
+  const c = mk();
+  workingTicket(c, "p2-nonascii");
+  const sha = commitFile(c, "ops/é.sh", "#!/bin/sh\nexit 0\n", "ticket: non-ASCII guarded file");
+  const r = round(c, "p2-nonascii", { reviewed: sha });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.ticket.senior.required, true, JSON.stringify(r.ticket.senior.reasons));
+  assert.ok(r.ticket.senior.reasons.includes("guarded path: ops/é.sh"), JSON.stringify(r.ticket.senior.reasons));
 });
 
 test("round: guarded paths main gained after base_sha do not count when the branch merged main", () => {
@@ -2268,7 +2635,7 @@ test("scope create: a --scope entry on the hard deny list is refused", () => {
 test("scope create: an open-ended Mandate Scope is refused", () => {
   const c = mk();
   const mandate = path.join(c.root, "scope-open.md");
-  fs.writeFileSync(mandate, `# Ticket x\n\n**Atlas refs consulted / updated?** no map\n\n**Scope:** and any doc line found\n\n**Blast radius:**\n\n- \`run()\` in \`bin/main.mjs\` — unchanged; test: bin/demo.test.mjs\n`);
+  fs.writeFileSync(mandate, `# Ticket x\n\n**Atlas refs consulted / updated?** no map\n\n**Token surface:** none\n\n**Scope:** and any doc line found\n\n**Blast radius:**\n\n- \`run()\` in \`bin/main.mjs\` — unchanged; test: bin/demo.test.mjs\n`);
   const r = board(c, "create", "scope-open", "--mandate", mandate, "--scope", "bin/**");
   assert.equal(r.status, 1, r.stderr);
   assert.match(r.stderr, /board: mandate scope is open-ended: "\*\*Scope:\*\* and any doc line found"/);
@@ -2278,7 +2645,7 @@ test("scope create: an open-ended Mandate Scope is refused", () => {
 test("scope create: an open-ended grant under a ## Scope heading, wrapped across lines, is refused whole", () => {
   const c = mk();
   const mandate = path.join(c.root, "scope-open-h.md");
-  fs.writeFileSync(mandate, `# Ticket x\n\n**Atlas refs consulted / updated?** no map\n\n## Scope\nMay touch:\n- bin/a.mjs\n- README.md, and any doc\n  line found\n\n## Blast radius\n\n- \`run()\` in \`bin/main.mjs\` — unchanged; test: bin/demo.test.mjs\n`);
+  fs.writeFileSync(mandate, `# Ticket x\n\n**Atlas refs consulted / updated?** no map\n\n**Token surface:** none\n\n## Scope\nMay touch:\n- bin/a.mjs\n- README.md, and any doc\n  line found\n\n## Blast radius\n\n- \`run()\` in \`bin/main.mjs\` — unchanged; test: bin/demo.test.mjs\n`);
   const r = board(c, "create", "scope-open-h", "--mandate", mandate, "--scope", "bin/**");
   assert.equal(r.status, 1, r.stderr);
   assert.match(r.stderr, /board: mandate scope is open-ended: "- README.md, and any doc line found"/);
@@ -2287,7 +2654,7 @@ test("scope create: an open-ended grant under a ## Scope heading, wrapped across
 
 function scopeMandate(c, name, scopeBody) {
   const mandate = path.join(c.root, `${name}.md`);
-  fs.writeFileSync(mandate, `# Ticket x\n\n**Atlas refs consulted / updated?** no map\n\n${scopeBody}\n\n**Blast radius:**\n\n- \`run()\` in \`bin/main.mjs\` — unchanged; test: bin/demo.test.mjs\n`);
+  fs.writeFileSync(mandate, `# Ticket x\n\n**Atlas refs consulted / updated?** no map\n\n**Token surface:** none\n\n${scopeBody}\n\n**Blast radius:**\n\n- \`run()\` in \`bin/main.mjs\` — unchanged; test: bin/demo.test.mjs\n`);
   return board(c, "create", name, "--mandate", mandate, "--scope", "bin/**");
 }
 
@@ -2314,7 +2681,7 @@ test("scope create: a negated grant phrase in the Scope section is accepted", ()
 test("scope create: 'No need to ask, edit any file as needed' is open-ended and refused", () => {
   const c = mk();
   const mandate = path.join(c.root, "scope-no-need.md");
-  fs.writeFileSync(mandate, `# Ticket x\n\n**Atlas refs consulted / updated?** no map\n\n**Scope:** No need to ask, edit any file as needed\n\n**Blast radius:**\n\n- \`run()\` in \`bin/main.mjs\` — unchanged; test: bin/demo.test.mjs\n`);
+  fs.writeFileSync(mandate, `# Ticket x\n\n**Atlas refs consulted / updated?** no map\n\n**Token surface:** none\n\n**Scope:** No need to ask, edit any file as needed\n\n**Blast radius:**\n\n- \`run()\` in \`bin/main.mjs\` — unchanged; test: bin/demo.test.mjs\n`);
   const r = board(c, "create", "scope-no-need", "--mandate", mandate, "--scope", "bin/**");
   assert.equal(r.status, 1, r.stderr);
   assert.match(r.stderr, /board: mandate scope is open-ended:/);
@@ -2325,7 +2692,7 @@ test("scope create: 'No need to ask, edit any file as needed' is open-ended and 
 test("scope create: an open-ended grant naming backticked paths all in --scope is accepted", () => {
   const c = mk();
   const mandate = path.join(c.root, "scope-ok-bt.md");
-  fs.writeFileSync(mandate, `# Ticket x\n\n**Atlas refs consulted / updated?** no map\n\n**Scope:** \`bin/a.mjs\` and \`bin/b.mjs\`, as needed.\n\n**Blast radius:**\n\n- \`run()\` in \`bin/main.mjs\` — unchanged; test: bin/demo.test.mjs\n`);
+  fs.writeFileSync(mandate, `# Ticket x\n\n**Atlas refs consulted / updated?** no map\n\n**Token surface:** none\n\n**Scope:** \`bin/a.mjs\` and \`bin/b.mjs\`, as needed.\n\n**Blast radius:**\n\n- \`run()\` in \`bin/main.mjs\` — unchanged; test: bin/demo.test.mjs\n`);
   const r = board(c, "create", "scope-ok-bt", "--mandate", mandate, "--scope", "bin/**");
   assert.equal(r.status, 0, r.stderr);
 });
@@ -2333,7 +2700,7 @@ test("scope create: an open-ended grant naming backticked paths all in --scope i
 test("scope create: an open-ended grant naming exact paths all in --scope is accepted", () => {
   const c = mk();
   const mandate = path.join(c.root, "scope-ok.md");
-  fs.writeFileSync(mandate, `# Ticket x\n\n**Atlas refs consulted / updated?** no map\n\n**Scope:** bin/a.mjs and any doc line found\n\n**Blast radius:**\n\n- \`run()\` in \`bin/main.mjs\` — unchanged; test: bin/demo.test.mjs\n`);
+  fs.writeFileSync(mandate, `# Ticket x\n\n**Atlas refs consulted / updated?** no map\n\n**Token surface:** none\n\n**Scope:** bin/a.mjs and any doc line found\n\n**Blast radius:**\n\n- \`run()\` in \`bin/main.mjs\` — unchanged; test: bin/demo.test.mjs\n`);
   const r = board(c, "create", "scope-ok", "--mandate", mandate, "--scope", "bin/**");
   assert.equal(r.status, 0, r.stderr);
 });
@@ -2574,7 +2941,7 @@ test("scope on a queued ticket adds an EGM trigger and re-pends; on working it r
 
 // ---------------------------------------------------------------- scope: blast radius re-parse
 function blastText(name, bullets) {
-  return `# Ticket ${name}\n\n**Atlas refs consulted / updated?** no map\n\n**Blast radius:**\n\n${bullets.join("\n")}\n`;
+  return `# Ticket ${name}\n\n**Atlas refs consulted / updated?** no map\n\n**Token surface:** none\n\n**Blast radius:**\n\n${bullets.join("\n")}\n`;
 }
 function blastMandate(root, name, bullets) {
   const mandate = path.join(root, `${name}.md`);

@@ -284,6 +284,19 @@ test("timeline: sort key is (at, source, JSON of ref)", () => {
   assert.equal(rows[2].source, "desk"); // cc < desk at same at
 });
 
+test("timeline: REF_SORT_KEY does not surface in row copies (non-enumerable)", () => {
+  const gen = function* () {
+    yield { at: "2026-11-27T09:03:11Z", source: "cc", session: "s1", ref: { file: "/a.md", line: 1 } };
+  };
+  const rows = timeline({ sources: [gen] });
+  const copy = { ...rows[0] };
+  // The precomputed sort key must not be copied by spread (non-enumerable).
+  assert.deepEqual(Object.keys(copy).sort(), ["at", "ref", "session", "source"]);
+  assert.equal(Object.getOwnPropertySymbols(copy).length, 0, "no symbol key copied");
+  // JSON round-trip is unaffected.
+  assert.equal(JSON.stringify(copy), JSON.stringify(rows[0]));
+});
+
 test("timeline: deterministic — same inputs twice -> identical JSON", () => {
   const gen = function* () {
     yield { at: "2026-11-27T09:03:11Z", source: "cc", session: "s1", ref: { file: "/b.md" } };

@@ -119,6 +119,19 @@ function shq(s) {
   return `'${String(s).replace(/'/g, `'\\''`)}'`;
 }
 
+// The account's real home, read from the passwd database. os.homedir() follows $HOME and would
+// resolve to a redirected (temporary) home; os.userInfo().homedir does not. Falls back to the
+// inherited HOME when the passwd lookup is unavailable.
+function realHome() {
+  try {
+    const h = os.userInfo().homedir;
+    if (h) return h;
+  } catch {
+    // fall through to the inherited HOME
+  }
+  return process.env.HOME || "/";
+}
+
 function timeoutS() {
   const v = Number(process.env.TRAIN_BATCH_TIMEOUT_S || 3600);
   if (!Number.isFinite(v) || v <= 0) throw new Error("invalid TRAIN_BATCH_TIMEOUT_S");
@@ -495,20 +508,41 @@ function buildPhaseScript({ scratchDir, gates, runAtlas, ticketIds, logDir, labe
     '  echo "@@STEP_BEGIN $_label"',
     '  echo "@@STEP_END $_label $_rc $((_end - _start))"',
     "}",
+    // The atlas pytest step runs with the ACCOUNT's real home. python resolves the user
+    // site-packages (where pytest is installed) from $HOME, so a redirected HOME (a temp
+    // dir) hides pytest and the step fails for a reason unrelated to the code under test.
+    // os.userInfo().homedir reads the passwd database and survives the redirect; the
+    // inherited HOME is only a fallback. Every other step keeps the inherited environment.
+    `TB_REAL_HOME=${shq(realHome())}`,
+    "run_step_realhome() {",
+    '  _label="$1"; _log="$2"; shift 2',
+    '  _start=$(date +%s)',
+    '  HOME="$TB_REAL_HOME" timeout -s TERM -k 60 "$TBS" "$@" >"$_log" 2>&1 &',
+    "  tb_step_pid=$!",
+    '  wait "$tb_step_pid"; _rc=$?',
+    '  tb_step_pid=""',
+    '  _end=$(date +%s)',
+    '  echo "@@STEP_BEGIN $_label"',
+    '  echo "@@STEP_END $_label $_rc $((_end - _start))"',
+    "}",
     `cd "$SCRATCH"`,
   ];
   let n = 0;
-  const addStep = (kind, argvLabel, argv, timed = true) => {
+  const addStep = (kind, argvLabel, argv, timed = true, runner = null) => {
     n += 1;
     const log = path.join(logDir, `run-${n}-${kind}.log`);
-    lines.push(`${timed ? "run_step" : "run_step_notimeout"} ${shq(argvLabel)} ${shq(log)} ${argv.map(shq).join(" ")}`);
+    const fn = runner || (timed ? "run_step" : "run_step_notimeout");
+    lines.push(`${fn} ${shq(argvLabel)} ${shq(log)} ${argv.map(shq).join(" ")}`);
   };
   for (const entry of gates) addStep("gate", entry.join(" "), entry);
   if (runAtlas) {
     const py = fs.existsSync(path.join(scratchDir, ".venv", "bin", "python"))
       ? path.join(scratchDir, ".venv", "bin", "python")
       : "python3";
-    addStep("atlas", "pytest tests/test_atlas.py", [py, "-m", "pytest", "tests/test_atlas.py", "-q"]);
+    // The atlas step runs with the account's real HOME so a redirected HOME cannot hide the
+    // user site-packages where pytest lives (the same rule ops/train.sh applies to its
+    // pytest child). No other step changes environment.
+    addStep("atlas", "pytest tests/test_atlas.py", [py, "-m", "pytest", "tests/test_atlas.py", "-q"], true, "run_step_realhome");
   }
   for (const id of ticketIds) {
     addStep("train", `train.sh ${id}`, ["bash", path.join(scratchDir, "ops", "train.sh"), id], false);

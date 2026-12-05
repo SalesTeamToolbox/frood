@@ -19,7 +19,7 @@ Write the plan where the repo keeps plans (`.claude/plans/plan-<slug>.md`, or
 `.opencode/plans/plan-<slug>.md` if the repo already keeps them there) or, from a
 Plan-mode session, `~/.claude/plans/<slug>.md` (Claude Code) / `~/.opencode/plan/<slug>.md` (OpenCode).
 Either way the file must hold: backlog in build order, hard constraints, per-module
-pass bars, the repo's gates. New plans with real design choices get an EGM review
+pass bars, `Token surface:` per module (surfaces A–D, budget, cheaper option), the repo's gates. New plans with real design choices get an EGM review
 first (below). Present the plan, then build.
 
 ## 3. Execute
@@ -61,7 +61,7 @@ fails; never block on it.
 4. Orchestrator re-runs tests, verifies pass, writes receipt — **no critic round**
 5. If tests fail → worker fixes (max 2 retries, same agent + `--session`), then if still failing → escalate to full orchestration
 
-**Nvidia 429:** worker-nvidia has no monthly quota — only per-minute rate limits (429). On 429: wait the `retryAfterMs` (default 5 min), nudge the same session with `--resume`, do NOT fall back to the next model. Pool-health marks it `rate-limit` (short), not `quota` (long). Per-ticket exception: if worker-nvidia dropped (receipt exit `timeout`/`stalled`) on 2 earlier rounds of the same run dir, the next round leaves worker-nvidia out. A Mandate or revision whose edit must write a literal model special token (`<s>`, `</s>`) is not routed to worker-nvidia (use `--role worker-strong` or another pool), or the Mandate spells the string through an escape the worker types instead (e.g. `'\x3cs>'` in a JS string, `printf '\x3cs>'`, `sed 's/X/\x3cs>/'`), and the orchestrator checks the committed line.
+**Nvidia 429:** worker-nvidia has no monthly quota — only per-minute rate limits (429). On 429: wait the `retryAfterMs` (default 5 min), nudge the same session with `--resume`, do NOT fall back to the next model. Pool-health marks it `rate-limit` (short), not `quota` (long). Per-ticket exception: if worker-nvidia dropped (receipt exit `timeout`/`stalled`) on 2 earlier rounds of the same run dir, the next round leaves worker-nvidia out. A Mandate or revision whose edit must write a literal model special token that Nemotron cannot write reliably (`<s>`; flaky: `<|im_end|>`, `<think>`; probes in `.opencode/reports/nemotron-special-tokens/probes.md`) is not routed to worker-nvidia (use `--role worker-strong` or another pool), or the Mandate spells the string through an escape the worker types instead (e.g. `'\x3cs>'` in a JS string, `printf '\x3cs>'`, `sed 's/X/\x3cs>/'`), and the orchestrator checks the committed line.
 
 **At every module boundary (session hygiene — a long session re-reads its whole context every turn):**
 1. Write/replace the `## Handoff` section at the top of the plan file: done (with shas), next module and its first
@@ -89,9 +89,10 @@ fails; never block on it.
      - **Ticket and close:** group related items (one ticket per area; at most 5 tickets; when there are more groups, fold the smallest into one `misc` ticket). Run `/frood-ticket` steps 1–5 for each (Mandate with blast radius, `board create`, plan file, stream; skip its step 6 offer), `mark` each item with its ticket id, write the handoff (`--status done` now passes), show the handoff card listing the new streams, then archive this session (`archive_session self`; the button click is the owner's yes). On partial failure, stop at the first failing `/frood-ticket`, do not write done and do not archive; report which items were marked and which were not.
      - **Not now:** no `mark`, no done; run `handoff.mjs write --stream <n> --next "follow-ups open: <n>"` (status stays `active`), then the normal card below, so `/frood-next` still lists this stream.
    - When items are open and this session is nested (`get_session self` shows `parentSessionId`): never ticket or archive itself. Write the handoff without `--status done`, and the report carries `FOLLOW-UPS: <n> open in <plan>#handoff`; the parent runs the question above.
-4. End the message with the **handoff card**, nothing after it. Above the card write at most 5 lines. Receipts,
-   test output, findings and reasoning go in the plan file and the reports, and the card links them. They are
-   never pasted into chat. Use the same card for every stop (module boundary, a question for the owner, a block)
+4. End the message with the **handoff card**: READY and DONE cards have nothing after it; WAITING, NEEDS YOU and
+   BLOCKED cards end with the one-line status fence below, and nothing after that. Above the card write at most 5
+   lines. Receipts, test output, findings and reasoning go in the plan file and the reports, and the card links them.
+   They are never pasted into chat. Use the same card for every stop (module boundary, a question for the owner, a block)
    so the owner reads only the first line and `You:`. Every line is plain language first, machine refs in
    parentheses: a stranger must understand what shipped and what is next without knowing ticket slugs or shas.
 
@@ -115,6 +116,17 @@ fails; never block on it.
    (stream finished; `Next:` is `—`). Never READY with items under `You:`. Every line fits in 100 characters.
    Omit a line only when it would be `none` (`You:` and `Next:` are always shown); `Pace:` and `Reset:` have their
    own omit rules below.
+
+   When `<STATUS>` is WAITING, NEEDS YOU or BLOCKED, append after the card exactly one fenced block tagged `bash`
+   holding one line — no `$`, no output in the fence, nothing after it:
+
+   ```bash
+   node {{ORCH_REPO}}/bin/status.mjs <tickets this stream waits on>
+   ```
+
+   The desktop app puts a Run button on a single-line bash fence, so the owner clicks it to see what is held, why
+   and what shipped without a model turn in this session: ask status there, not here. READY and DONE cards end at
+   the card — nothing after it.
 
    `Pace:` is the first stdout line of `node {{ORCH_REPO}}/bin/cc-pace.mjs status`; omit it when the pace is off
    (status prints `OFF …`). `Reset:` is the top (first) line of `node {{ORCH_REPO}}/bin/cc-pace.mjs advise`
@@ -182,6 +194,7 @@ fails; never block on it.
    - a **BLOCKED** or **NEEDS YOU** status;
    - the plan has no next module;
    - the critic's max rounds were reached;
+     - ask the owner; on yes, give them the exact command: `board.mjs extend <id> --by human --rounds 1|2 --note "<reason (≥20 chars)>"` — extends this lap's cap by 1..2 counted rounds, at most 2 extensions per ticket.
    - EGM is required and not approved.
    In those cases, and when the setting prints `false`, ask with the options below.
 
@@ -230,6 +243,8 @@ waits on an unshipped one, or overlaps an OLDER queued EGM-cleared ticket that h
 priority, adapter `queue_priority_hours`, default 48) (`held`, with the reason), and lists a ticket whose `depends:`
 names an id not on the board (`unknown`; fix the typo). Dispatch the older queued ticket first rather than around it. If that older ticket is itself stuck (held, or waiting on a `depends:`), the hold still
 lasts until its window ends: dispatch it, close it, or set `queue_priority_hours: 0` for the repo.
+
+To start a queued ticket in one step: `node {{ORCH_REPO}}/bin/ticket-start.mjs <id> --stream <name> --owner <your session>` (exit 3 = held: do not wait in this session).
 
 <!-- cc-only -->
 One desktop session per ticket of the first group, each running `/frood-next <stream>` for that ticket's stream.
@@ -289,6 +304,9 @@ this session drives itself (its own critic and merge) gets `"driver": "session"`
    the repo has none — the line is still written. The critic holds the commit to it: a renamed, moved
    or reshaped symbol/route/page/model the map references without a same-commit map update is a major
    finding. `board.mjs create` refuses a Mandate without the line (board.md §create).
+   **Token surface (required):** every Mandate carries `Token surface: none | <surfaces + budget + cheaper
+   option>`; `board.mjs create` refuses one without it. The worker pastes `token-check` output; the critic
+   writes the TOKEN SURFACE section.
    **Process safety (required, verbatim in every Mandate):** every child process a test or tool starts has a
    timeout (`spawnSync(…, { timeout })`, `timeout <s>` around each test run) and no test leaves a process behind.
    Never `pkill`, `killall` or `kill $(pgrep -f …)` — a name pattern also matches oc-worker and the worker's own
@@ -296,6 +314,7 @@ this session drives itself (its own critic and merge) gets `"driver": "session"`
    the suite for a whole round). Kill one pid read from `ps`, and only a process this run started.
 
    **Installer rule (required, verbatim in every Mandate):** Never run an installer (`orchestrator/bin/install.mjs`, `ops/install.mjs`, or any other install script) from a worktree unless `ORCH_HOME` points at a scratch directory: without it the installer writes to the real home. Installing is the orchestrator's job, from main, after ship.
+   **Commit rule (required, verbatim in every Mandate):** Commit each coherent piece on the ticket branch as soon as its tests pass — do not hold every edit for one commit at the end: a run that times out keeps its commits, and a resumed run continues from them.
    **When the repo has `.opencode/board/adapter.json`, every ticket is created and moved through
    `node {{ORCH_REPO}}/bin/board.mjs`** — `create` → `egm approve|waive` →
    `claim` → `oc-worker --ticket <id> --owner <session>` (which calls `board attach` itself) →
@@ -373,7 +392,7 @@ this session drives itself (its own critic and merge) gets `"driver": "session"`
    shipped verification (prod sha readback) is deferred to the next session
    start or a desk event. Workers never push, merge or deploy.
    After the train lands a ticket on the base branch, a top-level parent pushes the local base branch (short
-   name, e.g. `main`) from the main checkout when
+   name, e.g. `main`) from the main checkout, after the merged-tree gate passes, when
    `node {{ORCH_REPO}}/bin/settings.mjs get auto_push` prints `true` (Standing rule **Push the base branch after
    a landing**). Workers and nested sessions never push.
 
@@ -446,6 +465,11 @@ If vision was used, receipt includes: `vision: { images_detected: N, total_bytes
   - `node {{ORCH_REPO}}/bin/board.mjs` shows the ticket `shipped`;
   - after `node {{ORCH_REPO}}/bin/install.mjs` installs the landed text, `install.mjs --check` exits 0. If
     `--check` still fails, do not push; report the drift;
+  - the merged tree passes: `node {{ORCH_REPO}}/bin/merged-gate.mjs --repo <repo>` exits 0. It re-runs the adapter
+    gates and `tests/test_atlas.py` in a scratch worktree at the merged HEAD (it waits on the box-wide suite lock). On
+    exit 1 do not push: show a **NEEDS YOU** card with the sha and the `FAIL` line it prints, and the log path; leave
+    the merge in place for the owner. On exit 2, do not push; report the refusal. Right before the push,
+    `git -C <repo> rev-parse HEAD` must still be the sha its `PASS` line printed; if HEAD moved, run the gate again.
   - `node {{ORCH_REPO}}/bin/settings.mjs get auto_push` prints `true`.
   Then run a plain `git -C <repo> push origin <base-branch>`. `<repo>` is the main checkout, never a ticket
   worktree. `<base-branch>` is the adapter `base` without the `origin/` prefix (e.g. `main`). Rules:

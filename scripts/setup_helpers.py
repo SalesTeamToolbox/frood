@@ -160,7 +160,7 @@ def setup_windows_service(project_dir: str, action: str = "install") -> None:
         print("========================================")
         print("")
         print("Dashboard: http://localhost:8000")
-        print("LLM Proxy: http://localhost:8000/llm/v1")
+        print("Claude Code gateway: http://localhost:8000/gw (run: python frood-cc-launcher.py)")
         print("")
         print("Commands:")
         print("  net start frood     - Start")
@@ -329,23 +329,22 @@ def run_windows_setup(project_dir: str) -> None:
 
     print()
 
-    # Step 3: Set environment variables
-    print("Step 3: Setting environment variables for Claude Code proxy...")
+    # Step 3: Point at the Claude Code gateway. No persisted env vars: a global
+    # ANTHROPIC_BASE_URL would route every Claude Code session through the
+    # gateway without a token, and setx of a token would persist a secret.
+    print("Step 3: Claude Code gateway configuration...")
     print("-" * 40)
-
-    env_vars = [
-        ("ANTHROPIC_BASE_URL", "http://localhost:8000/llm/v1"),
-        ("ANTHROPIC_API_KEY", "dummy"),
-        ("ANTHROPIC_MODEL", "qwen3.6-plus-free"),
-    ]
-
-    for var_name, var_value in env_vars:
-        result = subprocess.run(["setx", var_name, var_value], capture_output=True, text=True)
-        if result.returncode == 0:
-            print(f"  {var_name} = {var_value} [OK]")
-        else:
-            print(f"  {var_name} = {var_value} [FAILED]")
-
+    print("No ANTHROPIC_* variable is persisted by setup.")
+    print(
+        "Machines set up by an older Frood may still carry ANTHROPIC_* variables;"
+        " clear them with: python scripts/setup_helpers.py windows-uninstall"
+        " or agent42-disable-proxy.bat."
+    )
+    print()
+    print("Start Claude Code through Frood with:")
+    print("  python frood-cc-launcher.py [all|go|zen|nvidia|cc|status]")
+    print("Modes: all (default), go, zen, nvidia, cc, status, handover.")
+    print("See .claude/commands/frood-cc.md for the mode descriptions.")
     print()
     print("=" * 60)
     print(" Windows Setup Complete!")
@@ -356,16 +355,35 @@ def run_windows_setup(project_dir: str) -> None:
     print()
     print("Access points:")
     print("  Dashboard:   http://localhost:8000")
-    print("  LLM Proxy:   http://localhost:8000/llm/v1")
+    print("  Gateway:     http://localhost:8000/gw (run: python frood-cc-launcher.py)")
     print("  n8n:         http://localhost:5678 (if installed)")
     print()
     print("To switch models in Claude Code:")
-    print("  /model qwen3.6-plus-free")
-    print("  /model claude-sonnet-4-6")
+    print("  python frood-cc-launcher.py <mode>   # then /model in Claude Code")
+    print("Modes: all, go, zen, nvidia, cc, status, handover.")
     print()
-    print("To disable proxy and use Claude Code subscription:")
-    print("  python scripts/setup_helpers.py windows-uninstall")
+    print("To return to the Claude Code subscription:")
+    print("  python frood-cc-launcher.py cc")
     print()
+
+
+def run_windows_uninstall(project_dir: str) -> None:
+    """Uninstall Frood/n8n Windows services and clear legacy proxy env vars.
+
+    Clears the ANTHROPIC_BASE_URL / ANTHROPIC_API_KEY / ANTHROPIC_MODEL
+    variables persisted by the old Step 3 (empty-string setx), so a plain
+    `claude` session no longer routes to the retired, tokenless proxy URL.
+    Empty-string setx is cleanup, not persistence of a value.
+    """
+    setup_windows_service(project_dir, "uninstall")
+    setup_n8n_service(project_dir, "uninstall")
+
+    for var in ["ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL"]:
+        subprocess.run(["setx", var, ""], capture_output=True, timeout=30)
+    print("Windows services uninstalled and legacy proxy env vars cleared.")
+    print("Start Claude Code through Frood with:")
+    print("  python frood-cc-launcher.py [all|go|zen|nvidia|cc|status]")
+    print("See .claude/commands/frood-cc.md for the mode descriptions.")
 
 
 # ---------------------------------------------------------------------------
@@ -1310,12 +1328,7 @@ if __name__ == "__main__":
 
     elif cmd == "windows-uninstall":
         project_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        setup_windows_service(project_dir, "uninstall")
-        setup_n8n_service(project_dir, "uninstall")
-        # Clear env vars
-        for var in ["ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL"]:
-            subprocess.run(["setx", var, ""], capture_output=True)
-        print("Windows services uninstalled and proxy env vars cleared.")
+        run_windows_uninstall(project_dir)
 
     elif cmd == "install-atlas":
         if len(sys.argv) < 3:

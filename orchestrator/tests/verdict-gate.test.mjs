@@ -5,6 +5,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { gate } from "../bin/verdict-gate.mjs";
 
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const FIX = path.join(HERE, "fixtures", "verdict-gate");
+const gw = (r) => fs.readFileSync(path.join(FIX, `gw-t4-${r}.md`), "utf8");
+
 const doc = (verdict, blast, findings = "1. [minor] a.py:1 — nit — none", tokens = "- ok — no token surface") =>
   `VERDICT: ${verdict}\nTESTS: pytest -> 10 passed\nBLAST RADIUS:\n${blast}\nTOKEN SURFACE:\n${tokens}\n${findings}\nSENIOR_REVIEW: not-needed — small`;
 
@@ -605,5 +609,156 @@ test("agent contracts: every numbered-findings template has a RESOLVED: section 
   for (const f of withTemplate) {
     const text = fs.readFileSync(path.join(dir, f), "utf8");
     assert.ok(text.includes("RESOLVED:"), `${f} has the numbered template but no RESOLVED: section`);
+  }
+});
+
+// ---------------- EGM-revised: fixed-marked [major]/[blocker] recaps (this ticket) ----------------
+
+test("gw-t4 r5/r6: a [major] re-listed as fixed after the first separator resolves; r4's open major stays", () => {
+  const r4 = gate(gw("r4"));
+  assert.equal(r4.effective, "CHANGES_REQUESTED", "r4: critic CHANGES_REQUESTED with an open major");
+  assert.equal(r4.majors.length, 1);
+  assert.deepEqual(r4.resolved, []);
+  const r5 = gate(gw("r5"));
+  assert.equal(r5.effective, "APPROVED", "r5: `--no-check` never read — **fixed**: is resolved");
+  assert.deepEqual(r5.majors, []);
+  assert.equal(r5.resolved.length, 1);
+  assert.match(r5.resolved[0], /--no-check/);
+  const r6 = gate(gw("r6"));
+  assert.equal(r6.effective, "APPROVED", "r6: r4's `--no-check` never read — still fixed: is resolved");
+  assert.deepEqual(r6.majors, []);
+  assert.equal(r6.resolved.length, 1);
+  assert.match(r6.resolved[0], /r4's/);
+});
+
+test("fixed-marked major: resolved forms (APPROVED)", () => {
+  const approved = [
+    "1. [major] X — fixed:",
+    "1. [major] X — **fixed**:",
+    "1. [major] X — still fixed:",
+    "1. [major] X — now resolved:",
+    "1. [major] X — *fixed*.",
+    "1. [major] X — _resolved_,",
+    "1. [major] X — fixed",
+    "1. [major] X — fixed, more detail",
+    "1. [blocker] B — fixed.",
+    // (a) code spans never count as negation: `` `not fixed` `` inside backticks is invisible
+    "1. [major] X — fixed: \`not fixed\` inside a code span stays fixed",
+  ];
+  for (const l of approved) {
+    const r = gate(doc("APPROVED", "- a.py:1 — unchanged", l));
+    assert.equal(r.effective, "APPROVED", `expected APPROVED: ${l}`);
+    assert.deepEqual(r.majors, [], `no open majors: ${l}`);
+  }
+});
+
+test("fixed-marked major: must stay OPEN (CHANGES_REQUESTED)", () => {
+  const open = [
+    "1. [major] fixed handling breaks X", // no separator before `fixed`
+    "1. [major] fixed-size buffer overflows", // `fixed` glued to a suffix, no terminator
+    "1. [major] X — fixed: but it still fails on Y",
+    "1. [major] X — fixed. Not really, Z is broken",
+    "1. [major] X — not fixed",
+    "1. [major] X — partially fixed",
+    "1. [major] X — fixed but regressed",
+    "1. [major] X — fixed. still failing on Z",
+    "1. [major] r1 finding 1 — NOT FIXED: still broken",
+    // critic finding 5: residual false-APPROVED wordings outside the mandated negation list stay open
+    "1. [major] X — fixed. Only on the read path; …",
+    "1. [major] X — fixed, except on Windows where it crashes",
+    "1. [major] X — resolved. Remaining: the upload path",
+    // existing negations on the whole line win even when the tail looks fixed
+    "1. [major] r2 finding 2 — FIXED: done, but not fixed on the edge case",
+  ];
+  for (const l of open) {
+    const r = gate(doc("APPROVED", "- a.py:1 — unchanged", l));
+    assert.equal(r.effective, "CHANGES_REQUESTED", `expected CHANGES_REQUESTED: ${l}`);
+    assert.equal(r.majors.length, 1, `one open major: ${l}`);
+    assert.deepEqual(r.resolved, [], `nothing resolved: ${l}`);
+  }
+});
+
+test("the old r<N> finding <M> + uppercase FIXED recap rule is unchanged", () => {
+  const r = gate(doc(
+    "APPROVED",
+    "- a.py:1 — unchanged",
+    "1. [major] r3 finding 5 — FIXED: wrapped in assert.throws, see a.py:12\n2. [major] r3 finding 6 — FIXED: corrected",
+  ));
+  assert.equal(r.effective, "APPROVED");
+  assert.deepEqual(r.majors, []);
+  assert.equal(r.resolved.length, 2);
+  // a recap with FIXED but a negation stays open under both rules
+  const r2 = gate(doc("APPROVED", "- a.py:1 — unchanged", "1. [major] r3 finding 5 — FIXED: done but not fixed on the edge case"));
+  assert.equal(r2.effective, "CHANGES_REQUESTED");
+  assert.equal(r2.majors.length, 1);
+  assert.deepEqual(r2.resolved, []);
+});
+
+// Pass bar (this ticket): recap cases (h)–(l). A recap without a prior-finding
+// reference is never exempted even if it says FIXED; a recap with a negation
+// stays open; real references (r<N> finding <M> / r<N>#<M>, spaced or
+// parenthesized) still resolve under the recap rule.
+
+test("recap: FIXED without any prior-finding reference stays open (h)", () => {
+  const d = doc("APPROVED", "- a.py:1 — unchanged", "1. [major] a.py:12 FIXED the null guard is gone");
+  const r = gate(d);
+  assert.equal(r.effective, "CHANGES_REQUESTED", "h: effective");
+  assert.equal(r.majors.length, 1, "h: majors");
+  assert.deepEqual(r.resolved, [], "h: resolved");
+});
+
+test("recap: var1#2 is not a prior-finding reference (i)", () => {
+  const d = doc("APPROVED", "- a.py:1 — unchanged", "1. [major] see var1#2 FIXED");
+  const r = gate(d);
+  assert.equal(r.effective, "CHANGES_REQUESTED", "i: effective");
+  assert.equal(r.majors.length, 1, "i: majors");
+  assert.deepEqual(r.resolved, [], "i: resolved");
+});
+
+test("recap: RESOLVED with 'remains' stays open (j)", () => {
+  const d = doc("APPROVED", "- a.py:1 — unchanged", "1. [major] r2 finding 1 — RESOLVED the try/catch; the crash remains");
+  const r = gate(d);
+  assert.equal(r.effective, "CHANGES_REQUESTED", "j: effective");
+  assert.equal(r.majors.length, 1, "j: majors");
+  assert.deepEqual(r.resolved, [], "j: resolved");
+});
+
+test("recap: FIXED with 'left open' stays open (k)", () => {
+  const d = doc("APPROVED", "- a.py:1 — unchanged", "1. [major] r1#2 — FIXED, left open for the Windows path");
+  const r = gate(d);
+  assert.equal(r.effective, "CHANGES_REQUESTED", "k: effective");
+  assert.equal(r.majors.length, 1, "k: majors");
+  assert.deepEqual(r.resolved, [], "k: resolved");
+});
+
+test("recap: FIXED with 'regression'/'regressed' stays open (l)", () => {
+  const lines = [
+    "1. [major] r2#3 — FIXED, regression in the upload path",
+    "1. [major] r2#3 — FIXED, regressed on Windows",
+  ];
+  for (const l of lines) {
+    const r = gate(doc("APPROVED", "- a.py:1 — unchanged", l));
+    assert.equal(r.effective, "CHANGES_REQUESTED", `l: effective ${l}`);
+    assert.equal(r.majors.length, 1, `l: majors ${l}`);
+    assert.deepEqual(r.resolved, [], `l: resolved ${l}`);
+  }
+});
+
+test("real prior references still resolve under the recap rule", () => {
+  const lines = [
+    "1. [major] r3 finding 5 — FIXED: x",
+    "1. [major] r1#2 — FIXED: x",
+    "1. [major] r1 #2 — FIXED: x",
+    "1. [major] (r1#2) — FIXED: x",
+    // no status separator: only the recap rule (isResolvedRecap) can resolve these
+    "1. [major] r1#2 FIXED x",
+    "1. [major] r1 #2 FIXED x",
+    "1. [major] (r3 finding 5) FIXED x",
+  ];
+  for (const l of lines) {
+    const r = gate(doc("APPROVED", "- a.py:1 — unchanged", l));
+    assert.equal(r.effective, "APPROVED", `reference resolves: ${l}`);
+    assert.equal(r.majors.length, 0, `no open majors: ${l}`);
+    assert.equal(r.resolved.length, 1, `one resolved: ${l}`);
   }
 });

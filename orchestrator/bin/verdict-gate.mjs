@@ -21,10 +21,26 @@
 //     EXCEPT a recap of an earlier finding: a numbered line that, after the tag, references a prior
 //     finding (`r<N> finding <M>`, `r<N>#<M>`, `r<N> #<M>`, case-insensitive) AND carries an uppercase
 //     `FIXED` or `RESOLVED` word AND carries no negation (`NOT FIXED`, `not fixed`, `UNFIXED`,
-//     `unresolved`, `NOT RESOLVED`, `still open`, `partially`, case-insensitive) is resolved, not open.
+//     `unresolved`, `NOT RESOLVED`, `still open`, `remains`, `left open`, `regressed`/`regression`,
+//     `partially`, case-insensitive) is resolved, not open.
 //     A line without a prior-finding reference is never exempted, even if it contains "fixed".
 //     A `RESOLVED:` section line is never counted (its lines are not numbered, so the majors regex
 //     already skips them).
+//   - EXTENSION (EGM-revised): a numbered `[major]`/`[blocker]` line is ALSO resolved when the critic
+//     re-lists an already-fixed finding as fixed. Backtick code spans (`` `...` ``) are stripped from
+//     the line first and every check below runs on the stripped text (`` `--no-check` `` must not read
+//     as negation). After the tag, the FIRST status separator (` — `, ` – `, ` -- `, ` - `) must be
+//     followed immediately by an optional `still ` / `now `, then `fixed` or `resolved` (any case,
+//     optionally wrapped in `**`, `*` or `_`), then `:`, ` — `, `.`, `,` or end of line — only the
+//     first separator counts, so `1. [major] fixed handling breaks X` (no separator before `fixed`)
+//     and `1. [major] fixed-size buffer overflows` (`fixed` glued to a suffix, no terminator) stay
+//     open. The whole stripped line must carry none of the existing negations
+//     (`not fixed`/`not resolved`, `unfixed`, `unresolved`, `still open`, `partially`, case-insensitive),
+//     and the text after the tag must carry none of `but`, `however`, `not`, `unfixed`, `unresolved`,
+//     `regress*`, `reopen*`, `broken`, `still (open|fails|failing|broken|crashes)` (whole words,
+//     any case) — so `1. [major] X — fixed: but it still fails on Y`, `1. [major] X — fixed. Not
+//     really, Z is broken`, `1. [major] X — not fixed` and `1. [major] X — partially fixed` stay open.
+//     The old `r<N> finding <M>` + uppercase FIXED rule is unchanged and stays in force alongside this one.
 //   - a [major]/[blocker] WASTE line without a non-empty `try:` AND a non-empty `keeps:`
 //     (or with `keeps: none`) -> INVALID (capability guard); a complete [major]/[blocker]
 //     WASTE line -> CHANGES_REQUESTED
@@ -177,22 +193,45 @@ export function gate(text, { free = false } = {}) {
   // not open (belt and braces for critics that ignore the RESOLVED: contract): after the tag it must
   // reference a prior finding (`r<N> finding <M>`, `r<N>#<M>`, `r<N> #<M>`, case-insensitive) AND carry
   // an uppercase `FIXED` or `RESOLVED` word AND carry no negation (`NOT FIXED`, `not fixed`, `UNFIXED`,
-  // `unresolved`, `NOT RESOLVED`, `still open`, `partially`, case-insensitive). Anything else stays an
+  // `unresolved`, `NOT RESOLVED`, `still open`, `remains`, `left open`, `regressed`/`regression`,
+  // `partially`, case-insensitive). Anything else stays an
   // open finding, exactly as today; in particular a line without a prior-finding reference is never
   // exempted, even if it contains "fixed". `RESOLVED:` section lines are not numbered, so the majors
   // regex already skips them.
-  const MAJOR_LINE = /^\s*\d+\.\s*\[(blocker|major)\]/i;
-  const MAJOR_TAG = /^\s*\d+\.\s*\[(?:blocker|major)\]/i;
-  const PRIOR_REF = /r\d+\s*(?:finding\s+\d+|#\s*\d+)/i;
+  // MAJOR is the single numbered-[blocker]/[major] pattern; MAJOR_LINE and MAJOR_TAG used to be two
+  // copies differing only in capture group, which let them drift. One constant keeps them in sync.
+  const MAJOR = /^\s*\d+\.\s*\[(?:blocker|major)\]/i;
+  const PRIOR_REF = /\br\d+\s*(?:finding\s+\d+|#\s*\d+)/i;
   const DONE_WORD = /\b(?:FIXED|RESOLVED)\b/;
-  const NEGATION = /not\s+(?:fixed|resolved)|\bunfixed\b|\bunresolved\b|\bstill\s+open\b|\bpartially\b/i;
+  const NEGATION = /not\s+(?:fixed|resolved)|\bunfixed\b|\bunresolved\b|\bstill\s+open\b|\bremains\b|\bleft\s+open\b|\bregress(?:ed|ion)\b|\bpartially\b/i;
   const isResolvedRecap = (l) => {
-    const after = l.replace(MAJOR_TAG, "");
+    const after = l.replace(MAJOR, "");
     return PRIOR_REF.test(after) && DONE_WORD.test(after) && !NEGATION.test(after);
   };
-  const numbered = lines.filter((l) => MAJOR_LINE.test(l)).map((l) => l.trim());
-  const resolved = numbered.filter(isResolvedRecap);
-  const majors = numbered.filter((l) => !isResolvedRecap(l));
+  // EGM-revised: a numbered [major]/[blocker] line the critic re-lists as fixed is resolved too —
+  // no prior-finding reference needed, but the fixed/resolved word must follow the first status
+  // separator (` — ` ` – ` ` -- ` ` - `), optionally preceded by `still ` / `now ` and wrapped in
+  // `**`/`*`/`_`, and closed by `:`, ` — `, `.`, `,` or end of line.
+  const RESOLVED_FIXED = /^(?:still\s+|now\s+)?(?:\*\*|\*|_)?(fixed|resolved)(?:\*\*|\*|_)?(?::| — |\.|,|$)/i;
+  // Negations that reopen a fixed-marked line, checked on the text after the tag, whole words,
+  // any case. `still open` stays in the whole-line set (NEGATION); `still fails|failing|broken|crashes`
+  // live here. `regress*`/`reopen*` match regressed/reopened etc. `only`/`except`/`remaining` reopen a
+  // fixed-marked line too (`fixed. Only on the read path`, `fixed, except on Windows`, `resolved.
+  // Remaining: the upload path`).
+  const AFTER_MARKER_NEG = /\bbut\b|\bhowever\b|\bnot\b|\bonly\b|\bexcept\b|\bremaining\b|\bunfixed\b|\bunresolved\b|\bregress\w*|\breopen\w*|\bbroken\b|\bstill\s+(?:open|fails|failing|broken|crashes)\b/i;
+  const isResolvedFixedMarked = (l) => {
+    const stripped = l.replace(/`[^`]*`/g, ""); // (a) code spans never count as negation
+    if (NEGATION.test(stripped)) return false; // (c) whole line: existing negations
+    const after = stripped.replace(MAJOR, "");
+    if (AFTER_MARKER_NEG.test(after)) return false; // (c) text after the tag
+    const sep = / — | – | -- | - /.exec(after); // (b) first status separator only
+    if (!sep) return false;
+    return RESOLVED_FIXED.test(after.slice(sep.index + sep[0].length));
+  };
+  const isResolved = (l) => isResolvedRecap(l) || isResolvedFixedMarked(l);
+  const numbered = lines.filter((l) => MAJOR.test(l)).map((l) => l.trim());
+  const resolved = numbered.filter(isResolved);
+  const majors = numbered.filter((l) => !isResolved(l));
   if (unrequested.length) reasons.push(`${unrequested.length} UNREQUESTED caller change(s)`);
   if (majors.length) reasons.push(`${majors.length} blocker/major finding(s)`);
   if (waste.length) reasons.push(`${waste.length} major WASTE token finding(s)`);

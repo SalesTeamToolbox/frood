@@ -30,6 +30,7 @@ Write `<repo>/.opencode/reports/<id>/mandate.md` — the same shape `/frood-orch
   not after critic rounds and gates.
 - **Atlas refs consulted / updated?** — what the repo map said about these entry points and which map lines the
   diff must update. Write `no map` plainly when the repo has none; silence is refused.
+- **Token surface:** — `none`, or surfaces A–D added, budget, cheaper option; `create` refuses without it.
 - **Pass bars** — the exact gate commands and the expected output, plus the tests the diff must add or keep green.
   For a diff under orchestrator/, the review-round test command is `node orchestrator/bin/affected-tests.mjs --run`
   (plus any targeted test files the Mandate names). Never name the full orchestrator suite (`npm test`, or
@@ -41,6 +42,7 @@ Write `<repo>/.opencode/reports/<id>/mandate.md` — the same shape `/frood-orch
   shell (2026-11-24: a worker's `pkill -f fake-opencode` killed its own run). Kill one pid read from `ps`, and only
   a process this run started.
 - **Installer rule** (copy into every Mandate verbatim) — Never run an installer (`orchestrator/bin/install.mjs`, `ops/install.mjs`, or any other install script) from a worktree unless `ORCH_HOME` points at a scratch directory: without it the installer writes to the real home. Installing is the orchestrator's job, from main, after ship.
+- **Commit rule** (copy into every Mandate verbatim) — Commit each coherent piece on the ticket branch as soon as its tests pass — do not hold every edit for one commit at the end: a run that times out keeps its commits, and a resumed run continues from them.
 
 ## 3. Put it on the board
 

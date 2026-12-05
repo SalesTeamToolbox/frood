@@ -99,6 +99,7 @@ def _client_for(
     else:
         monkeypatch.setenv("OPENCODE_GO_KEY", go_key)
     monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
+    monkeypatch.delenv("ZEN_API_KEY", raising=False)
     if db_path is None:
         monkeypatch.setenv("OPENCODE_DB", _MISSING_DB)
     else:
@@ -106,6 +107,13 @@ def _client_for(
     gw_module._go_key_cache.clear()
     gw_module._go_state_cache.clear()
     gw_module._crit_logged_hosts.clear()
+    # Clear dynamic model caches so tests don't leak fetched models between runs.
+    gw_module._GO_MODELS_CACHE = None
+    gw_module._GO_MODELS_CACHE_TIME = 0.0
+    gw_module._ZEN_MODELS_CACHE = None
+    gw_module._ZEN_MODELS_CACHE_TIME = 0.0
+    gw_module._NVIDIA_MODELS_CACHE = None
+    gw_module._NVIDIA_MODELS_CACHE_TIME = 0.0
     return TestClient(create_app())
 
 
@@ -121,6 +129,36 @@ def _msg_body(model="deepseek-v4.1-flash", stream=False, **extra):
     return body
 
 
+def _models_response_for(request: httpx.Request) -> httpx.Response | None:
+    """Return a JSON /models response for provider model-discovery URLs, or None.
+
+    Tests that exercise /gw/v1/models discovery need the mock upstream to
+    answer ``/models`` endpoints with proper JSON so the gateway's dynamic
+    model fetching can parse it. Returns None for non-/models requests.
+    """
+    path = request.url.path
+    host = request.url.host or ""
+    if not path.endswith("/models"):
+        return None
+
+    # Go models (MODELS setting) come from opencode.ai/zen/go/v1/models
+    if host == "opencode.ai" and path == "/zen/go/v1/models":
+        ids = [m.strip() for m in MODELS.split(",") if m.strip()]
+    # Zen models come from opencode.ai/zen/v1/models
+    elif host == "opencode.ai" and path == "/zen/v1/models":
+        ids = []
+    # Nvidia models come from integrate.api.nvidia.com/v1/models
+    elif "nvidia" in host:
+        ids = []
+    else:
+        ids = []
+    return httpx.Response(
+        200,
+        headers={"content-type": "application/json"},
+        content=json.dumps({"data": [{"id": mid} for mid in ids]}),
+    )
+
+
 def _streaming_handler(seen, chunks=SSE_CHUNKS):
     async def _achunks():
         for chunk in chunks:
@@ -128,6 +166,9 @@ def _streaming_handler(seen, chunks=SSE_CHUNKS):
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request)
+        models_resp = _models_response_for(request)
+        if models_resp is not None:
+            return models_resp
         return httpx.Response(
             200,
             headers={"content-type": "text/event-stream"},
@@ -156,13 +197,12 @@ def test_passthrough_ignores_live_go_snapshot(monkeypatch, tmp_path):
     """GW-21: the /gw request path never consults the live go-usage snapshot.
 
     HOME points at a temp dir whose go-usage.jsonl says weekly pct 99 with a
-    fresh ``at``. If the gateway read the live default
-    (~/.config/orchestrator/go-usage.jsonl), this request would be refused
-    429 (pace "over" vs the 90 % limit). _settings() instead points the
-    gateway at a missing temp file (pace "unknown", allowed), so the request
-    returns 200 - proving the live default is never consulted. The same
-    request with ``gateway_go_usage_path=<that 99 % file>`` is refused 429,
-    proving the setting - not HOME - is what the gateway reads.
+    fresh ``at``. The gateway never blocks on pace — the subscription is used
+    until Go itself refuses — so the request returns 200 even against the
+    99 % file, proving the live default is never even consulted as a gate.
+    The same request with ``gateway_go_usage_path=<that 99 % file>`` also
+    returns 200: the setting feeds only the informational ``go_state`` in
+    /gw/v1/routes, never a refusal.
     """
     fake_home = tmp_path / "home"
     (fake_home / ".config" / "orchestrator").mkdir(parents=True)
@@ -177,8 +217,8 @@ def test_passthrough_ignores_live_go_snapshot(monkeypatch, tmp_path):
     resp = client.post("/gw/v1/messages", json=_msg_body(stream=True), headers=AUTH_BEARER)
     assert resp.status_code == 200
 
-    # Same request, same process: point the gateway at the 99 % snapshot =>
-    # refused 429, so the setting is what the gateway reads.
+    # Same request, same process: pointing the gateway at the 99 % snapshot
+    # still serves — pace never blocks.
     client2 = _client_for(
         monkeypatch,
         _settings(
@@ -188,7 +228,7 @@ def test_passthrough_ignores_live_go_snapshot(monkeypatch, tmp_path):
         _streaming_handler(seen),
     )
     resp2 = client2.post("/gw/v1/messages", json=_msg_body(stream=True), headers=AUTH_BEARER)
-    assert resp2.status_code == 429
+    assert resp2.status_code == 200
 
 
 # -- bar 2: upstream request shape -------------------------------------------
@@ -299,7 +339,8 @@ def test_auth_bearer_and_key_ok(monkeypatch, tmp_path):
     assert client.post("/gw/v1/messages", json=_msg_body(), headers=AUTH_BEARER).status_code == 200
     assert client.post("/gw/v1/messages", json=_msg_body(), headers=AUTH_KEY).status_code == 200
     assert client.get("/gw/v1/models", headers=AUTH_KEY).status_code == 200
-    assert len(seen) == 2
+    # 2 messages requests + 1 dynamic /models discovery request
+    assert len(seen) == 3
 
 
 def test_auth_empty_configured_token_503(monkeypatch, tmp_path):
@@ -593,19 +634,32 @@ def test_non_streaming_json_passthrough(monkeypatch, tmp_path):
 
 
 def test_models_list(monkeypatch, tmp_path):
-    """GW-09: GET /gw/v1/models lists exactly the routed ids; auth required."""
+    """GW-09: GET /gw/v1/models lists exactly the routed ids; auth required.
+
+    Bare ids plus the go-claude/ picker aliases (Zen/Nvidia stay unlisted:
+    no key resolves in these tests).
+    """
     seen: list = []
     client = _client_for(monkeypatch, _settings(tmp_path), _streaming_handler(seen))
     assert client.get("/gw/v1/models").status_code == 401
     resp = client.get("/gw/v1/models", headers=AUTH_BEARER)
     assert resp.status_code == 200
     data = resp.json()
-    assert [m["id"] for m in data["data"]] == ["deepseek-v4.1-flash", "glm-5.3-flash"]
+    assert [m["id"] for m in data["data"]] == [
+        "deepseek-v4.1-flash",
+        "glm-5.3-flash",
+        "go-claude/deepseek-v4.1-flash",
+        "go-claude/glm-5.3-flash",
+    ]
     assert all(m["type"] == "model" for m in data["data"])
+    names = {m["id"]: m["display_name"] for m in data["data"]}
+    assert names["go-claude/deepseek-v4.1-flash"] == "Go deepseek-v4.1-flash"
     assert data["has_more"] is False
     assert data["first_id"] == "deepseek-v4.1-flash"
-    assert data["last_id"] == "glm-5.3-flash"
-    assert seen == []
+    assert data["last_id"] == "go-claude/glm-5.3-flash"
+    # Discovery makes one upstream /models request per connected provider.
+    assert len(seen) >= 1
+    assert seen[0].url.path.endswith("/models")
 
 
 # -- bar 10: Go key source -------------------------------------------------------
@@ -637,7 +691,9 @@ def test_key_env_wins_over_db(monkeypatch, tmp_path):
     client = _client_for(monkeypatch, _settings(tmp_path), handler, go_key=GO_KEY, db_path=db)
     assert client.get("/gw/v1/models", headers=AUTH_BEARER).status_code == 200
     assert client.post("/gw/v1/messages", json=_msg_body(), headers=AUTH_BEARER).status_code == 200
-    assert seen[0].headers["x-api-key"] == GO_KEY
+    # seen[0] is the dynamic /models discovery request; seen[1] is the
+    # messages request that carries x-api-key.
+    assert seen[1].headers["x-api-key"] == GO_KEY
 
 
 def test_key_from_sqlite_db(monkeypatch, tmp_path):
@@ -824,26 +880,35 @@ def test_security_headers_same_on_gw(monkeypatch, tmp_path):
 
 
 def test_config_gateway_fields_from_env(monkeypatch, tmp_path):
-    """GW-13: the four gateway fields read from env; token never generated."""
+    """GW-13: the gateway fields read from env; token never generated."""
     monkeypatch.delenv("FROOD_GATEWAY_TOKEN", raising=False)
     monkeypatch.setenv("GATEWAY_GO_BASE_URL", "https://example.invalid/go/v1")
     monkeypatch.setenv("GATEWAY_GO_MODELS", "a,b")
+    monkeypatch.setenv("GATEWAY_ZEN_BASE_URL", "https://example.invalid/zen/v1")
+    monkeypatch.setenv("GATEWAY_ZEN_MODELS", "c,d")
     monkeypatch.setenv("GATEWAY_UPSTREAM_TIMEOUT_S", "42")
     settings_obj = Settings.from_env()
     assert settings_obj.frood_gateway_token == ""
     assert settings_obj.gateway_go_base_url == "https://example.invalid/go/v1"
     assert settings_obj.gateway_go_models == "a,b"
+    assert settings_obj.gateway_zen_base_url == "https://example.invalid/zen/v1"
+    assert settings_obj.gateway_zen_models == "c,d"
     assert settings_obj.gateway_upstream_timeout_s == 42.0
 
 
 def test_config_gateway_defaults():
-    """GW-13b: defaults match the mandate (fail-closed token, Go base/models)."""
+    """GW-13b: defaults match the mandate (fail-closed token, Go/Zen base/models)."""
     settings_obj = Settings()
     assert settings_obj.frood_gateway_token == ""
     assert settings_obj.gateway_go_base_url == "https://opencode.ai/zen/go/v1"
     assert (
         settings_obj.gateway_go_models == "deepseek-v4.1-flash,glm-5.3-flash,kimi-k3,minimax-m3,"
         "qwen3.8-flash,kimi-k2.7-code,glm-5.3"
+    )
+    assert settings_obj.gateway_zen_base_url == "https://opencode.ai/zen/v1"
+    assert (
+        settings_obj.gateway_zen_models
+        == "qwen3.6-plus-free,minimax-m2.5-free,nemotron-3-super-free,big-pickle"
     )
     assert settings_obj.gateway_upstream_timeout_s == 600
 

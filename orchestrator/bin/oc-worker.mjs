@@ -33,8 +33,10 @@
 // - Machine-wide Nvidia provider slot: a run whose model starts with `nvidia/` first claims one of the lock dirs
 //   `provider-nvidia-<i>` beside the worker slots, then a machine slot. One API key means one 429 budget, so Nvidia
 //   runs are capped across every ticket and role. The cap is adaptive: NVIDIA_SLOTS_MAX (default 10) with no recent
-//   429; an Nvidia rate-limit/quota classification is recorded in provider-nvidia.state.json, halves the cap
-//   (never below 1), and it steps back up one per quiet NVIDIA_COOLDOWN_MS (default 300000). NVIDIA_SLOTS=N
+//   429; an Nvidia rate-limit/quota classification, or one of OpenCode's own retry 429s (recorded at most once per
+//   ORCH_NVIDIA_RETRY_RECORD_MS, default 60000, per run), is recorded in provider-nvidia.state.json; each 429 within
+//   a cooldown of the last halves the cap again (never below NVIDIA_SLOTS_MIN, default 2), and it steps back up one
+//   per quiet NVIDIA_COOLDOWN_MS (default 300000). NVIDIA_SLOTS=N
 //   (positive integer) is a fixed cap that turns adaptive off. In-flight runs keep their slot; only new admissions
 //   see a lower cap. Cap changes are logged to slot-decisions.log. Waiting takes no machine slot and does not spend
 //   --timeout-min; a chain hop to a non-Nvidia agent holds none. ORCH_NVIDIA_POLL_MS (default 3000) is the poll
@@ -72,7 +74,9 @@
 //   id is resumed with --session after 30 s (ORCH_RESUME_WAIT_MS), inside the same slot: the manual "nudge it along",
 //   automatic. For `*-nvidia` agents the default is 3 instead of 1; explicit --resume always wins. After a
 //   quota/rate-limit death the wait is max(ORCH_RESUME_WAIT_MS, ORCH_RATE_LIMIT_WAIT_MS), the latter default
-//   60000: a 429 window is longer than a dropped socket. Deterministic failures (unknown/retired model, not-in-plan)
+//   60000: a 429 window is longer than a dropped socket. An Nvidia 429 BEFORE any output is also retried, fresh (the
+//   original prompt, no --session), after the same wait, inside the --resume budget — it is a momentary rate limit
+//   that recovers on its own, so the chain no longer hops off Nvidia (and marks it down) on the first one. Deterministic failures (unknown/retired model, not-in-plan)
 //   and clean finishes never resume. --timeout-min is one wall-clock budget for all attempts together. Receipt:
 //   resumed [{session, reason, seconds}] and attempts (spawns). On a resumed run, errors, first_line and verdict
 //   come from the last attempt only; tokens and cost are summed. stderr is always listed in errors but counts as
@@ -129,7 +133,7 @@
 //   --strict-mcp-config --allowedTools Bash --disallowedTools Edit,Write,NotebookEdit` in place of the writer tool
 //   flags, and no acceptEdits; they get the read-only guard (scratch footer, tamper and worktree check,
 //   readonly_violation) and the verdict gate like an OpenCode critic. A reader also gets its role contract:
-//   `--append-system-prompt-file <out>.contract.md` right after --settings, the body (frontmatter stripped) of
+//   `--append-system-prompt-file <out>.contract.md` (removed when the run ends) right after --settings, the body (frontmatter stripped) of
 //   <ORCH_HOME or home>/.claude/agents/<role>.md (cc-critic → critic.md, cc-senior → senior.md), and a read-only fence
 //   footer. A missing or empty contract file skips the hop (reason and receipt note `cc-no-contract: <file>`, no attempt
 //   used), so the chain falls back to the OpenCode reader; a reader never runs contract-less. Plus `--resume <id>` for --session and the
@@ -630,7 +634,7 @@ export function ccContract(agent) {
   } catch {
     return null;
   }
-  const m = text.match(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/);
+  const m = text.match(/^\uFEFF?---\r?\n(?:[\s\S]*?\r?\n)?---[ \t]*(?:\r?\n|$)/);
   const body = (m ? text.slice(m[0].length) : text).trim();
   return body ? body + "\n" : null;
 }
@@ -1247,7 +1251,7 @@ export function isQuotaError(receipt) {
 
 /** Classify-and-decide for the resume gate above: transient pool-side failures (quota, rate-limit,
  * dropped, provider-error), plus `truncated` for an output-token limit runWorker can resume past. */
-export function resumableReason(errors) {
+export function resumableReason(errors, model = null) {
   const text = errors.join("\n");
   // Output-token truncation (e.g. "Response still truncated after two output token limit
   // continuations") is a model output constraint, not a pool failure: its own resume reason
@@ -1255,7 +1259,9 @@ export function resumableReason(errors) {
   // are narrowed to the Mandate's truncation forms so a bare "truncated" error still takes its
   // quota/rate-limit classification via `classify`.
   if (/output.?token.?limit|output.?exceeded|truncat.{0,40}continuation/i.test(text)) return "truncated";
-  const r = classify(errors)?.reason;
+  // The model that was called: Nvidia's real 429 body names no model, so without it classify() reads the 429 as a
+  // 1-hour "quota" instead of the short "rate-limit" it is.
+  const r = classify(errors, model)?.reason;
   return r === "dropped" || r === "quota" || r === "rate-limit" || r === "provider-error" ? r : null;
 }
 
@@ -1476,6 +1482,10 @@ function streamPreflight(a) {
   if (typeof ticket.ticket !== "string" || !ticket.ticket) {
     throw new StreamRefused(`--stream needs ${ticketPath} beside --out: missing non-empty string "ticket"`, 2);
   }
+  // Pass the ticket's base commit through to runWorker so a resumed run's message can show
+  // `git log --oneline <base>..HEAD` without re-reading ticket.json. Undefined without --stream;
+  // runWorker falls back to `git merge-base HEAD origin/main` then. Never re-reads the file.
+  a.base = ticket.base;
   // Fresh-worker freshness check: refuse a stale or dirty tree before the `queued` event and before any
   // slot is taken. Revision rounds (--session), critics, scouts and seniors are never checked.
   if (!a.session && a.stream && /^(cc-)?worker/.test(a.agent)) {
@@ -1597,7 +1607,19 @@ async function runChain(a) {
         continue;
       }
     }
-    const down = isDown(poolKey);
+    let down = isDown(poolKey);
+    // A short Nvidia rate-limit mark is another run's momentary 429 on the shared key: it clears on its own in
+    // minutes. Wait it out rather than skip Nvidia (and, with nothing else healthy, refuse the launch with exit 6).
+    // Bounded by ORCH_NVIDIA_MARK_WAIT_MAX_MS (default 30 min, the longest Nvidia rate-limit mark pool-health writes).
+    if (down && down.reason === "rate-limit" && (providerOf(model) === "nvidia" || isNvidiaAgent(agent))) {
+      const waitMs = Date.parse(down.until) - Date.now();
+      if (waitMs > 0 && waitMs <= Number(process.env.ORCH_NVIDIA_MARK_WAIT_MAX_MS ?? 30 * 60_000)) {
+        chainProgress(`${agent}: Nvidia rate-limit mark, waiting ${Math.ceil(waitMs / 1000)} s for it to clear`);
+        await new Promise((res) => setTimeout(res, waitMs + 1000));
+        notes.push(`waited ${Math.ceil(waitMs / 1000)} s for a Nvidia rate-limit mark to clear`);
+        down = isDown(poolKey);
+      }
+    }
     if (down) {
       hops.push({ agent, model, skipped: true, reason: `${down.reason} until ${down.until}` });
       continue;
@@ -1746,6 +1768,35 @@ function truncateTo(s, maxLen) {
   return s.slice(0, maxLen - 1) + "…";
 }
 
+// Pure text assembly for the resume message: the loop supplies the git snapshots and the
+// pre-computed log section, and this function assembles the message so a test can check the
+// text without spawning opencode. Never throws and never blocks a resume on git.
+export function resumeMessage({ why, status, diffStat, log, hungToolChild, idleMin, truncated, readOnly }) {
+  const out = [];
+  out.push(`The previous run was interrupted (${why}). Continue the task from where you stopped. The Mandate is unchanged.`);
+  out.push(`Before continuing, check the worktree state below and verify any half-finished edit or command.`);
+  out.push(``);
+  out.push(`git status --short:\n${status}`);
+  out.push(``);
+  out.push(`git diff --stat:\n${diffStat}`);
+  if (log) {
+    out.push(``);
+    out.push(log);
+  } else {
+    out.push(``);
+    out.push(`(no commits yet)`);
+  }
+  out.push(``);
+  out.push(`Continue from the last commit and the uncommitted diff above; do not re-read files you already read earlier in this session — they are still in your context; read a file again only if the diff shows it changed or you need a part you have not seen.`);
+  // Read-only agents (critic/senior/scout/explorer, cc-* too) cannot commit: they only review, so do not
+  // tell them to commit each coherent piece. Writer agents keep the commit-as-you-go clause.
+  if (!readOnly) out.push(`Commit each coherent piece as soon as its tests pass — a run that times out keeps its commits.`);
+  if (hungToolChild) out.push(`\nA tool command ran over ${idleMin} min and was stopped: ${hungToolChild.cmd}`);
+  if (truncated) out.push("\nYour last response was cut off at the output token limit; split the remaining edit into smaller pieces, one function or section at a time, and never write more than about 150 lines in one tool call.");
+  out.push(FOOTER);
+  return out.join("\n");
+}
+
 export async function runWorker(a) {
   const dir = path.resolve(a.dir);
   if (!fs.existsSync(dir)) throw new Error(`--dir does not exist: ${dir}`);
@@ -1774,7 +1825,7 @@ export async function runWorker(a) {
   fs.mkdirSync(path.dirname(out), { recursive: true });
   // Live registry for the dashboard: one file per running oc-worker, removed when it ends.
   // Register as "queued" before taking any slot, so the desk shows queued runs distinguishable from running.
-  const run = registerRun({ agent: a.agent, model, title, dir, out, started: Date.now(), queuedSince: Date.now(), idleMin: a.idleMin, timeoutMin: a.timeoutMin, stream: a.stream ?? null, session: a.session ?? null, state: "queued" });
+  const run = registerRun({ agent: a.agent, role: a.role ?? null, ticket: ticketIdOf(out), model, title, dir, out, started: Date.now(), queuedSince: Date.now(), idleMin: a.idleMin, timeoutMin: a.timeoutMin, stream: a.stream ?? null, session: a.session ?? null, state: "queued" });
   const kickTimer = setInterval(() => run.touch(), 20_000);
   // One stderr line when each wait begins and then at most once a minute, naming the slot holders.
   let waitLineAt = 0;
@@ -1912,6 +1963,7 @@ export async function runWorker(a) {
   run.touch({ state: "running", started: Date.now() });
   waitingForSlot = false; // both slots held: a signal from here on takes the killed/clean receipt path
   let scratchDir = null; // D1: in runWorker scope so the `finally` can remove the scratch dir even if setup throws
+  let contractFile = null; // a cc reader's <out>.contract.md: kept for every resume, removed in the `finally`
   try {
   // D1: the run's try starts right after both slots are held; startInhibitor is its first statement so a
   // throw in the setup gap (fs.createWriteStream, mkdirSync, atomicWrite, findMain, gitStatusZ, ...)
@@ -1988,7 +2040,6 @@ export async function runWorker(a) {
   // A cc reader is told to read, not "create and edit files" (the OpenCode readers keep the shared footer).
   const fenceFooter = ccReader ? `\nYour worktree is ${dir}. Read it; do not create or edit files in it.\n` : footer(dir, out, fenceMain);
   // The cc reader's contract goes to `claude` as an appended system prompt file beside the run's out file.
-  let contractFile = null;
   if (ccReader) {
     contractFile = out + ".contract.md";
     atomicWrite(contractFile, contract);
@@ -2071,6 +2122,11 @@ export async function runWorker(a) {
         return candidates.length === 1 ? candidates[0] : null;
       };
       let buf = "";
+      // OpenCode retries a 429 itself (up to ~11 times) before an attempt fails, so a saturated key can throttle a run
+      // for hours without one failed attempt. Feed those retries to the machine-wide Nvidia cap, throttled per run.
+      const nvRun = !isCc && (isNvidiaModel(wanted) || isNvidiaAgent(a.agent));
+      const retryRecordMs = Number(process.env.ORCH_NVIDIA_RETRY_RECORD_MS ?? 60_000);
+      let retryRecordedAt = -Infinity;
       child.stdout.on("data", (d) => {
         lastOut = Date.now();
         stallSince = lastOut; // real output restarts both the silence measure and the stall decision
@@ -2082,6 +2138,14 @@ export async function runWorker(a) {
           const line = buf.slice(0, i);
           buf = buf.slice(i + 1);
           lines.push(line);
+          if (nvRun && line.includes('"retry"') && line.includes("429") && Date.now() - retryRecordedAt >= retryRecordMs) {
+            let ev = null;
+            try { ev = JSON.parse(line); } catch {}
+            if (ev?.type === "retry" && (ev.error?.status === 429 || /HTTP 429/.test(ev.error?.message || ""))) {
+              retryRecordedAt = Date.now();
+              try { recordNvidia429(slotDir()); } catch {}
+            }
+          }
           // Live progress: one stderr line per agent event, never the prompt body.
           if (progressOn && line.trim().startsWith("{")) {
             let ev = null;
@@ -2282,9 +2346,9 @@ export async function runWorker(a) {
         errors.push(r.stderr.slice(-500));
         if (!clean) classifyErrors.push(r.stderr.slice(-500));
       }
-      const resumeReason = !clean && !r.killReason ? resumableReason(classifyErrors) : null;
+      const resumeReason = !clean && !r.killReason ? resumableReason(classifyErrors, wanted || (isNvidiaAgent(a.agent) ? `nvidia/${a.agent}` : null)) : null;
       // An Nvidia rate limit shrinks the machine-wide Nvidia cap for the next admissions (slots.mjs nvidiaCap).
-      if (isNvidiaModel(wanted) && (resumeReason === "quota" || resumeReason === "rate-limit")) {
+      if ((isNvidiaModel(wanted) || isNvidiaAgent(a.agent)) && (resumeReason === "quota" || resumeReason === "rate-limit")) {
         try { recordNvidia429(slotDir()); } catch {}
       }
       const interrupted = r.killReason === "stalled" || resumeReason != null;
@@ -2297,6 +2361,20 @@ export async function runWorker(a) {
       // resuming without one would start a fresh agent whose whole prompt is "Continue…" — it never saw the
       // Mandate. A dropped run also needs output. No session id => no resume (the run fails as stalled).
       const canResumeSilent = r.killReason === "stalled";
+      // An Nvidia 429 before any output is a momentary rate limit (other runs hold the key's budget), not an outage:
+      // it recovers on its own. Wait it out and start the SAME agent fresh (the original prompt; a "Continue…" resume
+      // would carry no Mandate) instead of marking Nvidia down and hopping to a pool that may really be exhausted.
+      // Counts against --resume (3 for *-nvidia), so a 429 that persists still ends here and the chain decides.
+      const freshRetry429 = !sig.name && resumeReason === "rate-limit" && (isNvidiaModel(wanted) || isNvidiaAgent(a.agent)) && !sum.all.trim()
+        && resumed.length < resumeMax && Date.now() + waitMs < effectiveDeadline;
+      if (freshRetry429) {
+        resumed.push({ session: sum.session || null, reason: "nvidia 429 before output — fresh retry", seconds: Math.round((Date.now() - t0) / 1000) });
+        progressEmit(`retry ${a.agent} (nvidia 429, waiting ${Math.round(waitMs / 1000)} s)`);
+        if (waitMs > 0) await new Promise((res) => { const t = setTimeout(res, waitMs); sig.wake = () => { clearTimeout(t); res(); }; });
+        sig.wake = null;
+        cli = cliFor(a.session, base);
+        continue;
+      }
       if (sig.name || !interrupted || (!sum.all.trim() && !canResumeSilent) || !sum.session || resumed.length >= resumeMax || Date.now() + waitMs >= effectiveDeadline) break;
       const why = r.killReason === "stalled" ? `no output for ${idleMin} min`
         : resumeReason === "truncated" ? "output token limit"
@@ -2305,15 +2383,40 @@ export async function runWorker(a) {
       progressEmit(`retry ${a.agent} (${maskSecrets(why)})`);
       if (waitMs > 0) await new Promise((res) => { const t = setTimeout(res, waitMs); sig.wake = () => { clearTimeout(t); res(); }; });
       sig.wake = null;
-      const msg =
-        `The previous run was interrupted (${why}). Continue the task from where you stopped. The Mandate is unchanged.\n` +
-        `Before continuing, check the worktree state below and verify any half-finished edit or command.\n\n` +
-        `git status --short:\n${gitOut(dir, ["status", "--short"])}\n\ngit diff --stat:\n${gitOut(dir, ["diff", "--stat"])}` +
-        (r.hungToolChild ? `\nA tool command ran over ${idleMin} min and was stopped: ${r.hungToolChild.cmd}` : "") +
-        (resumeReason === "truncated"
-          ? "\nYour last response was cut off at the output token limit; split the remaining edit into smaller pieces, one function or section at a time, and never write more than about 150 lines in one tool call."
-          : "") +
-        FOOTER;
+      // The resume message: commits since the run's base (ticket.json `base`, passed through from
+      // streamPreflight without re-reading the file; otherwise `git merge-base HEAD origin/main`),
+      // then status and diff stat. The log is bounded (-n 30); an empty or unresolvable log prints
+      // `(no commits yet)` and never throws or blocks the resume.
+      let log = null;
+      const ticketBase = a.base;
+      if (ticketBase) {
+        // The ticket base resolves: show commits since it. When base..HEAD is empty leave log
+        // null so the message prints (no commits yet) — do NOT fall back to merge-base, that
+        // would show commits the worker never made on this ticket branch.
+        const out = gitOut(dir, ["log", "--oneline", "-n", "30", `${ticketBase}..HEAD`]);
+        if (out && out !== "(clean)" && out !== "(git unavailable)") {
+          log = `git log --oneline ${ticketBase}..HEAD:\n${out}`;
+        }
+      } else {
+        // No ticket base (non-stream run): fall back to merge-base HEAD origin/main.
+        const mergeBase = gitOut(dir, ["merge-base", "HEAD", "origin/main"]);
+        if (mergeBase && mergeBase !== "(clean)" && mergeBase !== "(git unavailable)") {
+          const out = gitOut(dir, ["log", "--oneline", "-n", "30", `${mergeBase}..HEAD`]);
+          if (out && out !== "(clean)" && out !== "(git unavailable)") {
+            log = `git log --oneline ${mergeBase}..HEAD:\n${out}`;
+          }
+        }
+      }
+      const msg = resumeMessage({
+        why,
+        status: gitOut(dir, ["status", "--short"]),
+        diffStat: gitOut(dir, ["diff", "--stat"]),
+        log,
+        hungToolChild: r.hungToolChild,
+        idleMin,
+        truncated: resumeReason === "truncated",
+        readOnly: isReadOnly,
+      });
       cli = cliFor(sum.session, msg);
     }
     postAttempt = true; // A2: the attempt loop finished; a signal now lands after the last attempt
@@ -2498,6 +2601,9 @@ export async function runWorker(a) {
     run.end();
     release();
     for (const [n, h] of handlers) process.off(n, h);
+    if (contractFile) {
+      try { fs.rmSync(contractFile, { force: true }); } catch {} // a delete error is ignored
+    }
     // Clean up scratch dir for read-only roles
     if (scratchDir && fs.existsSync(scratchDir)) {
       try {
@@ -2646,6 +2752,7 @@ export function activeRuns(now = Date.now()) {
       pidAlive,
       elapsed: Number.isFinite(r.started) ? fmtDur(now - r.started) : "?",
       outAge: outAge == null ? null : fmtDur(outAge),
+      out_age_ms: outAge,
       state,
       detail,
     };
