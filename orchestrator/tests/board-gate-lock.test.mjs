@@ -181,3 +181,53 @@ test("a gate that never started exits 127 and names the cause", () => {
   const log = fs.readFileSync(r.ticket.gates[0].log_path, "utf8");
   assert.match(log, /board: gate could not start/);
 });
+
+function writeAdapter(c, patch) {
+  const p = path.join(c.repo, ".opencode", "board", "adapter.json");
+  const a = JSON.parse(fs.readFileSync(p, "utf8"));
+  Object.assign(a, patch);
+  fs.writeFileSync(p, JSON.stringify(a, null, 2) + "\n");
+}
+
+test("gate_timeout_minutes counts the adapter budget (env deleted)", () => {
+  const c = mk();
+  delete c.env.BOARD_GATE_TIMEOUT_MS;
+  writeAdapter(c, { gate_timeout_minutes: 0.02 }); // 1.2 s
+  workingTicket(c, "gt-budget");
+  setAdapterGates(c, [["sh", "-c", "sleep 30"]]);
+  const r = board(c, "gates", "gt-budget", "--owner", "s1");
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.ticket.gates.length, 1);
+  assert.equal(r.ticket.gates[0].exit, 124);
+  const log = fs.readFileSync(r.ticket.gates[0].log_path, "utf8");
+  assert.match(log, /board: gate timed out after 1 s/);
+  assert.doesNotMatch(log, /could not start/);
+});
+
+test("gate_timeout_minutes refuses 0 and \"45\"", () => {
+  const c = mk();
+  delete c.env.BOARD_GATE_TIMEOUT_MS;
+  const cases = [
+    [0, "gt-zero"],
+    ["45", "gt-str"],
+  ];
+  for (const [value, id] of cases) {
+    writeAdapter(c, { gate_timeout_minutes: value });
+    const r = board(c, "create", id, "--mandate", c.mandate, "--scope", "bin/**");
+    assert.notEqual(r.status, 0, `gate_timeout_minutes=${JSON.stringify(value)} should be refused`);
+    assert.match(r.stderr, /adapter\.json: gate_timeout_minutes must be/);
+  }
+});
+
+test("BOARD_GATE_TIMEOUT_MS env still wins over gate_timeout_minutes", () => {
+  const c = mk({ BOARD_GATE_TIMEOUT_MS: "30000" }); // env: 30 s
+  workingTicket(c, "gt-env-wins");
+  writeAdapter(c, { gate_timeout_minutes: 0.02 }); // adapter: 1.2 s, must lose
+  setAdapterGates(c, [["sh", "-c", "sleep 3"]]);
+  const r = board(c, "gates", "gt-env-wins", "--owner", "s1");
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.ticket.gates.length, 1);
+  assert.equal(r.ticket.gates[0].exit, 0);
+  const log = fs.readFileSync(r.ticket.gates[0].log_path, "utf8");
+  assert.doesNotMatch(log, /timed out/);
+});

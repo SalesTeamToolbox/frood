@@ -13,6 +13,52 @@ import time
 
 import pytest
 
+# Hermetic test environment: the provider credentials and base URLs that
+# core.config.Settings.from_env() reads are purged from os.environ *before* the
+# core/tools imports below build the `settings` singleton (core/config.py:954),
+# so no test inherits a real API key or base URL from the surrounding shell
+# (board gates / make check run the scrubbed wrapper, but pytest invoked
+# directly still sees the real env). Tests that need a key set their own fake
+# via monkeypatch.setenv inside the test; the autouse fixture below re-scrubs
+# at every test start as a safety net. FROOD_GATEWAY_TOKEN and other *_TOKEN/*
+# *_SECRET vars stay untouched (out of scope unless a test proves a leak).
+_PROVIDER_BASE_URL_VARS = (
+    "ZEN_BASE_URL",
+    "OPENAI_BASE_URL",
+    "LLM_PROXY_BASE_URL",
+    "GATEWAY_GO_BASE_URL",
+    "GATEWAY_ZEN_BASE_URL",
+    "GATEWAY_NVIDIA_BASE_URL",
+    "ANTHROPIC_BASE_URL",
+)
+
+
+def _provider_env_names(environ):
+    """Every provider env name Settings.from_env() reads: all names ending
+    `_API_KEY` plus the explicit base-URL list above (re-derive with
+    `grep -rhn '_BASE_URL' core dashboard providers tools`; add any other
+    read)."""
+    return [name for name in environ if name.endswith("_API_KEY")] + [
+        name for name in _PROVIDER_BASE_URL_VARS if name in environ
+    ]
+
+
+# Pop once at import, before `from core...`/`from tools...`, so the settings
+# singleton never sees a real key even for tests that never set one.
+for _name in _provider_env_names(os.environ):
+    os.environ.pop(_name, None)
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_provider_env(monkeypatch):
+    """Del env every provider name present at test start, so a test cannot
+    inherit a leaked key from the shell and so a test that touches os.environ
+    directly cannot bleed a key into the next test. A test's own
+    monkeypatch.setenv runs after this fixture and still works."""
+    for _name in _provider_env_names(os.environ):
+        monkeypatch.delenv(_name, raising=False)
+
+
 from core.command_filter import CommandFilter
 from core.sandbox import WorkspaceSandbox
 from tools.base import Tool, ToolResult
