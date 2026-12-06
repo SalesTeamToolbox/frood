@@ -425,6 +425,40 @@ function noticeAllowed(id, s = null) {
 // copy keeps the override subject with a `[nested <stream>]` marker after the `desk: ` prefix.
 function notifyHeldSession(stream, key, reason, cls = mailClass(reason), out = {}, extra = null) {
   const s = readStream(stream);
+  // EGM V/AG: queue-notify mails run FIRST, before the held-session early return. Each target that is
+  // not the stream's held_session is mailed directly (class now, never the digest queue), at most once
+  // per notify:<target>:<stream>:<key> recorded on the row's escalated array. Side effects only: the
+  // return value and `out` are exactly what the held path below produces (false for an unheld stream).
+  try {
+    const q = readStartQueue();
+    const targets = queueNotifyTargets(stream, key);
+    const held = s && typeof s.held_session === "string" && s.held_session ? s.held_session : null;
+    const by = (s && s.held_by === "cc") ? "cc" : "oc";
+    const subject = `desk: ${reason}`;
+    const body = `${reason}\n\nStream: ${stream}\nEvent: ${key}\nResolve with:\n  node ${SELF_BIN} step ${stream} ${key} --by ${by}\nAfter you handle it: node ${SELF_BIN} resolve ${stream} ${key} --note "<what you did>"\n`;
+    let changed = false;
+    for (const target of targets) {
+      if (target === held) continue;
+      let row = null;
+      const m = /^queue-(.+)-(\d+)$/.exec(key);
+      if (m) {
+        row = q.rows.find((r) => r.ticket === m[1] && String(r.enqueued_at) === m[2]);
+      } else {
+        row = q.rows.find((r) => r.stream === stream && r.notify === target && (r.state === "starting" || r.state === "started"));
+      }
+      if (!row) continue;
+      if (!Array.isArray(row.escalated)) row.escalated = [];
+      const ledgerKey = `notify:${target}:${stream}:${key}`;
+      if (row.escalated.includes(ledgerKey)) continue;
+      if (sendDeskMail(target, subject, body)) {
+        row.escalated.push(ledgerKey);
+        changed = true;
+      }
+    }
+    if (changed) writeStartQueue(q);
+  } catch (e) {
+    console.error(`daemon: queue-notify mail failed for ${stream}/${key}: ${e.message}`);
+  }
   const toSession = s?.held_session;
   if (typeof toSession !== "string" || !HELD_SESSION_RE.test(toSession)) return false;
   const by = s.held_by === "cc" ? "cc" : "oc";
@@ -680,7 +714,10 @@ const usage = () =>
   "       desk.mjs daemon start [--interval 30] [--by cc|oc] [--takeover] | daemon _run [--wait-lock] | daemon stop | daemon status\n" +
   "       desk.mjs step <stream> <key> [--by cc|oc] (HELD <stream> <holder> when the other harness holds it) | verdict <stream> <worker-run> --findings <path>\n" +
   "       desk.mjs resolve <stream> <key> --note <text> [--by cc|oc] (close one open escalation; DONE <key> when already resolved)\n" +
-  "       desk.mjs merge-check <stream> <worker-run>";
+  "       desk.mjs merge-check <stream> <worker-run>\n" +
+  "       desk.mjs enqueue <ticket-id> --stream <name> [--repo <path>] [--role worker|worker-strong] [--merge train|ff] [--notify <session>]\n" +
+  "       desk.mjs dequeue <ticket-id>\n" +
+  "       desk.mjs queue [--json]";
 
 async function cmdWatch(opts) {
   if (!opts.events) {
@@ -1197,6 +1234,24 @@ function cmdStatus(opts) {
     for (const r of s.runs) console.log(`  ${r.run}  ${r.agent}  ${r.detail ? `${r.state} ${r.detail}` : r.state}  ${r.age_min ?? "-"}m${r.live_tree ? "  dead wrapper, live tree?" : ""}`);
   }
   for (const t of tickets) console.log(`ticket ${t.id}  ${t.stage}  session ${t.session}${t.owner ? `  owner ${t.owner}` : ""}`);
+  // `queue:` line (text only) when the queue holds any non-done, non-cancelled row.
+  try {
+    const q = readStartQueue();
+    const live = q.rows.filter((r) => r.state !== "done" && r.state !== "cancelled");
+    if (live.length > 0) {
+      const n = live.filter((r) => r.state === "waiting").length;
+      const m = live.filter((r) => r.state === "started").length;
+      const k = live.filter((r) => r.state === "failed").length;
+      console.log(`queue: ${n} waiting, ${m} started, ${k} failed`);
+      const now = nowMs();
+      for (const r of live) {
+        if (r.state === "waiting") {
+          const age = r.enqueued_at != null ? Math.max(0, Math.floor((now - r.enqueued_at) / 60000)) : 0;
+          console.log(`  ${r.ticket} waiting ${r.hold ?? ""} ${age}m`);
+        }
+      }
+    }
+  } catch {}
   return 0;
 }
 
@@ -1230,6 +1285,124 @@ const daemonDir = () => path.join(orchRoot(), ".config", "orchestrator", "desk-d
 const daemonLogFile = () => path.join(daemonDir(), "daemon.log");
 const daemonStateFile = () => path.join(daemonDir(), "state.json");
 const daemonEscFile = () => path.join(daemonDir(), "escalations.jsonl");
+
+// ---------------------------------------------------------------- start queue (desk-managed ticket starts)
+
+// Queue file: <daemonDir()>/start-queue.json, { schema: 1, rows: [...] }, written with atomicWrite.
+// Lock: <daemonDir()>/start-queue.lock, a mkdir lock holding {pid, at}; stale when the pid is dead or
+// the lock is older than 60 s; stolen by renameSync to a unique name, then removed, then mkdir retried.
+// withQueueLock holds it ONLY around one read-modify-write, never across a child process.
+const startQueueFile = () => path.join(daemonDir(), "start-queue.json");
+const startQueueLockDir = () => path.join(daemonDir(), "start-queue.lock");
+const START_QUEUE_SCHEMA = 1;
+const START_LOCK_STALE_MS = 60_000;
+const START_LOCK_WAIT_MS = 5_000;
+const START_LOCK_POLL_MS = 50;
+// Cadence, timeout and staleness are read at use time so tests can move the clock with ORCH_* env.
+const startEveryS = () => { const n = Number(process.env.ORCH_START_EVERY_S); return Number.isFinite(n) && n > 0 ? n : 120; };
+const startTimeoutS = () => { const n = Number(process.env.ORCH_START_TIMEOUT_S); return Number.isFinite(n) && n > 0 ? n : 450; };
+const startStaleH = () => { const n = Number(process.env.ORCH_START_STALE_H); return Number.isFinite(n) && n > 0 ? n : 24; };
+const TICKET_START = () => process.env.ORCH_TICKET_START_BIN || path.join(REPO_ROOT, "bin", "ticket-start.mjs");
+
+function readStartQueueLockOwner(dir) {
+  try { return JSON.parse(fs.readFileSync(path.join(dir, "owner"), "utf8")); } catch { return null; }
+}
+function startQueueLockAlive(owner) {
+  if (!owner || !Number.isInteger(owner.pid) || owner.pid <= 0) return false;
+  if (!alive(owner.pid)) return false;
+  const age = Date.now() - Date.parse(owner.at);
+  if (age > START_LOCK_STALE_MS) return false; // old lock: stale
+  const cur = processStart(owner.pid);
+  if (cur !== null && owner.pid_start && !sameStart(cur, owner.pid_start)) return false; // pid recycled
+  return true;
+}
+// Serialise one read-modify-write of the start queue. Throws `queue locked` after 5 s.
+export function withQueueLock(fn) {
+  fs.mkdirSync(daemonDir(), { recursive: true });
+  const dir = startQueueLockDir();
+  const deadline = Date.now() + START_LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      fs.mkdirSync(dir);
+      break; // took it
+    } catch (e) {
+      if (e.code !== "EEXIST") throw e;
+      const owner = readStartQueueLockOwner(dir);
+      if (startQueueLockAlive(owner)) {
+        if (Date.now() > deadline) throw new Error("queue locked");
+        sleepSync(START_LOCK_POLL_MS);
+        continue;
+      }
+      // Stale: steal by renameSync to a unique name, then remove, then retry mkdir (never rm-then-mkdir).
+      const stolen = `${dir}.stolen.${process.pid}.${Date.now().toString(36)}`;
+      try { fs.renameSync(dir, stolen); } catch {}
+      try { fs.rmSync(stolen, { recursive: true, force: true }); } catch {}
+      continue;
+    }
+  }
+  const mine = { pid: process.pid, pid_start: processStart(process.pid), at: new Date().toISOString() };
+  try {
+    atomicWrite(path.join(dir, "owner"), JSON.stringify(mine));
+    return fn();
+  } finally {
+    try {
+      const cur = readStartQueueLockOwner(dir);
+      if (cur && cur.pid === mine.pid && cur.at === mine.at && cur.pid_start === mine.pid_start) fs.rmSync(dir, { recursive: true, force: true });
+    } catch {}
+  }
+}
+
+function readStartQueue() {
+  try {
+    const q = JSON.parse(fs.readFileSync(startQueueFile(), "utf8"));
+    if (q && typeof q === "object" && Array.isArray(q.rows)) return q;
+  } catch {}
+  return { schema: START_QUEUE_SCHEMA, rows: [] };
+}
+export { readStartQueue };
+function writeStartQueue(q) { atomicWrite(startQueueFile(), JSON.stringify(q, null, 2) + "\n"); }
+export { writeStartQueue };
+
+// Newest row for a ticket (last in file order). Null when none.
+function newestRowFor(q, ticket) {
+  let latest = null;
+  for (const r of q.rows) if (r.ticket === ticket) latest = r;
+  return latest;
+}
+// Any row for a ticket in a non-terminal state (blocks re-enqueue while it holds the claim).
+function activeRowFor(q, ticket) {
+  for (const r of q.rows) if (r.ticket === ticket && (r.state === "waiting" || r.state === "starting" || r.state === "started")) return r;
+  return null;
+}
+
+// Row key for a row's own escalation: queue-<ticket>-<enqueued_at ms>.
+const rowEscalationKey = (row) => `queue-${row.ticket}-${row.enqueued_at}`;
+
+// Escalate a queue row once: dpage logs it to escalations.jsonl (once per key) and mails the holder plus
+// the row's notify target (via notifyHeldSession's queue-notify path). Recorded on the row's escalated
+// array so it is never sent twice. Caller must already hold the queue lock.
+function escalateRow(q, row, reason) {
+  const key = rowEscalationKey(row);
+  if (Array.isArray(row.escalated) && row.escalated.includes(key)) return;
+  dpage(row.stream, key, reason);
+  if (!Array.isArray(row.escalated)) row.escalated = [];
+  row.escalated.push(key);
+}
+
+// `queueNotifyTargets(stream, key)`:
+// - key `queue-<ticket>-<ms>` (a row's own escalation) → that row's notify;
+// - any other key → the notify of every row on that stream in starting|started (deduped).
+function queueNotifyTargets(stream, key) {
+  const q = readStartQueue();
+  const targets = new Set();
+  const m = /^queue-(.+)-(\d+)$/.exec(key);
+  if (m) {
+    for (const r of q.rows) if (r.ticket === m[1] && String(r.enqueued_at) === m[2] && typeof r.notify === "string" && HELD_SESSION_RE.test(r.notify)) targets.add(r.notify);
+  } else {
+    for (const r of q.rows) if (r.stream === stream && (r.state === "starting" || r.state === "started") && typeof r.notify === "string" && HELD_SESSION_RE.test(r.notify)) targets.add(r.notify);
+  }
+  return [...targets];
+}
 
 // Size of the daemon log right now (0 when it does not exist yet): used to scope a `daemon start`
 // --wait-lock timeout to the lines this start's own child wrote.
@@ -1615,6 +1788,298 @@ export function sweepOrphans() {
   }
   pruneOrphanLedger();
   return paged;
+}
+
+// ---------------------------------------------------------------- start queue sweep
+
+// Reconcile a `waiting` row. Returns true when the row was modified (queue needs rewriting).
+function reconcileWaiting(q, row, now) {
+  const boardFile = path.join(row.repo, ".opencode", "board", "tickets", `${row.ticket}.json`);
+  let boardExists = false;
+  try { boardExists = fs.existsSync(boardFile); } catch {}
+  if (!boardExists) {
+    row.state = "failed";
+    row.error = "board ticket missing";
+    escalateRow(q, row, `start failed: board ticket missing`);
+    return true;
+  }
+  const stage = boardStage(row.repo, row.ticket);
+  if (stage !== "queued") { // null or any other stage: not dispatchable
+    row.state = "cancelled";
+    row.error = `superseded: stage ${stage ?? "?"}`;
+    return true;
+  }
+  const staleMs = startStaleH() * 3600000;
+  if (row.enqueued_at != null && now - row.enqueued_at >= staleMs) {
+    const key = rowEscalationKey(row);
+    if (!Array.isArray(row.escalated) || !row.escalated.includes(key)) {
+      const h = Math.floor((now - row.enqueued_at) / 3600000);
+      escalateRow(q, row, `queued ${h} h, still held: ${row.hold ?? ""}`);
+    }
+  }
+  return false;
+}
+
+// Reconcile a `starting` row (orphaned after a crash/restart, or stale pid). Returns true when modified.
+function reconcileStarting(q, row, now, ctx) {
+  const inFlight = ctx.pendingStartAttempt === row.attempt && !ctx.pendingStartDone;
+  const pidDead = row.pid == null || !alive(row.pid);
+  const stale = pidDead || (row.last_try_at != null && now - row.last_try_at > (startTimeoutS() + 60) * 1000);
+  if (!stale && inFlight) return false; // still running: leave it
+  const boardFile = path.join(row.repo, ".opencode", "board", "tickets", `${row.ticket}.json`);
+  const worktree = path.join(row.repo, ".claude", "worktrees", row.ticket);
+  const wtExists = fs.existsSync(worktree);
+  const stage = boardStage(row.repo, row.ticket);
+  let ownerOk = false, tjOk = false;
+  try {
+    const bt = JSON.parse(fs.readFileSync(boardFile, "utf8"));
+    const owner = row.notify ?? "desk-daemon";
+    ownerOk = Boolean(bt && bt.assignment && typeof bt.assignment.owner === "string" && bt.assignment.owner === owner);
+    const mandatePath = bt && typeof bt.mandate_path === "string" ? bt.mandate_path : null;
+    const tjFile = mandatePath ? path.join(path.dirname(mandatePath), "ticket.json") : null;
+    if (tjFile && fs.existsSync(tjFile)) {
+      try {
+        const tj = JSON.parse(fs.readFileSync(tjFile, "utf8"));
+        tjOk = Boolean(tj && typeof tj.ticket === "string" && tj.ticket === row.ticket);
+      } catch {}
+    }
+  } catch {}
+  const missing = [];
+  if (stage !== "working") missing.push(`board stage ${stage ?? "?"}`);
+  if (!ownerOk) missing.push("owner mismatch");
+  if (!tjOk) missing.push("ticket.json missing or mismatched");
+  if (stage === "working" && ownerOk && tjOk) {
+    // Adopt: the worker's worktree and claim are live; take over the row as started.
+    try {
+      const bt = JSON.parse(fs.readFileSync(boardFile, "utf8"));
+      const tjFile = path.join(path.dirname(bt.mandate_path), "ticket.json");
+      const tj = JSON.parse(fs.readFileSync(tjFile, "utf8"));
+      tj.merge = row.merge;
+      atomicWrite(tjFile, JSON.stringify(tj, null, 2) + "\n");
+    } catch {
+      // rewrite failed: fall through to partial-start handling
+    }
+    if (row.state === "starting") { // only adopt if the rewrite succeeded (state still starting)
+      row.state = "started";
+      row.started_at = now;
+      row.error = "adopted after restart";
+      row.pid = null;
+      row.attempt = null;
+      return true;
+    }
+  }
+  if (wtExists) {
+    row.state = "failed";
+    row.error = `partial start: ${missing.join(", ")}; a worker may still be running, check the worktree`;
+    escalateRow(q, row, `start failed: ${row.error}`);
+    return true;
+  }
+  row.state = "waiting";
+  row.pid = null;
+  row.attempt = null;
+  row.last_try_at = null;
+  return true;
+}
+
+// Reconcile a `started` row: a board ticket that shipped or closed is done.
+function reconcileStarted(q, row, now) {
+  const stage = boardStage(row.repo, row.ticket);
+  if (stage === "shipped" || stage === "closed") {
+    row.state = "done";
+    row.done_at = now;
+    return true;
+  }
+  return false;
+}
+
+// Write a child's start result into the queue, only if the row's attempt still matches.
+function handleStartResult(attempt, code, signal, stdout, stderr, rowSnapshot) {
+  return withQueueLock(() => {
+    const q = readStartQueue();
+    const row = q.rows.find((r) => r.ticket === rowSnapshot.ticket && r.enqueued_at === rowSnapshot.enqueued_at && r.attempt === attempt);
+    if (!row) return; // stale attempt: a later writer already took this ticket
+    const now = nowMs();
+    const errLine = (String(stderr ?? "").split(/\r?\n/).filter(Boolean)[0] ?? "").trim();
+    if (code === 0) {
+      let runDir = null;
+      try { runDir = JSON.parse(stdout).run_dir; } catch {}
+      if (!runDir) {
+        row.state = "failed";
+        row.error = "ticket-start did not return run_dir";
+        escalateRow(q, row, `start failed: ticket-start did not return run_dir`);
+        writeStartQueue(q);
+        return;
+      }
+      const tjFile = path.join(runDir, "ticket.json");
+      let tjRaw;
+      try { tjRaw = fs.readFileSync(tjFile, "utf8"); } catch { tjRaw = null; }
+      if (tjRaw === null) {
+        row.state = "failed";
+        row.error = "ticket.json missing after start";
+        escalateRow(q, row, `start failed: ticket.json missing after start`);
+        writeStartQueue(q);
+        return;
+      }
+      let tj;
+      try { tj = JSON.parse(tjRaw); } catch {
+        try { fs.renameSync(tjFile, tjFile + ".merge-rewrite-failed"); } catch {}
+        row.state = "failed";
+        row.error = "ticket.json merge rewrite failed";
+        escalateRow(q, row, `start failed: ticket.json merge rewrite failed`);
+        writeStartQueue(q);
+        return;
+      }
+      tj.merge = row.merge;
+      try {
+        atomicWrite(tjFile, JSON.stringify(tj, null, 2) + "\n");
+      } catch {
+        let renamed = false;
+        try { fs.renameSync(tjFile, tjFile + ".merge-rewrite-failed"); renamed = true; } catch {}
+        row.state = "failed";
+        row.error = renamed ? "ticket.json merge rewrite failed" : "UNSAFE: ticket.json still says merge ff";
+        escalateRow(q, row, `start failed: ${row.error}`);
+        writeStartQueue(q);
+        return;
+      }
+      row.state = "started";
+      row.started_at = now;
+      row.run_dir = runDir;
+      row.pid = null;
+      row.attempt = null;
+      writeStartQueue(q);
+      return;
+    }
+    if (code === 3) {
+      // HELD: stay waiting, record the reason, silent (no mail, no escalation).
+      row.state = "waiting";
+      row.hold = errLine || String(stderr ?? "").trim();
+      row.last_try_at = now;
+      row.pid = null;
+      row.attempt = null;
+      writeStartQueue(q);
+      return;
+    }
+    // exit 4 / 1 / 2 / 5 / signal / timeout → failed, one escalation.
+    row.state = "failed";
+    row.last_try_at = now;
+    row.pid = null;
+    row.attempt = null;
+    if (code === null && signal) {
+      const wt = path.join(row.repo, ".claude", "worktrees", row.ticket);
+      const wtExists = fs.existsSync(wt);
+      const extra = wtExists ? ` check ${wt}` : "";
+      row.error = `timeout after ${startTimeoutS()} s; ticket-start launches oc-worker --detach, so a worker may still be running; check the worktree${extra}`;
+    } else {
+      row.error = errLine || `exit ${code ?? signal}`;
+    }
+    escalateRow(q, row, `start failed: ${row.error}`);
+    writeStartQueue(q);
+  });
+}
+
+export async function sweepStartQueue(ctx) {
+  try {
+    // 1. Reconcile every row (under the lock).
+    await withQueueLock(() => {
+      const q = readStartQueue();
+      const now = nowMs();
+      let changed = false;
+      for (const row of q.rows) {
+        if (row.state === "waiting") { if (reconcileWaiting(q, row, now)) changed = true; }
+        else if (row.state === "starting") { if (reconcileStarting(q, row, now, ctx)) changed = true; }
+        else if (row.state === "started") { if (reconcileStarted(q, row, now)) changed = true; }
+      }
+      if (changed) writeStartQueue(q);
+    });
+    // Re-read after reconcile: rows may have changed.
+    let q;
+    try { q = readStartQueue(); } catch { q = { schema: START_QUEUE_SCHEMA, rows: [] }; }
+    // 2. If any row is starting, start nothing this tick (one start in flight keeps cap honest).
+    if (q.rows.some((r) => r.state === "starting")) return;
+    // 3. Pick the oldest waiting row due for a start.
+    const now = nowMs();
+    const due = q.rows.filter((r) => r.state === "waiting" && (r.last_try_at === null || now - r.last_try_at >= startEveryS() * 1000));
+    due.sort((a, b) => (a.enqueued_at ?? 0) - (b.enqueued_at ?? 0));
+    const row = due[0];
+    if (!row) return;
+    // Check the board file again (missing → failed + escalate, stop).
+    const boardFile = path.join(row.repo, ".opencode", "board", "tickets", `${row.ticket}.json`);
+    let boardExists = false;
+    try { boardExists = fs.existsSync(boardFile); } catch {}
+    if (!boardExists) {
+      await withQueueLock(() => {
+        const q2 = readStartQueue();
+        const r2 = q2.rows.find((r) => r.ticket === row.ticket && r.enqueued_at === row.enqueued_at && r.state === "waiting");
+        if (r2) {
+          r2.state = "failed";
+          r2.error = "board ticket missing";
+          escalateRow(q2, r2, `start failed: board ticket missing`);
+          writeStartQueue(q2);
+        }
+      });
+      return;
+    }
+    // DRY_RUN: log the start we would make, change nothing.
+    if (DAEMON_DRY()) {
+      console.log(`DRY start ${row.ticket} (${row.stream})`);
+      return;
+    }
+    // Under the lock: set starting, attempt, last_try_at.
+    const attempt = `attempt_${Date.now().toString(36)}${crypto.randomBytes(4).toString("hex")}`;
+    await withQueueLock(() => {
+      const q2 = readStartQueue();
+      const r2 = q2.rows.find((r) => r.ticket === row.ticket && r.enqueued_at === row.enqueued_at && r.state === "waiting");
+      if (!r2) return; // taken by another tick or writer
+      r2.state = "starting";
+      r2.attempt = attempt;
+      r2.last_try_at = now;
+      writeStartQueue(q2);
+    });
+    ctx.pendingStartAttempt = attempt;
+    ctx.pendingStartDone = false;
+    // Capture ORCH_HOME at spawn time: handleStartResult runs later (when the child exits),
+    // by which time an enclosing `inHome` may already have restored ORCH_HOME to a different
+    // value. All queue/lock/escalation file paths derive from orchRoot(), so we must use the
+    // spawn-time value for the result write to land in the right ORCH_HOME.
+    const spawnOrchHome = process.env.ORCH_HOME;
+    const owner = row.notify ?? "desk-daemon";
+    const child = spawn(process.execPath, [TICKET_START(), row.ticket, "--stream", row.stream, "--repo", row.repo, "--role", row.role, "--owner", owner, "--json"], { stdio: ["ignore", "pipe", "pipe"] });
+    await withQueueLock(() => {
+      const q2 = readStartQueue();
+      const r2 = q2.rows.find((r) => r.ticket === row.ticket && r.enqueued_at === row.enqueued_at && r.attempt === attempt);
+      if (r2) r2.pid = child.pid;
+      writeStartQueue(q2);
+    });
+    let stdout = "", stderr = "";
+    child.stdout.on("data", (d) => { stdout += d; });
+    child.stderr.on("data", (d) => { stderr += d; });
+    const timer = setTimeout(() => {
+      try { child.kill("SIGTERM"); } catch {}
+      const killTimer = setTimeout(() => { try { child.kill("SIGKILL"); } catch {} }, 10000);
+      killTimer.unref(); // never keep the process alive after the child is gone
+    }, startTimeoutS() * 1000);
+    timer.unref();
+    const promise = new Promise((resolve) => {
+      child.on("exit", (code, signal) => {
+        try { clearTimeout(timer); } catch {}
+        const prevHome = process.env.ORCH_HOME;
+        process.env.ORCH_HOME = spawnOrchHome;
+        try {
+          try { handleStartResult(attempt, code, signal, stdout, stderr, row); } catch (e) {
+            console.error(`daemon: start result for ${row.ticket} failed: ${e.message}`);
+          }
+        } finally {
+          process.env.ORCH_HOME = prevHome;
+        }
+        ctx.pendingStartDone = true;
+        resolve({ code, signal, stdout, stderr });
+      });
+    });
+    ctx.pendingStart = promise;
+    return;
+  } catch (e) {
+    console.error(`daemon: start queue sweep failed: ${e.message}`);
+  }
 }
 
 // ORCH_BOARD_BIN: the board.mjs the desk records critic verdicts through. Tests point it at a stub
@@ -2795,6 +3260,99 @@ function cmdMergeCheck(opts) {
   return 0;
 }
 
+// ---------------------------------------------------------------- start queue CLI
+
+// `git rev-parse --show-toplevel` of cwd, 10 s timeout; null when not a repo.
+function cwdGitToplevel() {
+  try {
+    const c = execFileSync("git", ["-C", process.cwd(), "rev-parse", "--path-format=absolute", "--git-common-dir"], { encoding: "utf8", timeout: 10000, stdio: ["ignore", "pipe", "ignore"] }).trim();
+    return c ? path.dirname(c) : null;
+  } catch { return null; }
+}
+
+function cmdEnqueue(opts) {
+  const id = (opts.args ?? [])[0];
+  if (!id) { console.error("desk: enqueue needs <ticket-id>"); return 2; }
+  const stream = opts.stream;
+  if (!stream || !readStream(stream)) { console.error(`desk: no stream ${stream}`); return 2; }
+  let repo;
+  if (opts.repo) repo = path.resolve(opts.repo);
+  else { repo = cwdGitToplevel(); if (!repo) { console.error("desk: enqueue needs --repo (not inside a git repo)"); return 2; } }
+  const role = opts.role ?? "worker-strong";
+  if (role !== "worker" && role !== "worker-strong") { console.error("desk: --role must be worker or worker-strong"); return 2; }
+  const merge = opts.merge ?? "train";
+  if (merge !== "train" && merge !== "ff") { console.error("desk: --merge must be train or ff"); return 2; }
+  const notify = opts.notify;
+  if (notify !== undefined && !HELD_SESSION_RE.test(notify)) { console.error(`desk: bad --notify ${notify}`); return 2; }
+  const boardFile = path.join(repo, ".opencode", "board", "tickets", `${id}.json`);
+  try { if (!fs.existsSync(boardFile)) { console.error(`desk: no board ticket ${id} in ${repo}`); return 2; } } catch { console.error(`desk: no board ticket ${id} in ${repo}`); return 2; }
+  let said = "";
+  try {
+    withQueueLock(() => {
+      const q = readStartQueue();
+      if (activeRowFor(q, id)) { said = `QUEUED ${id} (already)`; return; }
+      q.rows.push({
+        ticket: id, repo, stream, role, merge, notify: notify ?? null,
+        enqueued_at: nowMs(), state: "waiting", hold: null, last_try_at: null, attempt: null,
+        pid: null, started_at: null, run_dir: null, error: null, escalated: [], done_at: null,
+      });
+      writeStartQueue(q);
+      said = `QUEUED ${id}`;
+    });
+  } catch (e) {
+    if (e.message === "queue locked") { console.error("desk: queue locked"); return 2; }
+    throw e;
+  }
+  console.log(said);
+  return 0;
+}
+
+function cmdDequeue(opts) {
+  const id = (opts.args ?? [])[0];
+  if (!id) { console.error("desk: dequeue needs <ticket-id>"); return 2; }
+  let result = { code: 1, msg: `NOT QUEUED ${id}` };
+  try {
+    withQueueLock(() => {
+      const q = readStartQueue();
+      let waiting = null;
+      for (const r of q.rows) if (r.ticket === id && r.state === "waiting") waiting = r; // newest in file order
+      if (!waiting) {
+        let active = null;
+        for (const r of q.rows) if (r.ticket === id && (r.state === "starting" || r.state === "started")) active = r;
+        if (active) { result = { code: 1, msg: `DEQUEUE REFUSED ${id} ${active.state}` }; return; }
+        result = { code: 1, msg: `NOT QUEUED ${id}` }; return;
+      }
+      waiting.state = "cancelled";
+      writeStartQueue(q);
+      result = { code: 0, msg: `DEQUEUED ${id}` };
+    });
+  } catch (e) {
+    if (e.message === "queue locked") { console.error("desk: queue locked"); return 2; }
+    throw e;
+  }
+  if (result.code === 0) console.log(result.msg);
+  else console.error(result.msg);
+  return result.code;
+}
+
+function cmdQueue(opts) {
+  const q = readStartQueue();
+  if (opts.json) { console.log(JSON.stringify({ schema: q.schema ?? 1, rows: q.rows })); return 0; }
+  if (q.rows.length === 0) { console.log("queue empty"); return 0; }
+  const now = nowMs();
+  for (const r of q.rows) {
+    let detail, ageBase;
+    if (r.state === "waiting") { detail = r.hold ?? ""; ageBase = r.enqueued_at; }
+    else if (r.state === "starting") { detail = `pid ${r.pid ?? "-"}`; ageBase = r.last_try_at ?? r.enqueued_at; }
+    else if (r.state === "started") { detail = r.run_dir ?? ""; ageBase = r.started_at; }
+    else if (r.state === "failed") { detail = r.error ?? ""; ageBase = r.last_try_at ?? r.enqueued_at; }
+    else { detail = "-"; ageBase = r.enqueued_at; }
+    const age = ageBase != null ? Math.max(0, Math.floor((now - ageBase) / 60000)) : 0;
+    console.log(`${r.ticket}  ${r.state}  ${detail}  ${age}m`);
+  }
+  return 0;
+}
+
 // One EVENT line through the interactive flow, executed: returns what happened for the log/tests.
 export async function handleEvent(stream, key, by) {
   const state = readDaemonState();
@@ -3507,6 +4065,22 @@ async function doResume(stream, key, events, cmd) {
 // and removes nothing — the worktree stays for signoff -> gates -> ready by hand. The desk never runs
 // `board gates` itself: a make check gate takes 20+ min and would block the daemon loop.
 // Anything else (train repos, non-ff, a FAIL) pages the owner — the daemon never merges what a session would not.
+// `queueMergeFor(id)`: the merge mode the newest start-queue row for a ticket requests.
+//   queue file absent or no row for id → null;
+//   newest row has merge === "ff" exactly → "ff";
+//   any other merge value (missing, empty, misspelt) → "train";
+//   read or parse error of an existing file → "train" (fail closed).
+export function queueMergeFor(id) {
+  if (!id) return null;
+  let q;
+  try { q = readStartQueue(); } catch { return "train"; }
+  let latest = null;
+  for (const r of q.rows) if (r.ticket === id) latest = r; // last in file order
+  if (!latest) return null;
+  if (latest.merge === "ff") return "ff";
+  return "train";
+}
+
 function doMerge(stream, key, ticketPath, sha) {
   const run = runOfKey(key);
   if (DAEMON_DRY()) return { stream, key, line: `merge ${run}`, outcome: "merge" };
@@ -3526,7 +4100,7 @@ function doMerge(stream, key, ticketPath, sha) {
     dpage(stream, key, `merge-check ${(mc.out.split(/\r?\n/).filter(Boolean)[0] ?? "FAIL").trim()} ${run}`);
     return { stream, key, line: "", outcome: "paged" };
   }
-  if (!ticket || ticket.merge !== "ff" || !isDeskRepo(ticket.repo, process.env.ORCH_DESK_REPO_ROOT || REPO_ROOT)) {
+  if (!ticket || ticket.merge !== "ff" || queueMergeFor(ticket.ticket) === "train" || !isDeskRepo(ticket.repo, process.env.ORCH_DESK_REPO_ROOT || REPO_ROOT)) {
     dpage(stream, key, `merge-train ${ticket?.branch ?? ticketPath} (${ticket?.repo ?? "unknown repo"})`);
     return { stream, key, line: "", outcome: "paged" };
   }
@@ -3652,6 +4226,7 @@ export async function driveOnce(ctx, opts = {}) {
       sweepDriven();
     } catch {}
     sweepOrphans();
+    try { await sweepStartQueue(ctx); } catch {} // never throws out of the tick
     return handled;
   } finally {
     if (digestEnabled) {
@@ -4014,6 +4589,11 @@ function parse(argv, { allowArgs = false, cmd = null } = {}) {
     else if (k === "--until-event") opts.untilEvent = Number(argv[++i]);
     else if (allowArgs && k === "--findings") opts.findings = argv[++i];
     else if (allowArgs && cmd === "resolve" && k === "--note") opts.note = argv[++i];
+    else if (cmd === "enqueue" && k === "--stream") opts.stream = argv[++i];
+    else if (cmd === "enqueue" && k === "--repo") opts.repo = argv[++i];
+    else if (cmd === "enqueue" && k === "--role") opts.role = argv[++i];
+    else if (cmd === "enqueue" && k === "--notify") opts.notify = argv[++i];
+    else if (cmd === "enqueue" && k === "--merge") opts.merge = argv[++i];
     else if (allowArgs && !k.startsWith("--")) (opts.args ??= []).push(k);
     else throw new Error(`unknown flag ${k}`);
   }
@@ -4031,7 +4611,7 @@ export async function main(argv) {
   } catch (e) {
     console.error(`desk: migrate failed: ${e.message}`); // a broken legacy file must not take the desk down
   }
-  const allowArgs = cmd === "step" || cmd === "resolve" || cmd === "verdict" || cmd === "merge-check" || cmd === "daemon";
+  const allowArgs = cmd === "step" || cmd === "resolve" || cmd === "verdict" || cmd === "merge-check" || cmd === "daemon" || cmd === "enqueue" || cmd === "dequeue" || cmd === "queue";
   let opts;
   try {
     opts = parse(rest, { allowArgs, cmd });
@@ -4047,6 +4627,9 @@ export async function main(argv) {
   if (cmd === "resolve") return cmdResolve(opts);
   if (cmd === "verdict") return cmdVerdict(opts);
   if (cmd === "merge-check") return cmdMergeCheck(opts);
+  if (cmd === "enqueue") return cmdEnqueue(opts);
+  if (cmd === "dequeue") return cmdDequeue(opts);
+  if (cmd === "queue") return cmdQueue(opts);
   console.error(usage());
   return 2;
 }

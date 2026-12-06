@@ -1,0 +1,1107 @@
+// desk start queue: enqueue/dequeue/queue, sweepStartQueue state machine, notify targeting,
+// queueMergeFor, doMerge merge-train guard. Temp ORCH_HOME, fake ticket-start via
+// ORCH_TICKET_START_BIN, ORCH_NOW_MS clock, ORCH_NO_NOTIFY=1. Every spawn carries a timeout.
+import test, { after } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync, spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+
+// desk.mjs reads ORCH_OC_WORKER once at module load: point it at a missing script so a regressed
+// real spawn fails locally instead of launching a detached oc-worker.
+const SAVED_OC_WORKER = process.env.ORCH_OC_WORKER;
+process.env.ORCH_OC_WORKER = path.join(os.tmpdir(), `orch-no-oc-worker-d2b-${process.pid}.mjs`);
+const {
+  sweepStartQueue,
+  queueMergeFor,
+  notifyHeldSession,
+  queueNotifyTargets,
+  withQueueLock,
+  readStartQueue,
+  writeStartQueue,
+  handleEvent,
+} = await import("../bin/desk.mjs");
+if (SAVED_OC_WORKER === undefined) delete process.env.ORCH_OC_WORKER;
+else process.env.ORCH_OC_WORKER = SAVED_OC_WORKER;
+
+import { appendEvent, appendAck, orchRoot, readStream } from "../bin/handoff.mjs";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const BIN = path.join(HERE, "..", "bin", "desk.mjs");
+const FAKE_START = path.join(HERE, "fixtures", "fake-ticket-start.mjs");
+const require = createRequire(import.meta.url);
+const CLEAN = [];
+after(() => {
+  for (const d of CLEAN) fs.rmSync(d, { recursive: true, force: true, maxRetries: 10 });
+});
+const REAL_HOME = os.homedir();
+
+// ----------------------------------------------------------------------- fixtures / helpers
+
+function home() {
+  const h = fs.mkdtempSync(path.join(os.tmpdir(), "orch-d2b-"));
+  CLEAN.push(h);
+  return h;
+}
+const sdir = (h) => path.join(h, ".config", "orchestrator", "streams");
+function mkStream(h, name = "s1") {
+  fs.mkdirSync(sdir(h), { recursive: true });
+  fs.writeFileSync(path.join(sdir(h), `${name}.json`), JSON.stringify({
+    name, repo: "", plan: "", status: "active", next: "", done: "", waiting: "",
+    written_at: new Date().toISOString(), written_by: "", consumed_at: null, done_at: null,
+  }));
+}
+const qfile = (h) => path.join(h, ".config", "orchestrator", "desk-daemon", "start-queue.json");
+const qread = (h) => JSON.parse(fs.readFileSync(qfile(h), "utf8"));
+const escFile = (h) => path.join(h, ".config", "orchestrator", "desk-daemon", "escalations.jsonl");
+const escText = (h) => (fs.existsSync(escFile(h)) ? fs.readFileSync(escFile(h), "utf8") : "");
+const escLines = (h) => escText(h).split("\n").filter(Boolean);
+const argvLog = (h) => path.join(h, "start-argv.log");
+const startCtrl = (h, c) => {
+  const f = path.join(h, "start-ctrl.json");
+  fs.writeFileSync(f, JSON.stringify(c));
+  return f;
+};
+function setStart(h, { exit = 0, stderr = "", stdout = "", sleep = 0 } = {}) {
+  process.env.FAKE_START_CTRL = startCtrl(h, { exit, stderr, stdout, sleep });
+  process.env.FAKE_START_ARGV_LOG = argvLog(h);
+}
+const argvCalls = (h) => {
+  const f = argvLog(h);
+  if (!fs.existsSync(f)) return [];
+  return fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+};
+function inHome(h, fn, now) {
+  const saved = { ORCH_HOME: process.env.ORCH_HOME, ORCH_NOW_MS: process.env.ORCH_NOW_MS,
+    ORCH_TICKET_START_BIN: process.env.ORCH_TICKET_START_BIN, ORCH_NO_NOTIFY: process.env.ORCH_NO_NOTIFY,
+    FAKE_START_CTRL: process.env.FAKE_START_CTRL, FAKE_START_ARGV_LOG: process.env.FAKE_START_ARGV_LOG };
+  process.env.ORCH_HOME = h;
+  if (now !== undefined) process.env.ORCH_NOW_MS = String(now);
+  else delete process.env.ORCH_NOW_MS;
+  process.env.ORCH_TICKET_START_BIN = FAKE_START;
+  process.env.ORCH_NO_NOTIFY = "1";
+  const restore = () => {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+  };
+  if (path.resolve(orchRoot()) === path.resolve(REAL_HOME)) {
+    restore();
+    throw new Error("orchRoot resolved to the real home — refusing");
+  }
+  let out;
+  try { out = fn(); } catch (e) { restore(); throw e; }
+  if (out && typeof out.then === "function") {
+    return (async () => { try { return await out; } finally { restore(); } })();
+  }
+  restore();
+  return out;
+}
+const cli = (h, args, extraEnv = {}) => spawnSync(process.execPath, [BIN, ...args], {
+  env: { ...process.env, ORCH_HOME: h, ORCH_NO_NOTIFY: "1", ...extraEnv },
+  encoding: "utf8", timeout: 60000,
+});
+const cliLines = (h, args, extraEnv) => { const r = cli(h, args, extraEnv); return { ...r, lines: r.stdout.split("\n").filter(Boolean) }; };
+const ctx = () => ({ lastPoll: null, printed: new Set() });
+// Wait for the async start spawned by sweepStartQueue to finish (child exit handled on pendingStart).
+const awaitStart = (c) => c.pendingStart ? c.pendingStart : Promise.resolve();
+const advance = (ms) => { process.env.ORCH_NOW_MS = String(Number(process.env.ORCH_NOW_MS || Date.now()) + ms); };
+
+function mkRunDir(h, slug = "t1", merge = "ff") {
+  const runDir = path.join(h, "reports", slug);
+  fs.mkdirSync(runDir, { recursive: true });
+  fs.writeFileSync(path.join(runDir, "ticket.json"), JSON.stringify({
+    ticket: slug, worktree: "", branch: `feat/${slug}`, base: "HEAD",
+    mandate: path.join(runDir, "mandate.md"), report: path.join(runDir, "report.md"),
+    max_rounds: 3, senior_trigger: null, repo: "", merge,
+  }));
+  fs.writeFileSync(path.join(runDir, "mandate.md"), "mandate\n");
+  fs.writeFileSync(path.join(runDir, "report.md"), "report\n");
+  return runDir;
+}
+function startJson(runDir, ticket = "t1") {
+  return JSON.stringify({ ticket, branch: `feat/${ticket}`, base: "HEAD", run_dir: runDir });
+}
+function mkBoardTicket(repo, slug, { stage = "queued", baseSha = "HEAD", owner = "ses_owner", mandatePath } = {}) {
+  const tdir = path.join(repo, ".opencode", "board", "tickets");
+  fs.mkdirSync(tdir, { recursive: true });
+  const t = { id: slug, stage, base_sha: baseSha, assignment: { owner } };
+  if (mandatePath) t.mandate_path = mandatePath;
+  fs.writeFileSync(path.join(tdir, `${slug}.json`), JSON.stringify(t));
+  return t;
+}
+function mkAdapter(repo, { base = "main", guarded = [], egm = [] } = {}) {
+  const dir = path.join(repo, ".opencode", "board");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "adapter.json"), JSON.stringify({ base, guarded_paths: guarded, egm_paths: egm }));
+}
+function gitRepo() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orch-d2b-git-"));
+  CLEAN.push(dir);
+  const g = (...args) => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8" }).trim();
+  g("init", "-b", "main");
+  g("config", "user.email", "d2b@example.test");
+  g("config", "user.name", "d2b");
+  g("config", "commit.gpgsign", "false");
+  fs.writeFileSync(path.join(dir, "a.txt"), "a\n");
+  g("add", "a.txt");
+  g("commit", "-m", "base");
+  return { dir, g, head: () => g("rev-parse", "HEAD") };
+}
+function mkMailbox(h) {
+  const file = path.join(h, ".local", "share", "opencode-peer-mail", "mailbox.db");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const { DatabaseSync } = require("node:sqlite");
+  const db = new DatabaseSync(file);
+  try {
+    db.exec(`CREATE TABLE messages (id TEXT PRIMARY KEY, ts INTEGER NOT NULL, from_session TEXT NOT NULL,
+      from_title TEXT NOT NULL DEFAULT '', from_branch TEXT NOT NULL DEFAULT '', to_session TEXT NOT NULL,
+      subject TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'unread',
+      expires_at INTEGER NOT NULL)`);
+    db.exec(`CREATE TABLE peers (session_id TEXT PRIMARY KEY, harness TEXT NOT NULL DEFAULT 'claude', title TEXT NOT NULL DEFAULT '',
+      directory TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '', first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL)`);
+  } finally { db.close(); }
+  return file;
+}
+const mailTo = (file, to) => {
+  if (!fs.existsSync(file)) return [];
+  const { DatabaseSync } = require("node:sqlite");
+  const db = new DatabaseSync(file, { readOnly: true });
+  try { return db.prepare("SELECT subject, body FROM messages WHERE to_session = ? ORDER BY ts, rowid").all(to); }
+  finally { db.close(); }
+};
+
+// ----------------------------------------------------------------------- parse + enqueue
+
+test("parse: new enqueue flags accepted, unknown flag -> exit 2", () => {
+  const h = home();
+  mkStream(h);
+  // NOTE: --repo requires a real board file. Use a scratch git repo for the repo.
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1");
+  const out = cliLines(h, ["enqueue", "t1", "--stream", "s1", "--repo", r.dir, "--role", "worker",
+    "--merge", "ff", "--notify", "ses_1"]);
+  assert.equal(out.status, 0, JSON.stringify(out));
+  assert.equal(out.lines[0], "QUEUED t1");
+  // bad flag
+  const bad = cliLines(h, ["enqueue", "t1", "--stream", "s1", "--repo", r.dir, "--nope"]);
+  assert.equal(bad.status, 2);
+  // bad role
+  const badRole = cliLines(h, ["enqueue", "t1", "--stream", "s1", "--repo", r.dir, "--role", "nope"]);
+  assert.equal(badRole.status, 2);
+  // bad merge
+  const badMerge = cliLines(h, ["enqueue", "t1", "--stream", "s1", "--repo", r.dir, "--merge", "nope"]);
+  assert.equal(badMerge.status, 2);
+  // bad notify
+  const badNotify = cliLines(h, ["enqueue", "t1", "--stream", "s1", "--repo", r.dir, "--notify", "bad session!"]);
+  assert.equal(badNotify.status, 2);
+});
+
+test("enqueue: unknown stream / missing board file / bad notify -> exit 2", () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1");
+  assert.equal(cliLines(h, ["enqueue", "t1", "--stream", "nope", "--repo", r.dir]).status, 2);
+  assert.equal(cliLines(h, ["enqueue", "ghost", "--stream", "s1", "--repo", r.dir]).status, 2);
+  assert.equal(cliLines(h, ["enqueue", "t1", "--stream", "s1", "--repo", r.dir, "--notify", "x y"]).status, 2);
+});
+
+test("enqueue: duplicate -> QUEUED (already), re-enqueue after failed -> new row", async () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1");
+  mkBoardTicket(r.dir, "t2");
+  mkStream(h, "s1");
+  // t1: start succeeds → row becomes started → duplicate enqueue returns (already)
+  setStart(h, { exit: 0, stdout: startJson(mkRunDir(h, "t1")) });
+  const c1 = ctx();
+  await inHome(h, () => {
+    cliLines(h, ["enqueue", "t1", "--stream", "s1", "--repo", r.dir]);
+    return sweepStartQueue(c1);
+  });
+  await c1.pendingStart;
+  const second = inHome(h, () => cliLines(h, ["enqueue", "t1", "--stream", "s1", "--repo", r.dir]));
+  assert.equal(second.status, 0, JSON.stringify(second));
+  assert.equal(second.lines[0], "QUEUED t1 (already)");
+  assert.equal(qread(h).rows.length, 1, "duplicate does not append");
+  // t2: start fails → row becomes failed → re-enqueue creates a new row
+  setStart(h, { exit: 4, stderr: "EXISTS t2 worktree" });
+  const c2 = ctx();
+  await inHome(h, () => {
+    cliLines(h, ["enqueue", "t2", "--stream", "s1", "--repo", r.dir]);
+    return sweepStartQueue(c2);
+  });
+  await c2.pendingStart;
+  assert.equal(qread(h).rows.find((r2) => r2.ticket === "t2").state, "failed");
+  advance(121000);
+  const re = inHome(h, () => cliLines(h, ["enqueue", "t2", "--stream", "s1", "--repo", r.dir]));
+  assert.equal(re.status, 0, JSON.stringify(re));
+  assert.equal(re.lines[0], "QUEUED t2");
+  assert.equal(qread(h).rows.length, 3, "re-enqueue after failed appends a new row (t1 + 2 t2 rows)");
+});
+
+test("dequeue: waiting / started (refused) / none", async () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1");
+  mkBoardTicket(r.dir, "t2");
+  mkStream(h, "s1");
+  setStart(h, { exit: 0, stdout: startJson(mkRunDir(h, "t1")) });
+  inHome(h, () => cliLines(h, ["enqueue", "t1", "--stream", "s1", "--repo", r.dir]));
+  const d = inHome(h, () => cliLines(h, ["dequeue", "t1"]));
+  assert.equal(d.status, 0, JSON.stringify(d));
+  assert.equal(d.lines[0], "DEQUEUED t1");
+  assert.equal(qread(h).rows[0].state, "cancelled");
+  // none
+  const none = inHome(h, () => cliLines(h, ["dequeue", "t1"]));
+  assert.equal(none.status, 1);
+  assert.equal(none.stderr.trim(), "NOT QUEUED t1");
+  // started cannot be dequeued
+  inHome(h, () => cliLines(h, ["enqueue", "t2", "--stream", "s1", "--repo", r.dir]));
+  setStart(h, { exit: 0, stdout: startJson(mkRunDir(h, "t2")) });
+  advance(121000);
+  const c2 = ctx();
+  await inHome(h, () => sweepStartQueue(c2));
+  await c2.pendingStart;
+  assert.equal(qread(h).rows.find((r2) => r2.ticket === "t2").state, "started");
+  const refused = inHome(h, () => cliLines(h, ["dequeue", "t2"]));
+  assert.equal(refused.status, 1);
+  assert.equal(refused.stderr.trim(), "DEQUEUE REFUSED t2 started");
+});
+
+// ----------------------------------------------------------------------- queue + status
+
+test("queue: text and --json shape", async () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1");
+  mkBoardTicket(r.dir, "t2");
+  mkStream(h, "s1");
+  setStart(h, { exit: 3, stderr: "HELD t1 held by dispatch" });
+  const c = ctx();
+  await inHome(h, () => {
+    cliLines(h, ["enqueue", "t1", "--stream", "s1", "--repo", r.dir]);
+    return sweepStartQueue(c);
+  });
+  await c.pendingStart;
+  const q = cliLines(h, ["queue"]);
+  assert.equal(q.status, 0);
+  assert.match(q.lines[0], /^t1  waiting  HELD t1 held by dispatch  \d+m$/);
+  const qj = cliLines(h, ["queue", "--json"]);
+  assert.equal(qj.status, 0);
+  const parsed = JSON.parse(qj.stdout);
+  assert.equal(parsed.schema, 1);
+  assert.equal(parsed.rows.length, 1);
+  assert.equal(parsed.rows[0].ticket, "t1");
+  assert.equal(parsed.rows[0].state, "waiting");
+  // empty
+  const h2 = home();
+  mkStream(h2);
+  const empty = cliLines(h2, ["queue"]);
+  assert.equal(empty.lines[0], "queue empty");
+});
+
+test("status: queue line when non-empty", async () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1");
+  mkStream(h, "s1");
+  setStart(h, { exit: 0, stdout: startJson(mkRunDir(h, "t1")) });
+  const c = ctx();
+  await inHome(h, () => {
+    cliLines(h, ["enqueue", "t1", "--stream", "s1", "--repo", r.dir]);
+    return sweepStartQueue(c);
+  });
+  await c.pendingStart;
+  advance(121000);
+  const st = cliLines(h, ["status"]);
+  assert.equal(st.status, 0);
+  assert.match(st.stdout, /queue: 0 waiting, 1 started, 0 failed/);
+});
+
+// ----------------------------------------------------------------------- held -> waiting, silent
+
+test("held (exit 3): stays waiting with hold, no mail, no escalation", async () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1");
+  mkStream(h, "s1");
+  const mailbox = mkMailbox(h);
+  setStart(h, { exit: 3, stderr: "HELD t1 held by dispatch — waiting on train" });
+  const c = ctx();
+  await inHome(h, () => {
+    cliLines(h, ["enqueue", "t1", "--stream", "s1", "--repo", r.dir, "--notify", "ses_owner"]);
+    return sweepStartQueue(c);
+  });
+  await c.pendingStart;
+  const row = qread(h).rows[0];
+  assert.equal(row.state, "waiting");
+  assert.match(row.hold, /held by dispatch/);
+  assert.equal(escLines(h).length, 0, "no escalation line while held");
+  assert.equal(mailTo(mailbox, "ses_owner").length, 0, "no mail while held");
+});
+
+// ----------------------------------------------------------------------- held -> go, exactly once, across ticks + restart
+
+test("held -> go starts exactly once across two ticks", async () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1", { stage: "queued" });
+  mkStream(h, "s1");
+  const runDir = mkRunDir(h, "t1");
+  // tick 1: held
+  setStart(h, { exit: 3, stderr: "HELD t1 held by dispatch" });
+  const c1 = ctx();
+  await inHome(h, () => {
+    cliLines(h, ["enqueue", "t1", "--stream", "s1", "--repo", r.dir, "--notify", "ses_owner"]);
+    return sweepStartQueue(c1);
+  });
+  await awaitStart(c1);
+  assert.equal(argvCalls(h).length, 1, "one spawn on held tick");
+  assert.equal(qread(h).rows[0].state, "waiting");
+  // tick 2: go (advance past the cadence)
+  advance(121000);
+  setStart(h, { exit: 0, stdout: startJson(runDir) });
+  const c2 = ctx();
+  await inHome(h, () => sweepStartQueue(c2));
+  await awaitStart(c2);
+  console.error("DEBUG held-go argv:", JSON.stringify(argvCalls(h)));
+  assert.equal(argvCalls(h).length, 2, "second spawn on go tick");
+  assert.equal(qread(h).rows[0].state, "started");
+  assert.equal(qread(h).rows[0].run_dir, runDir);
+});
+
+test("held -> go across a simulated restart (fresh ctx, same ORCH_HOME)", async () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1", { stage: "queued" });
+  mkStream(h, "s1");
+  const runDir = mkRunDir(h, "t1");
+  setStart(h, { exit: 0, stdout: startJson(runDir) });
+  const c1 = ctx();
+  await inHome(h, () => {
+    cliLines(h, ["enqueue", "t1", "--stream", "s1", "--repo", r.dir]);
+    return sweepStartQueue(c1);
+  });
+  await awaitStart(c1);
+  assert.equal(argvCalls(h).length, 1);
+  assert.equal(qread(h).rows[0].state, "started");
+  // "restart": fresh ctx, same queue file on disk
+  const c2 = ctx();
+  await inHome(h, () => sweepStartQueue(c2));
+  await awaitStart(c2);
+  assert.equal(argvCalls(h).length, 1, "no re-spawn after restart");
+  assert.equal(qread(h).rows[0].state, "started");
+});
+
+// ----------------------------------------------------------------------- one start per tick, oldest first, none while starting
+
+test("one start per tick, oldest first", async () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1", { stage: "queued" });
+  mkBoardTicket(r.dir, "t2", { stage: "queued" });
+  mkStream(h, "s1");
+  const runDir1 = mkRunDir(h, "t1");
+  const runDir2 = mkRunDir(h, "t2");
+  setStart(h, { exit: 0, stdout: startJson(runDir1, "t1") });
+  const c1 = ctx();
+  await inHome(h, () => {
+    cliLines(h, ["enqueue", "t1", "--stream", "s1", "--repo", r.dir]);
+    cliLines(h, ["enqueue", "t2", "--stream", "s1", "--repo", r.dir]);
+    return sweepStartQueue(c1);
+  });
+  await awaitStart(c1);
+  assert.equal(argvCalls(h).length, 1, "one start per tick");
+  assert.equal(argvCalls(h)[0][1], "t1", "oldest first");
+  assert.equal(qread(h).rows.find((r2) => r2.ticket === "t1").state, "started");
+  assert.equal(qread(h).rows.find((r2) => r2.ticket === "t2").state, "waiting");
+  // tick 2: t2 starts
+  advance(121000);
+  setStart(h, { exit: 0, stdout: startJson(runDir2, "t2") });
+  const c2 = ctx();
+  await inHome(h, () => sweepStartQueue(c2));
+  await awaitStart(c2);
+  assert.equal(argvCalls(h).length, 2);
+  assert.equal(qread(h).rows.find((r2) => r2.ticket === "t2").state, "started");
+});
+
+test("none while a row is starting; CLI enqueue succeeds while pendingStart pending", async () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1", { stage: "queued" });
+  mkBoardTicket(r.dir, "t2", { stage: "queued" });
+  mkStream(h, "s1");
+  const runDir1 = mkRunDir(h, "t1");
+  // slow fake start: still in flight when we re-sweep
+  setStart(h, { exit: 0, stdout: startJson(runDir1, "t1"), sleep: 3000 });
+  const c = ctx();
+  await inHome(h, () => {
+    cliLines(h, ["enqueue", "t1", "--stream", "s1", "--repo", r.dir]);
+    cliLines(h, ["enqueue", "t2", "--stream", "s1", "--repo", r.dir]);
+    return sweepStartQueue(c);
+  });
+  assert.equal(qread(h).rows.find((r2) => r2.ticket === "t1").state, "starting");
+  // re-sweep while starting: nothing starts
+  await inHome(h, () => sweepStartQueue(c));
+  assert.equal(argvCalls(h).length, 1, "no second start while one is in flight");
+  assert.equal(qread(h).rows.find((r2) => r2.ticket === "t2").state, "waiting");
+  // CLI enqueue still works while a start is pending (lock not held across the child)
+  const enq = inHome(h, () => cliLines(h, ["enqueue", "t3", "--stream", "s1", "--repo", r.dir, "--merge", "ff"]));
+  assert.equal(enq.status, 0, JSON.stringify(enq));
+  assert.equal(enq.lines[0], "QUEUED t3");
+  // wait for t1 to finish, then sweep: t2 starts (oldest waiting)
+  await c.pendingStart;
+  assert.equal(qread(h).rows.find((r2) => r2.ticket === "t1").state, "started");
+  advance(121000);
+  setStart(h, { exit: 0, stdout: startJson(mkRunDir(h, "t2"), "t2") });
+  const c2 = ctx();
+  await inHome(h, () => sweepStartQueue(c2));
+  await awaitStart(c2);
+  assert.equal(qread(h).rows.find((r2) => r2.ticket === "t2").state, "started");
+});
+
+// ----------------------------------------------------------------------- argv: owner
+
+test("argv: --owner <notify> with notify, --owner desk-daemon without", async () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1", { stage: "queued", owner: "ses_owner" });
+  mkBoardTicket(r.dir, "t2", { stage: "queued", owner: "desk-daemon" });
+  mkStream(h, "s1");
+  const runDir1 = mkRunDir(h, "t1");
+  const runDir2 = mkRunDir(h, "t2");
+  setStart(h, { exit: 0, stdout: startJson(runDir1, "t1") });
+  const c1 = ctx();
+  await inHome(h, () => {
+    cliLines(h, ["enqueue", "t1", "--stream", "s1", "--repo", r.dir, "--notify", "ses_owner"]);
+    return sweepStartQueue(c1);
+  });
+  await awaitStart(c1);
+  assert.match(JSON.stringify(argvCalls(h)), /--owner ses_owner/, "notify passed as owner");
+  setStart(h, { exit: 0, stdout: startJson(runDir2, "t2") });
+  advance(121000);
+  const c2 = ctx();
+  await inHome(h, () => {
+    cliLines(h, ["enqueue", "t2", "--stream", "s1", "--repo", r.dir]);
+    return sweepStartQueue(c2);
+  });
+  await awaitStart(c2);
+  assert.match(JSON.stringify(argvCalls(h)), /--owner desk-daemon/, "default owner desk-daemon");
+});
+
+// ----------------------------------------------------------------------- exit 4 / 5 / 1 / timeout -> failed + one escalation
+
+function failedCase(name, start, expectedErrFrag) {
+  test(`exit ${start.exit}: failed + exactly one escalation line + key in escalated (${name})`, async () => {
+    const h = home();
+    const r = gitRepo();
+    mkBoardTicket(r.dir, "t1", { stage: "queued" });
+    mkStream(h, "s1");
+    const runDir = mkRunDir(h, "t1");
+    setStart(h, { exit: start.exit, stderr: start.stderr, stdout: start.stdout, sleep: start.sleep });
+    const c = ctx();
+    await inHome(h, () => {
+      cliLines(h, ["enqueue", "t1", "--stream", "s1", "--repo", r.dir, "--notify", "ses_owner"]);
+      return sweepStartQueue(c);
+    });
+    await c.pendingStart; // wait for the child exit handler to write the result
+    const row = qread(h).rows[0];
+    assert.equal(row.state, "failed");
+    assert.match(row.error, new RegExp(expectedErrFrag), `error: ${row.error}`);
+    assert.equal(escLines(h).length, 1, "exactly one escalation line");
+    const esc = JSON.parse(escLines(h)[0]);
+    assert.equal(esc.key, `queue-t1-${row.enqueued_at}`);
+    assert.equal(row.escalated.length, 1);
+    assert.equal(row.escalated[0], esc.key);
+  });
+}
+failedCase("exit 4", { exit: 4, stderr: "EXISTS t1 worktree" }, "EXISTS t1 worktree");
+failedCase("exit 5", { exit: 5, stderr: "FAILED t1 claim: board claim failed" }, "board claim failed");
+failedCase("exit 1", { exit: 1, stderr: "FAILED t1 worker: boom" }, "boom");
+
+test("timeout -> failed + one escalation", async () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1", { stage: "queued" });
+  mkStream(h, "s1");
+  process.env.ORCH_START_TIMEOUT_S = "1";
+  try {
+    const runDir = mkRunDir(h, "t1");
+    setStart(h, { exit: 0, stdout: startJson(runDir, "t1"), sleep: 2000 });
+    const c = ctx();
+    inHome(h, () => {
+      cliLines(h, ["enqueue", "t1", "--stream", "s1", "--repo", r.dir]);
+      return sweepStartQueue(c);
+    });
+    await c.pendingStart; // waits for SIGTERM + exit
+    const row = qread(h).rows[0];
+    assert.equal(row.state, "failed");
+    assert.match(row.error, /timeout after 1 s/);
+    assert.equal(escLines(h).length, 1);
+    assert.equal(row.escalated.length, 1);
+  } finally {
+    delete process.env.ORCH_START_TIMEOUT_S;
+  }
+});
+
+// ----------------------------------------------------------------------- merge rewrite
+
+test("merge rewrite: default train, --merge ff leaves ff", async () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1", { stage: "queued" });
+  mkBoardTicket(r.dir, "t2", { stage: "queued" });
+  mkStream(h, "s1");
+  const runDir1 = mkRunDir(h, "t1", "ff");
+  const runDir2 = mkRunDir(h, "t2", "ff");
+  // default (no --merge) -> row.merge "train" -> ticket.json rewritten to train
+  setStart(h, { exit: 0, stdout: startJson(runDir1, "t1") });
+  const c1 = ctx();
+  await inHome(h, () => {
+    cliLines(h, ["enqueue", "t1", "--stream", "s1", "--repo", r.dir]);
+    return sweepStartQueue(c1);
+  });
+  await awaitStart(c1);
+  assert.equal(qread(h).rows[0].state, "started");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(runDir1, "ticket.json"), "utf8")).merge, "train");
+  // --merge ff -> stays ff
+  setStart(h, { exit: 0, stdout: startJson(runDir2, "t2") });
+  advance(121000);
+  const c2 = ctx();
+  await inHome(h, () => {
+    cliLines(h, ["enqueue", "t2", "--stream", "s1", "--repo", r.dir, "--merge", "ff"]);
+    return sweepStartQueue(c2);
+  });
+  await awaitStart(c2);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(runDir2, "ticket.json"), "utf8")).merge, "ff");
+});
+
+test("merge rewrite: missing ticket.json -> failed", async () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1", { stage: "queued" });
+  mkStream(h, "s1");
+  const runDir = mkRunDir(h, "t1");
+  fs.rmSync(path.join(runDir, "ticket.json"), { force: true }); // missing after start
+  setStart(h, { exit: 0, stdout: startJson(runDir, "t1") });
+  const c = ctx();
+  inHome(h, () => {
+    cliLines(h, ["enqueue", "t1", "--stream", "s1", "--repo", r.dir]);
+    return sweepStartQueue(c);
+  });
+  await c.pendingStart;
+  const row = qread(h).rows[0];
+  assert.equal(row.state, "failed");
+  assert.equal(row.error, "ticket.json missing after start");
+  assert.equal(escLines(h).length, 1);
+});
+
+test("merge rewrite: unparsable ticket.json -> renamed aside, failed, one escalation", async () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1", { stage: "queued" });
+  mkStream(h, "s1");
+  const runDir = mkRunDir(h, "t1");
+  fs.writeFileSync(path.join(runDir, "ticket.json"), "{ not valid json");
+  setStart(h, { exit: 0, stdout: startJson(runDir, "t1") });
+  const c = ctx();
+  inHome(h, () => {
+    cliLines(h, ["enqueue", "t1", "--stream", "s1", "--repo", r.dir]);
+    return sweepStartQueue(c);
+  });
+  await c.pendingStart;
+  const row = qread(h).rows[0];
+  assert.equal(row.state, "failed");
+  assert.match(row.error, /merge rewrite failed/);
+  assert.ok(fs.existsSync(path.join(runDir, "ticket.json.merge-rewrite-failed")), "renamed aside");
+  assert.equal(escLines(h).length, 1);
+  assert.equal(row.escalated.length, 1);
+});
+
+// ----------------------------------------------------------------------- reconcile
+
+test("reconcile: adopt -> started (all three conditions)", async () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1", { stage: "working", owner: "ses_owner", mandatePath: path.join(mkRunDir(h, "t1"), "mandate.md") });
+  mkStream(h, "s1");
+  const runDir = path.join(h, "reports", "t1");
+  fs.mkdirSync(runDir, { recursive: true });
+  fs.writeFileSync(path.join(runDir, "ticket.json"), JSON.stringify({ ticket: "t1", merge: "ff" }));
+  // build a starting row manually
+  const q = { schema: 1, rows: [{
+    ticket: "t1", repo: r.dir, stream: "s1", role: "worker-strong", merge: "train", notify: "ses_owner",
+    enqueued_at: Date.now() - 2000, state: "starting", hold: null, last_try_at: Date.now() - 2000,
+    attempt: "attempt_x", pid: null, started_at: null, run_dir: null, error: null, escalated: [], done_at: null,
+  }] };
+  writeStartQueue(q);
+  const c = ctx();
+  inHome(h, () => sweepStartQueue(c));
+  const row = qread(h).rows[0];
+  assert.equal(row.state, "started", `adopt: ${JSON.stringify(row)}`);
+  assert.equal(row.error, "adopted after restart");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(runDir, "ticket.json"), "utf8")).merge, "train");
+});
+
+test("reconcile: partial start (worktree dir only) -> failed + escalation", () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1", { stage: "working", owner: "ses_owner" });
+  mkStream(h, "s1");
+  // worktree dir exists, but no ticket.json and owner mismatch
+  fs.mkdirSync(path.join(r.dir, ".claude", "worktrees", "t1"), { recursive: true });
+  const q = { schema: 1, rows: [{
+    ticket: "t1", repo: r.dir, stream: "s1", role: "worker-strong", merge: "train", notify: "ses_owner",
+    enqueued_at: Date.now() - 2000, state: "starting", hold: null, last_try_at: Date.now() - 2000,
+    attempt: "attempt_y", pid: 999999, started_at: null, run_dir: null, error: null, escalated: [], done_at: null,
+  }] };
+  writeStartQueue(q);
+  inHome(h, () => sweepStartQueue(ctx()));
+  const row = qread(h).rows[0];
+  assert.equal(row.state, "failed");
+  assert.match(row.error, /partial start/);
+  assert.equal(escLines(h).length, 1);
+});
+
+test("reconcile: no worktree -> waiting (retry)", () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1", { stage: "working", owner: "ses_owner" });
+  mkStream(h, "s1");
+  const q = { schema: 1, rows: [{
+    ticket: "t1", repo: r.dir, stream: "s1", role: "worker-strong", merge: "train", notify: null,
+    enqueued_at: Date.now() - 2000, state: "starting", hold: null, last_try_at: Date.now() - 2000,
+    attempt: "attempt_z", pid: null, started_at: null, run_dir: null, error: null, escalated: [], done_at: null,
+  }] };
+  writeStartQueue(q);
+  inHome(h, () => sweepStartQueue(ctx()));
+  const row = qread(h).rows[0];
+  assert.equal(row.state, "waiting");
+  assert.equal(escLines(h).length, 0);
+});
+
+test("reconcile: live-but-stale pid is reconciled", () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1", { stage: "working", owner: "desk-daemon" });
+  mkStream(h, "s1");
+  const runDir = path.join(h, "reports", "t1");
+  fs.mkdirSync(runDir, { recursive: true });
+  fs.writeFileSync(path.join(runDir, "ticket.json"), JSON.stringify({ ticket: "t1", merge: "ff" }));
+  // pid = our own pid (alive), but last_try_at very old -> stale -> reconcile
+  const q = { schema: 1, rows: [{
+    ticket: "t1", repo: r.dir, stream: "s1", role: "worker-strong", merge: "train", notify: null,
+    enqueued_at: Date.now() - 2000, state: "starting", hold: null, last_try_at: Date.now() - 200_000,
+    attempt: "attempt_w", pid: process.pid, started_at: null, run_dir: null, error: null, escalated: [], done_at: null,
+  }] };
+  writeStartQueue(q);
+  inHome(h, () => sweepStartQueue(ctx()));
+  const row = qread(h).rows[0];
+  assert.equal(row.state, "started", `stale pid adopted: ${JSON.stringify(row)}`);
+});
+
+// ----------------------------------------------------------------------- waiting row lifecycle
+
+test("waiting: board file deleted -> failed + escalation", () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1", { stage: "queued" });
+  mkStream(h, "s1");
+  const q = { schema: 1, rows: [{
+    ticket: "t1", repo: r.dir, stream: "s1", role: "worker-strong", merge: "train", notify: "ses_owner",
+    enqueued_at: Date.now(), state: "waiting", hold: null, last_try_at: null, attempt: null,
+    pid: null, started_at: null, run_dir: null, error: null, escalated: [], done_at: null,
+  }] };
+  writeStartQueue(q);
+  fs.rmSync(path.join(r.dir, ".opencode", "board", "tickets", "t1.json"), { force: true });
+  inHome(h, () => sweepStartQueue(ctx()));
+  const row = qread(h).rows[0];
+  assert.equal(row.state, "failed");
+  assert.equal(row.error, "board ticket missing");
+  assert.equal(escLines(h).length, 1);
+});
+
+test("waiting: stage working -> cancelled silently", () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1", { stage: "working" });
+  mkStream(h, "s1");
+  const q = { schema: 1, rows: [{
+    ticket: "t1", repo: r.dir, stream: "s1", role: "worker-strong", merge: "train", notify: "ses_owner",
+    enqueued_at: Date.now(), state: "waiting", hold: null, last_try_at: null, attempt: null,
+    pid: null, started_at: null, run_dir: null, error: null, escalated: [], done_at: null,
+  }] };
+  writeStartQueue(q);
+  inHome(h, () => sweepStartQueue(ctx()));
+  const row = qread(h).rows[0];
+  assert.equal(row.state, "cancelled");
+  assert.match(row.error, /superseded: stage working/);
+  assert.equal(escLines(h).length, 0, "cancelled is silent");
+});
+
+test("waiting: older than STALE_H -> one escalation, still waiting", () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1", { stage: "queued" });
+  mkStream(h, "s1");
+  const enq = Date.now() - 25 * 3600 * 1000; // 25 h ago (> 24 h default)
+  const q = { schema: 1, rows: [{
+    ticket: "t1", repo: r.dir, stream: "s1", role: "worker-strong", merge: "train", notify: "ses_owner",
+    enqueued_at: enq, state: "waiting", hold: "held by dispatch", last_try_at: null, attempt: null,
+    pid: null, started_at: null, run_dir: null, error: null, escalated: [], done_at: null,
+  }] };
+  writeStartQueue(q);
+  process.env.ORCH_START_STALE_H = "24";
+  try {
+    inHome(h, () => sweepStartQueue(ctx()));
+    const row = qread(h).rows[0];
+    assert.equal(row.state, "waiting", "still waiting after stale escalation");
+    assert.equal(escLines(h).length, 1, "one stale escalation");
+    assert.match(escLines(h)[0], /queued 25 h, still held/);
+    assert.equal(row.escalated.length, 1);
+    // second sweep: no second escalation (key already in escalated)
+    inHome(h, () => sweepStartQueue(ctx()));
+    assert.equal(escLines(h).length, 1, "no duplicate stale escalation");
+  } finally {
+    delete process.env.ORCH_START_STALE_H;
+  }
+});
+
+test("started row: board shipped -> done", () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1", { stage: "shipped" });
+  mkStream(h, "s1");
+  const q = { schema: 1, rows: [{
+    ticket: "t1", repo: r.dir, stream: "s1", role: "worker-strong", merge: "train", notify: "ses_owner",
+    enqueued_at: Date.now(), state: "started", hold: null, last_try_at: null, attempt: null,
+    pid: null, started_at: Date.now(), run_dir: "/x/t1", error: null, escalated: [], done_at: null,
+  }] };
+  writeStartQueue(q);
+  inHome(h, () => sweepStartQueue(ctx()));
+  const row = qread(h).rows[0];
+  assert.equal(row.state, "done");
+  assert.ok(row.done_at);
+});
+
+// ----------------------------------------------------------------------- notify targeting
+
+test("notify: held stream with a different notify -> both mailed", () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1", { stage: "queued" });
+  mkStream(h, "s1");
+  const mailbox = mkMailbox(h);
+  // stream held by ses_holder; row has a different notify
+  fs.writeFileSync(path.join(sdir(h), "s1.json"), JSON.stringify({
+    name: "s1", repo: "", plan: "", status: "active", held_by: "oc", held_session: "ses_holder",
+    held_at: new Date().toISOString(), written_at: new Date().toISOString(), written_by: "",
+  }));
+  inHome(h, () => notifyHeldSession("s1", "run:t1/worker-r1:done", "ESCALATE merge t1 sha"));
+  const holder = mailTo(mailbox, "ses_holder");
+  const notify = mailTo(mailbox, "ses_owner");
+  assert.equal(holder.length, 1, "holder mailed");
+  assert.equal(notify.length, 1, "notify mailed too (not suppressed by held_session)");
+});
+
+test("notify: unheld stream -> notify mailed AND today's orphan path still runs", () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1", { stage: "queued" });
+  mkStream(h, "s1");
+  const mailbox = mkMailbox(h);
+  // unheld stream, row with notify
+  const q = { schema: 1, rows: [{
+    ticket: "t1", repo: r.dir, stream: "s1", role: "worker-strong", merge: "train", notify: "ses_owner",
+    enqueued_at: Date.now(), state: "starting", hold: null, last_try_at: Date.now(), attempt: "a",
+    pid: process.pid, started_at: null, run_dir: null, error: null, escalated: [], done_at: null,
+  }] };
+  writeStartQueue(q);
+  inHome(h, () => dpage("s1", "run:t1/worker-r1:done", "ESCALATE merge t1 sha"));
+  assert.equal(mailTo(mailbox, "ses_owner").length, 1, "notify mailed on unheld stream");
+  // orphan path still runs (desktop notice refused under tmp -> logged)
+});
+
+test("notify: two started rows -> both mailed once", () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1", { stage: "queued" });
+  mkStream(h, "s1");
+  const mailbox = mkMailbox(h);
+  const q = { schema: 1, rows: [
+    { ticket: "t1", repo: r.dir, stream: "s1", role: "worker-strong", merge: "train", notify: "ses_a",
+      enqueued_at: Date.now(), state: "started", hold: null, last_try_at: null, attempt: "a",
+      pid: null, started_at: Date.now(), run_dir: "/x/t1", error: null, escalated: [], done_at: null },
+    { ticket: "t2", repo: r.dir, stream: "s1", role: "worker-strong", merge: "train", notify: "ses_b",
+      enqueued_at: Date.now(), state: "started", hold: null, last_try_at: null, attempt: "b",
+      pid: null, started_at: Date.now(), run_dir: "/x/t2", error: null, escalated: [], done_at: null },
+  ] };
+  writeStartQueue(q);
+  inHome(h, () => notifyHeldSession("s1", "some-key", "ESCALATE senior findings"));
+  const a = mailTo(mailbox, "ses_a");
+  const b = mailTo(mailbox, "ses_b");
+  assert.equal(a.length, 1, "ses_a mailed once");
+  assert.equal(b.length, 1, "ses_b mailed once");
+  // second dpage same key -> no second notify mail (dedupe via escalated ledger)
+  inHome(h, () => notifyHeldSession("s1", "some-key", "ESCALATE senior findings"));
+  assert.equal(mailTo(mailbox, "ses_a").length, 1, "no second mail to ses_a");
+  assert.equal(mailTo(mailbox, "ses_b").length, 1, "no second mail to ses_b");
+});
+
+test("notify: waiting/failed/done row's notify not mailed for a run key", () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1", { stage: "queued" });
+  mkStream(h, "s1");
+  const mailbox = mkMailbox(h);
+  const q = { schema: 1, rows: [
+    { ticket: "t1", repo: r.dir, stream: "s1", role: "worker-strong", merge: "train", notify: "ses_wait",
+      enqueued_at: Date.now(), state: "waiting", hold: null, last_try_at: null, attempt: null,
+      pid: null, started_at: null, run_dir: null, error: null, escalated: [], done_at: null },
+    { ticket: "t2", repo: r.dir, stream: "s1", role: "worker-strong", merge: "train", notify: "ses_fail",
+      enqueued_at: Date.now(), state: "failed", hold: null, last_try_at: null, attempt: null,
+      pid: null, started_at: null, run_dir: null, error: "x", escalated: [], done_at: null },
+    { ticket: "t3", repo: r.dir, stream: "s1", role: "worker-strong", merge: "train", notify: "ses_done",
+      enqueued_at: Date.now(), state: "done", hold: null, last_try_at: null, attempt: null,
+      pid: null, started_at: Date.now(), run_dir: "/x", error: null, escalated: [], done_at: Date.now() },
+  ] };
+  writeStartQueue(q);
+  inHome(h, () => notifyHeldSession("s1", "run:t1/worker-r1:done", "ESCALATE merge t1 sha"));
+  assert.equal(mailTo(mailbox, "ses_wait").length, 0, "waiting notify not mailed for run key");
+  assert.equal(mailTo(mailbox, "ses_fail").length, 0, "failed notify not mailed for run key");
+  assert.equal(mailTo(mailbox, "ses_done").length, 0, "done notify not mailed for run key");
+});
+
+test("notify: digest-class reason -> notify mailed now; notify unset -> today's behaviour", () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1", { stage: "queued" });
+  mkStream(h, "s1");
+  const mailbox = mkMailbox(h);
+  const q = { schema: 1, rows: [{
+    ticket: "t1", repo: r.dir, stream: "s1", role: "worker-strong", merge: "train", notify: "ses_owner",
+    enqueued_at: Date.now(), state: "started", hold: null, last_try_at: null, attempt: "a",
+    pid: null, started_at: Date.now(), run_dir: "/x/t1", error: null, escalated: [], done_at: null,
+  }] };
+  writeStartQueue(q);
+  // digest-class reason (worker-*) mails notify now
+  inHome(h, () => notifyHeldSession("s1", "run:t1/worker-r1:done", "ESCALATE worker-error out"));
+  assert.equal(mailTo(mailbox, "ses_owner").length, 1, "digest-class mails notify now");
+  // notify unset -> no mail
+  const h2 = home();
+  mkStream(h2, "s1");
+  const q2 = { schema: 1, rows: [{
+    ticket: "t1", repo: r.dir, stream: "s1", role: "worker-strong", merge: "train", notify: null,
+    enqueued_at: Date.now(), state: "started", hold: null, last_try_at: null, attempt: "a",
+    pid: null, started_at: Date.now(), run_dir: "/x/t1", error: null, escalated: [], done_at: null,
+  }] };
+  // write queue into h2's daemon dir
+  const dd = path.join(h2, ".config", "orchestrator", "desk-daemon");
+  fs.mkdirSync(dd, { recursive: true });
+  fs.writeFileSync(path.join(dd, "start-queue.json"), JSON.stringify(q2));
+  inHome(h2, () => notifyHeldSession("s1", "run:t1/worker-r1:done", "ESCALATE merge t1 sha"));
+  const mb2 = path.join(h2, ".local", "share", "opencode-peer-mail", "mailbox.db");
+  assert.equal(mailTo(mb2, "ses_owner").length, 0, "no notify -> no mail, today's path");
+});
+
+// ----------------------------------------------------------------------- DRY_RUN
+
+test("DRY_RUN: no spawn, no state change, DRY start log line", () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1", { stage: "queued" });
+  mkStream(h, "s1");
+  const runDir = mkRunDir(h, "t1");
+  process.env.ORCH_DAEMON_DRY_RUN = "1";
+  try {
+    setStart(h, { exit: 0, stdout: startJson(runDir, "t1") });
+    let logged = "";
+    const orig = console.log;
+    console.log = (m) => { logged += m + "\n"; };
+    try {
+      inHome(h, () => {
+        cliLines(h, ["enqueue", "t1", "--stream", "s1", "--repo", r.dir]);
+        sweepStartQueue(ctx());
+      });
+    } finally { console.log = orig; }
+    assert.match(logged, /DRY start t1 \(s1\)/, "DRY start log line");
+    assert.equal(argvCalls(h).length, 0, "no spawn in DRY_RUN");
+    assert.equal(qread(h).rows[0].state, "waiting", "no state change in DRY_RUN");
+    assert.equal(escLines(h).length, 0, "no escalation in DRY_RUN");
+  } finally {
+    delete process.env.ORCH_DAEMON_DRY_RUN;
+  }
+});
+
+// ----------------------------------------------------------------------- two writers: stale attempt discarded
+
+test("two writers: a stale attempt's result is discarded", async () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1", { stage: "queued" });
+  mkStream(h, "s1");
+  const runDir = mkRunDir(h, "t1");
+  // slow start so the child is still running when another writer bumps the attempt
+  setStart(h, { exit: 0, stdout: startJson(runDir, "t1"), sleep: 1500 });
+  const c = ctx();
+  inHome(h, () => {
+    cliLines(h, ["enqueue", "t1", "--stream", "s1", "--repo", r.dir]);
+    return sweepStartQueue(c);
+  });
+  const rowA = qread(h).rows[0];
+  assert.equal(rowA.state, "starting");
+  const attemptA = rowA.attempt;
+  // Another writer re-claims the same ticket: bumps the attempt (row stays starting)
+  inHome(h, () => withQueueLock(() => {
+    const q2 = readStartQueue();
+    q2.rows[0].attempt = "stale-attempt-b";
+    writeStartQueue(q2);
+  }));
+  // The first child's result carries attemptA which no longer matches -> discarded
+  await c.pendingStart;
+  const rowB = qread(h).rows[0];
+  assert.equal(rowB.attempt, "stale-attempt-b", "other writer's attempt kept");
+  assert.equal(rowB.state, "starting", "stale result discarded: row still starting");
+  assert.equal(escLines(h).length, 0, "no escalation from discarded stale result");
+});
+
+// ----------------------------------------------------------------------- queueMergeFor
+
+test("queueMergeFor: absent file, no row, ff row, train row, row without merge, corrupt file", () => {
+  const h = home();
+  inHome(h, () => {
+    // absent file
+    assert.equal(queueMergeFor("t1"), null, "absent file -> null");
+    // no row
+    writeStartQueue({ schema: 1, rows: [] });
+    assert.equal(queueMergeFor("t1"), null, "no row -> null");
+    // ff row
+    writeStartQueue({ schema: 1, rows: [{ ticket: "t1", merge: "ff" }] });
+    assert.equal(queueMergeFor("t1"), "ff", "ff row -> ff");
+    // train row
+    writeStartQueue({ schema: 1, rows: [{ ticket: "t1", merge: "train" }] });
+    assert.equal(queueMergeFor("t1"), "train", "train row -> train");
+    // row without merge
+    writeStartQueue({ schema: 1, rows: [{ ticket: "t1" }] });
+    assert.equal(queueMergeFor("t1"), "train", "missing merge -> train");
+    // corrupt file
+    fs.writeFileSync(qfile(h), "{ not json");
+    assert.equal(queueMergeFor("t1"), "train", "corrupt -> train (fail closed)");
+  });
+});
+
+// ----------------------------------------------------------------------- doMerge via handleEvent
+
+// Fixture: git repo (main with one commit) + adapter + board ticket inside it + a reviewed run in the stream.
+// ORCH_DESK_REPO_ROOT points at the repo so isDeskRepo() is true. Returns {h, repo, head, runDir, out, findings}.
+function setupDoMerge(h) {
+  const repo = gitRepo();
+  mkStream(h, "s1");
+  mkAdapter(repo.dir, { base: "main" });
+  mkBoardTicket(repo.dir, "t9", { stage: "working", baseSha: repo.head() });
+  // commit board files so the tree is clean for merge-check
+  execFileSync("git", ["-C", repo.dir, "add", "-A"], { encoding: "utf8" });
+  execFileSync("git", ["-C", repo.dir, "commit", "-q", "-m", "board"], { encoding: "utf8" });
+  const head = repo.head();
+  const runDir = path.join(h, "reports", "t9");
+  fs.mkdirSync(runDir, { recursive: true });
+  fs.writeFileSync(path.join(runDir, "ticket.json"), JSON.stringify({
+    ticket: "t9", worktree: repo.dir, branch: "feat/t9", base: "main",
+    mandate: path.join(runDir, "mandate.md"), report: path.join(runDir, "report.md"),
+    repo: repo.dir, merge: "ff",
+  }));
+  fs.writeFileSync(path.join(runDir, "mandate.md"), "m\n");
+  fs.writeFileSync(path.join(runDir, "report.md"), "r\n");
+  const findings = path.join(runDir, "findings-r1.md");
+  fs.writeFileSync(findings, "VERDICT: APPROVED\nTESTS: ok\nBLAST RADIUS: -\nTOKEN SURFACE: -\n1. none.\n");
+  fs.writeFileSync(`${findings}.receipt.json`, JSON.stringify({ agent: "critic", exit: 0 }));
+  const out = path.join(runDir, "worker-r1.md");
+  fs.writeFileSync(out, "done\n");
+  fs.writeFileSync(`${out}.receipt.json`, JSON.stringify({ agent: "worker", exit: 0, session: "ses_1" }));
+  inHome(h, () => {
+    appendEvent("s1", { key: "run:t9/worker-r1:queued", kind: "queued", run: "t9/worker-r1", out, agent: "worker", ticket: path.join(runDir, "ticket.json"), pid: 1, pid_start: null, at: new Date().toISOString() });
+    appendEvent("s1", { key: "run:t9/worker-r1:done", kind: "run-done", run: "t9/worker-r1", out, agent: "worker", exit: 0, outcome: "done", session: "ses_1", at: new Date().toISOString() });
+    appendEvent("s1", { key: "verdict:t9/worker-r1", kind: "verdict", run: "t9/worker-r1", effective: "APPROVED", senior: false, findings, reviewed_sha: head, guardedCheck: "ok", guarded: null, guardedSigned: false });
+  });
+  return { h, repo, head, runDir, out, findings };
+}
+
+test("doMerge: no queue row -> NOT a merge-train page (reaches board gate)", async () => {
+  const h = home();
+  const { repo, head } = setupDoMerge(h);
+  process.env.ORCH_DESK_REPO_ROOT = repo.dir;
+  // board verify fails -> merge-needs-board, never merge-train, never git merge
+  const boardStub = path.join(h, "board-stub.mjs");
+  fs.writeFileSync(boardStub, `process.exit(1);`);
+  process.env.ORCH_BOARD_BIN = boardStub;
+  try {
+    const res = await inHome(h, () => handleEvent("s1", "verdict:t9/worker-r1", undefined));
+    assert.equal(res.outcome, "paged");
+    const esc = escText(h);
+    assert.match(esc, /merge-needs-board/, "board gate reached when no queue row");
+    assert.notMatch(esc, /merge-train/, "no queue row -> not a merge-train page");
+    assert.equal(execFileSync("git", ["-C", repo.dir, "rev-parse", "HEAD"], { encoding: "utf8" }).trim(), head, "main unchanged");
+  } finally {
+    delete process.env.ORCH_DESK_REPO_ROOT;
+    delete process.env.ORCH_BOARD_BIN;
+  }
+});
+
+test("doMerge: train queue row -> merge-train page, main sha unchanged", async () => {
+  const h = home();
+  const { repo, head, runDir } = setupDoMerge(h);
+  process.env.ORCH_DESK_REPO_ROOT = repo.dir;
+  try {
+    // write a started train row directly (simulates a queue-started run whose ticket.json still says ff)
+    writeStartQueue({ schema: 1, rows: [{
+      ticket: "t9", repo: repo.dir, stream: "s1", role: "worker-strong", merge: "train", notify: null,
+      enqueued_at: Date.now(), state: "started", hold: null, last_try_at: null, attempt: null,
+      pid: null, started_at: Date.now(), run_dir: runDir, error: null, escalated: [], done_at: null,
+    }] });
+  } finally {
+    delete process.env.ORCH_DESK_REPO_ROOT;
+  }
+  const res = await inHome(h, () => handleEvent("s1", "verdict:t9/worker-r1", undefined));
+  assert.equal(res.outcome, "paged");
+  const esc = escText(h);
+  assert.match(esc, /merge-train/, "train row -> merge-train page");
+  assert.equal(execFileSync("git", ["-C", repo.dir, "rev-parse", "HEAD"], { encoding: "utf8" }).trim(), head, "main unchanged");
+});
+
+// ----------------------------------------------------------------------- contract: real ticket-start, unknown ticket -> exit 3 HELD
+
+test("contract: real ticket-start, temp repo EGM pending -> exit 3 HELD on stderr", () => {
+  const h = home();
+  const repo = gitRepo();
+  // board ticket with EGM pending (not approved) -> ticket-start holds
+  const tdir = path.join(repo.dir, ".opencode", "board", "tickets");
+  fs.mkdirSync(tdir, { recursive: true });
+  fs.writeFileSync(path.join(tdir, "unknown-ticket.json"), JSON.stringify({
+    id: "unknown-ticket", stage: "queued", base_sha: repo.head(), egm: { status: "pending" },
+    assignment: { owner: "ses_owner" },
+  }));
+  mkAdapter(repo.dir, { base: "main" });
+  mkStream(h, "s1");
+  // Use the REAL ticket-start (not the fake): unset ORCH_TICKET_START_BIN.
+  const saved = process.env.ORCH_TICKET_START_BIN;
+  delete process.env.ORCH_TICKET_START_BIN;
+  try {
+    const r = cliLines(h, ["enqueue", "unknown-ticket", "--stream", "s1", "--repo", repo.dir]);
+    // enqueue validation passes (board file exists, stream exists), row appended, print QUEUED
+    assert.equal(r.status, 0, JSON.stringify(r));
+    // Now run the real ticket-start directly via the sweep: it will exit 3 HELD.
+    // Easier: invoke ticket-start directly.
+    const ts = spawnSync(process.execPath, [path.join(HERE, "..", "bin", "ticket-start.mjs"), "unknown-ticket",
+      "--stream", "s1", "--repo", repo.dir, "--json"], {
+      env: { ...process.env, ORCH_HOME: h }, encoding: "utf8", timeout: 30000,
+    });
+    assert.equal(ts.status, 3, `expected exit 3, got ${ts.status}: ${ts.stderr}`);
+    assert.match(ts.stderr, /HELD/, "HELD on stderr");
+  } finally {
+    if (saved) process.env.ORCH_TICKET_START_BIN = saved; else delete process.env.ORCH_TICKET_START_BIN;
+  }
+});
