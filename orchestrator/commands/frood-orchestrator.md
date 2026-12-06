@@ -405,6 +405,9 @@ If vision was used, receipt includes: `vision: { images_detected: N, total_bytes
 
 ## Standing rules
 
+- **Held tickets are queued, not waited on.** A ticket dispatch holds goes to the desk start queue
+  (`node {{ORCH_REPO}}/bin/desk.mjs enqueue <id> --stream <name> --notify <your peer-mail id>`); the desk daemon
+  starts it when dispatch allows. A session never keeps a watcher or a sleep loop on `dispatch.mjs plan`.
 - **Lease guard.** Before every worker dispatch, merge, `handoff.mjs write` or `note` on a stream, run
   `node {{ORCH_REPO}}/bin/handoff.mjs claim --stream <n> --by cc --session <your peer-mail session id>` (no `--takeover`).  # cc-only
   `node {{ORCH_REPO}}/bin/handoff.mjs claim --stream <n> --by oc --session "$OPENCODE_SESSION_ID"` (no `--takeover`; drop `--session` if it is empty).  # oc-only

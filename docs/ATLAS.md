@@ -613,6 +613,13 @@ sibling traps: orchestrator/bin/desk.mjs (holder paging, `pageOrphanOrParent`, `
 trap: tests must set ORCH_NO_NOTIFY=1; notify-send is refused under tmp ORCH_HOME (`notifyRefusedUnderTmp` in desk.mjs and orphan-notice.mjs, opt-in ORCH_TEST_ALLOW_NOTIFY=1 for the tests that assert the notice path), so a temp ORCH_HOME fixture can never page the owner's desktop
 trap: an idle Claude Code holder is alive but unreachable by peer-mail, so the page is right to fire but its text must say "waiting on you", not "no live session"
 
+### desk start queue
+handler: orchestrator/bin/desk.mjs `cmdEnqueue` / `cmdQueue` / `cmdDequeue` (CLI), `sweepStartQueue` (daemon tick, after sweepOrphans), `queueMergeFor` (doMerge guard), `queueNotifyTargets` (who is woken)
+decides: when a queued ticket starts (one start in flight; the oldest eligible waiting row; ticket-start exit 3 keeps it waiting and retries every ORCH_START_EVERY_S), who is woken (the row's `--notify` session, mailed from notifyHeldSession even on an unheld stream), and the merge mode of a queue-started run (default `train`: `queueMergeFor` returns train and doMerge pages merge-train instead of ff-merging; only an exact `--merge ff` row ff-merges; a corrupt queue file fails closed to train)
+sibling traps: desk orphan notice, orchestrator/bin/ticket-start.mjs (the spawned start; exit codes 0/2/3/4/5)
+trap: a waiting row is silent until ORCH_START_STALE_H (24 h), then pages once and stays waiting; the notify session owns the board claim (ticket-start runs with `--owner <notify>`); the desktop orphan page is once per stream, so a second escalation on an unheld stream reaches only the notify mail and `desk status`
+trap: ticket-start has no SIGTERM handler, so a timed-out start (ORCH_START_TIMEOUT_S) can leave a worktree and a running worker behind; tests must point ORCH_TICKET_START_BIN at a fake and pin ORCH_HOME for the whole file, because a start's result is written when the child exits, after the call that spawned it returned
+
 ### desk ff merge needs a ready board ticket
 handler: orchestrator/bin/desk.mjs doMerge (board gate, merge/install/wt-finish step2) + orchestrator/bin/board.mjs verify (cmdVerify)
 decides: board ticket present → merge only when board verify passes at the landing sha (ready stage, live signoff at that exact sha; the branch HEAD when merge-check accepted a patch-identical rebase), else page `merge-needs-board <stage>` and merge/install/remove nothing; no board file → merge as before
