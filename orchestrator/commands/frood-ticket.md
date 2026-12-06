@@ -88,6 +88,19 @@ harness holds that name) pick another name — say which — and write again.
 
 ## 6. Hand it over in one line
 
+**Default: queue it for the desk daemon.** When EGM is approved or waived and no design question is open, run
+
+```bash
+node {{ORCH_REPO}}/bin/desk.mjs enqueue <id> --stream <name> --notify <this session's peer-mail id>
+```
+
+(add `--merge ff` only for repos whose desk lands ff tickets; the default `train` never merges to main on its own),
+then end with one line: `queued for the desk daemon; it starts when dispatch allows and wakes this session only on
+merge, senior, sign-off or a question.` Do not wait for dispatch in this session and do not arm a watcher for it:
+the daemon starts the ticket and the desk mails the notify session. `desk.mjs queue` shows what is waiting and why.
+
+**Second option: a nested build session** — when EGM is still pending or the work has open design questions.
+
 <!-- cc-only -->
 Offer to start the work now, nested under this session: call `start_session` with `initiation: "offer"` and
 `title: "<Ticket>: <plain outcome>"` (under 60 chars) alone. If the owner picks **New session**, send the brief with

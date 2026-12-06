@@ -114,6 +114,10 @@ The tab title is set by the `orchestrator-handoff.js` hook to `[<stream>] <repo>
    handling a desk escalation mail (senior review done, merge done, sign-off reported), close it with
    `node {{ORCH_REPO}}/bin/desk.mjs resolve <stream> <key> --note "<what you did>"` — `peer_ack` alone
    does not close it, and the escalation stays open until resolved.
+   When the stream's ticket is held by dispatch (`dispatch.mjs plan` says held, or ticket-start exits 3), enqueue it
+   — `node {{ORCH_REPO}}/bin/desk.mjs enqueue <id> --stream <name> --notify <this session's peer-mail id>` (skip if
+   `desk.mjs queue` already lists it) — and stop. Never wait in the session for dispatch, and never arm a watcher on
+   `dispatch.mjs plan`: the desk daemon starts it and mails this session.
    <!-- cc-only -->
    If `get_session self` shows `parentSessionId`, this session was started by a parent: at its module boundary it
    writes the handoff, reports in one line, and stops — it does not start the next module (the parent does, without
