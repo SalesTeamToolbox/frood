@@ -1,7 +1,7 @@
 // desk start queue: enqueue/dequeue/queue, sweepStartQueue state machine, notify targeting,
 // queueMergeFor, doMerge merge-train guard. Temp ORCH_HOME, fake ticket-start via
 // ORCH_TICKET_START_BIN, ORCH_NOW_MS clock, ORCH_NO_NOTIFY=1. Every spawn carries a timeout.
-import test, { after } from "node:test";
+import nodeTest, { after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -39,13 +39,17 @@ after(() => {
   for (const d of CLEAN) fs.rmSync(d, { recursive: true, force: true, maxRetries: 10 });
 });
 const REAL_HOME = os.homedir();
-// Pin ORCH_HOME (and ORCH_NO_NOTIFY) to a sandbox for the whole file. A start's result is written
-// when its child exits, which can be after an inHome() call returned: ORCH_HOME must never fall
-// back to the real home in between, so inHome() switches it and never restores it.
-const SANDBOX = fs.mkdtempSync(path.join(os.tmpdir(), "orch-d2b-sandbox-"));
-CLEAN.push(SANDBOX);
-process.env.ORCH_HOME = SANDBOX;
-process.env.ORCH_NO_NOTIFY = "1";
+// The npm suite runs every file in one process (--test-isolation=none), so env set here must not
+// outlive the test that set it. A start's result is written when its child exits, after the
+// inHome() that spawned it returned: inHome() therefore leaves ORCH_HOME on h, every test awaits its
+// starts, and this wrapper restores ORCH_HOME / ORCH_NO_NOTIFY / ORCH_NOW_MS when the test ends.
+const PINNED = ["ORCH_HOME", "ORCH_NO_NOTIFY", "ORCH_NOW_MS"];
+const test = (name, fn) => nodeTest(name, async (t) => {
+  const saved = Object.fromEntries(PINNED.map((k) => [k, process.env[k]]));
+  try { return await fn(t); } finally {
+    for (const k of PINNED) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
+  }
+});
 
 // ----------------------------------------------------------------------- fixtures / helpers
 
@@ -83,8 +87,8 @@ const argvCalls = (h) => {
   return fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
 };
 function inHome(h, fn, now) {
-  // ORCH_HOME and ORCH_NO_NOTIFY are not restored (see SANDBOX above): ORCH_HOME stays on h until
-  // the next inHome(), so a start that finishes later still writes into h.
+  // ORCH_HOME and ORCH_NO_NOTIFY are not restored here: they stay on h until the test ends (see the
+  // test() wrapper), so a start that finishes later still writes into h.
   const saved = { ORCH_NOW_MS: process.env.ORCH_NOW_MS,
     ORCH_TICKET_START_BIN: process.env.ORCH_TICKET_START_BIN,
     FAKE_START_CTRL: process.env.FAKE_START_CTRL, FAKE_START_ARGV_LOG: process.env.FAKE_START_ARGV_LOG };
@@ -662,9 +666,9 @@ test("reconcile: adopt -> started (all three conditions)", async () => {
     attempt: "attempt_x", pid: null, started_at: null, run_dir: null, error: null, escalated: [], done_at: null,
   }] };
   const c = ctx();
-  inHome(h, () => {
+  await inHome(h, () => {
     writeStartQueue(q);
-    sweepStartQueue(c);
+    return sweepStartQueue(c);
   });
   const row = qread(h).rows[0];
   assert.equal(row.state, "started", `adopt: ${JSON.stringify(row)}`);
@@ -672,7 +676,7 @@ test("reconcile: adopt -> started (all three conditions)", async () => {
   assert.equal(JSON.parse(fs.readFileSync(path.join(runDir, "ticket.json"), "utf8")).merge, "train");
 });
 
-test("reconcile: partial start (worktree dir only) -> failed + escalation", () => {
+test("reconcile: partial start (worktree dir only) -> failed + escalation", async () => {
   const h = home();
   const r = gitRepo();
   mkBoardTicket(r.dir, "t1", { stage: "working", owner: "ses_owner" });
@@ -685,9 +689,9 @@ test("reconcile: partial start (worktree dir only) -> failed + escalation", () =
     attempt: "attempt_y", pid: 999999, started_at: null, run_dir: null, error: null, escalated: [], done_at: null,
   }] };
   const c = ctx();
-  inHome(h, () => {
+  await inHome(h, () => {
     writeStartQueue(q);
-    sweepStartQueue(c);
+    return sweepStartQueue(c);
   });
   const row = qread(h).rows[0];
   assert.equal(row.state, "failed");
@@ -695,7 +699,7 @@ test("reconcile: partial start (worktree dir only) -> failed + escalation", () =
   assert.equal(escLines(h).length, 1);
 });
 
-test("reconcile: no worktree -> waiting (retry)", () => {
+test("reconcile: no worktree -> waiting (retry)", async () => {
   const h = home();
   const r = gitRepo();
   mkBoardTicket(r.dir, "t1", { stage: "working", owner: "ses_owner" });
@@ -705,11 +709,14 @@ test("reconcile: no worktree -> waiting (retry)", () => {
     enqueued_at: Date.now() - 2000, state: "starting", hold: null, last_try_at: Date.now() - 2000,
     attempt: "attempt_z", pid: null, started_at: null, run_dir: null, error: null, escalated: [], done_at: null,
   }] };
+  // the reconciled row is eligible again in the same tick: its retry is held by dispatch
+  setStart(h, { exit: 3, stderr: "HELD t1 held by dispatch" });
   const c = ctx();
-  inHome(h, () => {
+  await inHome(h, () => {
     writeStartQueue(q);
-    sweepStartQueue(c);
+    return sweepStartQueue(c);
   });
+  await awaitStart(c);
   const row = qread(h).rows[0];
   assert.equal(row.state, "waiting");
   assert.equal(escLines(h).length, 0);
@@ -740,7 +747,7 @@ test("reconcile: live-but-stale pid is reconciled", async () => {
 
 // ----------------------------------------------------------------------- waiting row lifecycle
 
-test("waiting: board file deleted -> failed + escalation", () => {
+test("waiting: board file deleted -> failed + escalation", async () => {
   const h = home();
   const r = gitRepo();
   mkBoardTicket(r.dir, "t1", { stage: "queued" });
@@ -751,10 +758,10 @@ test("waiting: board file deleted -> failed + escalation", () => {
     pid: null, started_at: null, run_dir: null, error: null, escalated: [], done_at: null,
   }] };
   const c = ctx();
-  inHome(h, () => {
+  await inHome(h, () => {
     writeStartQueue(q);
     fs.rmSync(path.join(r.dir, ".opencode", "board", "tickets", "t1.json"), { force: true });
-    sweepStartQueue(c);
+    return sweepStartQueue(c);
   });
   const row = qread(h).rows[0];
   assert.equal(row.state, "failed");
@@ -762,7 +769,7 @@ test("waiting: board file deleted -> failed + escalation", () => {
   assert.equal(escLines(h).length, 1);
 });
 
-test("waiting: stage working -> cancelled silently", () => {
+test("waiting: stage working -> cancelled silently", async () => {
   const h = home();
   const r = gitRepo();
   mkBoardTicket(r.dir, "t1", { stage: "working" });
@@ -773,9 +780,9 @@ test("waiting: stage working -> cancelled silently", () => {
     pid: null, started_at: null, run_dir: null, error: null, escalated: [], done_at: null,
   }] };
   const c = ctx();
-  inHome(h, () => {
+  await inHome(h, () => {
     writeStartQueue(q);
-    sweepStartQueue(c);
+    return sweepStartQueue(c);
   });
   const row = qread(h).rows[0];
   assert.equal(row.state, "cancelled");
@@ -783,7 +790,7 @@ test("waiting: stage working -> cancelled silently", () => {
   assert.equal(escLines(h).length, 0, "cancelled is silent");
 });
 
-test("waiting: older than STALE_H -> one escalation, still waiting", () => {
+test("waiting: older than STALE_H -> one escalation, still waiting", async () => {
   const h = home();
   const r = gitRepo();
   mkBoardTicket(r.dir, "t1", { stage: "queued" });
@@ -796,25 +803,27 @@ test("waiting: older than STALE_H -> one escalation, still waiting", () => {
   }] };
   const c = ctx();
   process.env.ORCH_START_STALE_H = "24";
+  setStart(h, { exit: 3, stderr: "HELD t1 held by dispatch" }); // the same tick retries it: still held
   try {
-    inHome(h, () => {
+    await inHome(h, () => {
       writeStartQueue(q);
-      sweepStartQueue(c);
+      return sweepStartQueue(c);
     });
+    await awaitStart(c);
     const row = qread(h).rows[0];
     assert.equal(row.state, "waiting", "still waiting after stale escalation");
     assert.equal(escLines(h).length, 1, "one stale escalation");
     assert.match(escLines(h)[0], /queued 25 h, still held/);
     assert.equal(row.escalated.length, 1);
     // second sweep: no second escalation (key already in escalated)
-    inHome(h, () => sweepStartQueue(ctx()));
+    await inHome(h, () => sweepStartQueue(ctx()));
     assert.equal(escLines(h).length, 1, "no duplicate stale escalation");
   } finally {
     delete process.env.ORCH_START_STALE_H;
   }
 });
 
-test("started row: board shipped -> done", () => {
+test("started row: board shipped -> done", async () => {
   const h = home();
   const r = gitRepo();
   mkBoardTicket(r.dir, "t1", { stage: "shipped" });
@@ -825,9 +834,9 @@ test("started row: board shipped -> done", () => {
     pid: null, started_at: Date.now(), run_dir: "/x/t1", error: null, escalated: [], done_at: null,
   }] };
   const c = ctx();
-  inHome(h, () => {
+  await inHome(h, () => {
     writeStartQueue(q);
-    sweepStartQueue(c);
+    return sweepStartQueue(c);
   });
   const row = qread(h).rows[0];
   assert.equal(row.state, "done");
