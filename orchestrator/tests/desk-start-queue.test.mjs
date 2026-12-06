@@ -1062,6 +1062,11 @@ test("queueMergeFor: absent file, no row, ff row, train row, row without merge, 
     // corrupt file
     fs.writeFileSync(qfile(h), "{ not json");
     assert.equal(queueMergeFor("t1"), "train", "corrupt -> train (fail closed)");
+    // parses but is not a queue
+    fs.writeFileSync(qfile(h), "null");
+    assert.equal(queueMergeFor("t1"), "train", "null -> train (fail closed)");
+    fs.writeFileSync(qfile(h), "{}");
+    assert.equal(queueMergeFor("t1"), "train", "no rows array -> train (fail closed)");
   });
 });
 

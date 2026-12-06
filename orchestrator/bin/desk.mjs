@@ -4070,6 +4070,7 @@ export function queueMergeFor(id) {
   }
   let q;
   try { q = JSON.parse(raw); } catch { return "train"; } // corrupt existing file -> train (fail closed)
+  if (!q || !Array.isArray(q.rows)) return "train"; // parses but is not a queue -> train (fail closed)
   let latest = null;
   for (const r of q.rows) if (r.ticket === id) latest = r; // last in file order
   if (!latest) return null;
