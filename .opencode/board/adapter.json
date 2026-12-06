@@ -1,9 +1,10 @@
 {
   "base": "origin/main",
   "branch_prefix": "worktree/",
-  "gates": [["make", "check"]],
+  "gates": [["ops/gate-check.sh"]],
   "egm_paths": ["core/sandbox.py", "core/config.py", "core/*auth*.py", "core/github_oauth.py", "core/security_scanner.py", "dashboard/auth.py", "dashboard/server.py", "orchestrator/bin/install.mjs"],
   "guarded_paths": ["core/sandbox.py", "core/*auth*.py", "core/github_oauth.py", "core/security_scanner.py", "dashboard/auth.py", "ops/**", "orchestrator/bin/install.mjs", "orchestrator/ops/**"],
   "stale_minutes": 45,
+  "gate_timeout_minutes": 45,
   "max_parallel": {"build": "auto", "train": 1}
 }
