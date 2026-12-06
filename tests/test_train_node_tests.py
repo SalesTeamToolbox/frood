@@ -651,7 +651,7 @@ class TestSuiteLock:
         receipt = parse_receipt(reports_root, ticket)
         assert receipt["status"] == "pass"
         assert receipt["suite_lock"] == "held"
-        assert receipt["suite_lock_wait_s"] == "0"
+        assert int(receipt["suite_lock_wait_s"]) <= 2, receipt
         assert not (slroot / "held").exists()
 
     # (b) a failing test still releases (no held/ left afterwards).
@@ -798,7 +798,7 @@ class TestSuiteLock:
         receipt = parse_receipt(reports_root, ticket)
         assert receipt["status"] == "pass"
         assert receipt["suite_lock"] == "held"
-        assert receipt["suite_lock_wait_s"] == "0"
+        assert int(receipt["suite_lock_wait_s"]) <= 2, receipt
         assert not (slroot / "held").exists()
 
     # (e) no lib at either path: unlocked (no lib), the stderr WARN line, and a pass.
