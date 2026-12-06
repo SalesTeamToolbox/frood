@@ -676,6 +676,39 @@ test("reconcile: adopt -> started (all three conditions)", async () => {
   assert.equal(JSON.parse(fs.readFileSync(path.join(runDir, "ticket.json"), "utf8")).merge, "train");
 });
 
+test("reconcile: adopt whose merge rewrite fails -> failed + one escalation, not started", async () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1", { stage: "working", owner: "ses_owner", mandatePath: path.join(mkRunDir(h, "t1"), "mandate.md") });
+  mkStream(h, "s1");
+  const runDir = path.join(h, "reports", "t1");
+  fs.mkdirSync(runDir, { recursive: true });
+  fs.writeFileSync(path.join(runDir, "ticket.json"), JSON.stringify({ ticket: "t1", merge: "ff" }));
+  // build a starting row manually
+  const q = { schema: 1, rows: [{
+    ticket: "t1", repo: r.dir, stream: "s1", role: "worker-strong", merge: "train", notify: "ses_owner",
+    enqueued_at: Date.now() - 2000, state: "starting", hold: null, last_try_at: Date.now() - 2000,
+    attempt: "attempt_x", pid: null, started_at: null, run_dir: null, error: null, escalated: [], done_at: null,
+  }] };
+  // read-only run dir: the merge rewrite (atomicWrite into runDir/ticket.json) cannot land
+  fs.chmodSync(runDir, 0o555);
+  try {
+    const c = ctx();
+    await inHome(h, () => {
+      writeStartQueue(q);
+      return sweepStartQueue(c);
+    });
+    const row = qread(h).rows[0];
+    assert.equal(row.state, "failed", `adopt-with-failed-rewrite: ${JSON.stringify(row)}`);
+    assert.match(row.error, /merge rewrite failed on adopt/);
+    assert.equal(escLines(h).length, 1, "exactly one escalation line");
+    assert.equal(row.escalated.length, 1);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(runDir, "ticket.json"), "utf8")).merge, "ff", "ticket.json untouched");
+  } finally {
+    fs.chmodSync(runDir, 0o755);
+  }
+});
+
 test("reconcile: partial start (worktree dir only) -> failed + escalation", async () => {
   const h = home();
   const r = gitRepo();

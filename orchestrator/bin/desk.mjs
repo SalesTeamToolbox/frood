@@ -1852,14 +1852,20 @@ function reconcileStarting(q, row, now, ctx) {
   if (!tjOk) missing.push("ticket.json missing or mismatched");
   if (stage === "working" && ownerOk && tjOk) {
     // Adopt: the worker's worktree and claim are live; take over the row as started.
+    // The merge rewrite must succeed before the row becomes started: a failed rewrite
+    // fails the row with one escalation instead of adopting it.
     try {
       const bt = JSON.parse(fs.readFileSync(boardFile, "utf8"));
       const tjFile = path.join(path.dirname(bt.mandate_path), "ticket.json");
       const tj = JSON.parse(fs.readFileSync(tjFile, "utf8"));
       tj.merge = row.merge;
       atomicWrite(tjFile, JSON.stringify(tj, null, 2) + "\n");
-    } catch {
-      // rewrite failed: fall through to partial-start handling
+    } catch (err) {
+      row.state = "failed";
+      row.error = `merge rewrite failed on adopt: ${err.message}`;
+      row.pid = null;
+      escalateRow(q, row, `start failed: ${row.error}`);
+      return true;
     }
     if (row.state === "starting") { // only adopt if the rewrite succeeded (state still starting)
       row.state = "started";
