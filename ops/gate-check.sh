@@ -8,8 +8,9 @@
 #
 # Sourcing defines scrub_provider_env() and does NOT run make (the guard
 # below). Executing scrubs then `exec make check "$@"` so exit code and
-# signals reach board.mjs unchanged.
-set -euo pipefail
+# signals reach board.mjs unchanged. Sourcing deliberately does NOT set
+# errexit: ops/train.sh sources this with `set -uo pipefail` only, and we must
+# not flip the caller's shell options.
 
 # Provider base-URL vars Settings.from_env() reads (re-derive with
 # `grep -rhn '_BASE_URL' core dashboard providers tools`; add any other read).
@@ -42,6 +43,7 @@ scrub_provider_env() {
 # Executed (not sourced): scrub then hand off to make check. When sourced
 # (BASH_SOURCE[0] differs from $0) only scrub_provider_env() is defined.
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    set -euo pipefail
     scrub_provider_env
     exec make check "$@"
 fi

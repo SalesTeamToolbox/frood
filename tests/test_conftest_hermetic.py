@@ -65,3 +65,33 @@ def test_gate_check_scrub_keeps_token_and_does_not_run_make():
     # sourcing does not run make: it returns immediately with compgen output
     assert elapsed < 10, f"took {elapsed}s (did make run?)"
     assert "make" not in r.stdout and "make" not in r.stderr, (r.stdout, r.stderr)
+
+
+def test_sourcing_gate_check_does_not_add_errexit():
+    """Sourcing ops/gate-check.sh must not flip the caller's shell options.
+
+    ops/train.sh sources it with `set -uo pipefail` only (no errexit), so
+    gate-check.sh's `set -euo pipefail` must live inside the executed-only
+    branch; otherwise every unguarded non-zero command in train.sh (run_test_file,
+    lint, ...) exits the train at once with no receipt and no lock release.
+    """
+    script = (
+        "set -uo pipefail; "
+        "before=$-; "
+        ". ops/gate-check.sh; "
+        "after=$-; "
+        'printf "%s\\n%s" "$before" "$after"'
+    )
+    r = subprocess.run(
+        ["bash", "-c", script],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert r.returncode == 0, r.stderr
+    lines = r.stdout.splitlines()
+    assert len(lines) == 2, lines
+    before, after = lines[0], lines[1]
+    assert before == after, f"options changed by sourcing: {before!r} -> {after!r}"
+    assert "e" not in after, f"errexit (-e) added by sourcing gate-check.sh: {after!r}"
