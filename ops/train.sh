@@ -68,6 +68,10 @@ ticket="${1:?usage: train.sh <ticket>}"
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
+# Scrub provider credentials/base URLs from test-child environments. Sourcing
+# defines scrub_provider_env() and does NOT run make (see ops/gate-check.sh).
+. "$repo_root/ops/gate-check.sh"
+
 # pytest interpreter: the checkout's own .venv/bin/python when executable,
 # otherwise python3. Picked once here; never exported, PATH never changed.
 if [ -x "$repo_root/.venv/bin/python" ]; then
@@ -309,7 +313,7 @@ else
 fi
 
 echo "train: $ticket — $lint_label"
-if ! "${lint_cmd[@]}" >"$lint_log" 2>&1; then
+if ! ( scrub_provider_env; exec "${lint_cmd[@]}" ) >"$lint_log" 2>&1; then
   write_receipt "lint failure" 2
   cat "$lint_log" >&2
   echo "train: lint failed (exit 2)"
@@ -546,11 +550,11 @@ run_test_file() {
       # import pytest, without changing train.sh's own HOME usage.
       real_home="$(getent passwd "${LOGNAME:-$(id -un)}" 2>/dev/null | cut -d: -f6)"
       real_home="${real_home:-$HOME}"
-      TMPDIR="$train_tmp" TMP="$train_tmp" TEMP="$train_tmp" HOME="$real_home" timeout -k 10 "$TRAIN_PYTEST_TIMEOUT" "$PYTEST_PYTHON" -m pytest "$f" -q >>"$pytest_log" 2>&1 < /dev/null &
+      ( scrub_provider_env; exec env TMPDIR="$train_tmp" TMP="$train_tmp" TEMP="$train_tmp" HOME="$real_home" timeout -k 10 "$TRAIN_PYTEST_TIMEOUT" "$PYTEST_PYTHON" -m pytest "$f" -q ) >>"$pytest_log" 2>&1 < /dev/null &
       child_pid=$!
       ;;
     *.test.mjs|*.test.js)
-      TMPDIR="$train_tmp" TMP="$train_tmp" TEMP="$train_tmp" timeout -k 10 "$TRAIN_NODE_TIMEOUT" node --test "$f" >>"$node_test_log" 2>&1 < /dev/null &
+      ( scrub_provider_env; exec env TMPDIR="$train_tmp" TMP="$train_tmp" TEMP="$train_tmp" timeout -k 10 "$TRAIN_NODE_TIMEOUT" node --test "$f" ) >>"$node_test_log" 2>&1 < /dev/null &
       child_pid=$!
       ;;
   esac

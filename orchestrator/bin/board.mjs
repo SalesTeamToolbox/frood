@@ -97,8 +97,9 @@ const BARE_LOCK_STALE_MS = 60_000; // a ticket lock dir with no owner.json is re
 const FUTURE_SKEW_MS = 60_000; // see the header: tolerated clock skew, not a licence for stale data
 // ROUND_CAP and EXTEND_CAP live in round-cap.mjs so board.mjs and desk.mjs share one rule (EGM B).
 const REOPEN_CAP = 2; // `reopen` laps per ticket; each lap gets its own ROUND_CAP, so the review spend stays bounded
-// Per adapter gate; a timeout is a failed gate, never a hang. BOARD_GATE_TIMEOUT_MS overrides it (tests use seconds,
-// so one stalled process spawn fails fast instead of holding the suite for 20 minutes — seen 2026-11-12).
+// Per adapter gate; a timeout is a failed gate, never a hang. The counted budget is BOARD_GATE_TIMEOUT_MS
+// if set (tests use seconds), else adapter.gate_timeout_minutes * 60_000, else the 20-minute default
+// (adapters without gate_timeout_minutes behave exactly as before — seen the 20-minute cap, 2026-11-12).
 // Gates run async with a lock-aware deadline: every BOARD_GATE_POLL_MS (default 5000) the gate's live
 // descendants are listed (read-only `ps` walk) and checked against the box-wide suite lock; while a
 // descendant queues for the lock that interval does NOT count toward the budget (`held` counts normally).
@@ -106,7 +107,6 @@ const REOPEN_CAP = 2; // `reopen` laps per ticket; each lap gets its own ROUND_C
 // killed as a timeout. A timeout kills the gate's process group (detached spawn, SIGTERM then SIGKILL
 // after 10 s; on Windows the child alone), never by name. Exit stays 124 for a timeout, 127 for a gate
 // that never started.
-const GATE_TIMEOUT_MS = Number(process.env.BOARD_GATE_TIMEOUT_MS) || 20 * 60_000;
 const GATE_POLL_MS = Number(process.env.BOARD_GATE_POLL_MS) || 5000;
 const GATE_LOCK_WAIT_MAX_MS = Number(process.env.BOARD_GATE_LOCK_WAIT_MAX_MS) || 90 * 60_000;
 const DROP = Symbol("drop-lock"); // a write callback returns this to release the ticket lock inside the write
@@ -276,6 +276,7 @@ const ADAPTER_RULES = [
   ["egm_paths", isGlobs, "an array of globs"],
   ["guarded_paths", isGlobs, "an array of globs"],
   ["stale_minutes", (v) => typeof v === "number" && v > 0, "a positive number"],
+  ["gate_timeout_minutes", (v) => v === undefined || (typeof v === "number" && v > 0), "a positive number (optional)"],
 ];
 function readAdapter(root) {
   const p = path.join(boardDir(root), "adapter.json");
@@ -1439,9 +1440,8 @@ function gateTreePids(rootPid) {
 // stdout+stderr plus `board: gate timed out after <S> s` (counted budget) and, when the gate
 // spent any whole-or-rounded second queued on the suite lock, `board: gate waited <N> s on the
 // suite lock (not counted)`. 124 = timed out (counted budget, or the lock-wait cap), 127 = never ran.
-function runGate(argv, cwd, logPath) {
+function runGate(argv, cwd, logPath, budgetMs) {
   return new Promise((resolve) => {
-    const budgetMs = GATE_TIMEOUT_MS;
     const pollMs = GATE_POLL_MS;
     const maxWaitMs = GATE_LOCK_WAIT_MAX_MS;
     let child;
@@ -1554,7 +1554,14 @@ async function cmdGates(ctx, id) {
   const results = [];
   for (const [i, argv] of ctx.adapter.gates.entries()) {
     const logPath = path.join(ticketsDir(ctx.root), `${id}.gate-${i + 1}.log`);
-    const r = await runGate(argv, wt, logPath);
+    // BOARD_GATE_TIMEOUT_MS env wins (tests), else the adapter's
+    // gate_timeout_minutes * 60_000, else the 20-minute default: adapters
+    // without gate_timeout_minutes behave exactly as before.
+    const budgetMs =
+      Number(process.env.BOARD_GATE_TIMEOUT_MS) ||
+      (ctx.adapter.gate_timeout_minutes ? ctx.adapter.gate_timeout_minutes * 60_000 : 0) ||
+      20 * 60_000;
+    const r = await runGate(argv, wt, logPath, budgetMs);
     const exit = r.exit; // 124 = timed out, 127 = never ran
     results.push({ argv: [...argv], exit, sha, at: now(), log_path: logPath });
     if (exit !== 0) break; // stop at the first failure; ready wants every gate green at the sha
