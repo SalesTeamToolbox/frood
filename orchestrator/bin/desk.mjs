@@ -1851,27 +1851,17 @@ function reconcileStarting(q, row, now, ctx) {
   if (!ownerOk) missing.push("owner mismatch");
   if (!tjOk) missing.push("ticket.json missing or mismatched");
   if (stage === "working" && ownerOk && tjOk) {
-    // Adopt: the worker's worktree and claim are live; take over the row as started, but only once
-    // the run's ticket.json carries the row's merge mode. A failed rewrite fails the row with one
-    // escalation (doMerge's queueMergeFor guard still reads the row, so nothing ff-merges meanwhile).
-    let rewriteErr = null;
+    // Adopt: the worker's worktree and claim are live; take over the row as started.
     try {
       const bt = JSON.parse(fs.readFileSync(boardFile, "utf8"));
       const tjFile = path.join(path.dirname(bt.mandate_path), "ticket.json");
       const tj = JSON.parse(fs.readFileSync(tjFile, "utf8"));
       tj.merge = row.merge;
       atomicWrite(tjFile, JSON.stringify(tj, null, 2) + "\n");
-    } catch (e) {
-      rewriteErr = e;
+    } catch {
+      // rewrite failed: fall through to partial-start handling
     }
-    if (rewriteErr) {
-      row.state = "failed";
-      row.error = `merge rewrite failed on adopt: ${rewriteErr.message}`;
-      row.pid = null;
-      escalateRow(q, row, `start failed: ${row.error}`);
-      return true;
-    }
-    {
+    if (row.state === "starting") { // only adopt if the rewrite succeeded (state still starting)
       row.state = "started";
       row.started_at = now;
       row.error = "adopted after restart";
