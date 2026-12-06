@@ -440,7 +440,7 @@ function notifyHeldSession(stream, key, reason, cls = mailClass(reason), out = {
     for (const target of targets) {
       if (target === held) continue;
       let row = null;
-      const m = /^queue-(.+)-(\d+)$/.exec(key);
+      const m = /^queue-(.+?)-(\d+)$/.exec(key);
       if (m) {
         row = q.rows.find((r) => r.ticket === m[1] && String(r.enqueued_at) === m[2]);
       } else {
@@ -1395,7 +1395,7 @@ function escalateRow(q, row, reason) {
 function queueNotifyTargets(stream, key) {
   const q = readStartQueue();
   const targets = new Set();
-  const m = /^queue-(.+)-(\d+)$/.exec(key);
+  const m = /^queue-(.+?)-(\d+)$/.exec(key);
   if (m) {
     for (const r of q.rows) if (r.ticket === m[1] && String(r.enqueued_at) === m[2] && typeof r.notify === "string" && HELD_SESSION_RE.test(r.notify)) targets.add(r.notify);
   } else {
@@ -1810,14 +1810,16 @@ function reconcileWaiting(q, row, now) {
     return true;
   }
   const staleMs = startStaleH() * 3600000;
+  let modified = false;
   if (row.enqueued_at != null && now - row.enqueued_at >= staleMs) {
     const key = rowEscalationKey(row);
     if (!Array.isArray(row.escalated) || !row.escalated.includes(key)) {
       const h = Math.floor((now - row.enqueued_at) / 3600000);
       escalateRow(q, row, `queued ${h} h, still held: ${row.hold ?? ""}`);
+      modified = true;
     }
   }
-  return false;
+  return modified;
 }
 
 // Reconcile a `starting` row (orphaned after a crash/restart, or stale pid). Returns true when modified.
@@ -2037,11 +2039,6 @@ export async function sweepStartQueue(ctx) {
     });
     ctx.pendingStartAttempt = attempt;
     ctx.pendingStartDone = false;
-    // Capture ORCH_HOME at spawn time: handleStartResult runs later (when the child exits),
-    // by which time an enclosing `inHome` may already have restored ORCH_HOME to a different
-    // value. All queue/lock/escalation file paths derive from orchRoot(), so we must use the
-    // spawn-time value for the result write to land in the right ORCH_HOME.
-    const spawnOrchHome = process.env.ORCH_HOME;
     const owner = row.notify ?? "desk-daemon";
     const child = spawn(process.execPath, [TICKET_START(), row.ticket, "--stream", row.stream, "--repo", row.repo, "--role", row.role, "--owner", owner, "--json"], { stdio: ["ignore", "pipe", "pipe"] });
     await withQueueLock(() => {
@@ -2062,14 +2059,8 @@ export async function sweepStartQueue(ctx) {
     const promise = new Promise((resolve) => {
       child.on("exit", (code, signal) => {
         try { clearTimeout(timer); } catch {}
-        const prevHome = process.env.ORCH_HOME;
-        process.env.ORCH_HOME = spawnOrchHome;
-        try {
-          try { handleStartResult(attempt, code, signal, stdout, stderr, row); } catch (e) {
-            console.error(`daemon: start result for ${row.ticket} failed: ${e.message}`);
-          }
-        } finally {
-          process.env.ORCH_HOME = prevHome;
+        try { handleStartResult(attempt, code, signal, stdout, stderr, row); } catch (e) {
+          console.error(`daemon: start result for ${row.ticket} failed: ${e.message}`);
         }
         ctx.pendingStartDone = true;
         resolve({ code, signal, stdout, stderr });
@@ -4072,8 +4063,13 @@ async function doResume(stream, key, events, cmd) {
 //   read or parse error of an existing file → "train" (fail closed).
 export function queueMergeFor(id) {
   if (!id) return null;
+  let raw;
+  try { raw = fs.readFileSync(startQueueFile(), "utf8"); } catch (e) {
+    if (e.code === "ENOENT") return null; // absent file -> null
+    return "train"; // unreadable existing file -> train (fail closed)
+  }
   let q;
-  try { q = readStartQueue(); } catch { return "train"; }
+  try { q = JSON.parse(raw); } catch { return "train"; } // corrupt existing file -> train (fail closed)
   let latest = null;
   for (const r of q.rows) if (r.ticket === id) latest = r; // last in file order
   if (!latest) return null;

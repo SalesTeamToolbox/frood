@@ -23,6 +23,7 @@ const {
   readStartQueue,
   writeStartQueue,
   handleEvent,
+  dpage,
 } = await import("../bin/desk.mjs");
 if (SAVED_OC_WORKER === undefined) delete process.env.ORCH_OC_WORKER;
 else process.env.ORCH_OC_WORKER = SAVED_OC_WORKER;
@@ -38,6 +39,13 @@ after(() => {
   for (const d of CLEAN) fs.rmSync(d, { recursive: true, force: true, maxRetries: 10 });
 });
 const REAL_HOME = os.homedir();
+// Pin ORCH_HOME (and ORCH_NO_NOTIFY) to a sandbox for the whole file. A start's result is written
+// when its child exits, which can be after an inHome() call returned: ORCH_HOME must never fall
+// back to the real home in between, so inHome() switches it and never restores it.
+const SANDBOX = fs.mkdtempSync(path.join(os.tmpdir(), "orch-d2b-sandbox-"));
+CLEAN.push(SANDBOX);
+process.env.ORCH_HOME = SANDBOX;
+process.env.ORCH_NO_NOTIFY = "1";
 
 // ----------------------------------------------------------------------- fixtures / helpers
 
@@ -75,12 +83,15 @@ const argvCalls = (h) => {
   return fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
 };
 function inHome(h, fn, now) {
-  const saved = { ORCH_HOME: process.env.ORCH_HOME, ORCH_NOW_MS: process.env.ORCH_NOW_MS,
-    ORCH_TICKET_START_BIN: process.env.ORCH_TICKET_START_BIN, ORCH_NO_NOTIFY: process.env.ORCH_NO_NOTIFY,
+  // ORCH_HOME and ORCH_NO_NOTIFY are not restored (see SANDBOX above): ORCH_HOME stays on h until
+  // the next inHome(), so a start that finishes later still writes into h.
+  const saved = { ORCH_NOW_MS: process.env.ORCH_NOW_MS,
+    ORCH_TICKET_START_BIN: process.env.ORCH_TICKET_START_BIN,
     FAKE_START_CTRL: process.env.FAKE_START_CTRL, FAKE_START_ARGV_LOG: process.env.FAKE_START_ARGV_LOG };
   process.env.ORCH_HOME = h;
   if (now !== undefined) process.env.ORCH_NOW_MS = String(now);
-  else delete process.env.ORCH_NOW_MS;
+  // ORCH_NOW_MS is left as the caller left it (advance() may have set it); restoring it below
+  // puts back whatever was there before inHome was called.
   process.env.ORCH_TICKET_START_BIN = FAKE_START;
   process.env.ORCH_NO_NOTIFY = "1";
   const restore = () => {
@@ -106,6 +117,16 @@ const cli = (h, args, extraEnv = {}) => spawnSync(process.execPath, [BIN, ...arg
 });
 const cliLines = (h, args, extraEnv) => { const r = cli(h, args, extraEnv); return { ...r, lines: r.stdout.split("\n").filter(Boolean) }; };
 const ctx = () => ({ lastPoll: null, printed: new Set() });
+// Wait for the fake start to have logged at least `n` argv calls: the child appends its argv
+// asynchronously after spawn, so poll briefly instead of racing it.
+const waitForArgv = async (h, n = 1, timeoutMs = 5000) => {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (argvCalls(h).length >= n) return;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  throw new Error(`expected >= ${n} argv calls, got ${argvCalls(h).length}`);
+};
 // Wait for the async start spawned by sweepStartQueue to finish (child exit handled on pendingStart).
 const awaitStart = (c) => c.pendingStart ? c.pendingStart : Promise.resolve();
 const advance = (ms) => { process.env.ORCH_NOW_MS = String(Number(process.env.ORCH_NOW_MS || Date.now()) + ms); };
@@ -416,7 +437,7 @@ test("one start per tick, oldest first", async () => {
   });
   await awaitStart(c1);
   assert.equal(argvCalls(h).length, 1, "one start per tick");
-  assert.equal(argvCalls(h)[0][1], "t1", "oldest first");
+  assert.equal(argvCalls(h)[0][0], "t1", "oldest first");
   assert.equal(qread(h).rows.find((r2) => r2.ticket === "t1").state, "started");
   assert.equal(qread(h).rows.find((r2) => r2.ticket === "t2").state, "waiting");
   // tick 2: t2 starts
@@ -434,6 +455,7 @@ test("none while a row is starting; CLI enqueue succeeds while pendingStart pend
   const r = gitRepo();
   mkBoardTicket(r.dir, "t1", { stage: "queued" });
   mkBoardTicket(r.dir, "t2", { stage: "queued" });
+  mkBoardTicket(r.dir, "t3", { stage: "queued" });
   mkStream(h, "s1");
   const runDir1 = mkRunDir(h, "t1");
   // slow fake start: still in flight when we re-sweep
@@ -447,6 +469,7 @@ test("none while a row is starting; CLI enqueue succeeds while pendingStart pend
   assert.equal(qread(h).rows.find((r2) => r2.ticket === "t1").state, "starting");
   // re-sweep while starting: nothing starts
   await inHome(h, () => sweepStartQueue(c));
+  await waitForArgv(h, 1);
   assert.equal(argvCalls(h).length, 1, "no second start while one is in flight");
   assert.equal(qread(h).rows.find((r2) => r2.ticket === "t2").state, "waiting");
   // CLI enqueue still works while a start is pending (lock not held across the child)
@@ -481,7 +504,7 @@ test("argv: --owner <notify> with notify, --owner desk-daemon without", async ()
     return sweepStartQueue(c1);
   });
   await awaitStart(c1);
-  assert.match(JSON.stringify(argvCalls(h)), /--owner ses_owner/, "notify passed as owner");
+  assert.match(JSON.stringify(argvCalls(h)), /--owner","ses_owner/, "notify passed as owner");
   setStart(h, { exit: 0, stdout: startJson(runDir2, "t2") });
   advance(121000);
   const c2 = ctx();
@@ -490,7 +513,7 @@ test("argv: --owner <notify> with notify, --owner desk-daemon without", async ()
     return sweepStartQueue(c2);
   });
   await awaitStart(c2);
-  assert.match(JSON.stringify(argvCalls(h)), /--owner desk-daemon/, "default owner desk-daemon");
+  assert.match(JSON.stringify(argvCalls(h)), /--owner","desk-daemon/, "default owner desk-daemon");
 });
 
 // ----------------------------------------------------------------------- exit 4 / 5 / 1 / timeout -> failed + one escalation
@@ -533,7 +556,7 @@ test("timeout -> failed + one escalation", async () => {
     const runDir = mkRunDir(h, "t1");
     setStart(h, { exit: 0, stdout: startJson(runDir, "t1"), sleep: 2000 });
     const c = ctx();
-    inHome(h, () => {
+    await inHome(h, () => {
       cliLines(h, ["enqueue", "t1", "--stream", "s1", "--repo", r.dir]);
       return sweepStartQueue(c);
     });
@@ -589,7 +612,7 @@ test("merge rewrite: missing ticket.json -> failed", async () => {
   fs.rmSync(path.join(runDir, "ticket.json"), { force: true }); // missing after start
   setStart(h, { exit: 0, stdout: startJson(runDir, "t1") });
   const c = ctx();
-  inHome(h, () => {
+  await inHome(h, () => {
     cliLines(h, ["enqueue", "t1", "--stream", "s1", "--repo", r.dir]);
     return sweepStartQueue(c);
   });
@@ -609,7 +632,7 @@ test("merge rewrite: unparsable ticket.json -> renamed aside, failed, one escala
   fs.writeFileSync(path.join(runDir, "ticket.json"), "{ not valid json");
   setStart(h, { exit: 0, stdout: startJson(runDir, "t1") });
   const c = ctx();
-  inHome(h, () => {
+  await inHome(h, () => {
     cliLines(h, ["enqueue", "t1", "--stream", "s1", "--repo", r.dir]);
     return sweepStartQueue(c);
   });
@@ -638,9 +661,11 @@ test("reconcile: adopt -> started (all three conditions)", async () => {
     enqueued_at: Date.now() - 2000, state: "starting", hold: null, last_try_at: Date.now() - 2000,
     attempt: "attempt_x", pid: null, started_at: null, run_dir: null, error: null, escalated: [], done_at: null,
   }] };
-  writeStartQueue(q);
   const c = ctx();
-  inHome(h, () => sweepStartQueue(c));
+  inHome(h, () => {
+    writeStartQueue(q);
+    sweepStartQueue(c);
+  });
   const row = qread(h).rows[0];
   assert.equal(row.state, "started", `adopt: ${JSON.stringify(row)}`);
   assert.equal(row.error, "adopted after restart");
@@ -659,8 +684,11 @@ test("reconcile: partial start (worktree dir only) -> failed + escalation", () =
     enqueued_at: Date.now() - 2000, state: "starting", hold: null, last_try_at: Date.now() - 2000,
     attempt: "attempt_y", pid: 999999, started_at: null, run_dir: null, error: null, escalated: [], done_at: null,
   }] };
-  writeStartQueue(q);
-  inHome(h, () => sweepStartQueue(ctx()));
+  const c = ctx();
+  inHome(h, () => {
+    writeStartQueue(q);
+    sweepStartQueue(c);
+  });
   const row = qread(h).rows[0];
   assert.equal(row.state, "failed");
   assert.match(row.error, /partial start/);
@@ -677,19 +705,22 @@ test("reconcile: no worktree -> waiting (retry)", () => {
     enqueued_at: Date.now() - 2000, state: "starting", hold: null, last_try_at: Date.now() - 2000,
     attempt: "attempt_z", pid: null, started_at: null, run_dir: null, error: null, escalated: [], done_at: null,
   }] };
-  writeStartQueue(q);
-  inHome(h, () => sweepStartQueue(ctx()));
+  const c = ctx();
+  inHome(h, () => {
+    writeStartQueue(q);
+    sweepStartQueue(c);
+  });
   const row = qread(h).rows[0];
   assert.equal(row.state, "waiting");
   assert.equal(escLines(h).length, 0);
 });
 
-test("reconcile: live-but-stale pid is reconciled", () => {
+test("reconcile: live-but-stale pid is reconciled", async () => {
   const h = home();
   const r = gitRepo();
-  mkBoardTicket(r.dir, "t1", { stage: "working", owner: "desk-daemon" });
-  mkStream(h, "s1");
   const runDir = path.join(h, "reports", "t1");
+  mkBoardTicket(r.dir, "t1", { stage: "working", owner: "desk-daemon", mandatePath: path.join(runDir, "mandate.md") });
+  mkStream(h, "s1");
   fs.mkdirSync(runDir, { recursive: true });
   fs.writeFileSync(path.join(runDir, "ticket.json"), JSON.stringify({ ticket: "t1", merge: "ff" }));
   // pid = our own pid (alive), but last_try_at very old -> stale -> reconcile
@@ -698,8 +729,11 @@ test("reconcile: live-but-stale pid is reconciled", () => {
     enqueued_at: Date.now() - 2000, state: "starting", hold: null, last_try_at: Date.now() - 200_000,
     attempt: "attempt_w", pid: process.pid, started_at: null, run_dir: null, error: null, escalated: [], done_at: null,
   }] };
-  writeStartQueue(q);
-  inHome(h, () => sweepStartQueue(ctx()));
+  const c = ctx();
+  await inHome(h, () => {
+    writeStartQueue(q);
+    return sweepStartQueue(c);
+  });
   const row = qread(h).rows[0];
   assert.equal(row.state, "started", `stale pid adopted: ${JSON.stringify(row)}`);
 });
@@ -716,9 +750,12 @@ test("waiting: board file deleted -> failed + escalation", () => {
     enqueued_at: Date.now(), state: "waiting", hold: null, last_try_at: null, attempt: null,
     pid: null, started_at: null, run_dir: null, error: null, escalated: [], done_at: null,
   }] };
-  writeStartQueue(q);
-  fs.rmSync(path.join(r.dir, ".opencode", "board", "tickets", "t1.json"), { force: true });
-  inHome(h, () => sweepStartQueue(ctx()));
+  const c = ctx();
+  inHome(h, () => {
+    writeStartQueue(q);
+    fs.rmSync(path.join(r.dir, ".opencode", "board", "tickets", "t1.json"), { force: true });
+    sweepStartQueue(c);
+  });
   const row = qread(h).rows[0];
   assert.equal(row.state, "failed");
   assert.equal(row.error, "board ticket missing");
@@ -735,8 +772,11 @@ test("waiting: stage working -> cancelled silently", () => {
     enqueued_at: Date.now(), state: "waiting", hold: null, last_try_at: null, attempt: null,
     pid: null, started_at: null, run_dir: null, error: null, escalated: [], done_at: null,
   }] };
-  writeStartQueue(q);
-  inHome(h, () => sweepStartQueue(ctx()));
+  const c = ctx();
+  inHome(h, () => {
+    writeStartQueue(q);
+    sweepStartQueue(c);
+  });
   const row = qread(h).rows[0];
   assert.equal(row.state, "cancelled");
   assert.match(row.error, /superseded: stage working/);
@@ -754,10 +794,13 @@ test("waiting: older than STALE_H -> one escalation, still waiting", () => {
     enqueued_at: enq, state: "waiting", hold: "held by dispatch", last_try_at: null, attempt: null,
     pid: null, started_at: null, run_dir: null, error: null, escalated: [], done_at: null,
   }] };
-  writeStartQueue(q);
+  const c = ctx();
   process.env.ORCH_START_STALE_H = "24";
   try {
-    inHome(h, () => sweepStartQueue(ctx()));
+    inHome(h, () => {
+      writeStartQueue(q);
+      sweepStartQueue(c);
+    });
     const row = qread(h).rows[0];
     assert.equal(row.state, "waiting", "still waiting after stale escalation");
     assert.equal(escLines(h).length, 1, "one stale escalation");
@@ -781,8 +824,11 @@ test("started row: board shipped -> done", () => {
     enqueued_at: Date.now(), state: "started", hold: null, last_try_at: null, attempt: null,
     pid: null, started_at: Date.now(), run_dir: "/x/t1", error: null, escalated: [], done_at: null,
   }] };
-  writeStartQueue(q);
-  inHome(h, () => sweepStartQueue(ctx()));
+  const c = ctx();
+  inHome(h, () => {
+    writeStartQueue(q);
+    sweepStartQueue(c);
+  });
   const row = qread(h).rows[0];
   assert.equal(row.state, "done");
   assert.ok(row.done_at);
@@ -801,7 +847,15 @@ test("notify: held stream with a different notify -> both mailed", () => {
     name: "s1", repo: "", plan: "", status: "active", held_by: "oc", held_session: "ses_holder",
     held_at: new Date().toISOString(), written_at: new Date().toISOString(), written_by: "",
   }));
-  inHome(h, () => notifyHeldSession("s1", "run:t1/worker-r1:done", "ESCALATE merge t1 sha"));
+  const q = { schema: 1, rows: [{
+    ticket: "t1", repo: r.dir, stream: "s1", role: "worker-strong", merge: "train", notify: "ses_owner",
+    enqueued_at: Date.now(), state: "started", hold: null, last_try_at: null, attempt: "a",
+    pid: null, started_at: Date.now(), run_dir: "/x/t1", error: null, escalated: [], done_at: null,
+  }] };
+  inHome(h, () => {
+    writeStartQueue(q);
+    notifyHeldSession("s1", "run:t1/worker-r1:done", "ESCALATE merge t1 sha");
+  });
   const holder = mailTo(mailbox, "ses_holder");
   const notify = mailTo(mailbox, "ses_owner");
   assert.equal(holder.length, 1, "holder mailed");
@@ -820,8 +874,10 @@ test("notify: unheld stream -> notify mailed AND today's orphan path still runs"
     enqueued_at: Date.now(), state: "starting", hold: null, last_try_at: Date.now(), attempt: "a",
     pid: process.pid, started_at: null, run_dir: null, error: null, escalated: [], done_at: null,
   }] };
-  writeStartQueue(q);
-  inHome(h, () => dpage("s1", "run:t1/worker-r1:done", "ESCALATE merge t1 sha"));
+  inHome(h, () => {
+    writeStartQueue(q);
+    dpage("s1", "run:t1/worker-r1:done", "ESCALATE merge t1 sha");
+  });
   assert.equal(mailTo(mailbox, "ses_owner").length, 1, "notify mailed on unheld stream");
   // orphan path still runs (desktop notice refused under tmp -> logged)
 });
@@ -840,8 +896,10 @@ test("notify: two started rows -> both mailed once", () => {
       enqueued_at: Date.now(), state: "started", hold: null, last_try_at: null, attempt: "b",
       pid: null, started_at: Date.now(), run_dir: "/x/t2", error: null, escalated: [], done_at: null },
   ] };
-  writeStartQueue(q);
-  inHome(h, () => notifyHeldSession("s1", "some-key", "ESCALATE senior findings"));
+  inHome(h, () => {
+    writeStartQueue(q);
+    notifyHeldSession("s1", "some-key", "ESCALATE senior findings");
+  });
   const a = mailTo(mailbox, "ses_a");
   const b = mailTo(mailbox, "ses_b");
   assert.equal(a.length, 1, "ses_a mailed once");
@@ -869,8 +927,10 @@ test("notify: waiting/failed/done row's notify not mailed for a run key", () => 
       enqueued_at: Date.now(), state: "done", hold: null, last_try_at: null, attempt: null,
       pid: null, started_at: Date.now(), run_dir: "/x", error: null, escalated: [], done_at: Date.now() },
   ] };
-  writeStartQueue(q);
-  inHome(h, () => notifyHeldSession("s1", "run:t1/worker-r1:done", "ESCALATE merge t1 sha"));
+  inHome(h, () => {
+    writeStartQueue(q);
+    notifyHeldSession("s1", "run:t1/worker-r1:done", "ESCALATE merge t1 sha");
+  });
   assert.equal(mailTo(mailbox, "ses_wait").length, 0, "waiting notify not mailed for run key");
   assert.equal(mailTo(mailbox, "ses_fail").length, 0, "failed notify not mailed for run key");
   assert.equal(mailTo(mailbox, "ses_done").length, 0, "done notify not mailed for run key");
@@ -887,9 +947,11 @@ test("notify: digest-class reason -> notify mailed now; notify unset -> today's 
     enqueued_at: Date.now(), state: "started", hold: null, last_try_at: null, attempt: "a",
     pid: null, started_at: Date.now(), run_dir: "/x/t1", error: null, escalated: [], done_at: null,
   }] };
-  writeStartQueue(q);
-  // digest-class reason (worker-*) mails notify now
-  inHome(h, () => notifyHeldSession("s1", "run:t1/worker-r1:done", "ESCALATE worker-error out"));
+  inHome(h, () => {
+    writeStartQueue(q);
+    // digest-class reason (worker-*) mails notify now
+    notifyHeldSession("s1", "run:t1/worker-r1:done", "ESCALATE worker-error out");
+  });
   assert.equal(mailTo(mailbox, "ses_owner").length, 1, "digest-class mails notify now");
   // notify unset -> no mail
   const h2 = home();
@@ -910,7 +972,7 @@ test("notify: digest-class reason -> notify mailed now; notify unset -> today's 
 
 // ----------------------------------------------------------------------- DRY_RUN
 
-test("DRY_RUN: no spawn, no state change, DRY start log line", () => {
+test("DRY_RUN: no spawn, no state change, DRY start log line", async () => {
   const h = home();
   const r = gitRepo();
   mkBoardTicket(r.dir, "t1", { stage: "queued" });
@@ -923,9 +985,9 @@ test("DRY_RUN: no spawn, no state change, DRY start log line", () => {
     const orig = console.log;
     console.log = (m) => { logged += m + "\n"; };
     try {
-      inHome(h, () => {
+      await inHome(h, () => {
         cliLines(h, ["enqueue", "t1", "--stream", "s1", "--repo", r.dir]);
-        sweepStartQueue(ctx());
+        return sweepStartQueue(ctx());
       });
     } finally { console.log = orig; }
     assert.match(logged, /DRY start t1 \(s1\)/, "DRY start log line");
@@ -948,7 +1010,7 @@ test("two writers: a stale attempt's result is discarded", async () => {
   // slow start so the child is still running when another writer bumps the attempt
   setStart(h, { exit: 0, stdout: startJson(runDir, "t1"), sleep: 1500 });
   const c = ctx();
-  inHome(h, () => {
+  await inHome(h, () => {
     cliLines(h, ["enqueue", "t1", "--stream", "s1", "--repo", r.dir]);
     return sweepStartQueue(c);
   });
@@ -1043,7 +1105,7 @@ test("doMerge: no queue row -> NOT a merge-train page (reaches board gate)", asy
     assert.equal(res.outcome, "paged");
     const esc = escText(h);
     assert.match(esc, /merge-needs-board/, "board gate reached when no queue row");
-    assert.notMatch(esc, /merge-train/, "no queue row -> not a merge-train page");
+    assert(!esc.includes("merge-train"), "no queue row -> not a merge-train page");
     assert.equal(execFileSync("git", ["-C", repo.dir, "rev-parse", "HEAD"], { encoding: "utf8" }).trim(), head, "main unchanged");
   } finally {
     delete process.env.ORCH_DESK_REPO_ROOT;
