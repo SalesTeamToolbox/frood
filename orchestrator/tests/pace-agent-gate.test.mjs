@@ -247,6 +247,58 @@ test("unknown + worker -> allow", () => {
   assertAllow(r, "unknown worker");
 });
 
+// ---------------------------------------------------------------- pool_profile respect
+
+// Write a stream pointer whose held_session is SESSION with the given pool_profile.
+function streamHome(home, poolProfile, heldBy = "oc") {
+  const dir = path.join(home, ".config", "orchestrator", "streams");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "s-pool.json"), JSON.stringify({
+    name: "s-pool", status: "active", next: "", done: "", waiting: "",
+    written_at: new Date().toISOString(), written_by: "", consumed_at: null, done_at: null,
+    held_by: heldBy, held_session: SESSION, held_at: new Date().toISOString(), pool_profile: poolProfile,
+  }) + "\n");
+  return home;
+}
+
+test("over + opencode stream + worker -> deny pointing at oc-worker", () => {
+  const { home, pace } = makeHome();
+  streamHome(home, "opencode");
+  const r = runHook(home, pace, agentInput({ subagent_type: "worker" }));
+  const reason = assertDeny(r, "opencode stream worker", ["oc-worker.mjs", "--role worker"]);
+  assert.ok(reason.includes("pool_profile opencode") || reason.includes("pinned to the opencode pool"), reason);
+  logContains(home, `${SESSION} worker - deny`);
+});
+
+test("over + opencode stream + critic -> deny pointing at oc-worker", () => {
+  const { home, pace } = makeHome();
+  streamHome(home, "opencode");
+  const r = runHook(home, pace, agentInput({ subagent_type: "critic" }));
+  assertDeny(r, "opencode stream critic", ["oc-worker.mjs", "--role critic"]);
+});
+
+test("over + opencode stream + scout -> allow (scout is not a deny role)", () => {
+  const { home, pace } = makeHome();
+  streamHome(home, "opencode");
+  const r = runHook(home, pace, agentInput({ subagent_type: "scout" }));
+  assertAllow(r, "opencode stream scout");
+});
+
+test("over + claude stream + worker -> deny (OVER still denies on a claude stream)", () => {
+  const { home, pace } = makeHome();
+  streamHome(home, "claude");
+  const r = runHook(home, pace, agentInput({ subagent_type: "worker" }));
+  assertDeny(r, "claude stream worker OVER", ["--role worker", OVER_LINE]);
+});
+
+test("under + claude stream + critic -> allow (claude stream may spawn cc agents)", () => {
+  const { home } = makeHome(false);
+  fs.writeFileSync(path.join(home, "fake-pace.mjs"), `console.log(JSON.stringify(${JSON.stringify({ state: "under", line: "UNDER ..." })}));\nprocess.exit(0);\n`);
+  streamHome(home, "claude");
+  const r = runHook(home, path.join(home, "fake-pace.mjs"), agentInput({ subagent_type: "critic" }));
+  assertAllow(r, "claude stream critic under");
+});
+
 // ---------------------------------------------------------------- fails open
 
 test("fake exits 1 -> allow", () => {
