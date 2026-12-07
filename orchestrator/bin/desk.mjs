@@ -225,6 +225,8 @@ function queueRecipient(item) {
     // EGM H: an item whose stream has no live holder any more is dropped — the orphan path
     // pages the owner and the escalation is already in escalations.jsonl / `desk status`.
     if (streamOrphaned(item.stream).orphaned) return null;
+    // Repo scope: flush a digest item only to a holder whose held_repo names the stream's repo.
+    if (!holderInStreamRepo(s)) return null;
     let to, by;
     if (item.parent) {
       const raw = typeof s.held_parent === "string" && s.held_parent ? s.held_parent : null;
@@ -348,6 +350,46 @@ function newId() {
 // stream a Claude Code orchestrator held fell through to the desktop page.
 const HELD_SESSION_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 
+// Repo scope (owner rule, 2026-12-03): an orchestrator picks up only streams of the repo it runs in. The desk
+// mails a stream's holder only when the holder's `held_repo` is absent (legacy holder) or equals the repo the
+// stream lives in — for an empty-`repo` stream the plan-path rule applies (its plan resolves inside held_repo).
+// A mismatch is not mailed: dpage falls through to the "no live holder" path (notify-send / owner page) and
+// logs one line. The same rule gates digest-queue flush recipients (queueRecipient).
+
+function realPath(p) {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return null;
+  }
+}
+
+// The repo a stream effectively lives in: its `repo` realpath'd, or—for an empty-`repo` stream—the directory
+// holding its `plan` (plan-path rule). Null when it cannot be resolved.
+function streamOwnRepo(s) {
+  if (!s) return null;
+  const r = typeof s.repo === "string" ? s.repo : "";
+  if (r !== "") return realPath(r) ?? null;
+  const plan = typeof s.plan === "string" ? s.plan : "";
+  if (!plan) return null;
+  return realPath(path.dirname(plan)) ?? null;
+}
+
+// True when the holder of `s` may be mailed about it: no held_repo (legacy) or held_repo names the stream's own
+// repo (empty-repo streams go by the plan-path rule). Fail closed: anything unresolvable is not mailed.
+function holderInStreamRepo(s) {
+  if (!s) return false;
+  const heldRepo = typeof s.held_repo === "string" && s.held_repo ? s.held_repo : null;
+  if (!heldRepo) return true; // legacy holder: no held_repo recorded
+  const own = streamOwnRepo(s);
+  if (!own) return false;
+  if (typeof s.repo === "string" && s.repo !== "") return own === heldRepo;
+  const plan = typeof s.plan === "string" ? s.plan : "";
+  if (!plan) return false;
+  const planReal = realPath(plan);
+  return Boolean(planReal) && (planReal === heldRepo || planReal.startsWith(heldRepo + path.sep));
+}
+
 /** Send one peer-mail row to `toSession`. Returns true only when the row was written.
  *  Split out of notifyHeldSession so the orphan page can wake a nested parent directly; both
  *  callers (dpage, wakeHolder) still go through notifyHeldSession. Best-effort: never throws. */
@@ -461,6 +503,13 @@ function notifyHeldSession(stream, key, reason, cls = mailClass(reason), out = {
   }
   const toSession = s?.held_session;
   if (typeof toSession !== "string" || !HELD_SESSION_RE.test(toSession)) return false;
+  // Repo scope: a holder whose held_repo names another repo is not mailed; it falls through to the
+  // "no live holder" path (notify-send / owner page) and is logged.
+  if (!holderInStreamRepo(s)) {
+    const heldRepo = typeof s.held_repo === "string" && s.held_repo ? s.held_repo : "";
+    console.error(`daemon: holder ${toSession} of ${stream} is in ${heldRepo}, stream is in ${streamOwnRepo(s) ?? "<no repo>"}; not mailed`);
+    return false;
+  }
   const by = s.held_by === "cc" ? "cc" : "oc";
   // A nested claim: wake the parent alongside the child (same body, nested subject). The parent id is
   // resolved at use time — never stored mapped — so a `local_…` host id still tracks its session.

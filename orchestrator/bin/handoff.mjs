@@ -47,9 +47,11 @@ import "./no-window.mjs"; // hide console windows of every child process (Window
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { processStart, sameStart } from "./proc-tree.mjs";
 import { parseFollowups } from "./followups.mjs";
+import { getSetting } from "./settings.mjs";
 
 const STALE_MS = 72 * 3600_000;
 const DONE_KEEP_MS = 14 * 24 * 3600_000;
@@ -62,7 +64,7 @@ const NAME_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const STATUSES = ["active", "parked", "done"];
 const HARNESSES = ["cc", "oc"];
 const SESSION_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
-const LEASE_KEYS = ["held_by", "held_session", "held_at", "taken_from", "handback_to", "held_parent"];
+const LEASE_KEYS = ["held_by", "held_session", "held_at", "taken_from", "handback_to", "held_parent", "held_repo"];
 const CLAIM_KEYS = ["session", "at", "taken_from"];
 const CHILD_HARNESSES = ["opencode", "claude-code"];
 const CHILD_ROLES = ["worker", "critic", "scout", "senior", "nested", "orchestrator"];
@@ -257,6 +259,86 @@ export function readStream(name, now = Date.now()) {
 
 const TITLE_MAX = 60;
 const baseName = (p) => String(p || "").replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "";
+
+// Repo scope (owner rule, 2026-12-03): an orchestrator picks up only streams/tickets of the repo it runs in.
+// "Current repo" = `git rev-parse --show-toplevel` of the process cwd (realpath'd); cwd not in a git repo means
+// no current repo, so nothing is in scope. A stream is in scope when its `repo` (realpath'd, trailing slash
+// stripped) equals the current repo. A stream with an empty `repo` is in scope only if its `plan` path resolves
+// inside the current repo; empty repo and empty/unresolvable plan is out of scope (fail closed). The behaviour is
+// gated on `repo_scoped_streams` (default true) from settings.mjs; false = today's global behaviour.
+//
+// Cross-repo work goes to `/frood-ticket <repo> <task>` for that repo's next orchestrator, then stop.
+
+const realPath = (p) => {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return null;
+  }
+};
+
+// The repo the process cwd is in, or null when there is none.
+export function repoScope(cwd = process.cwd()) {
+  let top;
+  try {
+    top = execFileSync("git", ["-C", cwd, "rev-parse", "--show-toplevel"], {
+      encoding: "utf8",
+      timeout: 5000,
+      stdio: ["ignore", "pipe", "pipe"], // git's "not a repository" must not leak onto the caller's stderr
+    }).trim();
+  } catch {
+    return null;
+  }
+  if (!top) return null;
+  return realPath(top) ?? path.resolve(top);
+}
+
+// The repo a stream's `repo` field names, or null when empty or unresolvable.
+function streamRepo(stream) {
+  const r = stream && typeof stream.repo === "string" ? stream.repo : "";
+  if (!r) return null;
+  return realPath(r) ?? null;
+}
+
+// The repo a stream effectively lives in: its `repo`, or—for an empty-`repo` stream—the directory holding its `plan`.
+function streamOwnRepo(stream) {
+  const r = streamRepo(stream);
+  if (r) return r;
+  const plan = stream && typeof stream.plan === "string" ? stream.plan : "";
+  if (!plan) return null;
+  const dir = realPath(path.dirname(plan));
+  return dir ?? null;
+}
+
+// True when `stream` is in scope for the current repo. The caller gates on `repo_scoped_streams`; this is the
+// rule itself (fail closed: anything it cannot resolve is out of scope).
+export function streamInScope(stream, currentRepo) {
+  if (!stream || typeof stream !== "object" || currentRepo === null || currentRepo === undefined) return false;
+  const repo = typeof stream.repo === "string" ? stream.repo : "";
+  if (repo === "") {
+    // Empty repo: in scope only when the plan resolves inside the current repo.
+    const plan = typeof stream.plan === "string" ? stream.plan : "";
+    if (!plan) return false;
+    const planReal = realPath(plan);
+    if (!planReal) return false; // unresolvable plan -> out of scope
+    return planReal === currentRepo || planReal.startsWith(currentRepo + path.sep);
+  }
+  return streamRepo(stream) === currentRepo;
+}
+
+// The exit-7 refusal for a stream outside this orchestrator's repo. `currentRepo` is null when the cwd is not
+// in a git repo; `belongs` is the stream's repo, or "<no repo>" when it has none.
+function scopeRefusal(name, stream, currentRepo) {
+  const r = stream && typeof stream.repo === "string" ? stream.repo : "";
+  const belongs = !r ? "<no repo>" : (realPath(r) ?? r);
+  const runsIn = currentRepo ?? "<no git repo>";
+  return {
+    code: 7,
+    msg: `stream ${name} belongs to ${belongs} — this orchestrator runs in ${runsIn}; cross-repo work goes to /frood-ticket ${belongs}`,
+  };
+}
+
+const SCOPED = () => getSetting("repo_scoped_streams") !== false;
 
 /** Tab title for a stream, same shape as the CC hook's sessionTitle: `[<stream>] <repo>: <module> — <what>`, cut to 60. */
 export function streamTitle(s) {
@@ -668,6 +750,12 @@ export function consumeStream(name, { session, takeover = false } = {}) {
   return withStreamLock(name, () => {
     const cur = readStream(name);
     if (!cur) return { code: 1, msg: `no stream ${name}` };
+    // Repo scope: refused before any write and before the board-ticket guard; --takeover does not override.
+    let currentRepo = null;
+    if (SCOPED()) {
+      currentRepo = repoScope(process.cwd());
+      if (!streamInScope(cur, currentRepo)) return scopeRefusal(name, cur, currentRepo);
+    }
     if (cur.state === "parked" || cur.state === "done") return { code: 1, msg: `stream ${name} is ${cur.state}` };
     let claim;
     let expired;
@@ -724,6 +812,13 @@ export function claimStream(name, by, { session, takeover = false, parent } = {}
   return withStreamLock(name, () => {
     const cur = readStream(name);
     if (!cur) return { code: 1, msg: `no stream ${name}` };
+    // Repo scope: a stream outside this orchestrator's repo is refused before any write and before the
+    // board-ticket guard; --takeover does not override. Pointer and events stay byte-identical.
+    let currentRepo = null;
+    if (SCOPED()) {
+      currentRepo = repoScope(process.cwd());
+      if (!streamInScope(cur, currentRepo)) return scopeRefusal(name, cur, currentRepo);
+    }
     if (cur.state === "parked" || cur.state === "done") return { code: 1, msg: `stream ${name} is ${cur.state}` };
     const { state, ...obj } = cur;
     const now = new Date().toISOString();
@@ -759,6 +854,8 @@ export function claimStream(name, by, { session, takeover = false, parent } = {}
       fs.appendFileSync(leaseFile(name), JSON.stringify(line) + "\n");
     }
     if (session !== undefined) obj.claim = claim;
+    // Record the repo this orchestrator ran in when it took the lease (repo-scoped streams only).
+    if (SCOPED() && currentRepo) obj.held_repo = currentRepo;
     saveStream(name, obj);
     // Record every claim on the stream so /frood-learn can collect claimants
     // even after the stream is done (held_session / session cleared). Written
@@ -851,7 +948,8 @@ function usage() {
       "       handoff.mjs child --stream <n> --session <id> --harness <opencode|claude-code> --role <worker|critic|scout|senior|nested|orchestrator>\n" +
       "       (write and note also take --by <cc|oc>; exit 3 = held by the other harness; exit 4 = claimed by a live session with --session;\n" +
     "        exit 5 = refused: open follow-ups in the plan's Handoff, ticket or defer them, or pass --followups-deferred;\n" +
-    "        exit 6 = the stream's board ticket is worked by another live session with --session; --takeover overrides)",
+    "        exit 6 = the stream's board ticket is worked by another live session with --session; --takeover overrides;\n" +
+    "        exit 7 = the stream belongs to another repo; cross-repo work goes to /frood-ticket <repo>)",
   );
 }
 
@@ -999,6 +1097,10 @@ export function unstreamedTickets(dir = process.cwd(), streams = listStreams()) 
 
 function cmdShow(a) {
   const named = a.get("stream");
+  const allRepos = a.has("all-repos");
+  const scoped = SCOPED();
+  const currentRepo = scoped ? repoScope(process.cwd()) : null;
+  const inScope = (s) => !scoped || streamInScope(s, currentRepo);
   if (named !== undefined) {
     checkName(named);
     const s = readStream(named);
@@ -1006,16 +1108,23 @@ function cmdShow(a) {
       console.error(`handoff: no stream ${named}`);
       return 1;
     }
+    if (scoped && !streamInScope(s, currentRepo)) {
+      console.error(`handoff: ${scopeRefusal(named, s, currentRepo).msg}`);
+      return 7;
+    }
     console.log(JSON.stringify(s));
     return s.state === "pending" ? 0 : 1;
   }
   const all = listStreams();
-  const pending = all.filter((s) => s.state === "pending");
+  const streams = allRepos ? all : all.filter(inScope);
+  const pending = streams.filter((s) => s.state === "pending");
   if (pending.length === 1) {
     console.log(JSON.stringify(pending[0]));
     return 0;
   }
-  console.log(formatTable(all));
+  console.log(formatTable(streams));
+  const hidden = all.length - streams.length;
+  if (hidden > 0) console.log(`${hidden} stream(s) in other repos hidden (--all-repos to list)`);
   // Exit 1 means no single pending stream, so nothing here is resumed for the owner: list the tickets
   // that no stream names, in case the work exists only on the board (or only as a hand-written file).
   const stray = unstreamedTickets(process.cwd(), all);
@@ -1028,8 +1137,11 @@ function cmdShow(a) {
 
 function cmdConsume(a) {
   let target = a.get("stream");
+  const scoped = SCOPED();
+  const currentRepo = scoped ? repoScope(process.cwd()) : null;
+  const inScope = (s) => !scoped || streamInScope(s, currentRepo);
   if (target === undefined) {
-    const pending = listStreams().filter((s) => s.state === "pending");
+    const pending = listStreams().filter((s) => s.state === "pending" && inScope(s));
     if (!pending.length) {
       console.log("null"); // the old shape for "nothing to resume"
       return 1;

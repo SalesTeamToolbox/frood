@@ -403,6 +403,16 @@ Receipt per ticket, written for a stranger: one plain sentence saying what was d
 
 If vision was used, receipt includes: `vision: { images_detected: N, total_bytes: X, agents_spawned: [...] }`.
 
+**Repo scope** (owner rule, 2026-12-03): an orchestrator picks up only streams/tickets of the repo it runs in.
+"Current repo" = `git rev-parse --show-toplevel` of the cwd (realpath'd); cwd not in a git repo means nothing is in
+scope. A stream is in scope when its `repo` equals the current repo; an empty-`repo` stream is in scope only when its
+`plan` resolves inside the current repo, otherwise fail closed. Gated on `repo_scoped_streams` (default true) in
+`orchestrator/bin/settings.mjs`; `settings.mjs set repo_scoped_streams false` restores today's global behaviour (the
+off switch, noted below in the Standing rules). A stream outside this repo — `show --stream <n>`, `claim`, `consume`
+— exits 7 with `handoff: stream <n> belongs to <repo> — this orchestrator runs in <cwd repo>; cross-repo work goes
+to /frood-ticket <repo>`: run `/frood-ticket <repo> <task>` for that repo's next orchestrator, then stop. Read-only
+inspection via `show --all-repos` is allowed; `list`/`list --json` keep the global view.
+
 ## Standing rules
 
 - **Held tickets are queued, not waited on.** A ticket dispatch holds goes to the desk start queue
@@ -416,7 +426,9 @@ If vision was used, receipt includes: `vision: { images_detected: N, total_bytes
   (progress write) must pass `--session <id>` with the same id as the claim; a different id or no `--session`
   releases the claim (the stream reads pending again). Exit 3 (another harness took the stream over) or exit 4
   (another live session holds it) → stop at once with a **NEEDS YOU** card naming the holder. Never act on it,
-  never take it back silently.
+  never take it back silently. Exit 7 means the stream belongs to another repo — cross-repo work goes to
+  `/frood-ticket <repo> <task>`, then stop. Repo scope is on by default (`repo_scoped_streams`); the off switch is
+  `node {{ORCH_REPO}}/bin/settings.mjs set repo_scoped_streams false`, which restores today's global behaviour.
 <!-- cc-only -->
 - **One level only** (desktop app): if `get_session self` shows `parentSessionId`, this session was started by a
   parent and starts no sessions: not the next module, not dispatched tickets. At its boundary it writes the handoff, reports in one line, and

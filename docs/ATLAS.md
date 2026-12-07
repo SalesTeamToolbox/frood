@@ -585,17 +585,34 @@ decides: a write by the claim holder keeps the claim (refreshing claim.at, keepi
 
 ### orchestrator handoff claim
 handler: orchestrator/bin/handoff.mjs claimStream and consumeStream (resolveClaim, then the board-ticket guard)
-decides: with `--session`, after the session claim is decided (exit 4 for a live same-harness claim), the stream's
-board ticket `<repo>/.opencode/board/tickets/<stream-name>.json` is read (ticket id == the stream name). A `working`
-ticket whose assignment.owner (or assignment.session) is a different session that is live — the worker pid is alive
-via `alive()`, or `updated` is younger than the adapter's `stale_minutes` — refuses with exit 6:
+decides: repo scope first — `handoff.mjs` exports `repoScope(cwd)` / `streamInScope(stream, currentRepo)` implementing
+the owner rule ("Current repo" = `git rev-parse --show-toplevel` of the cwd, realpath'd; nothing in scope when the
+cwd is not in a git repo; a stream is in scope when its `repo` equals the current repo; an empty-`repo` stream is in
+scope only when its `plan` resolves inside the current repo, otherwise fail closed; gated on `repo_scoped_streams`,
+default true). claim/consume refuse an out-of-scope stream with exit 7 before any write and before the board-ticket
+guard (`--takeover` does not override), printing `handoff: stream <n> belongs to <repo> — this orchestrator runs in
+<cwd repo>; cross-repo work goes to /frood-ticket <repo>`, leaving pointer and events byte-identical. claim records
+`held_repo: <current repo>` on the stream pointer (a new lease key, preserved by write/note like the other
+held_* keys). With `--session`, after the session claim is decided (exit 4 for a live same-harness claim), the
+stream's board ticket `<repo>/.opencode/board/tickets/<stream-name>.json` is read (ticket id == the stream name). A
+`working` ticket whose assignment.owner (or assignment.session) is a different session that is live — the worker pid
+is alive via `alive()`, or `updated` is younger than the adapter's `stale_minutes` — refuses with exit 6:
 `handoff: stream <n> ticket <id> is worked by session <session> (board, updated <age> ago); re-run with --takeover to take it over`.
 `--takeover` overrides and audit-logs a board takeover to `<name>.lease.jsonl` (like a lease takeover). No board dir,
 missing ticket, unparsable JSON, or a non-`working` stage leaves behaviour unchanged (exit 0); the guard never throws.
 trap: a board owner without a stream claim — a session works the ticket but never ran `handoff claim`, so `claim: null`
 / `held_by: null` while the ticket is `working`; a second session's claim/consume used to race that live owner and now
-hits exit 6 instead.
+hits exit 6 instead. Cross-repo refusal (exit 7) is checked first and takes precedence over exit 6.
 sibling traps: orchestrator handoff write
+
+### orchestrator handoff show
+handler: orchestrator/bin/handoff.mjs cmdShow
+decides: `show --stream <n>` prints one stream as JSON and refuses with exit 7 (same scope text as claim) when the
+stream is out of scope. `show` with no `--stream` lists only in-scope streams (the pending-count / single-pending
+shortcut uses only in-scope ones) and prints `N stream(s) in other repos hidden (--all-repos to list)` when N>0;
+`--all-repos` lists everything (today's output, read-only). `list`/`list --json` and `listStreams()` are unchanged
+and keep the global view.
+sibling traps: orchestrator handoff claim, orchestrator handoff write
 
 ### follow-ups to board
 handler: orchestrator/bin/followups.mjs parseFollowups / markFollowups; orchestrator/bin/handoff.mjs done gate

@@ -23,11 +23,19 @@ import path from "node:path";
 
 // Known keys and their defaults. Adding a key here turns it on by default for
 // every install without touching install.mjs.
+// `repo_scoped_streams` makes `handoff.mjs show/claim/consume` and the desk's holder mail
+// only see streams of the repo the process runs in (`git rev-parse --show-toplevel` of the
+// cwd, realpath'd). A stream is in scope when its `repo` equals the current repo; an empty-`
+// repo` stream is in scope only when its `plan` resolves inside the current repo; nothing is
+// in scope when the cwd is not in a git repo. `--all-repos` on `show` and the global
+// `list`/`list --json` views are unaffected. `settings.mjs set repo_scoped_streams false`
+// restores today's behaviour (the off switch, also noted in the orchestrator Standing rules).
 export const DEFAULTS = Object.freeze({
   archive_nested_sessions: true,
   auto_next_module: true, // top-level parent starts the next module's nested session without asking
   auto_push: true, // top-level parent pushes the base branch after its train lands a ticket
   fresh_successor: true, // long top-level session hands off to a fresh, detached top-level successor
+  repo_scoped_streams: true, // streams are scoped to the current git repo; false = global view everywhere
 });
 
 export function settingsFile() {

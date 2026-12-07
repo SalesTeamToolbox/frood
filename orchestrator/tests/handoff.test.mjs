@@ -18,12 +18,18 @@ const HOUR = 3600_000;
 const DAY = 24 * HOUR;
 
 function env() {
-  const h = fs.mkdtempSync(path.join(os.tmpdir(), "orch-ho-"));
+  const h = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "orch-ho-")));
   const plan = path.join(h, "plan.md");
   fs.writeFileSync(plan, "# plan\n## Handoff\nnext: M5\n");
+  // h is a git repo so `handoff.mjs`'s repo scope (current repo = git toplevel of cwd) sees it: the
+  // streams written here have empty `repo` and their plan inside h, hence are in scope when run from h.
+  spawnSync("git", ["init", "-q"], { cwd: h, stdio: "ignore" });
   // ORCH_REPO makes the hook import this worktree's handoff.mjs, not whatever is installed in the real repo.
   return { h, plan, e: { ...process.env, ORCH_HOME: h, USERPROFILE: h, HOME: h, ORCH_REPO: REPO } };
 }
+
+// Run the handoff CLI with cwd = the git repo the streams belong to (repo scope), ORCH_HOME = h.
+const run = (cwd, e, ...a) => spawnSync(process.execPath, [BIN, ...a], { env: e, cwd, encoding: "utf8", timeout: 10000 });
 
 function alive(pid) {
   try {
@@ -33,7 +39,6 @@ function alive(pid) {
     return e.code === "EPERM";
   }
 }
-const run = (e, ...a) => spawnSync(process.execPath, [BIN, ...a], { env: e, encoding: "utf8", timeout: 10000 });
 const runFu = (e, ...a) => spawnSync(process.execPath, [FUBIN, ...a], { env: e, encoding: "utf8", timeout: 10000 });
 const hook = (e, source) => spawnSync(process.execPath, [HOOK], { env: e, input: JSON.stringify({ session_id: "x", source }), encoding: "utf8", timeout: 10000 });
 const dirOf = (h) => path.join(h, ".config", "orchestrator", "streams");
@@ -53,8 +58,8 @@ function withHome(h, fn) {
 }
 
 // Helper to run with a modified env (for TTL override)
-function runWithEnv(baseEnv, extraEnv, ...args) {
-  return run({ ...baseEnv, ...extraEnv }, ...args);
+function runWithEnv(h, baseEnv, extraEnv, ...args) {
+  return run(h, { ...baseEnv, ...extraEnv }, ...args);
 }
 
 // Helper to write a claim with a specific timestamp directly to the stream file
@@ -68,10 +73,10 @@ function writeClaimWithTime(h, name, claim, writtenAt) {
 // ------------------------------------------------------------------ old CLI, unchanged
 
 test("old CLI form: write --plan --next, show, consume keep their exit codes and JSON output", () => {
-  const { plan, e } = env();
-  assert.equal(run(e, "show").status, 1, "nothing pending yet");
-  assert.equal(run(e, "write", "--plan", plan, "--next", "M5 cutover", "--waiting", "board a consuming repo").status, 0);
-  const s = run(e, "show");
+  const { h, plan, e } = env();
+  assert.equal(run(h, e, "show").status, 1, "nothing pending yet");
+  assert.equal(run(h, e, "write", "--plan", plan, "--next", "M5 cutover", "--waiting", "board a consuming repo").status, 0);
+  const s = run(h, e, "show");
   assert.equal(s.status, 0);
   const obj = JSON.parse(s.stdout);
   assert.equal(obj.next, "M5 cutover");
@@ -82,26 +87,26 @@ test("old CLI form: write --plan --next, show, consume keep their exit codes and
   assert.equal(obj.written_by, "");
   assert.equal(obj.consumed_at, null);
   assert.equal(obj.done_at, null);
-  const consumed = run(e, "consume");
+  const consumed = run(h, e, "consume");
   assert.equal(consumed.status, 0);
   assert.ok(JSON.parse(consumed.stdout).consumed_at, "consume returns the stream with consumed_at set");
-  assert.equal(run(e, "show").status, 1);
-  assert.equal(run(e, "consume").status, 1, "a second /frood-next does not replay it");
+  assert.equal(run(h, e, "show").status, 1);
+  assert.equal(run(h, e, "consume").status, 1, "a second /frood-next does not replay it");
 });
 
 test("write refuses a missing plan, a missing --next, a bad stream name and a bad status", () => {
   const { h, plan, e } = env();
-  assert.equal(run(e, "write", "--plan", path.join(h, "nope.md"), "--next", "x").status, 2);
-  assert.equal(run(e, "write", "--plan", plan).status, 2);
-  assert.equal(run(e, "write", "--stream", "Bad Name", "--plan", plan, "--next", "x").status, 2);
-  assert.equal(run(e, "write", "--stream", "-lead", "--plan", plan, "--next", "x").status, 2);
-  assert.equal(run(e, "write", "--stream", "ok", "--plan", plan, "--next", "x", "--status", "weird").status, 2);
+  assert.equal(run(h, e, "write", "--plan", path.join(h, "nope.md"), "--next", "x").status, 2);
+  assert.equal(run(h, e, "write", "--plan", plan).status, 2);
+  assert.equal(run(h, e, "write", "--stream", "Bad Name", "--plan", plan, "--next", "x").status, 2);
+  assert.equal(run(h, e, "write", "--stream", "-lead", "--plan", plan, "--next", "x").status, 2);
+  assert.equal(run(h, e, "write", "--stream", "ok", "--plan", plan, "--next", "x", "--status", "weird").status, 2);
 });
 
 test("write records repo/status/written-by and keeps omitted fields on update", () => {
-  const { plan, e } = env();
-  assert.equal(run(e, "write", "--stream", "m6a", "--plan", plan, "--next", "T6", "--done", "T5", "--repo", REPO, "--written-by", "sess-1").status, 0);
-  const s = run(e, "write", "--stream", "m6a", "--plan", plan, "--next", "T7");
+  const { h, plan, e } = env();
+  assert.equal(run(h, e, "write", "--stream", "m6a", "--plan", plan, "--next", "T6", "--done", "T5", "--repo", REPO, "--written-by", "sess-1").status, 0);
+  const s = run(h, e, "write", "--stream", "m6a", "--plan", plan, "--next", "T7");
   assert.equal(s.status, 0);
   const kept = JSON.parse(s.stdout);
   assert.equal(kept.next, "T7");
@@ -122,7 +127,7 @@ test("migrate: handoff.json becomes streams/default.json and steps aside (.migra
   );
   assert.equal(fs.readFileSync(legacy, "utf8").length > 0, true);
   // any verb migrates first; this one finds exactly one pending stream and prints it
-  const shown = run(e, "show");
+  const shown = run(h, e, "show");
   assert.equal(shown.status, 0, shown.stderr);
   assert.equal(JSON.parse(shown.stdout).name, "default");
   const def = stream(h, "default");
@@ -139,16 +144,16 @@ test("migrate: handoff.json becomes streams/default.json and steps aside (.migra
   fs.mkdirSync(path.dirname(legacy2), { recursive: true });
   fs.writeFileSync(legacy2, JSON.stringify({ plan: other.plan, next: "old", written_at: new Date().toISOString(), consumed_at: null }));
   fs.writeFileSync(`${legacy2}.migrated`, "an earlier migration\n");
-  assert.equal(run(other.e, "show").status, 0);
+  assert.equal(run(other.h, other.e, "show").status, 0);
   assert.equal(fs.existsSync(`${legacy2}.migrated.2`), true);
   assert.equal(fs.readFileSync(`${legacy2}.migrated`, "utf8"), "an earlier migration\n");
 
   // both files present: nothing is migrated or renamed
   const both = env();
   const legacy3 = path.join(both.h, ".config", "orchestrator", "handoff.json");
-  assert.equal(run(both.e, "write", "--stream", "default", "--plan", both.plan, "--next", "fresh").status, 0);
+  assert.equal(run(both.h, both.e, "write", "--stream", "default", "--plan", both.plan, "--next", "fresh").status, 0);
   fs.writeFileSync(legacy3, JSON.stringify({ plan: both.plan, next: "legacy", written_at: new Date().toISOString(), consumed_at: null }));
-  assert.equal(run(both.e, "list").status, 0);
+  assert.equal(run(both.h, both.e, "list").status, 0);
   assert.equal(stream(both.h, "default").next, "fresh");
   assert.equal(fs.existsSync(legacy3), true, "the legacy file is left alone when streams/default.json exists");
 });
@@ -157,10 +162,10 @@ test("migrate: handoff.json becomes streams/default.json and steps aside (.migra
 
 test("two streams survive interleaved writes", () => {
   const { h, plan, e } = env();
-  assert.equal(run(e, "write", "--stream", "m6a", "--plan", plan, "--next", "T6").status, 0);
-  assert.equal(run(e, "write", "--stream", "m5", "--plan", plan, "--next", "board adapter").status, 0);
-  assert.equal(run(e, "write", "--stream", "m6a", "--plan", plan, "--next", "T7").status, 0);
-  assert.equal(run(e, "write", "--stream", "m5", "--plan", plan, "--next", "board claims").status, 0);
+  assert.equal(run(h, e, "write", "--stream", "m6a", "--plan", plan, "--next", "T6").status, 0);
+  assert.equal(run(h, e, "write", "--stream", "m5", "--plan", plan, "--next", "board adapter").status, 0);
+  assert.equal(run(h, e, "write", "--stream", "m6a", "--plan", plan, "--next", "T7").status, 0);
+  assert.equal(run(h, e, "write", "--stream", "m5", "--plan", plan, "--next", "board claims").status, 0);
   assert.equal(stream(h, "m6a").next, "T7");
   assert.equal(stream(h, "m5").next, "board claims");
   assert.equal(stream(h, "m6a").consumed_at, null);
@@ -170,42 +175,42 @@ test("two streams survive interleaved writes", () => {
 test("show/consume with 0, 1 and 2 pending", () => {
   const { h, plan, e } = env();
   // 0
-  const none = run(e, "show");
+  const none = run(h, e, "show");
   assert.equal(none.status, 1);
   assert.match(none.stdout, /\(no streams\)/);
-  assert.equal(run(e, "consume").status, 1);
+  assert.equal(run(h, e, "consume").status, 1);
   // 1: the old single-handoff behaviour
-  assert.equal(run(e, "write", "--stream", "one", "--plan", plan, "--next", "a").status, 0);
-  const one = run(e, "show");
+  assert.equal(run(h, e, "write", "--stream", "one", "--plan", plan, "--next", "a").status, 0);
+  const one = run(h, e, "show");
   assert.equal(one.status, 0);
   assert.equal(JSON.parse(one.stdout).name, "one");
   // 2: the table, and consume must not guess
-  assert.equal(run(e, "write", "--stream", "two", "--plan", plan, "--next", "b").status, 0);
-  const two = run(e, "show");
+  assert.equal(run(h, e, "write", "--stream", "two", "--plan", plan, "--next", "b").status, 0);
+  const two = run(h, e, "show");
   assert.equal(two.status, 1);
   assert.match(two.stdout, /^\s*NAME\s+STATE\s+AGE\s+NEXT$/m);
   assert.match(two.stdout, /one\s+pending/);
   assert.match(two.stdout, /two\s+pending/);
-  const ambiguous = run(e, "consume");
+  const ambiguous = run(h, e, "consume");
   assert.equal(ambiguous.status, 2);
   assert.match(ambiguous.stderr, /handoff: 2 streams pending; name one with --stream/);
   // explicit name
-  assert.equal(run(e, "consume", "--stream", "two").status, 0);
+  assert.equal(run(h, e, "consume", "--stream", "two").status, 0);
   assert.ok(stream(h, "two").consumed_at);
   assert.equal(stream(h, "one").consumed_at, null);
-  const shown = run(e, "show", "--stream", "two");
+  const shown = run(h, e, "show", "--stream", "two");
   assert.equal(shown.status, 1, "a consumed stream is not pending");
   assert.equal(JSON.parse(shown.stdout).state, "consumed");
-  assert.equal(run(e, "show", "--stream", "one").status, 0);
-  assert.equal(run(e, "show", "--stream", "nope").status, 1, "nothing to act on, like note/done");
-  assert.equal(run(e, "consume", "--stream", "nope").status, 1, "consume of an unknown stream is exit 1");
+  assert.equal(run(h, e, "show", "--stream", "one").status, 0);
+  assert.equal(run(h, e, "show", "--stream", "nope").status, 1, "nothing to act on, like note/done");
+  assert.equal(run(h, e, "consume", "--stream", "nope").status, 1, "consume of an unknown stream is exit 1");
 });
 
 test("the table cuts NEXT to 80 chars and shows the age in hours", () => {
-  const { plan, e } = env();
+  const { h, plan, e } = env();
   const long = "L".repeat(100);
-  assert.equal(run(e, "write", "--stream", "long", "--plan", plan, "--next", long).status, 0);
-  const out = run(e, "list").stdout;
+  assert.equal(run(h, e, "write", "--stream", "long", "--plan", plan, "--next", long).status, 0);
+  const out = run(h, e, "list").stdout;
   assert.match(out, new RegExp(`L{80}\\s*$`, "m"));
   assert.doesNotMatch(out, new RegExp(`L{81}`));
   assert.match(out, /\bpending\s+0h\b/);
@@ -213,19 +218,19 @@ test("the table cuts NEXT to 80 chars and shows the age in hours", () => {
 
 test("a stale stream is listed with the hint, is not pending, and only an explicit name resumes it", () => {
   const { h, plan, e } = env();
-  assert.equal(run(e, "write", "--stream", "old", "--plan", plan, "--next", "finish it").status, 0);
+  assert.equal(run(h, e, "write", "--stream", "old", "--plan", plan, "--next", "finish it").status, 0);
   const s = stream(h, "old");
   s.written_at = new Date(Date.now() - 73 * HOUR).toISOString();
   fs.writeFileSync(jpath(h, "old"), JSON.stringify(s));
-  const shown = run(e, "show");
+  const shown = run(h, e, "show");
   assert.equal(shown.status, 1, "a stale stream is never pending");
   assert.match(shown.stdout, /old\s+stale\s+73h\s+finish it/);
   assert.match(shown.stdout, /stale \(written 73h ago\): not auto-resumed; \/frood-next old to resume/);
-  assert.equal(run(e, "consume").status, 1, "nothing pending, so the unnamed consume refuses");
-  const named = run(e, "show", "--stream", "old");
+  assert.equal(run(h, e, "consume").status, 1, "nothing pending, so the unnamed consume refuses");
+  const named = run(h, e, "show", "--stream", "old");
   assert.equal(named.status, 1);
   assert.equal(JSON.parse(named.stdout).state, "stale");
-  assert.equal(run(e, "consume", "--stream", "old").status, 0, "M4: an explicitly named stale stream resumes");
+  assert.equal(run(h, e, "consume", "--stream", "old").status, 0, "M4: an explicitly named stale stream resumes");
   assert.ok(stream(h, "old").consumed_at);
 });
 
@@ -241,7 +246,7 @@ test("show (no single pending stream) appends the unstreamed tickets in cwd: que
   ticket("already-shipped", { stage: "shipped" }); // no longer waiting for a session
   fs.writeFileSync(path.join(tickets, "handwritten.json"), JSON.stringify({ stream: "handwritten", task: "open a ticket by hand" }));
   // The one stream that names "streamed" is stale, so show still exits 1 (no single pending stream).
-  assert.equal(run(e, "write", "--stream", "streamed", "--plan", plan, "--next", "frood-gauntlet plan-streamed.md M1").status, 0);
+  assert.equal(run(h, e, "write", "--stream", "streamed", "--plan", plan, "--next", "frood-gauntlet plan-streamed.md M1").status, 0);
   const s = stream(h, "streamed");
   s.written_at = new Date(Date.now() - 73 * HOUR).toISOString();
   fs.writeFileSync(jpath(h, "streamed"), JSON.stringify(s));
@@ -273,26 +278,26 @@ test("show (no single pending stream) appends the unstreamed tickets in cwd: que
 
 test("parked and done streams are listed, never pending, and refuse consume", () => {
   const { h, plan, e } = env();
-  assert.equal(run(e, "write", "--stream", "parked", "--plan", plan, "--next", "later", "--status", "parked").status, 0);
-  assert.equal(run(e, "write", "--stream", "fin", "--plan", plan, "--next", "shipped").status, 0);
-  assert.equal(run(e, "done", "--stream", "fin").status, 0);
+  assert.equal(run(h, e, "write", "--stream", "parked", "--plan", plan, "--next", "later", "--status", "parked").status, 0);
+  assert.equal(run(h, e, "write", "--stream", "fin", "--plan", plan, "--next", "shipped").status, 0);
+  assert.equal(run(h, e, "done", "--stream", "fin").status, 0);
   assert.equal(stream(h, "fin").status, "done");
   assert.ok(stream(h, "fin").done_at);
-  const shown = run(e, "show");
+  const shown = run(h, e, "show");
   assert.equal(shown.status, 1, "neither is pending");
   assert.match(shown.stdout, /parked\s+parked/);
   assert.match(shown.stdout, /fin\s+done/);
-  assert.equal(run(e, "consume", "--stream", "parked").status, 1);
-  assert.equal(run(e, "consume", "--stream", "fin").status, 1);
-  assert.equal(run(e, "done", "--stream", "nope").status, 1);
+  assert.equal(run(h, e, "consume", "--stream", "parked").status, 1);
+  assert.equal(run(h, e, "consume", "--stream", "fin").status, 1);
+  assert.equal(run(h, e, "done", "--stream", "nope").status, 1);
 });
 
 test("note updates next/done/waiting and leaves consumed_at and written_at alone", () => {
   const { h, plan, e } = env();
-  assert.equal(run(e, "write", "--stream", "m6a", "--plan", plan, "--next", "T6", "--waiting", "owner").status, 0);
-  assert.equal(run(e, "consume", "--stream", "m6a").status, 0);
+  assert.equal(run(h, e, "write", "--stream", "m6a", "--plan", plan, "--next", "T6", "--waiting", "owner").status, 0);
+  assert.equal(run(h, e, "consume", "--stream", "m6a").status, 0);
   const before = stream(h, "m6a");
-  assert.equal(run(e, "note", "--stream", "m6a", "--next", "T7 desk", "--done", "T6 merged").status, 0);
+  assert.equal(run(h, e, "note", "--stream", "m6a", "--next", "T7 desk", "--done", "T6 merged").status, 0);
   const after = stream(h, "m6a");
   assert.equal(after.next, "T7 desk");
   assert.equal(after.done, "T6 merged");
@@ -300,7 +305,7 @@ test("note updates next/done/waiting and leaves consumed_at and written_at alone
   assert.equal(after.consumed_at, before.consumed_at, "note never un-consumes a stream");
   assert.equal(after.written_at, before.written_at);
   assert.ok(after.noted_at);
-  assert.equal(run(e, "note", "--stream", "nope", "--next", "x").status, 1);
+  assert.equal(run(h, e, "note", "--stream", "nope", "--next", "x").status, 1);
 });
 
 // ------------------------------------------------------------------ events and acks
@@ -349,17 +354,17 @@ test("unhandled ignores queued, and an ack clears an event; resolved is a second
 
 test("ack CLI: 0 for a known key, 1 for an unknown one, and --resolved marks the line", () => {
   const { h, plan, e } = env();
-  assert.equal(run(e, "write", "--stream", "m6a", "--plan", plan, "--next", "T6").status, 0);
+  assert.equal(run(h, e, "write", "--stream", "m6a", "--plan", plan, "--next", "T6").status, 0);
   withHome(h, () => appendEvent("m6a", { key: "run:worker-r1:done", kind: "run-done", run: "worker-r1", out: "o", agent: "worker" }));
-  assert.equal(run(e, "ack", "--stream", "m6a", "--key", "nope", "--action", "ESCALATE x y").status, 1);
-  assert.equal(run(e, "ack", "--stream", "m6a", "--key", "run:worker-r1:done", "--action", "ESCALATE none o", "--ticket", "t6-streams").status, 0);
-  assert.equal(run(e, "ack", "--stream", "m6a", "--key", "run:worker-r1:done", "--resolved").status, 0);
+  assert.equal(run(h, e, "ack", "--stream", "m6a", "--key", "nope", "--action", "ESCALATE x y").status, 1);
+  assert.equal(run(h, e, "ack", "--stream", "m6a", "--key", "run:worker-r1:done", "--action", "ESCALATE none o", "--ticket", "t6-streams").status, 0);
+  assert.equal(run(h, e, "ack", "--stream", "m6a", "--key", "run:worker-r1:done", "--resolved").status, 0);
   const lines = withHome(h, () => readAckLines("m6a"));
   assert.equal(lines.length, 2);
   assert.equal(lines[0].ticket, "t6-streams", "ack lines carry the ticket slug");
   assert.equal(lines[0].action, "ESCALATE none o");
   assert.equal(lines[1].resolved, true);
-  assert.equal(run(e, "ack", "--stream", "m6a", "--key", "run:worker-r1:done").status, 2, "usage: neither --action nor --resolved");
+  assert.equal(run(h, e, "ack", "--stream", "m6a", "--key", "run:worker-r1:done").status, 2, "usage: neither --action nor --resolved");
 });
 
 test("concurrent appendEvent from two processes x 50 events loses none", async () => {
@@ -439,14 +444,14 @@ test("withStreamLock keeps a live owner whose start is skewed 1 s, drops it at 1
 
 test("a CORRUPT row does not break list", () => {
   const { h, plan, e } = env();
-  assert.equal(run(e, "write", "--stream", "good", "--plan", plan, "--next", "ok").status, 0);
+  assert.equal(run(h, e, "write", "--stream", "good", "--plan", plan, "--next", "ok").status, 0);
   fs.mkdirSync(dirOf(h), { recursive: true });
   fs.writeFileSync(jpath(h, "bad"), "{not json");
-  const out = run(e, "list");
+  const out = run(h, e, "list");
   assert.equal(out.status, 0);
   assert.match(out.stdout, /good\s+pending/);
   assert.match(out.stdout, /bad\s+CORRUPT/);
-  const json = JSON.parse(run(e, "list", "--json").stdout);
+  const json = JSON.parse(run(h, e, "list", "--json").stdout);
   assert.deepEqual(json.map((s) => [s.name, s.state]), [["bad", "corrupt"], ["good", "pending"]]);
   assert.equal(json[1].unhandled, 0);
 });
@@ -454,15 +459,15 @@ test("a CORRUPT row does not break list", () => {
 test("list prunes a done stream older than 14 days (all three files) and keeps younger ones", () => {
   const { h, plan, e } = env();
   for (const name of ["fresh", "gone"]) {
-    assert.equal(run(e, "write", "--stream", name, "--plan", plan, "--next", "x").status, 0);
-    assert.equal(run(e, "done", "--stream", name).status, 0);
+    assert.equal(run(h, e, "write", "--stream", name, "--plan", plan, "--next", "x").status, 0);
+    assert.equal(run(h, e, "done", "--stream", name).status, 0);
     const s = stream(h, name);
     if (name === "gone") s.done_at = new Date(Date.now() - 15 * DAY).toISOString();
     fs.writeFileSync(jpath(h, name), JSON.stringify(s));
     fs.writeFileSync(path.join(dirOf(h), `${name}.events.jsonl`), "");
     fs.writeFileSync(path.join(dirOf(h), `${name}.acks.jsonl`), "");
   }
-  assert.equal(run(e, "list").status, 0);
+  assert.equal(run(h, e, "list").status, 0);
   for (const suffix of [".json", ".events.jsonl", ".acks.jsonl"]) {
     assert.equal(fs.existsSync(path.join(dirOf(h), `gone${suffix}`)), false, `gone${suffix} is pruned`);
     assert.equal(fs.existsSync(path.join(dirOf(h), `fresh${suffix}`)), true, `fresh${suffix} is kept`);
@@ -475,7 +480,7 @@ test("SessionStart hook: pending streams and the unhandled count; silent on resu
   const { h, plan, e } = env();
   assert.equal(hook(e, "clear").stdout, "", "no stream -> silent");
   assert.equal(hook(e, "startup").stdout, "");
-  assert.equal(run(e, "write", "--stream", "m6a", "--plan", plan, "--next", "T6 named streams " + "x".repeat(200)).status, 0);
+  assert.equal(run(h, e, "write", "--stream", "m6a", "--plan", plan, "--next", "T6 named streams " + "x".repeat(200)).status, 0);
   const first = JSON.parse(hook(e, "clear").stdout).hookSpecificOutput;
   assert.equal(first.hookEventName, "SessionStart");
   const lines = first.additionalContext.split("\n");
@@ -489,14 +494,14 @@ test("SessionStart hook: pending streams and the unhandled count; silent on resu
   assert.match(hook(e, "clear").stdout, /1 unhandled desk events across 1 streams — run \/frood-desk/);
   withHome(h, () => appendAck("m6a", "run:worker-r1:done", "ESCALATE none o"));
   assert.doesNotMatch(hook(e, "clear").stdout, /unhandled/);
-  assert.equal(run(e, "consume", "--stream", "m6a").status, 0);
+  assert.equal(run(h, e, "consume", "--stream", "m6a").status, 0);
   assert.equal(hook(e, "clear").stdout, "", "a consumed stream is not announced");
 });
 
 test("SessionStart hook lists at most six pending streams, newest first", () => {
-  const { plan, e } = env();
+  const { h, plan, e } = env();
   for (let i = 0; i < 8; i++) {
-    assert.equal(run(e, "write", "--stream", `s${i}`, "--plan", plan, "--next", `n${i}`).status, 0);
+    assert.equal(run(h, e, "write", "--stream", `s${i}`, "--plan", plan, "--next", `n${i}`).status, 0);
   }
   const out = JSON.parse(hook(e, "clear").stdout).hookSpecificOutput.additionalContext;
   const shown = out.split("\n").filter((l) => l.startsWith("orchestrator stream "));
@@ -506,7 +511,7 @@ test("SessionStart hook lists at most six pending streams, newest first", () => 
 
 test("SessionStart hook falls back to streams/*.json when handoff.mjs cannot be imported", () => {
   const { h, plan, e } = env();
-  assert.equal(run(e, "write", "--stream", "m5", "--plan", plan, "--next", "board adapter").status, 0);
+  assert.equal(run(h, e, "write", "--stream", "m5", "--plan", plan, "--next", "board adapter").status, 0);
   const broken = { ...e, ORCH_REPO: path.join(h, "no-such-repo") };
   const out = hook(broken, "clear").stdout;
   assert.match(JSON.parse(out).hookSpecificOutput.additionalContext, /^orchestrator stream m5: next = board adapter/);
@@ -543,7 +548,7 @@ test("UserPromptSubmit: /frood-next names the tab after the stream's module, not
   const repo = path.join(h, "acme-app");
   fs.mkdirSync(repo, { recursive: true });
   const next = "/frood-gauntlet .opencode/plans/plan-widgets.md R4 — UI on the thread view; worktree worktree/w-r4";
-  assert.equal(run(e, "write", "--stream", "default", "--plan", plan, "--next", next, "--repo", repo).status, 0);
+  assert.equal(run(h, e, "write", "--stream", "default", "--plan", plan, "--next", next, "--repo", repo).status, 0);
   const r = titleHook(e, "/frood-next");
   assert.equal(r.status, 0);
   const out = JSON.parse(r.stdout).hookSpecificOutput;
@@ -568,8 +573,8 @@ test("UserPromptSubmit: two pending streams and a bare /frood-next set no title 
   const { h, plan, e } = env();
   const repo = path.join(h, "test-repo");
   fs.mkdirSync(repo, { recursive: true });
-  assert.equal(run(e, "write", "--stream", "a", "--plan", plan, "--next", "/frood-gauntlet p.md M1", "--repo", repo).status, 0);
-  assert.equal(run(e, "write", "--stream", "b", "--plan", plan, "--next", "/frood-gauntlet p.md M2", "--repo", repo).status, 0);
+  assert.equal(run(h, e, "write", "--stream", "a", "--plan", plan, "--next", "/frood-gauntlet p.md M1", "--repo", repo).status, 0);
+  assert.equal(run(h, e, "write", "--stream", "b", "--plan", plan, "--next", "/frood-gauntlet p.md M2", "--repo", repo).status, 0);
   assert.equal(titleHook(e, "/frood-next").stdout, "");
   assert.match(titleOf(titleHook(e, "/frood-next b")), /^\[b\] test-repo: M2 — p$/);
 });
@@ -580,7 +585,7 @@ test("UserPromptSubmit: title respects TITLE_MAX on composed string with stream 
   fs.mkdirSync(repo, { recursive: true });
   // Long title that will exceed 60 chars when prefixed with "[default] "
   const longNext = "/frood-gauntlet .opencode/plans/plan.md R1 — " + "x".repeat(60);
-  assert.equal(run(e, "write", "--stream", "default", "--plan", plan, "--next", longNext, "--repo", repo).status, 0);
+  assert.equal(run(h, e, "write", "--stream", "default", "--plan", plan, "--next", longNext, "--repo", repo).status, 0);
   const title = titleOf(titleHook(e, "/frood-next default"));
   assert.ok(title.length <= 60, `title length ${title.length} exceeds TITLE_MAX`);
   assert.match(title, /^\[default\] acme-app: R1 — x+$/);
@@ -593,7 +598,7 @@ test("UserPromptSubmit: long stream name eats title body but still truncates at 
   // Long stream name (40 chars max per NAME_RE) - the prefix "[...] " takes most of TITLE_MAX
   const longStream = "very-long-stream-name-that-is-valid"; // 39 chars
   const next = "/frood-gauntlet .opencode/plans/plan.md R1 — some work";
-  assert.equal(run(e, "write", "--stream", longStream, "--plan", plan, "--next", next, "--repo", repo).status, 0);
+  assert.equal(run(h, e, "write", "--stream", longStream, "--plan", plan, "--next", next, "--repo", repo).status, 0);
   const title = titleOf(titleHook(e, "/frood-next " + longStream));
   assert.ok(title.length <= 60, `title length ${title.length} exceeds TITLE_MAX`);
   assert.match(title, /^\[very-long-stream-name-that-is-valid\] /);
@@ -619,13 +624,13 @@ const eventsRaw = (h, n) => {
 };
 function leased() {
   const x = env();
-  assert.equal(run(x.e, "write", "--stream", "s1", "--plan", x.plan, "--next", "M1").status, 0);
+  assert.equal(run(x.h, x.e, "write", "--stream", "s1", "--plan", x.plan, "--next", "M1").status, 0);
   return x;
 }
 
 test("claim on a free stream sets the holder; claim again by the same session refreshes claim.at and keeps held_at", () => {
   const { e, h } = leased();
-  const c = run(e, "claim", "--stream", "s1", "--by", "cc", "--session", "sess-1");
+  const c = run(h, e, "claim", "--stream", "s1", "--by", "cc", "--session", "sess-1");
   assert.equal(c.status, 0);
   assert.equal(c.stderr, "");
   const o = JSON.parse(c.stdout);
@@ -636,7 +641,7 @@ test("claim on a free stream sets the holder; claim again by the same session re
   assert.ok(o.held_at);
   const before = stream(h, "s1");
   // same session again -> refresh claim.at, held_at unchanged
-  const c2 = run(e, "claim", "--stream", "s1", "--by", "cc", "--session", "sess-1");
+  const c2 = run(h, e, "claim", "--stream", "s1", "--by", "cc", "--session", "sess-1");
   assert.equal(c2.status, 0);
   const after = stream(h, "s1");
   assert.equal(after.held_at, before.held_at);
@@ -647,9 +652,9 @@ test("claim on a free stream sets the holder; claim again by the same session re
 
 test("claim by the other harness without --takeover: exit 3, exact stderr, file untouched", () => {
   const { e, h } = leased();
-  const first = JSON.parse(run(e, "claim", "--stream", "s1", "--by", "cc", "--session", "sess-1").stdout);
+  const first = JSON.parse(run(h, e, "claim", "--stream", "s1", "--by", "cc", "--session", "sess-1").stdout);
   const bytes = fs.readFileSync(jpath(h, "s1"));
-  const c = run(e, "claim", "--stream", "s1", "--by", "oc");
+  const c = run(h, e, "claim", "--stream", "s1", "--by", "oc");
   assert.equal(c.status, 3);
   assert.equal(c.stdout, "");
   assert.equal(c.stderr.trim(), `handoff: stream s1 held by cc (session sess-1) since ${first.held_at}`);
@@ -658,9 +663,9 @@ test("claim by the other harness without --takeover: exit 3, exact stderr, file 
 
 test("claim --takeover records taken_from and a lease line, never an event; two takeovers both recorded", () => {
   const { e, h } = leased();
-  run(e, "claim", "--stream", "s1", "--by", "cc", "--session", "a1");
+  run(h, e, "claim", "--stream", "s1", "--by", "cc", "--session", "a1");
   const evBefore = eventsRaw(h, "s1");
-  const t = run(e, "claim", "--stream", "s1", "--by", "oc", "--session", "b1", "--takeover");
+  const t = run(h, e, "claim", "--stream", "s1", "--by", "oc", "--session", "b1", "--takeover");
   assert.equal(t.status, 0);
   const o = JSON.parse(t.stdout);
   assert.equal(o.held_by, "oc");
@@ -674,7 +679,7 @@ test("claim --takeover records taken_from and a lease line, never an event; two 
   assert.deepEqual(evAfter[evAfter.length - 1], {
     key: `claim:s1:b1`, kind: "claim", event: "claim", session: "b1", by: "oc", at: evAfter[evAfter.length - 1].at,
   });
-  const t2 = run(e, "claim", "--stream", "s1", "--by", "cc", "--takeover");
+  const t2 = run(h, e, "claim", "--stream", "s1", "--by", "cc", "--takeover");
   assert.equal(t2.status, 0);
   lines = leaseLines(h, "s1");
   assert.equal(lines.length, 2);
@@ -685,8 +690,8 @@ test("claim --takeover records taken_from and a lease line, never an event; two 
 
 test("after a takeover the lock dir is gone, the lock is usable, and unhandled() is empty", () => {
   const { e, h } = leased();
-  run(e, "claim", "--stream", "s1", "--by", "cc");
-  assert.equal(run(e, "claim", "--stream", "s1", "--by", "oc", "--takeover").status, 0);
+  run(h, e, "claim", "--stream", "s1", "--by", "cc");
+  assert.equal(run(h, e, "claim", "--stream", "s1", "--by", "oc", "--takeover").status, 0);
   assert.equal(fs.existsSync(path.join(dirOf(h), "s1.lock")), false);
   withHome(h, () => {
     assert.equal(withStreamLock("s1", () => "ok"), "ok");
@@ -695,39 +700,39 @@ test("after a takeover the lock dir is gone, the lock is usable, and unhandled()
 });
 
 test("claim on a missing, parked and done stream exits 1", () => {
-  const { e, plan } = leased();
-  const m = run(e, "claim", "--stream", "nope", "--by", "cc");
+  const { e, h, plan } = leased();
+  const m = run(h, e, "claim", "--stream", "nope", "--by", "cc");
   assert.equal(m.status, 1);
   assert.equal(m.stderr.trim(), "handoff: no stream nope");
-  run(e, "write", "--stream", "pk", "--plan", plan, "--next", "x", "--status", "parked");
-  const p = run(e, "claim", "--stream", "pk", "--by", "cc");
+  run(h, e, "write", "--stream", "pk", "--plan", plan, "--next", "x", "--status", "parked");
+  const p = run(h, e, "claim", "--stream", "pk", "--by", "cc");
   assert.equal(p.status, 1);
   assert.equal(p.stderr.trim(), "handoff: stream pk is parked");
-  run(e, "done", "--stream", "s1");
-  const d = run(e, "claim", "--stream", "s1", "--by", "cc");
+  run(h, e, "done", "--stream", "s1");
+  const d = run(h, e, "claim", "--stream", "s1", "--by", "cc");
   assert.equal(d.status, 1);
   assert.equal(d.stderr.trim(), "handoff: stream s1 is done");
 });
 
 test("release: ours clears the holder and keeps taken_from; --to records a handback; free is a no-op; other is refused", () => {
   const { e, h } = leased();
-  run(e, "claim", "--stream", "s1", "--by", "cc");
-  run(e, "claim", "--stream", "s1", "--by", "oc", "--takeover");
-  const r = run(e, "release", "--stream", "s1", "--by", "oc");
+  run(h, e, "claim", "--stream", "s1", "--by", "cc");
+  run(h, e, "claim", "--stream", "s1", "--by", "oc", "--takeover");
+  const r = run(h, e, "release", "--stream", "s1", "--by", "oc");
   assert.equal(r.status, 0);
   const o = JSON.parse(r.stdout);
   assert.deepEqual([o.held_by, o.held_session, o.held_at, o.handback_to, o.taken_from], [null, null, null, null, "cc"]);
   assert.equal(leaseLines(h, "s1").length, 1, "no handback line without --to");
   const bytes = fs.readFileSync(jpath(h, "s1"));
-  assert.equal(run(e, "release", "--stream", "s1", "--by", "cc").status, 0);
+  assert.equal(run(h, e, "release", "--stream", "s1", "--by", "cc").status, 0);
   assert.deepEqual(fs.readFileSync(jpath(h, "s1")), bytes);
-  run(e, "claim", "--stream", "s1", "--by", "cc");
+  run(h, e, "claim", "--stream", "s1", "--by", "cc");
   const bytes2 = fs.readFileSync(jpath(h, "s1"));
-  const x = run(e, "release", "--stream", "s1", "--by", "oc");
+  const x = run(h, e, "release", "--stream", "s1", "--by", "oc");
   assert.equal(x.status, 3);
   assert.match(x.stderr, /^handoff: stream s1 held by cc \(session -\) since /);
   assert.deepEqual(fs.readFileSync(jpath(h, "s1")), bytes2);
-  const t = run(e, "release", "--stream", "s1", "--by", "cc", "--to", "oc");
+  const t = run(h, e, "release", "--stream", "s1", "--by", "cc", "--to", "oc");
   assert.equal(t.status, 0);
   assert.equal(JSON.parse(t.stdout).handback_to, "oc");
   const lines = leaseLines(h, "s1");
@@ -735,26 +740,26 @@ test("release: ours clears the holder and keeps taken_from; --to records a handb
   assert.equal(lines[1].kind, "handback");
   assert.equal(lines[1].key, `handback:${lines[1].at}`);
   assert.deepEqual([lines[1].from, lines[1].to], ["cc", "oc"]);
-  assert.equal(run(e, "release", "--stream", "s1", "--by", "cc", "--to", "cc").status, 0);
+  assert.equal(run(h, e, "release", "--stream", "s1", "--by", "cc", "--to", "cc").status, 0);
   assert.equal(stream(h, "s1").handback_to, "cc");
-  assert.equal(JSON.parse(run(e, "claim", "--stream", "s1", "--by", "oc").stdout).handback_to, null);
+  assert.equal(JSON.parse(run(h, e, "claim", "--stream", "s1", "--by", "oc").stdout).handback_to, null);
 });
 
 test("write keeps all five lease fields; consume keeps the lease; done clears the holder", () => {
   const { e, h, plan } = leased();
-  run(e, "claim", "--stream", "s1", "--by", "cc", "--session", "k1");
-  run(e, "claim", "--stream", "s1", "--by", "oc", "--takeover");
-  run(e, "claim", "--stream", "s1", "--by", "cc", "--takeover");
+  run(h, e, "claim", "--stream", "s1", "--by", "cc", "--session", "k1");
+  run(h, e, "claim", "--stream", "s1", "--by", "oc", "--takeover");
+  run(h, e, "claim", "--stream", "s1", "--by", "cc", "--takeover");
   const before = stream(h, "s1");
-  assert.equal(run(e, "write", "--stream", "s1", "--plan", plan, "--next", "M2").status, 0);
+  assert.equal(run(h, e, "write", "--stream", "s1", "--plan", plan, "--next", "M2").status, 0);
   const w = stream(h, "s1");
   for (const k of LEASE) assert.equal(w[k], before[k], k);
   assert.equal(w.taken_from, "oc");
-  assert.equal(run(e, "consume", "--stream", "s1").status, 0);
+  assert.equal(run(h, e, "consume", "--stream", "s1").status, 0);
   const c = stream(h, "s1");
   assert.ok(c.consumed_at);
   for (const k of LEASE) assert.equal(c[k], before[k], k);
-  assert.equal(run(e, "done", "--stream", "s1").status, 0);
+  assert.equal(run(h, e, "done", "--stream", "s1").status, 0);
   const d = stream(h, "s1");
   assert.deepEqual([d.held_by, d.held_session, d.held_at], [null, null, null]);
   assert.equal(d.taken_from, "oc");
@@ -762,53 +767,53 @@ test("write keeps all five lease fields; consume keeps the lease; done clears th
 
 test("write --by / note --by are refused when the other harness holds the lease, allowed when ours or free", () => {
   const { e, h, plan } = leased();
-  assert.equal(run(e, "write", "--stream", "s1", "--plan", plan, "--next", "free", "--by", "oc").status, 0);
+  assert.equal(run(h, e, "write", "--stream", "s1", "--plan", plan, "--next", "free", "--by", "oc").status, 0);
   assert.equal(stream(h, "s1").held_by, null, "a write does not claim");
-  assert.equal(run(e, "note", "--stream", "s1", "--next", "n-free", "--by", "oc").status, 0);
-  run(e, "claim", "--stream", "s1", "--by", "cc", "--session", "z");
+  assert.equal(run(h, e, "note", "--stream", "s1", "--next", "n-free", "--by", "oc").status, 0);
+  run(h, e, "claim", "--stream", "s1", "--by", "cc", "--session", "z");
   const bytes = fs.readFileSync(jpath(h, "s1"));
   for (const args of [["write", "--stream", "s1", "--plan", plan, "--next", "bad", "--by", "oc"], ["note", "--stream", "s1", "--next", "bad", "--by", "oc"]]) {
-    const r = run(e, ...args);
+    const r = run(h, e, ...args);
     assert.equal(r.status, 3);
     assert.match(r.stderr, /^handoff: stream s1 held by cc \(session z\) since /);
     assert.deepEqual(fs.readFileSync(jpath(h, "s1")), bytes);
   }
-  assert.equal(run(e, "write", "--stream", "s1", "--plan", plan, "--next", "ours", "--by", "cc").status, 0);
-  assert.equal(run(e, "note", "--stream", "s1", "--next", "n-ours", "--by", "cc").status, 0);
+  assert.equal(run(h, e, "write", "--stream", "s1", "--plan", plan, "--next", "ours", "--by", "cc").status, 0);
+  assert.equal(run(h, e, "note", "--stream", "s1", "--next", "n-ours", "--by", "cc").status, 0);
   assert.equal(stream(h, "s1").held_by, "cc");
-  assert.equal(run(e, "note", "--stream", "s1", "--next", "no-by").status, 0, "no --by: back-compat");
+  assert.equal(run(h, e, "note", "--stream", "s1", "--next", "no-by").status, 0, "no --by: back-compat");
 });
 
 test("a legacy pointer without lease keys shows five nulls and can be claimed; list --json has the fields", () => {
-  const { e, h } = env();
+  const { e, h, plan } = env();
   fs.mkdirSync(dirOf(h), { recursive: true });
-  fs.writeFileSync(jpath(h, "old"), JSON.stringify({ name: "old", repo: "", plan: "p", status: "active", next: "n", done: "", waiting: "", written_at: new Date().toISOString(), written_by: "", consumed_at: null, done_at: null }));
-  const s = JSON.parse(run(e, "show", "--stream", "old").stdout);
+  fs.writeFileSync(jpath(h, "old"), JSON.stringify({ name: "old", repo: "", plan, status: "active", next: "n", done: "", waiting: "", written_at: new Date().toISOString(), written_by: "", consumed_at: null, done_at: null }));
+  const s = JSON.parse(run(h, e, "show", "--stream", "old").stdout);
   for (const k of LEASE) assert.equal(s[k], null, k);
   assert.equal(s.state, "pending");
-  const l = JSON.parse(run(e, "list", "--json").stdout);
+  const l = JSON.parse(run(h, e, "list", "--json").stdout);
   for (const k of LEASE) assert.equal(l[0][k], null, k);
-  const c = run(e, "claim", "--stream", "old", "--by", "oc");
+  const c = run(h, e, "claim", "--stream", "old", "--by", "oc");
   assert.equal(c.status, 0);
   assert.equal(JSON.parse(c.stdout).held_by, "oc");
-  assert.equal(JSON.parse(run(e, "list", "--json").stdout)[0].held_by, "oc");
+  assert.equal(JSON.parse(run(h, e, "list", "--json").stdout)[0].held_by, "oc");
 });
 
 test("the table shows held-by and handed-back lines under the row, columns unchanged", () => {
-  const { e } = leased();
-  const plain = run(e, "list").stdout;
-  run(e, "claim", "--stream", "s1", "--by", "cc", "--session", "q");
-  const held = run(e, "list").stdout.split("\n");
+  const { e, h } = leased();
+  const plain = run(h, e, "list").stdout;
+  run(h, e, "claim", "--stream", "s1", "--by", "cc", "--session", "q");
+  const held = run(h, e, "list").stdout.split("\n");
   assert.equal(held[0], plain.split("\n")[0], "header line unchanged");
   assert.match(held[1], /^s1\s+pending\s+0h\s+M1$/);
   assert.match(held[2], /^ {2}held by cc \(session q\) since \d{4}-/);
-  run(e, "release", "--stream", "s1", "--by", "cc", "--to", "oc");
-  const back = run(e, "list").stdout.split("\n");
+  run(h, e, "release", "--stream", "s1", "--by", "cc", "--to", "oc");
+  const back = run(h, e, "list").stdout.split("\n");
   assert.equal(back[2], "  handed back to oc");
 });
 
 test("bad --by / --to / --session and a missing --stream exit 2", () => {
-  const { e } = leased();
+  const { e, h } = leased();
   const cases = [
     [["claim", "--stream", "s1", "--by", "xx"], "handoff: --by must be cc or oc"],
     [["claim", "--stream", "s1"], "handoff: --by must be cc or oc"],
@@ -818,19 +823,19 @@ test("bad --by / --to / --session and a missing --stream exit 2", () => {
     [["release", "--by", "cc"], "handoff: --stream is required"],
   ];
   for (const [args, msg] of cases) {
-    const r = run(e, ...args);
+    const r = run(h, e, ...args);
     assert.equal(r.status, 2, args.join(" "));
     assert.equal(r.stderr.trim(), msg);
   }
-  assert.equal(run(e, "write", "--stream", "s1", "--plan", "x", "--next", "y", "--by", "nope").status, 2);
-  assert.equal(run(e, "note", "--stream", "s1", "--by", "nope").status, 2);
+  assert.equal(run(h, e, "write", "--stream", "s1", "--plan", "x", "--next", "y", "--by", "nope").status, 2);
+  assert.equal(run(h, e, "note", "--stream", "s1", "--by", "nope").status, 2);
 });
 
 test("concurrent claim by two harnesses: exactly one wins, the other gets exit 3", async () => {
-  const { e } = leased();
+  const { e, h } = leased();
   const go = (by) =>
     new Promise((resolve) => {
-      const p = spawn(process.execPath, [BIN, "claim", "--stream", "s1", "--by", by], { env: e });
+      const p = spawn(process.execPath, [BIN, "claim", "--stream", "s1", "--by", by], { env: e, cwd: h });
       p.on("close", (code) => resolve(code));
     });
   const codes = (await Promise.all([go("cc"), go("oc")])).sort();
@@ -839,14 +844,14 @@ test("concurrent claim by two harnesses: exactly one wins, the other gets exit 3
 
 test("pruneStream (list of an old done stream) removes the lease file too", () => {
   const { e, h } = leased();
-  run(e, "claim", "--stream", "s1", "--by", "cc");
-  run(e, "claim", "--stream", "s1", "--by", "oc", "--takeover");
-  run(e, "done", "--stream", "s1");
+  run(h, e, "claim", "--stream", "s1", "--by", "cc");
+  run(h, e, "claim", "--stream", "s1", "--by", "oc", "--takeover");
+  run(h, e, "done", "--stream", "s1");
   const p = stream(h, "s1");
   p.done_at = new Date(Date.now() - 20 * DAY).toISOString();
   fs.writeFileSync(jpath(h, "s1"), JSON.stringify(p));
   assert.ok(fs.existsSync(path.join(dirOf(h), "s1.lease.jsonl")));
-  assert.equal(run(e, "list").status, 0);
+  assert.equal(run(h, e, "list").status, 0);
   assert.equal(fs.existsSync(path.join(dirOf(h), "s1.lease.jsonl")), false);
   assert.equal(fs.existsSync(jpath(h, "s1")), false);
 });
@@ -855,10 +860,10 @@ test("pruneStream (list of an old done stream) removes the lease file too", () =
 
 test("claim --session: first claim ok; same session refresh moves at; different session + fresh claim -> exit 4 naming holder; --takeover wins and records taken_from", () => {
   const { h, plan, e } = env();
-  assert.equal(run(e, "write", "--stream", "c1", "--plan", plan, "--next", "M1").status, 0);
+  assert.equal(run(h, e, "write", "--stream", "c1", "--plan", plan, "--next", "M1").status, 0);
 
   // first claim by sess-a
-  const c1 = run(e, "claim", "--stream", "c1", "--by", "cc", "--session", "sess-a");
+  const c1 = run(h, e, "claim", "--stream", "c1", "--by", "cc", "--session", "sess-a");
   assert.equal(c1.status, 0);
   const o1 = JSON.parse(c1.stdout);
   assert.equal(o1.claim.session, "sess-a");
@@ -867,7 +872,7 @@ test("claim --session: first claim ok; same session refresh moves at; different 
   const at1 = o1.claim.at;
 
   // same session refresh -> exit 0, at moves
-  const c2 = run(e, "claim", "--stream", "c1", "--by", "cc", "--session", "sess-a");
+  const c2 = run(h, e, "claim", "--stream", "c1", "--by", "cc", "--session", "sess-a");
   assert.equal(c2.status, 0);
   const o2 = JSON.parse(c2.stdout);
   assert.equal(o2.claim.session, "sess-a");
@@ -875,7 +880,7 @@ test("claim --session: first claim ok; same session refresh moves at; different 
   assert.equal(o2.claim.taken_from, null, "taken_from stays null on refresh");
 
   // different session with fresh claim -> exit 4, names holder and age
-  const c3 = run(e, "claim", "--stream", "c1", "--by", "cc", "--session", "sess-b");
+  const c3 = run(h, e, "claim", "--stream", "c1", "--by", "cc", "--session", "sess-b");
   assert.equal(c3.status, 4);
   assert.match(c3.stderr, /handoff: stream c1 claimed by session sess-a \(.+ ago\); re-run with --takeover to take it over/);
   // file unchanged
@@ -884,7 +889,7 @@ test("claim --session: first claim ok; same session refresh moves at; different 
   assert.equal(s3.claim.taken_from, null);
 
   // takeover wins, records taken_from
-  const c4 = run(e, "claim", "--stream", "c1", "--by", "cc", "--session", "sess-b", "--takeover");
+  const c4 = run(h, e, "claim", "--stream", "c1", "--by", "cc", "--session", "sess-b", "--takeover");
   assert.equal(c4.status, 0);
   const o4 = JSON.parse(c4.stdout);
   assert.equal(o4.claim.session, "sess-b");
@@ -894,13 +899,13 @@ test("claim --session: first claim ok; same session refresh moves at; different 
 
 test("claim --session: stale claim (via ORCH_CLAIM_TTL_MIN=0) auto-expires; note on stderr", () => {
   const { h, plan, e } = env();
-  assert.equal(run(e, "write", "--stream", "c2", "--plan", plan, "--next", "M1").status, 0);
+  assert.equal(run(h, e, "write", "--stream", "c2", "--plan", plan, "--next", "M1").status, 0);
 
   // claim by sess-a
-  run(e, "claim", "--stream", "c2", "--by", "cc", "--session", "sess-a");
+  run(h, e, "claim", "--stream", "c2", "--by", "cc", "--session", "sess-a");
 
   // now claim by sess-b with TTL=0 (every claim is stale) -> should auto-expire
-  const c = runWithEnv(e, { ORCH_CLAIM_TTL_MIN: "0" }, "claim", "--stream", "c2", "--by", "cc", "--session", "sess-b");
+  const c = runWithEnv(h, e, { ORCH_CLAIM_TTL_MIN: "0" }, "claim", "--stream", "c2", "--by", "cc", "--session", "sess-b");
   assert.equal(c.status, 0);
   const o = JSON.parse(c.stdout);
   assert.equal(o.claim.session, "sess-b");
@@ -910,14 +915,14 @@ test("claim --session: stale claim (via ORCH_CLAIM_TTL_MIN=0) auto-expires; note
 
 test("claim --session: stale claim (old timestamp) auto-expires", () => {
   const { h, plan, e } = env();
-  assert.equal(run(e, "write", "--stream", "c3", "--plan", plan, "--next", "M1").status, 0);
+  assert.equal(run(h, e, "write", "--stream", "c3", "--plan", plan, "--next", "M1").status, 0);
 
   // claim by sess-a with old timestamp (20 minutes ago, TTL=10 min)
   const oldTime = new Date(Date.now() - 20 * 60_000).toISOString();
   writeClaimWithTime(h, "c3", { session: "sess-a", at: oldTime, taken_from: null }, oldTime);
 
   // claim by sess-b with TTL=10 min -> should auto-expire
-  const c = runWithEnv(e, { ORCH_CLAIM_TTL_MIN: "10" }, "claim", "--stream", "c3", "--by", "cc", "--session", "sess-b");
+  const c = runWithEnv(h, e, { ORCH_CLAIM_TTL_MIN: "10" }, "claim", "--stream", "c3", "--by", "cc", "--session", "sess-b");
   assert.equal(c.status, 0);
   const o = JSON.parse(c.stdout);
   assert.equal(o.claim.session, "sess-b");
@@ -927,10 +932,10 @@ test("claim --session: stale claim (old timestamp) auto-expires", () => {
 
 test("consume --session mirrors claim: first ok; same session refresh; different session fresh -> exit 4; --takeover wins", () => {
   const { h, plan, e } = env();
-  assert.equal(run(e, "write", "--stream", "c4", "--plan", plan, "--next", "M1").status, 0);
+  assert.equal(run(h, e, "write", "--stream", "c4", "--plan", plan, "--next", "M1").status, 0);
 
   // first consume by sess-a (creates claim)
-  const c1 = run(e, "consume", "--stream", "c4", "--session", "sess-a");
+  const c1 = run(h, e, "consume", "--stream", "c4", "--session", "sess-a");
   assert.equal(c1.status, 0);
   const o1 = JSON.parse(c1.stdout);
   assert.ok(o1.consumed_at);
@@ -938,14 +943,14 @@ test("consume --session mirrors claim: first ok; same session refresh; different
   const at1 = o1.claim.at;
 
   // same session refresh -> exit 0, claim.at moves
-  const c2 = run(e, "consume", "--stream", "c4", "--session", "sess-a");
+  const c2 = run(h, e, "consume", "--stream", "c4", "--session", "sess-a");
   assert.equal(c2.status, 0);
   const o2 = JSON.parse(c2.stdout);
   assert.equal(o2.claim.session, "sess-a");
   assert.ok(o2.claim.at > at1);
 
   // different session with fresh claim -> exit 4
-  const c3 = run(e, "consume", "--stream", "c4", "--session", "sess-b");
+  const c3 = run(h, e, "consume", "--stream", "c4", "--session", "sess-b");
   assert.equal(c3.status, 4);
   assert.match(c3.stderr, /handoff: stream c4 claimed by session sess-a \(.+ ago\); re-run with --takeover to take it over/);
   // file unchanged
@@ -953,7 +958,7 @@ test("consume --session mirrors claim: first ok; same session refresh; different
   assert.equal(s3.claim.session, "sess-a");
 
   // takeover wins
-  const c4 = run(e, "consume", "--stream", "c4", "--session", "sess-b", "--takeover");
+  const c4 = run(h, e, "consume", "--stream", "c4", "--session", "sess-b", "--takeover");
   assert.equal(c4.status, 0);
   const o4 = JSON.parse(c4.stdout);
   assert.equal(o4.claim.session, "sess-b");
@@ -962,10 +967,10 @@ test("consume --session mirrors claim: first ok; same session refresh; different
 
 test("claim/consume without --session: existing tests still pass (byte-identical behaviour)", () => {
   const { h, plan, e } = env();
-  assert.equal(run(e, "write", "--stream", "c5", "--plan", plan, "--next", "M1").status, 0);
+  assert.equal(run(h, e, "write", "--stream", "c5", "--plan", plan, "--next", "M1").status, 0);
 
   // claim without --session still works
-  const c1 = run(e, "claim", "--stream", "c5", "--by", "cc");
+  const c1 = run(h, e, "claim", "--stream", "c5", "--by", "cc");
   assert.equal(c1.status, 0);
   const o1 = JSON.parse(c1.stdout);
   assert.equal(o1.held_by, "cc");
@@ -973,15 +978,15 @@ test("claim/consume without --session: existing tests still pass (byte-identical
   assert.equal(o1.claim, null, "no session -> no claim written");
 
   // consume without --session still works
-  const c2 = run(e, "consume", "--stream", "c5");
+  const c2 = run(h, e, "consume", "--stream", "c5");
   assert.equal(c2.status, 0);
   const o2 = JSON.parse(c2.stdout);
   assert.ok(o2.consumed_at);
   assert.equal(o2.claim, null, "no session -> claim stays null");
 
   // claim then claim other harness without takeover -> exit 3 (lease refusal)
-  run(e, "claim", "--stream", "c5", "--by", "cc");
-  const c3 = run(e, "claim", "--stream", "c5", "--by", "oc");
+  run(h, e, "claim", "--stream", "c5", "--by", "cc");
+  const c3 = run(h, e, "claim", "--stream", "c5", "--by", "oc");
   assert.equal(c3.status, 3);
   assert.match(c3.stderr, /handoff: stream c5 held by cc/);
 });
@@ -992,7 +997,9 @@ test("claim/consume without --session: existing tests still pass (byte-identical
 // fresh (updated now) and with no worker pid: live through the ticket's `updated`.
 function boardEnv() {
   const { h, plan, e } = env();
-  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "orch-board-"));
+  const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "orch-board-")));
+  // repo is the stream's `--repo` and the cwd these tests run from, so it must be a git repo for repo scope.
+  spawnSync("git", ["init", "-q"], { cwd: repo, stdio: "ignore" });
   const board = path.join(repo, ".opencode", "board");
   const tickets = path.join(board, "tickets");
   fs.mkdirSync(tickets, { recursive: true });
@@ -1016,9 +1023,9 @@ function boardEnv() {
 
 test("claim --session: live board ticket owned by another session -> exit 6 with the documented line, file unchanged", () => {
   const { h, plan, e, repo, id } = boardEnv();
-  assert.equal(run(e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
+  assert.equal(run(repo, e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
   const bytes = fs.readFileSync(jpath(h, id));
-  const c = run(e, "claim", "--stream", id, "--by", "cc", "--session", "sess-b");
+  const c = run(repo, e, "claim", "--stream", id, "--by", "cc", "--session", "sess-b");
   assert.equal(c.status, 6);
   assert.match(c.stderr, new RegExp(`handoff: stream ${id} ticket ${id} is worked by session sess-a \\(board, updated \\d+s ago\\); re-run with --takeover to take it over`));
   assert.deepEqual(fs.readFileSync(jpath(h, id)), bytes, "a refused claim writes nothing");
@@ -1026,8 +1033,8 @@ test("claim --session: live board ticket owned by another session -> exit 6 with
 
 test("claim --session: same session as the ticket owner -> exit 0", () => {
   const { h, plan, e, repo, id } = boardEnv();
-  assert.equal(run(e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
-  const c = run(e, "claim", "--stream", id, "--by", "cc", "--session", "sess-a");
+  assert.equal(run(repo, e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
+  const c = run(repo, e, "claim", "--stream", id, "--by", "cc", "--session", "sess-a");
   assert.equal(c.status, 0);
   assert.equal(JSON.parse(c.stdout).claim.session, "sess-a");
 });
@@ -1038,15 +1045,15 @@ test("claim --session: dead ticket owner (stale updated, no live pid) -> exit 0"
   ticket.updated = new Date(Date.now() - 100 * 60_000).toISOString(); // older than stale_minutes (45 min)
   ticket.assignment.worker = { pid: 999999999, started: ticket.updated, out_path: path.join(repo, "out.md") };
   fs.writeFileSync(ticketFile, JSON.stringify(ticket));
-  assert.equal(run(e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
-  const c = run(e, "claim", "--stream", id, "--by", "cc", "--session", "sess-b");
+  assert.equal(run(repo, e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
+  const c = run(repo, e, "claim", "--stream", id, "--by", "cc", "--session", "sess-b");
   assert.equal(c.status, 0);
 });
 
 test("claim --session --takeover: live board ticket -> exit 0 plus a board takeover lease line", () => {
   const { h, plan, e, repo, id } = boardEnv();
-  assert.equal(run(e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
-  const c = run(e, "claim", "--stream", id, "--by", "cc", "--session", "sess-b", "--takeover");
+  assert.equal(run(repo, e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
+  const c = run(repo, e, "claim", "--stream", id, "--by", "cc", "--session", "sess-b", "--takeover");
   assert.equal(c.status, 0);
   const lines = leaseLines(h, id);
   const takeover = lines.filter((l) => l.kind === "takeover" && l.from === "board");
@@ -1057,8 +1064,9 @@ test("claim --session --takeover: live board ticket -> exit 0 plus a board takeo
 test("claim --session: no board dir -> unchanged (exit 0)", () => {
   const { h, plan, e } = env();
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), "orch-noboard-"));
-  assert.equal(run(e, "write", "--stream", "n1", "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
-  assert.equal(run(e, "claim", "--stream", "n1", "--by", "cc", "--session", "sess-b").status, 0);
+  // the stream's repo is h (a git repo, the cwd), so it is in scope; no board in h -> guard passes
+  assert.equal(run(h, e, "write", "--stream", "n1", "--plan", plan, "--next", "M1", "--repo", h).status, 0);
+  assert.equal(run(h, e, "claim", "--stream", "n1", "--by", "cc", "--session", "sess-b").status, 0);
 });
 
 test("claim --session: board without the ticket file -> unchanged (exit 0)", () => {
@@ -1067,15 +1075,15 @@ test("claim --session: board without the ticket file -> unchanged (exit 0)", () 
   const board = path.join(repo, ".opencode", "board");
   fs.mkdirSync(path.join(board, "tickets"), { recursive: true });
   fs.writeFileSync(path.join(board, "adapter.json"), JSON.stringify({ base: "origin/main", branch_prefix: "", gates: [], stale_minutes: 45 }));
-  assert.equal(run(e, "write", "--stream", "n2", "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
-  assert.equal(run(e, "claim", "--stream", "n2", "--by", "cc", "--session", "sess-b").status, 0);
+  assert.equal(run(h, e, "write", "--stream", "n2", "--plan", plan, "--next", "M1", "--repo", h).status, 0);
+  assert.equal(run(h, e, "claim", "--stream", "n2", "--by", "cc", "--session", "sess-b").status, 0);
 });
 
 test("claim --session: corrupt ticket JSON -> unchanged (exit 0)", () => {
   const { h, plan, e, repo, id, ticketFile } = boardEnv();
   fs.writeFileSync(ticketFile, "{not json");
-  assert.equal(run(e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
-  assert.equal(run(e, "claim", "--stream", id, "--by", "cc", "--session", "sess-b").status, 0);
+  assert.equal(run(repo, e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
+  assert.equal(run(repo, e, "claim", "--stream", id, "--by", "cc", "--session", "sess-b").status, 0);
 });
 
 test("claim --session: ticket stage shipped -> unchanged (exit 0)", () => {
@@ -1083,8 +1091,8 @@ test("claim --session: ticket stage shipped -> unchanged (exit 0)", () => {
   const ticket = JSON.parse(fs.readFileSync(ticketFile, "utf8"));
   ticket.stage = "shipped";
   fs.writeFileSync(ticketFile, JSON.stringify(ticket));
-  assert.equal(run(e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
-  assert.equal(run(e, "claim", "--stream", id, "--by", "cc", "--session", "sess-b").status, 0);
+  assert.equal(run(repo, e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
+  assert.equal(run(repo, e, "claim", "--stream", id, "--by", "cc", "--session", "sess-b").status, 0);
 });
 
 function splitTicket(ticketFile, owner, session) {
@@ -1097,22 +1105,22 @@ test("claim/consume --session matches assignment.session when owner differs (reg
   // Stream A: claim/consume by sess-b (matches assignment.session) -> 0
   const { h, plan, e, repo, id, ticketFile } = boardEnv();
   splitTicket(ticketFile, "peer-a", "sess-b");
-  assert.equal(run(e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
-  const c1 = run(e, "claim", "--stream", id, "--by", "cc", "--session", "sess-b");
+  assert.equal(run(repo, e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
+  const c1 = run(repo, e, "claim", "--stream", id, "--by", "cc", "--session", "sess-b");
   assert.equal(c1.status, 0, `claim by sess-b should be 0: ${c1.stderr}`);
-  const c3 = run(e, "consume", "--stream", id, "--session", "sess-b");
+  const c3 = run(repo, e, "consume", "--stream", id, "--session", "sess-b");
   assert.equal(c3.status, 0, `consume by sess-b should be 0: ${c3.stderr}`);
   assert.ok(stream(h, id).consumed_at);
 
   // Stream B: claim/consume by other (matches neither identity) -> 6 naming peer-a
   const b = boardEnv();
   splitTicket(b.ticketFile, "peer-a", "sess-b");
-  assert.equal(run(b.e, "write", "--stream", b.id, "--plan", b.plan, "--next", "M1", "--repo", b.repo).status, 0);
-  const claimOther = run(b.e, "claim", "--stream", b.id, "--by", "cc", "--session", "other");
+  assert.equal(run(b.repo, b.e, "write", "--stream", b.id, "--plan", b.plan, "--next", "M1", "--repo", b.repo).status, 0);
+  const claimOther = run(b.repo, b.e, "claim", "--stream", b.id, "--by", "cc", "--session", "other");
   assert.equal(claimOther.status, 6);
   assert.match(claimOther.stderr, new RegExp(`handoff: stream ${b.id} ticket ${b.id} is worked by session peer-a \\(board, updated \\d+s ago\\); re-run with --takeover to take it over`));
   assert.equal(stream(b.h, b.id).claim, null, "refused claim writes nothing");
-  const consumeOther = run(b.e, "consume", "--stream", b.id, "--session", "other");
+  const consumeOther = run(b.repo, b.e, "consume", "--stream", b.id, "--session", "other");
   assert.equal(consumeOther.status, 6);
   assert.match(consumeOther.stderr, new RegExp(`handoff: stream ${b.id} ticket ${b.id} is worked by session peer-a \\(board, updated \\d+s ago\\); re-run with --takeover to take it over`));
   assert.equal(stream(b.h, b.id).consumed_at, null, "refused consume writes nothing");
@@ -1120,8 +1128,8 @@ test("claim/consume --session matches assignment.session when owner differs (reg
 
 test("consume --session: live board ticket owned by another session -> exit 6 with the documented line", () => {
   const { h, plan, e, repo, id } = boardEnv();
-  assert.equal(run(e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
-  const c = run(e, "consume", "--stream", id, "--session", "sess-b");
+  assert.equal(run(repo, e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
+  const c = run(repo, e, "consume", "--stream", id, "--session", "sess-b");
   assert.equal(c.status, 6);
   assert.match(c.stderr, new RegExp(`handoff: stream ${id} ticket ${id} is worked by session sess-a \\(board, updated \\d+s ago\\); re-run with --takeover to take it over`));
   assert.equal(stream(h, id).consumed_at, null, "a refused consume writes nothing");
@@ -1129,8 +1137,8 @@ test("consume --session: live board ticket owned by another session -> exit 6 wi
 
 test("consume --session: same session as the ticket owner -> exit 0 and consumed", () => {
   const { h, plan, e, repo, id } = boardEnv();
-  assert.equal(run(e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
-  const c = run(e, "consume", "--stream", id, "--session", "sess-a");
+  assert.equal(run(repo, e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
+  const c = run(repo, e, "consume", "--stream", id, "--session", "sess-a");
   assert.equal(c.status, 0);
   assert.ok(JSON.parse(c.stdout).consumed_at);
   assert.equal(stream(h, id).claim.session, "sess-a");
@@ -1142,16 +1150,16 @@ test("consume --session: dead ticket owner (stale updated, no live pid) -> exit 
   ticket.updated = new Date(Date.now() - 100 * 60_000).toISOString();
   ticket.assignment.worker = { pid: 999999999, started: ticket.updated, out_path: path.join(repo, "out.md") };
   fs.writeFileSync(ticketFile, JSON.stringify(ticket));
-  assert.equal(run(e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
-  const c = run(e, "consume", "--stream", id, "--session", "sess-b");
+  assert.equal(run(repo, e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
+  const c = run(repo, e, "consume", "--stream", id, "--session", "sess-b");
   assert.equal(c.status, 0);
   assert.ok(stream(h, id).consumed_at);
 });
 
 test("consume --session --takeover: live board ticket -> exit 0 plus a board takeover lease line", () => {
   const { h, plan, e, repo, id } = boardEnv();
-  assert.equal(run(e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
-  const c = run(e, "consume", "--stream", id, "--session", "sess-b", "--takeover");
+  assert.equal(run(repo, e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
+  const c = run(repo, e, "consume", "--stream", id, "--session", "sess-b", "--takeover");
   assert.equal(c.status, 0);
   const lines = leaseLines(h, id);
   const takeover = lines.filter((l) => l.kind === "takeover" && l.from === "board");
@@ -1160,60 +1168,60 @@ test("consume --session --takeover: live board ticket -> exit 0 plus a board tak
 });
 
 test("consume --session: no board / missing ticket / corrupt ticket / shipped stage -> unchanged (exit 0)", () => {
-  const { plan, e } = env();
+  const { h, plan, e } = env();
   // no board dir
   const r1 = fs.mkdtempSync(path.join(os.tmpdir(), "orch-c1-"));
-  assert.equal(run(e, "write", "--stream", "c1", "--plan", plan, "--next", "M1", "--repo", r1).status, 0);
-  assert.equal(run(e, "consume", "--stream", "c1", "--session", "sess-b").status, 0);
+  assert.equal(run(h, e, "write", "--stream", "c1", "--plan", plan, "--next", "M1", "--repo", h).status, 0);
+  assert.equal(run(h, e, "consume", "--stream", "c1", "--session", "sess-b").status, 0);
   // board without ticket
   const r2 = fs.mkdtempSync(path.join(os.tmpdir(), "orch-c2-"));
   const b2 = path.join(r2, ".opencode", "board");
   fs.mkdirSync(path.join(b2, "tickets"), { recursive: true });
   fs.writeFileSync(path.join(b2, "adapter.json"), JSON.stringify({ base: "origin/main", branch_prefix: "", gates: [], stale_minutes: 45 }));
-  assert.equal(run(e, "write", "--stream", "c2", "--plan", plan, "--next", "M1", "--repo", r2).status, 0);
-  assert.equal(run(e, "consume", "--stream", "c2", "--session", "sess-b").status, 0);
+  assert.equal(run(h, e, "write", "--stream", "c2", "--plan", plan, "--next", "M1", "--repo", h).status, 0);
+  assert.equal(run(h, e, "consume", "--stream", "c2", "--session", "sess-b").status, 0);
   // corrupt ticket
   const { repo, id, ticketFile } = boardEnv();
   fs.writeFileSync(ticketFile, "{not json");
-  assert.equal(run(e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
-  assert.equal(run(e, "consume", "--stream", id, "--session", "sess-b").status, 0);
+  assert.equal(run(repo, e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
+  assert.equal(run(repo, e, "consume", "--stream", id, "--session", "sess-b").status, 0);
   // shipped ticket
   const { repo: r3, id: i3, ticketFile: f3 } = boardEnv();
   const t3 = JSON.parse(fs.readFileSync(f3, "utf8"));
   t3.stage = "shipped";
   fs.writeFileSync(f3, JSON.stringify(t3));
-  assert.equal(run(e, "write", "--stream", i3, "--plan", plan, "--next", "M1", "--repo", r3).status, 0);
-  assert.equal(run(e, "consume", "--stream", i3, "--session", "sess-b").status, 0);
+  assert.equal(run(h, e, "write", "--stream", i3, "--plan", plan, "--next", "M1", "--repo", h).status, 0);
+  assert.equal(run(h, e, "consume", "--stream", i3, "--session", "sess-b").status, 0);
 });
 
 test("write clears claim; done clears claim; release by holder clears claim", () => {
   const { h, plan, e } = env();
-  assert.equal(run(e, "write", "--stream", "c6", "--plan", plan, "--next", "M1").status, 0);
-  run(e, "claim", "--stream", "c6", "--by", "cc", "--session", "sess-a");
+  assert.equal(run(h, e, "write", "--stream", "c6", "--plan", plan, "--next", "M1").status, 0);
+  run(h, e, "claim", "--stream", "c6", "--by", "cc", "--session", "sess-a");
   assert.equal(stream(h, "c6").claim.session, "sess-a");
 
   // write clears claim
-  run(e, "write", "--stream", "c6", "--plan", plan, "--next", "M2", "--by", "cc");
+  run(h, e, "write", "--stream", "c6", "--plan", plan, "--next", "M2", "--by", "cc");
   assert.equal(stream(h, "c6").claim, null, "write clears claim");
 
   // claim again, then done clears claim
-  run(e, "claim", "--stream", "c6", "--by", "cc", "--session", "sess-b");
+  run(h, e, "claim", "--stream", "c6", "--by", "cc", "--session", "sess-b");
   assert.equal(stream(h, "c6").claim.session, "sess-b");
-  run(e, "done", "--stream", "c6");
+  run(h, e, "done", "--stream", "c6");
   assert.equal(stream(h, "c6").claim, null, "done clears claim");
 
   // claim again, then release by holder clears claim
-  run(e, "write", "--stream", "c6", "--plan", plan, "--next", "M3");
-  run(e, "claim", "--stream", "c6", "--by", "cc", "--session", "sess-c");
+  run(h, e, "write", "--stream", "c6", "--plan", plan, "--next", "M3");
+  run(h, e, "claim", "--stream", "c6", "--by", "cc", "--session", "sess-c");
   assert.equal(stream(h, "c6").claim.session, "sess-c");
-  run(e, "release", "--stream", "c6", "--by", "cc");
+  run(h, e, "release", "--stream", "c6", "--by", "cc");
   assert.equal(stream(h, "c6").claim, null, "release by holder clears claim");
   assert.equal(stream(h, "c6").held_by, null);
 });
 
 test("claim --session unreadable at -> treated as stale and replaced", () => {
   const { h, plan, e } = env();
-  assert.equal(run(e, "write", "--stream", "c7", "--plan", plan, "--next", "M1").status, 0);
+  assert.equal(run(h, e, "write", "--stream", "c7", "--plan", plan, "--next", "M1").status, 0);
 
   // manually write a claim with bad at
   const s = stream(h, "c7");
@@ -1221,7 +1229,7 @@ test("claim --session unreadable at -> treated as stale and replaced", () => {
   fs.writeFileSync(jpath(h, "c7"), JSON.stringify(s, null, 2));
 
   // new claim should replace it
-  const c = run(e, "claim", "--stream", "c7", "--by", "cc", "--session", "sess-new");
+  const c = run(h, e, "claim", "--stream", "c7", "--by", "cc", "--session", "sess-new");
   assert.equal(c.status, 0);
   const o = JSON.parse(c.stdout);
   assert.equal(o.claim.session, "sess-new");
@@ -1231,8 +1239,8 @@ test("claim --session unreadable at -> treated as stale and replaced", () => {
 
 test("readStream exposes claim as additive field (unknown-field readers keep working)", async () => {
   const { h, plan, e } = env();
-  assert.equal(run(e, "write", "--stream", "c8", "--plan", plan, "--next", "M1").status, 0);
-  run(e, "claim", "--stream", "c8", "--by", "cc", "--session", "sess-x");
+  assert.equal(run(h, e, "write", "--stream", "c8", "--plan", plan, "--next", "M1").status, 0);
+  run(h, e, "claim", "--stream", "c8", "--by", "cc", "--session", "sess-x");
 
   const mod = await import(pathToFileURL(BIN).href);
   withHome(h, () => {
@@ -1260,11 +1268,11 @@ test("streamTitle names the tab after the work: [stream] repo: module — what",
 // ------------------------------------------------------------------ progress write keeps claim
 
 test("progress write --session matching claim keeps claim (at refreshed) and consumed_at; state stays consumed", () => {
-  const { plan, e } = env();
-  assert.equal(run(e, "write", "--stream", "p1", "--plan", plan, "--next", "M1").status, 0);
-  run(e, "claim", "--stream", "p1", "--by", "cc", "--session", "sess-a");
-  run(e, "consume", "--stream", "p1", "--session", "sess-a");
-  const before = JSON.parse(run(e, "show", "--stream", "p1").stdout);
+  const { h, plan, e } = env();
+  assert.equal(run(h, e, "write", "--stream", "p1", "--plan", plan, "--next", "M1").status, 0);
+  run(h, e, "claim", "--stream", "p1", "--by", "cc", "--session", "sess-a");
+  run(h, e, "consume", "--stream", "p1", "--session", "sess-a");
+  const before = JSON.parse(run(h, e, "show", "--stream", "p1").stdout);
   assert.equal(before.claim.session, "sess-a");
   assert.equal(before.state, "consumed");
   assert.ok(before.consumed_at);
@@ -1272,9 +1280,9 @@ test("progress write --session matching claim keeps claim (at refreshed) and con
   assert.equal(before.held_session, "sess-a");
   const heldAtBefore = before.held_at;
 
-  const w = run(e, "write", "--stream", "p1", "--plan", plan, "--next", "M2", "--session", "sess-a");
+  const w = run(h, e, "write", "--stream", "p1", "--plan", plan, "--next", "M2", "--session", "sess-a");
   assert.equal(w.status, 0);
-  const after = JSON.parse(run(e, "show", "--stream", "p1").stdout);
+  const after = JSON.parse(run(h, e, "show", "--stream", "p1").stdout);
   assert.equal(after.claim.session, "sess-a", "claim kept by progress write");
   assert.ok(after.claim.at > before.claim.at, "claim.at refreshed on progress write");
   assert.ok(after.consumed_at, "consumed_at kept");
@@ -1285,67 +1293,67 @@ test("progress write --session matching claim keeps claim (at refreshed) and con
 });
 
 test("progress write --session A --release clears claim and consumed_at; state becomes pending", () => {
-  const { plan, e } = env();
-  assert.equal(run(e, "write", "--stream", "p2", "--plan", plan, "--next", "M1").status, 0);
-  run(e, "claim", "--stream", "p2", "--by", "cc", "--session", "sess-a");
-  run(e, "consume", "--stream", "p2", "--session", "sess-a");
-  const w = run(e, "write", "--stream", "p2", "--plan", plan, "--next", "M2", "--session", "sess-a", "--release");
+  const { h, plan, e } = env();
+  assert.equal(run(h, e, "write", "--stream", "p2", "--plan", plan, "--next", "M1").status, 0);
+  run(h, e, "claim", "--stream", "p2", "--by", "cc", "--session", "sess-a");
+  run(h, e, "consume", "--stream", "p2", "--session", "sess-a");
+  const w = run(h, e, "write", "--stream", "p2", "--plan", plan, "--next", "M2", "--session", "sess-a", "--release");
   assert.equal(w.status, 0);
-  const after = JSON.parse(run(e, "show", "--stream", "p2").stdout);
+  const after = JSON.parse(run(h, e, "show", "--stream", "p2").stdout);
   assert.equal(after.claim, null, "claim cleared by --release");
   assert.equal(after.consumed_at, null, "consumed_at cleared by --release");
   assert.equal(after.state, "pending", "state becomes pending");
 });
 
 test("write --session B (different session) is a true handoff: clears claim, state pending", () => {
-  const { plan, e } = env();
-  assert.equal(run(e, "write", "--stream", "p3", "--plan", plan, "--next", "M1").status, 0);
-  run(e, "claim", "--stream", "p3", "--by", "cc", "--session", "sess-a");
-  run(e, "consume", "--stream", "p3", "--session", "sess-a");
-  const w = run(e, "write", "--stream", "p3", "--plan", plan, "--next", "M2", "--session", "sess-b");
+  const { h, plan, e } = env();
+  assert.equal(run(h, e, "write", "--stream", "p3", "--plan", plan, "--next", "M1").status, 0);
+  run(h, e, "claim", "--stream", "p3", "--by", "cc", "--session", "sess-a");
+  run(h, e, "consume", "--stream", "p3", "--session", "sess-a");
+  const w = run(h, e, "write", "--stream", "p3", "--plan", plan, "--next", "M2", "--session", "sess-b");
   assert.equal(w.status, 0);
-  const after = JSON.parse(run(e, "show", "--stream", "p3").stdout);
+  const after = JSON.parse(run(h, e, "show", "--stream", "p3").stdout);
   assert.equal(after.claim, null, "claim cleared by different session");
   assert.equal(after.consumed_at, null, "consumed_at cleared");
   assert.equal(after.state, "pending", "state becomes pending");
 });
 
 test("write with no --session clears claim (unchanged behaviour); state pending", () => {
-  const { plan, e } = env();
-  assert.equal(run(e, "write", "--stream", "p4", "--plan", plan, "--next", "M1").status, 0);
-  run(e, "claim", "--stream", "p4", "--by", "cc", "--session", "sess-a");
-  run(e, "consume", "--stream", "p4", "--session", "sess-a");
-  const w = run(e, "write", "--stream", "p4", "--plan", plan, "--next", "M2");
+  const { h, plan, e } = env();
+  assert.equal(run(h, e, "write", "--stream", "p4", "--plan", plan, "--next", "M1").status, 0);
+  run(h, e, "claim", "--stream", "p4", "--by", "cc", "--session", "sess-a");
+  run(h, e, "consume", "--stream", "p4", "--session", "sess-a");
+  const w = run(h, e, "write", "--stream", "p4", "--plan", plan, "--next", "M2");
   assert.equal(w.status, 0);
-  const after = JSON.parse(run(e, "show", "--stream", "p4").stdout);
+  const after = JSON.parse(run(h, e, "show", "--stream", "p4").stdout);
   assert.equal(after.claim, null, "claim cleared when no --session");
   assert.equal(after.consumed_at, null, "consumed_at cleared");
   assert.equal(after.state, "pending", "state becomes pending");
 });
 
 test("write --session A with no existing claim: claim stays null, state pending", () => {
-  const { plan, e } = env();
-  assert.equal(run(e, "write", "--stream", "p5", "--plan", plan, "--next", "M1").status, 0);
-  const w = run(e, "write", "--stream", "p5", "--plan", plan, "--next", "M2", "--session", "sess-a");
+  const { h, plan, e } = env();
+  assert.equal(run(h, e, "write", "--stream", "p5", "--plan", plan, "--next", "M1").status, 0);
+  const w = run(h, e, "write", "--stream", "p5", "--plan", plan, "--next", "M2", "--session", "sess-a");
   assert.equal(w.status, 0);
-  const after = JSON.parse(run(e, "show", "--stream", "p5").stdout);
+  const after = JSON.parse(run(h, e, "show", "--stream", "p5").stdout);
   assert.equal(after.claim, null, "no claim to keep, so claim stays null");
   assert.equal(after.state, "pending", "state stays pending (no consumed_at)");
 });
 
 test("write with a bad --session exits 2 (usage)", () => {
-  const { plan, e } = env();
-  assert.equal(run(e, "write", "--stream", "p6", "--plan", plan, "--next", "M1", "--session", "bad id!").status, 2);
-  assert.equal(run(e, "write", "--stream", "p6", "--plan", plan, "--next", "M1", "--release").status, 0);
+  const { h, plan, e } = env();
+  assert.equal(run(h, e, "write", "--stream", "p6", "--plan", plan, "--next", "M1", "--session", "bad id!").status, 2);
+  assert.equal(run(h, e, "write", "--stream", "p6", "--plan", plan, "--next", "M1", "--release").status, 0);
 });
 
 test("child appends a child event to the stream's events and leaves show working", () => {
   const { h, plan, e } = env();
-  assert.equal(run(e, "write", "--stream", "s1", "--plan", plan, "--next", "M1").status, 0);
+  assert.equal(run(h, e, "write", "--stream", "s1", "--plan", plan, "--next", "M1").status, 0);
   const before = eventsRaw(h, "s1");
   const count = (s) => s.split("\n").filter(Boolean).length;
   assert.equal(count(before), 0);
-  const c = run(e, "child", "--stream", "s1", "--session", "ses_abc123", "--harness", "claude-code", "--role", "nested");
+  const c = run(h, e, "child", "--stream", "s1", "--session", "ses_abc123", "--harness", "claude-code", "--role", "nested");
   assert.equal(c.status, 0, c.stderr);
   const obj = JSON.parse(c.stdout);
   assert.equal(obj.event, "child");
@@ -1362,22 +1370,22 @@ test("child appends a child event to the stream's events and leaves show working
   assert.equal(last.role, "nested");
   assert.ok(Date.parse(last.ts) > 0, "ts is a readable timestamp");
   // show still works (the stream pointer is untouched)
-  const s = run(e, "show", "--stream", "s1");
+  const s = run(h, e, "show", "--stream", "s1");
   assert.equal(s.status, 0);
   assert.equal(JSON.parse(s.stdout).name, "s1");
   // an opencode-harness child is accepted too
-  const c2 = run(e, "child", "--stream", "s1", "--session", "ses_worker1", "--harness", "opencode", "--role", "worker");
+  const c2 = run(h, e, "child", "--stream", "s1", "--session", "ses_worker1", "--harness", "opencode", "--role", "worker");
   assert.equal(c2.status, 0, c2.stderr);
   assert.equal(count(eventsRaw(h, "s1")), count(before) + 2);
 });
 
 test("child dedupes by key: recording the same child twice is a no-op", () => {
   const { h, plan, e } = env();
-  assert.equal(run(e, "write", "--stream", "s1", "--plan", plan, "--next", "M1").status, 0);
+  assert.equal(run(h, e, "write", "--stream", "s1", "--plan", plan, "--next", "M1").status, 0);
   const count = (s) => s.split("\n").filter(Boolean).length;
-  const c1 = run(e, "child", "--stream", "s1", "--session", "ses_dup", "--harness", "claude-code", "--role", "critic");
+  const c1 = run(h, e, "child", "--stream", "s1", "--session", "ses_dup", "--harness", "claude-code", "--role", "critic");
   assert.equal(c1.status, 0, c1.stderr);
-  const c2 = run(e, "child", "--stream", "s1", "--session", "ses_dup", "--harness", "claude-code", "--role", "critic");
+  const c2 = run(h, e, "child", "--stream", "s1", "--session", "ses_dup", "--harness", "claude-code", "--role", "critic");
   assert.equal(c2.status, 0, c2.stderr);
   assert.equal(JSON.parse(c2.stdout).duplicate, true, "second recording reports a duplicate");
   assert.equal(count(eventsRaw(h, "s1")), 1, "only one event line is written");
@@ -1385,7 +1393,7 @@ test("child dedupes by key: recording the same child twice is a no-op", () => {
 
 test("child rejects a bad harness, a bad role, a bad session and missing fields", () => {
   const { h, plan, e } = env();
-  assert.equal(run(e, "write", "--stream", "s1", "--plan", plan, "--next", "M1").status, 0);
+  assert.equal(run(h, e, "write", "--stream", "s1", "--plan", plan, "--next", "M1").status, 0);
   const base = ["child", "--stream", "s1", "--session", "ses_x", "--harness", "claude-code", "--role", "worker"];
   const cases = [
     [["child", "--stream", "s1", "--session", "ses_x", "--harness", "zzz", "--role", "worker"], "--harness must be opencode or claude-code"],
@@ -1395,17 +1403,17 @@ test("child rejects a bad harness, a bad role, a bad session and missing fields"
     [["child", "--stream", "s1", "--session", "ses_x", "--role", "worker"], "--harness must be opencode or claude-code"],
   ];
   for (const [args, msg] of cases) {
-    const r = run(e, ...args);
+    const r = run(h, e, ...args);
     assert.equal(r.status, 2, args.join(" "));
     assert.match(r.stderr.trim(), new RegExp(msg), args.join(" "));
   }
-  assert.equal(run(e, "child", "--session", "ses_x", "--harness", "claude-code", "--role", "worker").status, 2);
+  assert.equal(run(h, e, "child", "--session", "ses_x", "--harness", "claude-code", "--role", "worker").status, 2);
 });
 
 test("claim --session appends one claim event; --takeover appends another; no --session appends none", () => {
   const { e, h } = leased();
   // claim by sess-a -> one claim event
-  assert.equal(run(e, "claim", "--stream", "s1", "--by", "cc", "--session", "sess-a").status, 0);
+  assert.equal(run(h, e, "claim", "--stream", "s1", "--by", "cc", "--session", "sess-a").status, 0);
   const ev1 = eventsRaw(h, "s1").split("\n").filter(Boolean).map((l) => JSON.parse(l));
   assert.equal(ev1.length, 1, "one claim event");
   assert.deepEqual(ev1[0], {
@@ -1413,12 +1421,12 @@ test("claim --session appends one claim event; --takeover appends another; no --
   });
 
   // same session again (refresh) -> claims are not deduped, so a second event
-  assert.equal(run(e, "claim", "--stream", "s1", "--by", "cc", "--session", "sess-a").status, 0);
+  assert.equal(run(h, e, "claim", "--stream", "s1", "--by", "cc", "--session", "sess-a").status, 0);
   const ev2 = eventsRaw(h, "s1").split("\n").filter(Boolean).map((l) => JSON.parse(l));
   assert.equal(ev2.length, 2, "claims append an event each time");
 
   // takeover by another session -> another claim event
-  assert.equal(run(e, "claim", "--stream", "s1", "--by", "oc", "--session", "sess-b", "--takeover").status, 0);
+  assert.equal(run(h, e, "claim", "--stream", "s1", "--by", "oc", "--session", "sess-b", "--takeover").status, 0);
   const ev3 = eventsRaw(h, "s1").split("\n").filter(Boolean).map((l) => JSON.parse(l));
   assert.equal(ev3.length, 3, "takeover adds a third claim event");
   assert.equal(ev3[2].event, "claim");
@@ -1426,21 +1434,21 @@ test("claim --session appends one claim event; --takeover appends another; no --
   assert.equal(ev3[2].by, "oc");
 
   // claim without --session by the holding harness -> no event added
-  assert.equal(run(e, "claim", "--stream", "s1", "--by", "oc").status, 0);
+  assert.equal(run(h, e, "claim", "--stream", "s1", "--by", "oc").status, 0);
   const ev4 = eventsRaw(h, "s1").split("\n").filter(Boolean).map((l) => JSON.parse(l));
   assert.equal(ev4.length, 3, "claim without --session appends nothing");
 });
 
 test("unhandled is empty after a claim (claim events are informational)", () => {
   const { e, h } = leased();
-  run(e, "claim", "--stream", "s1", "--by", "cc", "--session", "sess-a");
-  run(e, "claim", "--stream", "s1", "--by", "oc", "--session", "sess-b", "--takeover");
+  run(h, e, "claim", "--stream", "s1", "--by", "cc", "--session", "sess-a");
+  run(h, e, "claim", "--stream", "s1", "--by", "oc", "--session", "sess-b", "--takeover");
   withHome(h, () => assert.deepEqual(unhandled("s1"), []));
 });
 
 test("unhandled is empty after a child event", () => {
   const { e, h } = leased();
-  run(e, "child", "--stream", "s1", "--session", "ses_abc123", "--harness", "claude-code", "--role", "nested");
+  run(h, e, "child", "--stream", "s1", "--session", "ses_abc123", "--harness", "claude-code", "--role", "nested");
   withHome(h, () => assert.deepEqual(unhandled("s1"), []));
 });
 
@@ -1460,24 +1468,24 @@ test("unhandled still returns a real unhandled event", () => {
 
 test("claim --parent stores held_parent; a claim without it leaves null; show prints it", () => {
   const { e, h } = leased();
-  const c = run(e, "claim", "--stream", "s1", "--by", "cc", "--session", "sess-1", "--parent", "local_abc-123");
+  const c = run(h, e, "claim", "--stream", "s1", "--by", "cc", "--session", "sess-1", "--parent", "local_abc-123");
   assert.equal(c.status, 0, c.stderr);
   assert.equal(JSON.parse(c.stdout).held_parent, "local_abc-123");
   assert.equal(stream(h, "s1").held_parent, "local_abc-123");
-  assert.equal(JSON.parse(run(e, "show", "--stream", "s1").stdout).held_parent, "local_abc-123");
+  assert.equal(JSON.parse(run(h, e, "show", "--stream", "s1").stdout).held_parent, "local_abc-123");
   // a stream written before this change reads as held_parent: null
   const { e: e2, h: h2 } = leased();
-  run(e2, "claim", "--stream", "s1", "--by", "cc", "--session", "sess-1");
+  run(h2, e2, "claim", "--stream", "s1", "--by", "cc", "--session", "sess-1");
   assert.equal(stream(h2, "s1").held_parent, null);
 });
 
 test("claim --parent without --session exits 2; a bad --parent exits 2; nothing is written", () => {
   const { e, h } = leased();
   const bytes = fs.readFileSync(jpath(h, "s1"));
-  const nosess = run(e, "claim", "--stream", "s1", "--by", "cc", "--parent", "local_abc-123");
+  const nosess = run(h, e, "claim", "--stream", "s1", "--by", "cc", "--parent", "local_abc-123");
   assert.equal(nosess.status, 2);
   assert.match(nosess.stderr, /--parent requires --session/);
-  const bad = run(e, "claim", "--stream", "s1", "--by", "cc", "--session", "sess-1", "--parent", "bad id!");
+  const bad = run(h, e, "claim", "--stream", "s1", "--by", "cc", "--session", "sess-1", "--parent", "bad id!");
   assert.equal(bad.status, 2);
   assert.match(bad.stderr, /bad --parent/);
   assert.deepEqual(fs.readFileSync(jpath(h, "s1")), bytes);
@@ -1485,30 +1493,30 @@ test("claim --parent without --session exits 2; a bad --parent exits 2; nothing 
 
 test("same-harness re-claim keeps held_parent for the same session, drops it for a different session", () => {
   const { e, h } = leased();
-  run(e, "claim", "--stream", "s1", "--by", "cc", "--session", "sess-1", "--parent", "local_p1");
+  run(h, e, "claim", "--stream", "s1", "--by", "cc", "--session", "sess-1", "--parent", "local_p1");
   assert.equal(stream(h, "s1").held_parent, "local_p1");
   // same session, no --parent: kept
-  assert.equal(run(e, "claim", "--stream", "s1", "--by", "cc", "--session", "sess-1").status, 0);
+  assert.equal(run(h, e, "claim", "--stream", "s1", "--by", "cc", "--session", "sess-1").status, 0);
   assert.equal(stream(h, "s1").held_parent, "local_p1");
   // different session, no --parent: dropped (takeover re-arms the claim)
-  assert.equal(run(e, "claim", "--stream", "s1", "--by", "cc", "--session", "sess-2", "--takeover").status, 0);
+  assert.equal(run(h, e, "claim", "--stream", "s1", "--by", "cc", "--session", "sess-2", "--takeover").status, 0);
   assert.equal(stream(h, "s1").held_parent, null);
   // an explicit --parent always wins
-  assert.equal(run(e, "claim", "--stream", "s1", "--by", "cc", "--session", "sess-2", "--parent", "local_p2").status, 0);
+  assert.equal(run(h, e, "claim", "--stream", "s1", "--by", "cc", "--session", "sess-2", "--parent", "local_p2").status, 0);
   assert.equal(stream(h, "s1").held_parent, "local_p2");
 });
 
 test("takeover stores --parent; release and done null held_parent", () => {
   const { e, h } = leased();
-  run(e, "claim", "--stream", "s1", "--by", "cc", "--session", "a1", "--parent", "local_old");
-  const t = run(e, "claim", "--stream", "s1", "--by", "oc", "--session", "b1", "--parent", "local_new", "--takeover");
+  run(h, e, "claim", "--stream", "s1", "--by", "cc", "--session", "a1", "--parent", "local_old");
+  const t = run(h, e, "claim", "--stream", "s1", "--by", "oc", "--session", "b1", "--parent", "local_new", "--takeover");
   assert.equal(t.status, 0, t.stderr);
   assert.equal(JSON.parse(t.stdout).held_parent, "local_new");
-  const r = run(e, "release", "--stream", "s1", "--by", "oc");
+  const r = run(h, e, "release", "--stream", "s1", "--by", "oc");
   assert.equal(r.status, 0);
   assert.equal(JSON.parse(r.stdout).held_parent, null);
-  run(e, "claim", "--stream", "s1", "--by", "cc", "--session", "a1", "--parent", "local_x");
-  run(e, "done", "--stream", "s1");
+  run(h, e, "claim", "--stream", "s1", "--by", "cc", "--session", "a1", "--parent", "local_x");
+  run(h, e, "done", "--stream", "s1");
   assert.equal(stream(h, "s1").held_parent, null);
 });
 
@@ -1534,7 +1542,7 @@ function fuEnv(planText) {
 
 test("write --status done refuses open follow-ups: exit 5, exact stderr, nothing written", () => {
   const { h, plan, e } = fuEnv(FU_PLAN);
-  const r = run(e, "write", "--stream", "fu", "--plan", plan, "--next", "M2", "--status", "done");
+  const r = run(h, e, "write", "--stream", "fu", "--plan", plan, "--next", "M2", "--status", "done");
   assert.equal(r.status, 5);
   assert.equal(r.stderr.trim(), `handoff: 1 open follow-ups in ${plan} — ticket or defer them (followups.mjs mark), or pass --followups-deferred "<reason>"`);
   assert.equal(fs.existsSync(jpath(h, "fu")), false, "nothing written when the gate refuses");
@@ -1542,15 +1550,15 @@ test("write --status done refuses open follow-ups: exit 5, exact stderr, nothing
 
 test("write --status done passes when all follow-ups are ticketed or deferred", () => {
   const { h, plan, e } = fuEnv(FU_PLAN);
-  run(e, "write", "--stream", "fu", "--plan", plan, "--next", "M2");
+  run(h, e, "write", "--stream", "fu", "--plan", plan, "--next", "M2");
   assert.equal(runFu(e, "mark", "--plan", plan, "--item", "1", "--ticket", "fix-1").status, 0);
-  const r = run(e, "write", "--stream", "fu", "--plan", plan, "--next", "M2", "--status", "done");
+  const r = run(h, e, "write", "--stream", "fu", "--plan", plan, "--next", "M2", "--status", "done");
   assert.equal(r.status, 0, r.stderr);
 });
 
 test("write --status done --followups-deferred stores followups_deferred on the stream", () => {
   const { h, plan, e } = fuEnv(FU_PLAN);
-  const r = run(e, "write", "--stream", "fu", "--plan", plan, "--next", "M2", "--status", "done", "--followups-deferred", "owner: not now");
+  const r = run(h, e, "write", "--stream", "fu", "--plan", plan, "--next", "M2", "--status", "done", "--followups-deferred", "owner: not now");
   assert.equal(r.status, 0, r.stderr);
   const s = stream(h, "fu");
   assert.equal(s.status, "done");
@@ -1561,34 +1569,34 @@ test("write --status done --followups-deferred stores followups_deferred on the 
 
 test("write --status done on a plan without a follow-ups list: unchanged, exit 0", () => {
   const { h, plan, e } = fuEnv("# plan\n## Handoff\n- Done: nothing\n- Next: start\n");
-  assert.equal(run(e, "write", "--stream", "fu", "--plan", plan, "--next", "M2", "--status", "done").status, 0);
+  assert.equal(run(h, e, "write", "--stream", "fu", "--plan", plan, "--next", "M2", "--status", "done").status, 0);
 });
 
 test("write --status done on a plan with no Handoff section: unchanged, exit 0", () => {
   const { h, plan, e } = fuEnv("# plan\n- Done: nothing\n");
-  assert.equal(run(e, "write", "--stream", "fu", "--plan", plan, "--next", "M2", "--status", "done").status, 0);
+  assert.equal(run(h, e, "write", "--stream", "fu", "--plan", plan, "--next", "M2", "--status", "done").status, 0);
 });
 
 test("done refuses open follow-ups: exit 5", () => {
   const { h, plan, e } = fuEnv(FU_PLAN);
-  run(e, "write", "--stream", "fu", "--plan", plan, "--next", "M2");
-  const r = run(e, "done", "--stream", "fu");
+  run(h, e, "write", "--stream", "fu", "--plan", plan, "--next", "M2");
+  const r = run(h, e, "done", "--stream", "fu");
   assert.equal(r.status, 5);
   assert.match(r.stderr, /1 open follow-ups/);
 });
 
 test("done passes when all follow-ups are marked", () => {
   const { h, plan, e } = fuEnv(FU_PLAN);
-  run(e, "write", "--stream", "fu", "--plan", plan, "--next", "M2");
+  run(h, e, "write", "--stream", "fu", "--plan", plan, "--next", "M2");
   assert.equal(runFu(e, "mark", "--plan", plan, "--item", "1", "--ticket", "fix-1").status, 0);
-  assert.equal(run(e, "done", "--stream", "fu").status, 0);
+  assert.equal(run(h, e, "done", "--stream", "fu").status, 0);
   assert.equal(stream(h, "fu").status, "done");
 });
 
 test("done --followups-deferred passes and stores followups_deferred", () => {
   const { h, plan, e } = fuEnv(FU_PLAN);
-  run(e, "write", "--stream", "fu", "--plan", plan, "--next", "M2");
-  const r = run(e, "done", "--stream", "fu", "--followups-deferred", "owner: later");
+  run(h, e, "write", "--stream", "fu", "--plan", plan, "--next", "M2");
+  const r = run(h, e, "done", "--stream", "fu", "--followups-deferred", "owner: later");
   assert.equal(r.status, 0, r.stderr);
   const s = stream(h, "fu");
   assert.equal(s.status, "done");
@@ -1598,10 +1606,10 @@ test("done --followups-deferred passes and stores followups_deferred", () => {
 
 test("--followups-deferred bare flag or empty value: exit 2", () => {
   const { h, plan, e } = fuEnv(FU_PLAN);
-  run(e, "write", "--stream", "fu", "--plan", plan, "--next", "M2");
-  assert.equal(run(e, "write", "--stream", "fu", "--plan", plan, "--next", "M2", "--status", "done", "--followups-deferred").status, 2);
-  assert.equal(run(e, "write", "--stream", "fu", "--plan", plan, "--next", "M2", "--status", "done", "--followups-deferred", "").status, 2);
-  assert.equal(run(e, "done", "--stream", "fu", "--followups-deferred").status, 2);
+  run(h, e, "write", "--stream", "fu", "--plan", plan, "--next", "M2");
+  assert.equal(run(h, e, "write", "--stream", "fu", "--plan", plan, "--next", "M2", "--status", "done", "--followups-deferred").status, 2);
+  assert.equal(run(h, e, "write", "--stream", "fu", "--plan", plan, "--next", "M2", "--status", "done", "--followups-deferred", "").status, 2);
+  assert.equal(run(h, e, "done", "--stream", "fu", "--followups-deferred").status, 2);
 });
 
 // Regression: a real plan whose Handoff lists 11 follow-ups, all ticketed, open: 0 —
@@ -1615,5 +1623,5 @@ test("gate regression: 11 ticketed follow-ups, open: 0, write --status done pass
   assert.equal(o.items.length, 11);
   assert.equal(o.open, 0);
   for (const it of o.items) assert.equal(it.state, "ticketed");
-  assert.equal(run(e, "write", "--stream", "fu", "--plan", plan, "--next", "M2", "--status", "done").status, 0);
+  assert.equal(run(h, e, "write", "--stream", "fu", "--plan", plan, "--next", "M2", "--status", "done").status, 0);
 });

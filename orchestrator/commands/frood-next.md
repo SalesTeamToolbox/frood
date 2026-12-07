@@ -18,6 +18,15 @@ Do not /clear an existing session into it.
 The tab title is set by the `orchestrator-handoff.js` hook to `[<stream>] <repo>: <module> — <what>` (truncated to
 60 chars). This helps distinguish which stream a tab belongs to.
 
+<!-- Repo scope (owner rule, 2026-12-03): an orchestrator picks up only streams/tickets of the repo it runs in.
+   "Current repo" = `git rev-parse --show-toplevel` of the cwd (realpath'd); cwd not in a git repo means nothing is
+   in scope. A stream is in scope when its `repo` equals the current repo; an empty-`repo` stream is in scope only
+   when its `plan` resolves inside the current repo, otherwise fail closed. The behaviour is gated on
+   `repo_scoped_streams` (default true) in `orchestrator/bin/settings.mjs`; `settings.mjs set repo_scoped_streams
+   false` restores today's global behaviour (the off switch, also noted in the Standing rules).
+   A stream outside this repo: `show --stream <n>`, `claim`, `consume` exit 7 with
+   `handoff: stream <n> belongs to <repo> — this orchestrator runs in <cwd repo>; cross-repo work goes to
+   /frood-ticket <repo>` — run `/frood-ticket <repo> <task>` for that repo's next orchestrator, then stop. -->
 1. An explicit name: `$ARGUMENTS` is a stream name when it matches `^[a-z0-9][a-z0-9-]{0,39}$` and
    `~/.config/orchestrator/streams/<name>.json` exists. With a name, run
    `node {{ORCH_REPO}}/bin/handoff.mjs show --stream <name>`.
@@ -25,8 +34,11 @@ The tab title is set by the `orchestrator-handoff.js` hook to `[<stream>] <repo>
    - Otherwise (pending, consumed or stale) use that stream and continue at step 3 (claim it).
 2. No name: run `node {{ORCH_REPO}}/bin/handoff.mjs show`.
    - Exit 0 printed one pending stream as JSON: use it and continue at step 3 (claim it).
-   - Exit 1 is either no handoff or the table of every stream. Show the table and ask the owner which stream to
-     continue. That is not the same as "no handoff" - never guess a stream, and never start other work first.
+   - Exit 1 is either no handoff or the table of only this repo's in-scope streams. The table ends with
+     `N stream(s) in other repos hidden (--all-repos to list)` when N>0 — those are not this orchestrator's to
+     pick up; cross-repo work goes to `/frood-ticket <repo> <task>`. Show the table and ask the owner which stream
+     to continue. That is not the same as "no handoff" - never guess a stream, and never start other work first.
+   - Use `--all-repos` only for read-only inspection of every stream on the box.
    - Exit 1 may also end with `unstreamed tickets in <cwd>:` - tickets on this repo's board (or hand-written files
      under `.opencode/board/tickets/`) that no stream names. Offer those alongside the streams, by id, saying which
      are `queued, not in any stream` and which are `hand-written, not on the board`. If the owner picks one:
