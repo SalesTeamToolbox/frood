@@ -612,6 +612,7 @@ decides: an idle holder session is "waiting on you" (notice text + cc/oc/other/c
 sibling traps: orchestrator/bin/desk.mjs (holder paging, `pageOrphanOrParent`, `cmdResolve`, sweepOrphans, pruneOrphanLedger, status), orchestrator/bin/launch-config.mjs ({session} substitution)
 trap: tests must set ORCH_NO_NOTIFY=1; notify-send is refused under tmp ORCH_HOME (`notifyRefusedUnderTmp` in desk.mjs and orphan-notice.mjs, opt-in ORCH_TEST_ALLOW_NOTIFY=1 for the tests that assert the notice path), so a temp ORCH_HOME fixture can never page the owner's desktop
 trap: an idle Claude Code holder is alive but unreachable by peer-mail, so the page is right to fire but its text must say "waiting on you", not "no live session"
+trap: `dpage` and `sweepDriven`'s driven-stall append refuse to write an escalation row for a stream that has no `<name>.json` under the current `orchRoot()` streams dir (test-leak backstop, 2026-12-03 m6a): they log `daemon: escalation refused: no stream <name> under <home>` instead. The desk-driven-wake and desk-daemon tests assert the real-home escalations.jsonl is byte-identical (filtered to tmp-named/streamless rows) before and after each file.
 
 ### desk start queue
 handler: orchestrator/bin/desk.mjs `cmdEnqueue` / `cmdQueue` / `cmdDequeue` (CLI), `sweepStartQueue` (daemon tick, after sweepOrphans), `queueMergeFor` (doMerge guard), `queueNotifyTargets` (who is woken)
