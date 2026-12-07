@@ -77,6 +77,14 @@ export function ledgerTick(deps = {}) {
  * other tick does nothing. Every failure returns `{ran: false}` silently — the tick never
  * changes desk-check output or exit codes.
  */
+// How long the synchronous fallback is allowed to block this tick. The probe's own per-model
+// cap is 90 s; ORCH_PROBE_TIMEOUT_MS overrides it (tests use a tiny value so a slow or missing
+// `opencode` cannot stall the suite). A missing or failing probe never fails the tick.
+const probeTimeoutMs = () => {
+  const n = Number(process.env.ORCH_PROBE_TIMEOUT_MS);
+  return Number.isFinite(n) && n > 0 ? n : 90000;
+};
+
 export function goResetProbeTick(deps = {}) {
   try {
     const now = deps.now ?? Date.now();
@@ -84,7 +92,27 @@ export function goResetProbeTick(deps = {}) {
     const statePath = deps.statePath ?? path.join(orchDir(), "go-reset-probe.json");
     const run = deps.run ?? (() => {
       const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), "router-health.mjs");
-      spawn(process.execPath, [bin, "--probe"], { detached: true, stdio: "ignore", windowsHide: true }).on("error", () => {}).unref();
+      // The desk-check systemd oneshot exits after launching this tick, and systemd then kills
+      // its whole cgroup — a detached spawn of this process dies with it (same class as the
+      // cc-handover-m2 senior blocker). Launch the probe in its own user unit
+      // (`systemd-run --user`) so it outlives the oneshot; when systemd-run is unavailable (no
+      // systemd, not booted) fall back to a bounded synchronous spawn that blocks this tick at
+      // most probeTimeoutMs(). Either way the tick never waits meaningfully, never throws, and
+      // never changes desk-check output or exit codes.
+      if (process.env.ORCH_NO_SYSTEMD !== "1") {
+        try {
+          const srArgs = ["--user"];
+          if (typeof process.env.ORCH_HOME === "string" && process.env.ORCH_HOME) {
+            srArgs.push("--setenv", `ORCH_HOME=${process.env.ORCH_HOME}`);
+          }
+          srArgs.push(process.execPath, bin, "--probe");
+          const sr = spawnSync("systemd-run", srArgs, { stdio: "ignore", windowsHide: true });
+          if (sr.status === 0) return; // its own user unit: outlives the oneshot desk-check service
+        } catch { /* systemd-run unavailable: fall through to the sync fallback */ }
+      }
+      try {
+        spawnSync(process.execPath, [bin, "--probe"], { stdio: "ignore", windowsHide: true, timeout: probeTimeoutMs() });
+      } catch { /* a missing or failing probe never fails the tick */ }
     });
     const wb = weekBounds(now);
     if (!wb) return { ran: false };

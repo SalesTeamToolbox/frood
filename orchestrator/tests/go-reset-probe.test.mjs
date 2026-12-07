@@ -95,3 +95,40 @@ test("a tick with no new boundary never runs, even far inside the week", () => {
   assert.deepEqual(r, { ran: false, boundary: MON });
   assert.equal(runs, 0);
 });
+
+test("the default probe runner is bounded and never throws or changes the tick result", () => {
+  // No `run` stub: the default runner fires. systemd-run is disabled and the sync fallback is
+  // bounded at 1 ms, so a slow or missing `opencode` is killed at once and swallowed.
+  const statePath = tmpState();
+  fs.writeFileSync(statePath, JSON.stringify({ last_reset_probe: iso(MON) }) + "\n");
+  const after = MON + WEEK + 60_000; // due: a fresh boundary + one probe run
+  const savedSys = process.env.ORCH_NO_SYSTEMD;
+  const savedTo = process.env.ORCH_PROBE_TIMEOUT_MS;
+  process.env.ORCH_NO_SYSTEMD = "1";
+  process.env.ORCH_PROBE_TIMEOUT_MS = "1";
+  try {
+    const r = goResetProbeTick({ now: after, limits: {}, statePath }); // default runner, no stub
+    assert.deepEqual(r, { ran: true, boundary: MON + WEEK }, JSON.stringify(r));
+    assert.equal(JSON.parse(fs.readFileSync(statePath, "utf8")).last_reset_probe, iso(MON + WEEK));
+  } finally {
+    if (savedSys === undefined) delete process.env.ORCH_NO_SYSTEMD; else process.env.ORCH_NO_SYSTEMD = savedSys;
+    if (savedTo === undefined) delete process.env.ORCH_PROBE_TIMEOUT_MS; else process.env.ORCH_PROBE_TIMEOUT_MS = savedTo;
+  }
+});
+
+test("the default probe runner never throws when the boundary is not due", () => {
+  // No `run` stub and not due: the default runner is never invoked, nothing is spawned.
+  const statePath = tmpState();
+  fs.writeFileSync(statePath, JSON.stringify({ last_reset_probe: iso(MON + WEEK) }) + "\n");
+  const savedSys = process.env.ORCH_NO_SYSTEMD;
+  const savedTo = process.env.ORCH_PROBE_TIMEOUT_MS;
+  process.env.ORCH_NO_SYSTEMD = "1";
+  process.env.ORCH_PROBE_TIMEOUT_MS = "1";
+  try {
+    const r = goResetProbeTick({ now: MON + WEEK + 60_000, limits: {}, statePath });
+    assert.deepEqual(r, { ran: false, boundary: MON + WEEK }, JSON.stringify(r));
+  } finally {
+    if (savedSys === undefined) delete process.env.ORCH_NO_SYSTEMD; else process.env.ORCH_NO_SYSTEMD = savedSys;
+    if (savedTo === undefined) delete process.env.ORCH_PROBE_TIMEOUT_MS; else process.env.ORCH_PROBE_TIMEOUT_MS = savedTo;
+  }
+});
