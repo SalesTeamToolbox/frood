@@ -1543,7 +1543,27 @@ function adoptLegacyPaged(state) {
 // dpage itself enforces once-only: every call site may page unconditionally and a stuck key still
 // notifies exactly once, no matter which path (verdict, critic, resume, merge) hits it. Best effort
 // throughout: paging must never crash the loop.
+// True when `<name>.json` exists under the current `orchRoot()` streams dir. A stream with no
+// file there was never created (or ORCH_HOME points elsewhere): no escalation row may be
+// written for it — that is exactly how a test leak lands under the real home (stream m6a,
+// 2026-12-03). Return true when the file exists; the caller logs one line and refuses the row
+// otherwise. Mirrors `notifyRefusedUnderTmp`'s placement: check first, refuse before writing.
+function streamHasFile(name) {
+  try {
+    return fs.existsSync(path.join(streamsDir(), `${name}.json`));
+  } catch {
+    return false;
+  }
+}
+
 export function dpage(stream, key, reason) {
+  // A stream with no stream file under the current orchRoot() streams dir gets no escalation
+  // row: that is exactly how a test leak lands under the real home. Refuse the row and log
+  // one line instead of writing it.
+  if (!streamHasFile(stream)) {
+    console.error(`daemon: escalation refused: no stream ${stream} under ${orchRoot()}`);
+    return;
+  }
   const entry = { at: new Date().toISOString(), stream, key, reason };
   try {
     fs.mkdirSync(daemonDir(), { recursive: true });
@@ -3759,6 +3779,12 @@ export function sweepDriven(now = nowMs()) {
           touched = false;
         }
         if (!holder || !holder.alive || !touched) {
+          // A stream with no stream file under the current orchRoot() streams dir gets no
+          // escalation row: refuse it and log one line instead (test-leak backstop).
+          if (!streamHasFile(s.name)) {
+            console.error(`daemon: escalation refused: no stream ${s.name} under ${orchRoot()}`);
+            continue;
+          }
           const run = runOfKey(c.key) ?? c.key;
           const idle = fmtAge(now - entry.wake);
           const reason = `driven-stall ${run} idle ${idle} — /frood-next ${s.name}`;
