@@ -135,4 +135,6 @@ async function main(argv) {
 
 const isMain =
   process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname);
-if (isMain) process.exit(await main(process.argv.slice(2)));
+// No top-level await: handoff.mjs imports this module, and a top-level await would make every
+// module that imports it an async ESM graph that `require()` refuses (ERR_REQUIRE_ASYNC_MODULE).
+if (isMain) Promise.resolve(main(process.argv.slice(2))).then((code) => process.exit(code));
