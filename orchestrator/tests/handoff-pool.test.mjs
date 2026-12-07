@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { readStream } from "../bin/handoff.mjs";
+import { readStream, unhandled } from "../bin/handoff.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, "..");
@@ -106,4 +106,28 @@ test("pool verb refuses a missing stream and bad values", () => {
   assert.equal(run(h, "pool", "--stream", "s1").status, 2, "--pool required");
   run(h, "write", "--stream", "s6", "--plan", plan, "--next", "N");
   assert.equal(run(h, "pool", "--stream", "s6", "not-a-profile").status, 2);
+});
+
+test("pool-change event is bookkeeping: unhandled() is empty after pool", () => {
+  const { h, plan } = env();
+  run(h, "write", "--stream", "s7", "--plan", plan, "--next", "N");
+  assert.equal(run(h, "pool", "--stream", "s7", "claude").status, 0);
+  const uh = unhandled("s7");
+  assert.deepEqual(uh, [], `pool-change should be bookkeeping, got unhandled: ${JSON.stringify(uh)}`);
+});
+
+test("write --pool logs a pool-change event when the value changes", () => {
+  const { h, plan } = env();
+  // First write without --pool: pool_profile stays undefined, no change event
+  run(h, "write", "--stream", "s8", "--plan", plan, "--next", "N");
+  // Second write sets opencode: undefined → opencode, logs one change event
+  assert.equal(run(h, "write", "--stream", "s8", "--plan", plan, "--next", "N2", "--pool", "opencode").status, 0);
+  const evs = events(h, "s8");
+  const changes = evs.filter((e) => e.kind === "pool-change");
+  assert.equal(changes.length, 1, `expected 1 pool-change event, got ${changes.length}`);
+  assert.equal(changes[0].pool_profile, "opencode");
+  // omitting --pool does not log another event
+  assert.equal(run(h, "write", "--stream", "s8", "--plan", plan, "--next", "N3").status, 0);
+  const evs2 = events(h, "s8");
+  assert.equal(evs2.filter((e) => e.kind === "pool-change").length, 1, "no new pool-change when value unchanged");
 });

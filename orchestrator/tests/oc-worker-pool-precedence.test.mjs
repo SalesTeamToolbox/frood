@@ -35,7 +35,7 @@ function baseEnv(h, extra = {}) {
   const e = { ...process.env, ORCH_HOME: h, ORCH_NO_PACE: "1", ORCH_NO_GO_PACE: "1", ORCH_NO_PROCTREE: "1", ORCH_CC_POLL_MS: "50", FAKE_CC_MAX_MS: "60000", FAKE_OC_MAX_MS: "60000", ...extra };
   delete e.WORKER_SLOTS;
   delete e.ORCH_POOL_PROFILE;
-  for (const [k, v] of Object.entries(extra)) e[k] = v;
+  for (const [k, v] of Object.entries(extra)) v === undefined ? delete e[k] : (e[k] = v);
   return e;
 }
 function streamFile(h, name, poolProfile) {
@@ -96,4 +96,41 @@ test("opencode stream receipt records pool_profile opencode and never prepends c
   assert.equal(r.receipt.agent, "worker-nvidia", JSON.stringify(r.receipt));
   assert.equal(r.receipt.pool_profile, "opencode");
   assert.equal(r.receipt.cc_pace.prepended, false);
+});
+
+test("opencode: worker-nvidia dropped twice is removed from the chain (nvidiaDropCount applies)", () => {
+  const h = tmp();
+  streamFile(h, "w", "opencode");
+  // Two prior worker-nvidia drop receipts in the run dir
+  const runDir = path.join(h, "run");
+  fs.mkdirSync(runDir, { recursive: true });
+  for (let i = 0; i < 2; i++) {
+    fs.writeFileSync(path.join(runDir, `worker-r${i + 1}.md.receipt.json`), JSON.stringify({ agent: "worker-nvidia", exit: "stalled" }));
+  }
+  const r = ocwStream(h, "w", ["--role", "worker"]);
+  assert.equal(r.receipt.agent, "worker", `expected worker (nvidia dropped), got ${JSON.stringify(r.receipt)}`);
+  assert.equal(r.receipt.pool_profile, "opencode");
+});
+
+test("claude + pace over: exit 6 before launch, no OpenCode spawn", () => {
+  const h = tmp();
+  streamFile(h, "w", "claude");
+  const fake = path.join(h, "fake-pace.mjs");
+  fs.writeFileSync(fake, `console.log(JSON.stringify(${JSON.stringify({ state: "over", line: "OVER wk 90%" })}));\nprocess.exit(0);\n`);
+  const r = ocwStream(h, "w", ["--role", "worker"], { ORCH_PACE_BIN: fake, ORCH_NO_PACE: undefined });
+  assert.equal(r.status, 6, `expected exit 6: ${r.stderr} ${r.stdout}`);
+  assert.ok(r.stderr.includes("pace"), `expected pace message in stderr: ${r.stderr}`);
+  assert.ok(r.stderr.includes("claude"), `expected claude message in stderr: ${r.stderr}`);
+  // No receipt was written (launch refused before spawning)
+  assert.equal(r.receipt, null);
+});
+
+test("pointer exists but is unparseable JSON: exit 2 with clear message", () => {
+  const h = tmp();
+  const dir = path.join(h, ".config", "orchestrator", "streams");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "w.json"), "{ not valid json");
+  const r = ocwStream(h, "w", ["--role", "worker"]);
+  assert.equal(r.status, 2, r.stderr + r.stdout);
+  assert.ok(r.stderr.includes("pointer") || r.stderr.includes("JSON"), `expected clear pointer message: ${r.stderr}`);
 });

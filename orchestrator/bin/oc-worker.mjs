@@ -175,6 +175,8 @@
 //   any `--session` launch never pace-prepend. A `--role <r> --session <id>` (r in the table) whose id does not
 //   start with `ses_` is a Claude session: the chain becomes [<r's cc agent>, <today's chain>] so the resume goes
 //   to that cc agent, in every pace state, without a pace decision; a `ses_` id keeps today's chain.
+//   Pool profile pinning applies only to `--role` launches: `--agent`/`--fallback` bypass the profile and run
+//   the named agents regardless of the stream's `pool_profile`. Use `--role` to pin a stream to one harness.
 //   With --vision (or an image Mandate) cc-worker counts as vision-capable; a first hop that is not the agent
 //   gets cc_pace {state, weekly, projected, at, prepended, role, shadow} (role: the --role, null for --agent) and
 //   go_pace {state, mode, line, at, reason, reordered, would_chain} (go-pacing G4b shadow: read once per launch
@@ -200,7 +202,7 @@ export { suiteLockState };
 import { diff, homeDir } from "./install.mjs";
 import { agentModel, classify, isDown, isPolicyFree, markDown, markGroupDown, markUp, modelAllowed, policyReason, providerOf, hasRestrictivePolicy, readHealth, isCcPool } from "./pool-health.mjs";
 import crypto from "node:crypto";
-import { appendEvent, atomicWrite, streamsDir, readStream } from "./handoff.mjs";
+import { appendEvent, atomicWrite, streamsDir } from "./handoff.mjs";
 import { workerOutcome } from "./outcome.mjs";
 import { CHAINS, chainFor, PROFILES, profileChain, POOL_PROFILES } from "./chains.mjs";
 import { readPace, readGoPace, paceChain, ccPaceRecord, goPaceRecord, pacedChain, PACE_POLICY } from "./pace-read.mjs";
@@ -411,13 +413,25 @@ export function args(argv, opts = {}) {
     else throw new Error(`unknown flag ${k}`);
   }
   // pool profile: ORCH_POOL_PROFILE wins, else the --stream pointer's pool_profile field, else `auto`
-  // (a missing or unreadable pointer reads as `auto` — backward compatible). An invalid value is a usage error.
+  // (a missing pointer reads as `auto` — backward compatible). When the pointer exists but cannot be
+  // read or parsed, refuse to launch (exit 2) rather than silently falling back to auto and re-enabling
+  // cross-harness hopping. An invalid value is a usage error.
   let profile = "auto";
-  try {
-    profile = process.env.ORCH_POOL_PROFILE ?? (a.stream ? readStream(a.stream)?.pool_profile : undefined) ?? "auto";
-  } catch {
-    profile = "auto";
+  if (process.env.ORCH_POOL_PROFILE === undefined && a.stream) {
+    const streamPath = path.join(streamsDir(), `${a.stream}.json`);
+    if (fs.existsSync(streamPath)) {
+      let raw;
+      try { raw = fs.readFileSync(streamPath, "utf8"); } catch {
+        throw new Error(`stream ${a.stream} pointer is unreadable — refusing to launch`);
+      }
+      let s;
+      try { s = JSON.parse(raw); } catch {
+        throw new Error(`stream ${a.stream} pointer is not valid JSON — refusing to launch`);
+      }
+      profile = s.pool_profile ?? "auto";
+    }
   }
+  if (process.env.ORCH_POOL_PROFILE !== undefined) profile = process.env.ORCH_POOL_PROFILE;
   if (!POOL_PROFILES.includes(profile)) throw new Error(`invalid pool profile ${JSON.stringify(profile)}; expected ${POOL_PROFILES.join(", ")}`);
   a.poolProfile = profile;
 
@@ -430,11 +444,25 @@ export function args(argv, opts = {}) {
     if (Array.isArray(opts.chain) && opts.chain.length) {
       chain = [...opts.chain]; // detached child: the launcher's decision, never a second pace read
     } else if (a.poolProfile !== "auto") {
-      // One pool only: scout/orchestrator under `claude` have no cc twin → empty chain → exit 6 no-healthy-pool
-      // at launch instead of hopping to the OpenCode pools.
-      chain = profileChain(a.poolProfile, a.role);
-      a.pacePrepended = false;
-      a.goRoute = { reordered: false, would_chain: null };
+      if (a.poolProfile === "claude") {
+        // One pool only: scout/orchestrator under claude have no cc twin → empty chain → exit 6
+        // no-healthy-pool at launch instead of hopping to the OpenCode pools.
+        chain = profileChain(a.poolProfile, a.role);
+        a.pacePrepended = false;
+        a.goRoute = { reordered: false, would_chain: null };
+      } else {
+        // opencode: today's CHAINS, cc agents never prepended, but Go-pace reorder still applies.
+        chain = chainFor(a.role); // throws on unknown role
+        const provisionalOut = a.out || path.join(path.dirname(path.resolve(a.prompt)), `${chain[0]}-out.md`);
+        const outDir = path.dirname(path.resolve(provisionalOut));
+        if (chain[0] === "worker-nvidia" && nvidiaDropCount(outDir) >= 2) chain = chain.slice(1);
+        const pace = typeof opts.pace === "function" ? opts.pace() : opts.pace;
+        const goPace = typeof opts.goPace === "function" ? opts.goPace() : opts.goPace;
+        const route = pacedChain(a.role, chain, { cc: pace, go: goPace, session: false, profile: "opencode" });
+        chain = route.chain;
+        a.pacePrepended = route.prepended === true;
+        a.goRoute = { reordered: route.reordered === true, would_chain: route.would_chain };
+      }
     } else {
       chain = chainFor(a.role); // throws on unknown role
       const provisionalOut = a.out || path.join(path.dirname(path.resolve(a.prompt)), `${chain[0]}-out.md`);
@@ -2932,6 +2960,13 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   a.goPace = inherited ? inherited.go_pace : goPaceRecord(goPace(), a.goRoute); // the launch's one Go pace read, on every receipt
   // cc-senior runs opus while fable is over pace: from the same single read (a detached child inherits it).
   a.fableOver = inherited ? inherited.fable_over === true : pace()?.fable?.state === "over";
+  // A claude-pinned stream must not hop to OpenCode: if the cc pace is over, refuse the launch with a
+  // clear message instead of spawning an OpenCode agent. (--agent/--fallback launches bypass the
+  // profile entirely; only --role launches are pinned — see rules/01-orchestrator-models.md.)
+  if (a.poolProfile === "claude" && a.ccPace.state === "over") {
+    console.error(`oc-worker: stream pinned to the claude pool but Claude pace is ${a.ccPace.line || a.ccPace.reason}; refusing to launch (no cc agent available)`);
+    process.exit(6);
+  }
   // Resolve the fixed/dynamic slot decision once at startup; a usage error exits 2.
   let slotCfg;
   try {

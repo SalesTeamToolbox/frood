@@ -652,7 +652,7 @@ export function appendAck(name, key, action = "", { resolved = false, ticket } =
 // 2026-11-25 a `child` event reached the desk's decideStep and paged "ESCALATE unknown-event child:…".
 // `claim` (handoff.mjs claim) records who held the stream, for /frood-learn: also never something to act on.
 export const isBookkeepingEvent = (e) =>
-  e?.kind === "queued" || e?.kind === "child" || e?.event === "child" || e?.kind === "claim" || e?.event === "claim";
+  e?.kind === "queued" || e?.kind === "child" || e?.event === "child" || e?.kind === "claim" || e?.event === "claim" || e?.kind === "pool-change";
 export function unhandled(name) {
   const acks = readAcks(name);
   return readEvents(name).filter((e) => !isBookkeepingEvent(e) && !acks.has(e.key));
@@ -737,6 +737,11 @@ export function writeStream(name, fields = {}) {
       obj.pool_profile = cur.pool_profile; // preserve an existing profile; a missing field reads as `auto`
     }
     saveStream(name, obj);
+    // Log a pool-change event when --pool actually changes the profile (bookkeeping: the desk must not
+    // page on it). appendEvent would re-acquire the stream lock, so append directly under this lock.
+    if (fields.pool !== undefined && cur?.pool_profile !== fields.pool) {
+      fs.appendFileSync(eventsFile(name), JSON.stringify({ key: `pool-change:${name}:${Date.now()}`, kind: "pool-change", stream: name, pool_profile: fields.pool, at: now }) + "\n");
+    }
     return obj;
   });
 }
@@ -1300,8 +1305,6 @@ function main(argv) {
       return cmdWrite(a, checkName(name));
     case "note":
       return cmdNote(a, checkName(name));
-    case "pool":
-      return cmdPool(a);
     case "show":
       return cmdShow(a);
     case "consume":

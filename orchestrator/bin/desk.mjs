@@ -115,7 +115,7 @@ import { holderSession, openEscalations, orphanLedgerKey, parentSession, resolve
 export { streamOrphaned } from "./orphan.mjs";
 import { killPid, processStart, isZombie, sameStart } from "./proc-tree.mjs";
 import { agentModel, isPolicyFree, isDown, modelAllowed, policyReason } from "./pool-health.mjs";
-import { chainFor } from "./chains.mjs";
+import { chainFor, profileChain } from "./chains.mjs";
 import { slotConfig, readSample, allowedSlots, heldCount } from "./slots.mjs";
 import { readPace } from "./pace-read.mjs";
 import { statusLine as paceStatusLine } from "./cc-pace.mjs";
@@ -3981,13 +3981,27 @@ async function verdictFlow(stream, key, state) {
       dpage(stream, key, `findings-hashed ${alt}`);
       return { stream, key, line: "", outcome: "findings-hashed", detail: altHashed.why };
     }
+    // Build the retry chain from the stream's pool profile (auto = CHAINS.critic, claude = cc-critic
+    // only, opencode = CHAINS.critic with cc never prepended), minus the failed run's agent. If the
+    // profile chain is empty (e.g. cc-critic failed on a claude stream), page instead of hopping to
+    // another harness. This check runs before the dry-run early return so a claude stream always
+    // pages rather than hopping to OpenCode.
+    const failed = (events.get(key) ?? {}).agent || null;
+    let chain;
+    const streamState = readStream(stream);
+    const profile = streamState ? (streamState.pool_profile ?? "auto") : "auto";
+    if (profile !== "auto") {
+      chain = profileChain(profile, "critic").filter((a) => failed ? a !== failed : true);
+    } else {
+      chain = chainFor("critic").filter((a) => failed ? a !== failed : true);
+    }
+    if (chain.length === 0) {
+      dpage(stream, key, `critic-retry-no-agent ${profile}`);
+      return { stream, key, line: "", outcome: "paged" };
+    }
     state.retries[retryId] = (state.retries[retryId] ?? 0) + 1;
     writeDaemonState(state);
     if (DAEMON_DRY()) return { stream, key, line: "retry critic", outcome: "critic-retry" };
-    // Build the retry chain from CHAINS.critic with the failed run's agent removed (the run-done event's `agent`;
-    // if unknown, remove nothing), then spawn `--agent <first> --fallback <rest>`.
-    const failed = (events.get(key) ?? {}).agent || null;
-    const chain = chainFor("critic").filter((a) => failed ? a !== failed : true);
     const [retryAgent, ...retryFallback] = chain;
     detached(process.execPath, [OC_WORKER, "--agent", retryAgent, "--fallback", retryFallback.join(","), "--dir", ticket.worktree, "--prompt", promptFor(ticket, findings), "--out", alt, "--stream", stream]);
     if (!(await awaitQueued(stream, runIdOf(alt)))) {

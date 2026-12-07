@@ -299,6 +299,58 @@ test("under + claude stream + critic -> allow (claude stream may spawn cc agents
   assertAllow(r, "claude stream critic under");
 });
 
+test("under + opencode stream + worker -> deny without reading pace (slow pace binary)", () => {
+  const { home } = makeHome(false);
+  // pace binary that would never respond; opencode short-circuits before readPace, so no hang
+  const slow = path.join(home, "slow-pace.mjs");
+  fs.writeFileSync(slow, `setTimeout(() => {}, 60000);\n`);
+  streamHome(home, "opencode");
+  const r = runHook(home, slow, agentInput({ subagent_type: "worker" }), { timeoutMs: 1000 });
+  const reason = assertDeny(r, "opencode stream worker under (no pace read)", ["oc-worker.mjs", "--role worker"]);
+  assert.ok(reason.includes("pool_profile opencode") || reason.includes("pinned to the opencode pool"), reason);
+});
+
+test("unknown + opencode stream + critic -> deny without reading pace (slow pace binary)", () => {
+  const { home } = makeHome(false);
+  const slow = path.join(home, "slow-pace.mjs");
+  fs.writeFileSync(slow, `setTimeout(() => {}, 60000);\n`);
+  streamHome(home, "opencode");
+  const r = runHook(home, slow, agentInput({ subagent_type: "critic" }), { timeoutMs: 1000 });
+  assertDeny(r, "opencode stream critic unknown (no pace read)", ["oc-worker.mjs", "--role critic"]);
+});
+
+test("missing stream file + over + deny role -> normal pace logic (deny), no crash", () => {
+  const { home, pace } = makeHome();
+  // no stream files at all: held is null, falls through to pace gate; over + worker => deny
+  const r = runHook(home, pace, agentInput({ subagent_type: "worker" }));
+  assertDeny(r, "no claim stream, normal pace deny", ["--role worker", OVER_LINE]);
+});
+
+test("corrupt stream file + over + deny role -> normal pace logic (deny), no crash", () => {
+  const { home, pace } = makeHome();
+  const dir = path.join(home, ".config", "orchestrator", "streams");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "s-corrupt.json"), "{ not valid json");
+  streamHome(home, "opencode"); // valid stream with held_session=SESSION, but pool is opencode → short-circuits before pace
+  // Use a stream that does NOT match our session so held is null → falls through to pace gate
+  const r = runHook(home, pace, agentInput({ subagent_type: "worker", session_id: "other-session" }));
+  assertDeny(r, "corrupt stream file, normal pace deny", ["--role worker", OVER_LINE]);
+});
+
+test("no-claim stream (exists but held_session differs) + over + deny role -> normal pace logic (deny)", () => {
+  const { home, pace } = makeHome();
+  // stream exists but held_session is a different session → held is null for our session
+  const dir = path.join(home, ".config", "orchestrator", "streams");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "s-other.json"), JSON.stringify({
+    name: "s-other", status: "active", next: "", done: "", waiting: "",
+    written_at: new Date().toISOString(), written_by: "", consumed_at: null, done_at: null,
+    held_by: "oc", held_session: "other-session", held_at: new Date().toISOString(), pool_profile: "opencode",
+  }) + "\n");
+  const r = runHook(home, pace, agentInput({ subagent_type: "worker" }));
+  assertDeny(r, "no claim for our session, normal pace deny", ["--role worker", OVER_LINE]);
+});
+
 // ---------------------------------------------------------------- fails open
 
 test("fake exits 1 -> allow", () => {
