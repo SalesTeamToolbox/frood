@@ -95,7 +95,7 @@ const acksFile = (name) => path.join(streamsDir(), `${name}.acks.jsonl`);
 const leaseFile = (name) => path.join(streamsDir(), `${name}.lease.jsonl`);
 const lockDir = (name) => path.join(streamsDir(), `${name}.lock`);
 
-function checkName(name) {
+export function checkName(name) {
   if (typeof name !== "string" || !NAME_RE.test(name)) throw new Error(`bad stream name ${JSON.stringify(name)}`);
   return name;
 }
@@ -730,17 +730,30 @@ export function writeStream(name, fields = {}) {
     if (cur?.noted_at) obj.noted_at = cur.noted_at;
     for (const k of LEASE_KEYS) obj[k] = cur?.[k] ?? null;
     obj.followups_deferred = fields.followupsDeferred !== undefined ? fields.followupsDeferred : (cur?.followups_deferred ?? null);
-    if (fields.pool !== undefined) {
-      if (!POOL_PROFILES.includes(fields.pool)) throw new Error(`bad --pool ${fields.pool}; expected ${POOL_PROFILES.join(", ")}`);
-      obj.pool_profile = fields.pool;
+    // Resolve the effective pool from --pool and the --claude/--opencode aliases. Both aliases together,
+    // or an alias conflicting with a --pool value, is a usage error.
+    let pool = fields.pool;
+    if (fields.claude && fields.opencode) throw new Error("--claude and --opencode cannot be passed together");
+    if (fields.claude) {
+      if (pool !== undefined && pool !== "claude") throw new Error(`--claude conflicts with --pool ${pool}; pass one only`);
+      pool = "claude";
+    }
+    if (fields.opencode) {
+      if (pool !== undefined && pool !== "opencode") throw new Error(`--opencode conflicts with --pool ${pool}; pass one only`);
+      pool = "opencode";
+    }
+    if (pool !== undefined) {
+      if (!POOL_PROFILES.includes(pool)) throw new Error(`bad --pool ${pool}; expected ${POOL_PROFILES.join(", ")}`);
+      obj.pool_profile = pool;
     } else if (cur?.pool_profile !== undefined) {
       obj.pool_profile = cur.pool_profile; // preserve an existing profile; a missing field reads as `auto`
     }
     saveStream(name, obj);
-    // Log a pool-change event when --pool actually changes the profile (bookkeeping: the desk must not
+    // Log a pool-change event when the profile actually changes (bookkeeping: the desk must not
     // page on it). appendEvent would re-acquire the stream lock, so append directly under this lock.
-    if (fields.pool !== undefined && cur?.pool_profile !== fields.pool) {
-      fs.appendFileSync(eventsFile(name), JSON.stringify({ key: `pool-change:${name}:${Date.now()}`, kind: "pool-change", stream: name, pool_profile: fields.pool, at: now }) + "\n");
+    const previous = cur?.pool_profile ?? "auto";
+    if (pool !== undefined && previous !== pool) {
+      fs.appendFileSync(eventsFile(name), JSON.stringify({ key: `pool-change:${name}:${Date.now()}`, kind: "pool-change", stream: name, pool_profile: pool, at: now }) + "\n");
     }
     return obj;
   });
@@ -986,7 +999,7 @@ function usage() {
   console.error(
     "usage: handoff.mjs write --stream <n> --plan <p> --next <text> [--done <text>] [--waiting <text>] [--repo <dir>]\n" +
       "                  [--status active|parked|done] [--written-by <id>] [--session <id>] [--release]\n" +
-      "                  [--pool auto|claude|opencode]\n" +
+      "                  [--pool auto|claude|opencode] [--claude | --opencode]\n" +
     "                  [--followups-deferred <reason>]   (only meaningful with --status done; see the follow-ups gate)\n" +
       "       handoff.mjs pool --stream <n> <auto|claude|opencode>   (writes pool_profile to the pointer and appends a pool-change event)\n" +
       "       handoff.mjs note --stream <n> [--next <text>] [--done <text>] [--waiting <text>]\n" +
@@ -1089,6 +1102,8 @@ function cmdWrite(a, name) {
     writtenBy: a.get("written-by"),
     by,
     pool: a.get("pool"),
+    claude: a.has("claude"),
+    opencode: a.has("opencode"),
     followupsDeferred: deferredInfo,
   });
   console.log(JSON.stringify(obj));

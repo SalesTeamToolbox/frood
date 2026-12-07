@@ -121,3 +121,36 @@ test("desk critic retry on a claude stream pages instead of hopping to OpenCode 
     process.env = saved;
   }
 });
+
+test("desk critic retry on a stream with an invalid pool_profile pages instead of throwing", async () => {
+  const h = tmp();
+  const plan = mkRepo(h);
+  writeStream(h, "s1", { pool_profile: "bogus" }); // invalid profile
+
+  // Run dir with ticket.json (worktree needed by the retry path)
+  const runDir = path.join(h, "run");
+  fs.mkdirSync(runDir, { recursive: true });
+  fs.writeFileSync(path.join(runDir, "ticket.json"), JSON.stringify({
+    ticket: "t1", worktree: h, branch: "b1", base: "abc", mandate: plan, report: path.join(runDir, "report.md")
+  }) + "\n");
+
+  const findings = path.join(runDir, "findings-r1.md"); // never written → no VERDICT → retry path
+
+  const saved = { ...process.env };
+  Object.assign(process.env, { ORCH_HOME: h, ORCH_DAEMON_DRY_RUN: "1", ORCH_NO_NOTIFY: "1" });
+  try {
+    // Append events with ORCH_HOME pointing at h
+    appendEvent("s1", {
+      key: "run:critic-r1:queued", kind: "queued", run: "critic-r1", out: findings,
+      agent: "critic", ticket: path.join(runDir, "ticket.json"),
+    });
+    appendEvent("s1", {
+      key: "run:critic-r1:done", kind: "run-done", run: "critic-r1", out: findings,
+      agent: "critic", exit: 1, outcome: "error", session: "ses_c",
+    });
+    const result = await handleEvent("s1", "run:critic-r1:done", undefined);
+    assert.equal(result.outcome, "paged", `invalid profile should page, got ${JSON.stringify(result)}`);
+  } finally {
+    process.env = saved;
+  }
+});

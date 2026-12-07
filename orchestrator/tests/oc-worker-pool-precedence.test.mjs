@@ -112,17 +112,45 @@ test("opencode: worker-nvidia dropped twice is removed from the chain (nvidiaDro
   assert.equal(r.receipt.pool_profile, "opencode");
 });
 
-test("claude + pace over: exit 6 before launch, no OpenCode spawn", () => {
+test("claude + pace over: exit 6 no-healthy-pool receipt, no OpenCode spawn", () => {
   const h = tmp();
   streamFile(h, "w", "claude");
   const fake = path.join(h, "fake-pace.mjs");
   fs.writeFileSync(fake, `console.log(JSON.stringify(${JSON.stringify({ state: "over", line: "OVER wk 90%" })}));\nprocess.exit(0);\n`);
   const r = ocwStream(h, "w", ["--role", "worker"], { ORCH_PACE_BIN: fake, ORCH_NO_PACE: undefined });
   assert.equal(r.status, 6, `expected exit 6: ${r.stderr} ${r.stdout}`);
-  assert.ok(r.stderr.includes("pace"), `expected pace message in stderr: ${r.stderr}`);
-  assert.ok(r.stderr.includes("claude"), `expected claude message in stderr: ${r.stderr}`);
-  // No receipt was written (launch refused before spawning)
-  assert.equal(r.receipt, null);
+  assert.equal(r.receipt.exit, "no-healthy-pool", `expected no-healthy-pool receipt: ${JSON.stringify(r.receipt)}`);
+  assert.equal(r.receipt.pool_profile, "claude");
+  assert.equal(r.receipt.attempts, 0);
+  assert.ok(r.receipt.errors.some((e) => /pace is over/.test(e)), `expected pace-over reason: ${JSON.stringify(r.receipt.errors)}`);
+  assert.ok(!r.receipt.repooled_from || !r.receipt.repooled_from.some((x) => /nvidia/.test(x.agent || "")), "no OpenCode hop");
+});
+
+test("claude + pace over with --agent launch bypasses the profile (no pre-launch check)", () => {
+  const h = tmp();
+  streamFile(h, "w", "claude");
+  const fake = path.join(h, "fake-pace.mjs");
+  fs.writeFileSync(fake, `console.log(JSON.stringify(${JSON.stringify({ state: "over", line: "OVER wk 90%" })}));\nprocess.exit(0);\n`);
+  // --agent launch bypasses the profile: pace over does not refuse it
+  const r = ocwStream(h, "w", ["--agent", "worker"], { ORCH_PACE_BIN: fake, ORCH_NO_PACE: undefined });
+  assert.ok(r.status === 0 || r.receipt.exit === "done-no-commit", `expected agent launch to proceed: ${JSON.stringify(r.receipt)}`);
+});
+
+test("invalid pool_profile value: exit 2 with clear message", () => {
+  const h = tmp();
+  const dir = path.join(h, ".config", "orchestrator", "streams");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "w.json"), JSON.stringify({ name: "w", pool_profile: "bogus" }));
+  const r = ocwStream(h, "w", ["--role", "worker"]);
+  assert.equal(r.status, 2, r.stderr + r.stdout);
+  assert.ok(r.stderr.includes("profile") || r.stderr.includes("bogus"), `expected profile message: ${r.stderr}`);
+});
+
+test("bad stream name: exit 2 with clear message", () => {
+  const h = tmp();
+  streamFile(h, "w", "claude");
+  const r = ocwStream(h, "Bad Name", ["--role", "worker"]);
+  assert.equal(r.status, 2, r.stderr + r.stdout);
 });
 
 test("pointer exists but is unparseable JSON: exit 2 with clear message", () => {

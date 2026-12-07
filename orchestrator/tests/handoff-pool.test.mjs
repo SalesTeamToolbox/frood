@@ -131,3 +131,37 @@ test("write --pool logs a pool-change event when the value changes", () => {
   const evs2 = events(h, "s8");
   assert.equal(evs2.filter((e) => e.kind === "pool-change").length, 1, "no new pool-change when value unchanged");
 });
+
+test("write --claude and --opencode are aliases for --pool", () => {
+  const { h, plan } = env();
+  assert.equal(run(h, "write", "--stream", "s9", "--plan", plan, "--next", "N", "--claude").status, 0);
+  assert.equal(stream(h, "s9").pool_profile, "claude");
+  assert.equal(run(h, "write", "--stream", "s9", "--plan", plan, "--next", "N2", "--opencode").status, 0);
+  assert.equal(stream(h, "s9").pool_profile, "opencode");
+});
+
+test("write --claude --opencode is a usage error", () => {
+  const { h, plan } = env();
+  run(h, "write", "--stream", "s10", "--plan", plan, "--next", "N");
+  assert.equal(run(h, "write", "--stream", "s10", "--plan", plan, "--next", "N2", "--claude", "--opencode").status, 2);
+  assert.equal(stream(h, "s10").pool_profile, undefined);
+});
+
+test("write --claude with conflicting --pool is a usage error", () => {
+  const { h, plan } = env();
+  run(h, "write", "--stream", "s11", "--plan", plan, "--next", "N");
+  assert.equal(run(h, "write", "--stream", "s11", "--plan", plan, "--next", "N2", "--claude", "--pool", "opencode").status, 2);
+  assert.equal(run(h, "write", "--stream", "s11", "--plan", plan, "--next", "N3", "--opencode", "--pool", "claude").status, 2);
+  assert.equal(stream(h, "s11").pool_profile, undefined);
+});
+
+test("write --pool auto on a pointer with no pool_profile logs no change event", () => {
+  const { h, plan } = env();
+  run(h, "write", "--stream", "s12", "--plan", plan, "--next", "N");
+  // --pool auto explicitly writes pool_profile: "auto", but it is not a change from the implicit default
+  assert.equal(run(h, "write", "--stream", "s12", "--plan", plan, "--next", "N2", "--pool", "auto").status, 0);
+  assert.equal(stream(h, "s12").pool_profile, "auto", "--pool auto writes the auto profile");
+  const evs = events(h, "s12");
+  const changes = evs.filter((e) => e.kind === "pool-change");
+  assert.equal(changes.length, 0, `auto on an unset pointer is no change, got ${changes.length}`);
+});

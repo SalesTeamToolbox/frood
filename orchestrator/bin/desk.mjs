@@ -3990,10 +3990,16 @@ async function verdictFlow(stream, key, state) {
     let chain;
     const streamState = readStream(stream);
     const profile = streamState ? (streamState.pool_profile ?? "auto") : "auto";
-    if (profile !== "auto") {
-      chain = profileChain(profile, "critic").filter((a) => failed ? a !== failed : true);
-    } else {
-      chain = chainFor("critic").filter((a) => failed ? a !== failed : true);
+    try {
+      if (profile !== "auto") {
+        chain = profileChain(profile, "critic").filter((a) => failed ? a !== failed : true);
+      } else {
+        chain = chainFor("critic").filter((a) => failed ? a !== failed : true);
+      }
+    } catch {
+      // An invalid pool_profile on the stream must not crash the desk: page instead.
+      dpage(stream, key, `critic-retry-invalid-profile ${profile}`);
+      return { stream, key, line: "", outcome: "paged" };
     }
     if (chain.length === 0) {
       dpage(stream, key, `critic-retry-no-agent ${profile}`);

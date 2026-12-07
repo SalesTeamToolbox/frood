@@ -351,6 +351,30 @@ test("no-claim stream (exists but held_session differs) + over + deny role -> no
   assertDeny(r, "no claim for our session, normal pace deny", ["--role worker", OVER_LINE]);
 });
 
+test("opencode stream + over + general-purpose opus -> deny (falls through to pace gate)", () => {
+  const { home, pace } = makeHome();
+  streamHome(home, "opencode");
+  const r = runHook(home, pace, agentInput({ subagent_type: "general-purpose", model: "opus" }));
+  assertDeny(r, "opencode built-in opus over", [OVER_LINE, `pass model: "haiku", or use scout`]);
+});
+
+test("opencode stream + over + general-purpose haiku -> allow (falls through to pace gate)", () => {
+  const { home, pace } = makeHome();
+  streamHome(home, "opencode");
+  const r = runHook(home, pace, agentInput({ subagent_type: "general-purpose", model: "haiku" }));
+  assertAllow(r, "opencode built-in haiku over");
+});
+
+test("opencode stream + over + critic (deny role) still denies without reading pace", () => {
+  const { home } = makeHome(false);
+  // pace binary that would never respond; opencode deny-role short-circuits before readPace
+  const slow = path.join(home, "slow-pace.mjs");
+  fs.writeFileSync(slow, `setTimeout(() => {}, 60000);\n`);
+  streamHome(home, "opencode");
+  const r = runHook(home, slow, agentInput({ subagent_type: "critic" }), { timeoutMs: 1000 });
+  assertDeny(r, "opencode stream critic deny (no pace read)", ["oc-worker.mjs", "--role critic"]);
+});
+
 // ---------------------------------------------------------------- fails open
 
 test("fake exits 1 -> allow", () => {
