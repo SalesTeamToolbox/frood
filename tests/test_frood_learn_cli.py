@@ -1281,6 +1281,9 @@ def test_handoff_claim_appends_claim_event(tmp_path):
         streams = home / ".config" / "orchestrator" / "streams"
         streams.mkdir(parents=True)
         bin_ = str(Path(__file__).resolve().parent.parent / "orchestrator" / "bin" / "handoff.mjs")
+        # Repo scope: handoff claim only accepts streams of the cwd's repo, so home is a git repo
+        # holding the plan and every handoff call runs from it.
+        subprocess.run(["git", "init", "-q"], cwd=home, check=True, timeout=30)
 
         def claim(*args, env_extra=None):
             env = {
@@ -1296,6 +1299,7 @@ def test_handoff_claim_appends_claim_event(tmp_path):
                 capture_output=True,
                 text=True,
                 env=env,
+                cwd=home,
                 timeout=30,
             )
 

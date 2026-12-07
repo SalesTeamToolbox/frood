@@ -178,7 +178,31 @@ test("list prints the effective settings as JSON", () => {
       auto_next_module: true,
       auto_push: true,
       fresh_successor: true,
+      repo_scoped_streams: true,
     });
+  });
+});
+
+test("repo_scoped_streams: default true with no settings file", () => {
+  withHome((h) => {
+    const r = cli(["get", "repo_scoped_streams"], h);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trim(), "true");
+    assert.equal(getSetting("repo_scoped_streams"), true);
+  });
+});
+
+test("repo_scoped_streams: set false then get prints false", () => {
+  withHome((h) => {
+    const set = cli(["set", "repo_scoped_streams", "false"], h);
+    assert.equal(set.status, 0, set.stderr);
+    const got = cli(["get", "repo_scoped_streams"], h);
+    assert.equal(got.status, 0, got.stderr);
+    assert.equal(got.stdout.trim(), "false");
+    assert.equal(getSetting("repo_scoped_streams"), false);
+    const list = JSON.parse(cli(["list"], h).stdout);
+    assert.equal(list.repo_scoped_streams, false);
+    assert.equal(list.auto_next_module, true);
   });
 });
 
