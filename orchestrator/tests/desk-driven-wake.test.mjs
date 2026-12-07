@@ -17,10 +17,10 @@ const require = createRequire(import.meta.url);
 // fails locally instead of launching a real oc-worker run (same trick as desk.test.mjs).
 const SAVED_OC_WORKER = process.env.ORCH_OC_WORKER;
 process.env.ORCH_OC_WORKER = path.join(os.tmpdir(), `orch-no-oc-worker-${process.pid}.mjs`);
-const { driveOnce, handleEvent, readDaemonState } = await import("../bin/desk.mjs");
+const { driveOnce, handleEvent, readDaemonState, cmdResolve } = await import("../bin/desk.mjs");
 if (SAVED_OC_WORKER === undefined) delete process.env.ORCH_OC_WORKER;
 else process.env.ORCH_OC_WORKER = SAVED_OC_WORKER;
-import { appendAck, appendEvent, orchRoot } from "../bin/handoff.mjs";
+import { appendAck, appendEvent, orchRoot, readAckLines } from "../bin/handoff.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DISPATCH_BIN = path.join(HERE, "..", "bin", "dispatch.mjs");
@@ -536,4 +536,69 @@ test("peer-mail-wake: a notice: subject stays quiet (control)", async () => {
   kill();
   const res = await waitWithTimeout(wait, 3000, "hook did not exit after kill");
   assert.equal(res.code, 0, `killed hook exited ${res.code} (${res.signal})`);
+});
+
+// ---------------------------------------------------------------- resolve: session-driven ACTION keys
+
+test("cmdResolve: a session-driven ACTION critic key resolves, clears its driven timer, and the next tick is silent", async () => {
+  const h = home();
+  const T0 = Date.now() + 5 * 60_000;
+  mkStream(h, "m6a", { held_by: "oc", held_session: HOLDER, held_at: at(T0 - 60_000) });
+  const mailbox = mkMailbox(h);
+  await wakeAt(h, T0, mailbox); // wake mail + driven timer entry exist
+  const key = "run:t1/worker-r1:done";
+  const saved = { ...process.env };
+  Object.assign(process.env, { ORCH_NO_NOTIFY: "1" });
+  try {
+    const code = inHome(h, T0, () => cmdResolve({ args: ["m6a", key], note: "ran the critic, findings linked" }));
+    assert.equal(code, 0, "resolve a driven ACTION key exits 0");
+    const acks = inHome(h, T0, () => readAckLines("m6a"));
+    assert.ok(acks.some((l) => l.key === key && l.resolved && String(l.action ?? "").startsWith("RESOLVED")), "a resolved RESOLVED ack was written");
+    assert.deepEqual(ddState(h).driven ?? {}, {}, "the driven timer entry is cleared");
+    // The next daemon tick (16m past the wake, past the nudge bound) sends no nudge and no page.
+    await inHome(h, T0 + 16 * 60_000, () => driveOnce({ lastPoll: null, printed: new Set() }, {}));
+    assert.equal(mailTo(mailbox, HOLDER).length, 1, "no nudge mail after the resolve");
+    assert.equal(escRows(h).length, 0, "no driven-stall escalation row after the resolve");
+    assert.deepEqual(ddState(h).driven ?? {}, {}, "the timer stays cleared on the next tick");
+  } finally {
+    restoreEnv(saved);
+  }
+});
+
+test("cmdResolve restart: a fresh sweep over the same state.json does not replay a resolved driven key", async () => {
+  const h = home();
+  const T0 = Date.now() + 5 * 60_000;
+  mkStream(h, "m6a", { held_by: "oc", held_session: HOLDER, held_at: at(T0 - 60_000) });
+  const mailbox = mkMailbox(h);
+  await wakeAt(h, T0, mailbox); // wake mail + driven timer entry exist
+  const key = "run:t1/worker-r1:done";
+  const saved = { ...process.env };
+  Object.assign(process.env, { ORCH_NO_NOTIFY: "1" });
+  try {
+    const code = inHome(h, T0, () => cmdResolve({ args: ["m6a", key], note: "handled" }));
+    assert.equal(code, 0, "resolve a driven ACTION key exits 0");
+    assert.deepEqual(ddState(h).driven ?? {}, {}, "resolve cleared the driven timer");
+    // Simulate a daemon restart: a brand-new sweep (fresh read of state.json) well past the
+    // orphan bound must not re-wake, nudge or page the resolved key.
+    await inHome(h, T0 + 50 * 60_000, () => driveOnce({ lastPoll: null, printed: new Set() }, {}));
+    assert.equal(mailTo(mailbox, HOLDER).length, 1, "no re-wake or nudge after a restart");
+    assert.equal(escRows(h).length, 0, "no driven-stall page after a restart");
+    assert.deepEqual(ddState(h).driven ?? {}, {}, "no driven timer resurrected");
+  } finally {
+    restoreEnv(saved);
+  }
+});
+
+test("cmdResolve: a key with nothing at all still exits 2 `no escalation`", () => {
+  const h = home();
+  const T0 = Date.now() + 5 * 60_000;
+  mkStream(h, "m6a", { held_by: "oc", held_session: HOLDER, held_at: at(T0 - 60_000) });
+  const saved = { ...process.env };
+  Object.assign(process.env, { ORCH_NO_NOTIFY: "1" });
+  try {
+    const code = inHome(h, T0, () => cmdResolve({ args: ["m6a", "run:nothing:done"], note: "whatever" }));
+    assert.equal(code, 2, "an unknown key is refused");
+  } finally {
+    restoreEnv(saved);
+  }
 });

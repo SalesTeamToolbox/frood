@@ -2979,7 +2979,10 @@ function cmdResolve(opts) {
     return 0;
   }
   // A key "has an escalation" when an unresolved ESCALATE line names it, or escalations.jsonl rows it
-  // (a page written before any step ran, or for an event the desk pages directly).
+  // (a page written before any step ran, or for an event the desk pages directly), or it is an open
+  // session-driven ACTION decision (state.driven carries its wake/nudge/orphan timer). A driven ACTION
+  // key has no unresolved ESCALATE line and no escalations.jsonl row: the holder resolves it with this
+  // command instead of hand-editing a resolved ack.
   const decided = lines.find((l) => l.key === key && !l.resolved && String(l.action ?? "").startsWith("ESCALATE"));
   let hasRow = false;
   try {
@@ -2999,7 +3002,13 @@ function cmdResolve(opts) {
       }
     }
   } catch {}
-  if (!decided && !hasRow) {
+  let drivenOpen = false;
+  try {
+    const state = readDaemonState();
+    const driven = state.driven && typeof state.driven === "object" && !Array.isArray(state.driven) ? state.driven : {};
+    drivenOpen = Boolean(driven[wakeId(stream, key)]);
+  } catch {}
+  if (!decided && !hasRow && !drivenOpen) {
     console.error(`desk: no escalation for ${key} on stream ${stream}`);
     return 2;
   }
@@ -3010,9 +3019,22 @@ function cmdResolve(opts) {
     console.error(`desk: cannot ack ${key}: ${e.message}`);
     return 2;
   }
+  // Clear this key's driven timer so no nudge or owner page follows a resolved driven decision.
+  try {
+    const state = readDaemonState();
+    const driven = state.driven && typeof state.driven === "object" && !Array.isArray(state.driven) ? state.driven : {};
+    const id = wakeId(stream, key);
+    if (driven[id]) {
+      delete driven[id];
+      writeDaemonState(state);
+    }
+  } catch {}
   console.log(`RESOLVED ${stream} ${key}`);
   return 0;
 }
+
+// cmdResolve is exported so unit tests can drive a session-driven ACTION key through it in-process.
+export { cmdResolve };
 
 // ---------------------------------------------------------------- verdict and merge-check (the only git here)
 
