@@ -667,6 +667,9 @@ test("doCritic and the critic retry spawn oc-worker with --stream <stream>", { s
     assert.ok(!critic.includes("--agent"), "no hand-typed --agent: " + JSON.stringify(critic));
     assert.ok(!critic.includes("--fallback"), "no hand-typed --fallback: " + JSON.stringify(critic));
     assert.equal(critic[critic.indexOf("--stream") + 1], "m6a", JSON.stringify(critic));
+    // The stub never queues: awaitQueued timed out and doCritic paged critic-spawn-failed once.
+    const firstCriticRows = escLines(h).filter((l) => l.includes("critic-spawn-failed"));
+    assert.equal(firstCriticRows.length, 1, `expected one critic-spawn-failed row after the first spawn, got ${escLines(h).length}`);
     // The critic ran and failed (no VERDICT in its out): the retry uses CHAINS.critic minus `critic` -> critic-go first.
     const findings = path.join(runDir, "findings-r1.md");
     fs.writeFileSync(findings, "no verdict here\n");
@@ -682,6 +685,9 @@ test("doCritic and the critic retry spawn oc-worker with --stream <stream>", { s
     assert.equal(alt[alt.indexOf("--fallback") + 1], "critic-nvidia,critic-free");
     assert.equal(alt[alt.indexOf("--out") + 1], path.join(runDir, "findings-r1-alt.md"));
     assert.equal(alt[alt.indexOf("--stream") + 1], "m6a", JSON.stringify(alt));
+    // The retry spawn also never queued: a second critic-spawn-failed row lands in this scratch home.
+    const allCriticRows = escLines(h).filter((l) => l.includes("critic-spawn-failed"));
+    assert.equal(allCriticRows.length, 2, `expected two critic-spawn-failed rows total, got ${escLines(h).length}`);
   } finally {
     for (const k of keys) {
       if (saved[k] === undefined) delete process.env[k];
@@ -729,6 +735,9 @@ test("critic retry after a failed critic-nvidia run spawns critic first", { skip
     assert.equal(retry[retry.indexOf("--fallback") + 1], "critic-go,critic-free");
     assert.equal(retry[retry.indexOf("--out") + 1], path.join(runDir, "findings-r1-alt.md"));
     assert.equal(retry[retry.indexOf("--stream") + 1], "m6a", JSON.stringify(retry));
+    // The retry spawn never queued: exactly one critic-spawn-failed row lands in this scratch home.
+    const retryRows = escLines(h).filter((l) => l.includes("critic-spawn-failed"));
+    assert.equal(retryRows.length, 1, `expected one critic-spawn-failed row after the retry, got ${escLines(h).length}`);
   } finally {
     for (const k of keys) {
       if (saved[k] === undefined) delete process.env[k];
