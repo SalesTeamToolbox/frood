@@ -54,8 +54,11 @@ export function readPace({ timeoutMs = PACE_TIMEOUT_MS } = {}) {
 /** The role → Claude Code agent table for pace routing. scout and orchestrator are never paced. */
 export const PACE_POLICY = Object.freeze({ worker: "cc-worker", "worker-strong": "cc-worker-strong", critic: "cc-critic", senior: "cc-senior" });
 
-/** The role's cc agent first on an `under` pace (senior: not while Fable is over); otherwise the chain unchanged. */
-export function paceChain(role, chain, pace) {
+/** The role's cc agent first on an `under` pace (senior: not while Fable is over); otherwise the chain unchanged.
+ *  Under the `opencode` profile cc agents are never prepended; under `claude` the chain is already cc-only so
+ *  pace no longer reorders it. `auto` (and no profile) is today's behaviour. */
+export function paceChain(role, chain, pace, profile = "auto") {
+  if (profile === "opencode" || profile === "claude") return chain;
   if (pace?.state !== "under" || !Object.hasOwn(PACE_POLICY, role)) return chain;
   if (role === "senior" && pace.fable?.state === "over") return chain;
   const agent = PACE_POLICY[role];
@@ -70,10 +73,11 @@ export function paceChain(role, chain, pace) {
  * `mode = go?.mode === "on" ? "on" : "shadow"` (absent/unrecognised mode ⇒ shadow).
  * `prepended = c1.length > chain.length`; the returned `chain` is goTail's `chain`.
  * `agentModel` defaults to pool-health `agentModel`; `roles` defaults to goTail's default.
- * Never throws: a goTail throw ⇒ {chain: c1, prepended, reordered: false, would_chain: null}.
+ * `profile` ("auto"|"claude"|"opencode") is handed to paceChain: cc prepends are skipped under
+ * `claude` and `opencode`. Never throws: a goTail throw ⇒ {chain: c1, prepended, reordered: false, would_chain: null}.
  */
-export function pacedChain(role, chain, { cc, go, agentModel, roles, session } = {}) {
-  const c1 = paceChain(role, chain, cc);
+export function pacedChain(role, chain, { cc, go, agentModel, roles, session, profile = "auto" } = {}) {
+  const c1 = paceChain(role, chain, cc, profile);
   const prepended = c1.length > chain.length;
   try {
     const mode = go && typeof go.mode === "string" && go.mode === "on" ? "on" : "shadow";
