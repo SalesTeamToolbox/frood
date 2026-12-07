@@ -564,6 +564,26 @@ trap: with `--stream` the run title is `<stream>/<ticket>/<label> (<agent>)` whe
 handler: orchestrator/bin/oc-worker.mjs (runWorker: while slots are held a systemd inhibitor `systemd-inhibit --what=idle:handle-lid-switch --mode=block --who=oc-worker --why="worker run <title>" sleep <timeout+grace+5min>` is spawned detached and its pid released in the run's `finally`, signal handlers, and on a setup error too; skipped on Windows/macOS and with ORCH_NO_INHIBIT=1; a missing `systemd-inhibit` (or any failed spawn) warns once on stderr and the run continues)
 decides: idle and lid-switch sleep are blocked only while a run is active; UPower battery-critical suspend and logind `sleep` requests from other tools are not inhibited; the test fake (`fakeInhibit` in oc-worker.test.mjs) is bounded to at most 60 s, exits 0 on SIGTERM/SIGINT/SIGHUP, appends its pid to the suite ledger (FAKE_INHIBIT_LEDGER), and the suite after() reaps and asserts every surviving ledger pid whose cmdline names fake-inhibit.mjs
 
+### orchestrator: pool profiles (chains.mjs PROFILES)
+handler: orchestrator/bin/chains.mjs (`PROFILES` beside `CHAINS`, `profileChain(profile, role)`)
+decides: which agent chain each role uses under each pool profile — `auto` mirrors `CHAINS` (pace may prepend a cc agent), `claude` pins each role to its cc agent only (scout/orchestrator have no cc twin → empty chain → exit 6 no-healthy-pool), `opencode` mirrors `CHAINS` with cc never prepended; `chainFor` unchanged, agent IDs unchanged
+sibling traps: oc-worker --role worker chain, oc-worker dispatch preflight
+
+### orchestrator: handoff.mjs pool verb
+handler: orchestrator/bin/handoff.mjs (`cmdPool`: `pool --stream <name> <claude|opencode|auto>`) and `write` (`--pool <claude|opencode|auto>`)
+decides: writes `pool_profile` to the stream pointer and appends a `pool-change` event; `write --pool` sets/preserves the profile; a missing field reads as `auto`
+sibling traps: orchestrator handoff write, orchestrator handoff claim, desk: status.json (daemon-written status snapshot)
+
+### orchestrator: desk.mjs status pool_profile field
+handler: orchestrator/bin/desk.mjs (`statusRows`/`buildStatus` add `pool_profile` to each stream row; `cmdStatus` prints it in text when non-auto and always in `--json`)
+decides: `desk status` / `desk status --json` shows `pool_profile` per active or parked stream (default `auto`)
+sibling traps: orchestrator handoff write, desk: status.json (daemon-written status snapshot)
+
+### orchestrator: pace-agent-gate pool_profile respect
+handler: orchestrator/hooks/pace-agent-gate.js (`streamForSession` resolves the calling session's held stream and its `pool_profile`)
+decides: an `opencode` stream's CC session is denied cc `Agent` spawns (worker/critic/senior) and pointed at oc-worker; a `claude` stream follows today's pace gate (OVER still denies); no stream / `auto` is today's behaviour
+sibling traps: Claude weekly pace (cc-pace), orchestrator handoff claim
+
 ### frood-learn per-run opencode join
 handler: bin/frood-learn.mjs (perRunOpencodeFindings: readStreamEvents (bin/learn/stream.mjs) queued/run-done → opencode.db session_message via dbQuery, sessionToolParts (bin/learn/oc.mjs) for after-kill parts)
 decides: start delay, after-kill activity and long tool calls per run; why a worker timed out / kept working

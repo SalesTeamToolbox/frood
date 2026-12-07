@@ -63,6 +63,29 @@ Orchestrator writes the ticket + Mandate → **worker** codes in the ticket work
   - routine (`worker`): `worker-nvidia` → `worker` → `worker-free`
   - hard (`worker-strong`): `worker-strong` → `worker-nvidia` → `worker-free`
 
+  ## Pool profiles (auto | claude | opencode)
+
+  `bin/chains.mjs` defines `PROFILES` beside `CHAINS`. A stream's `pool_profile` (set with
+  `handoff.mjs write --pool <profile>` or `handoff.mjs pool --stream <name> <profile>`, default `auto`)
+  pins every desk-run role to one harness's pools:
+
+  - `auto` — today's `CHAINS`; pace-read may prepend a cc agent on an `under` pace (unchanged behaviour;
+    a run can hop across harnesses mid-chain).
+  - `claude` — each role on its headless Claude Code agent only: worker→cc-worker,
+    worker-strong→cc-worker-strong, critic→cc-critic, senior→cc-senior (from `PACE_POLICY`).
+    scout and orchestrator have no cc twin, so their chain is empty and oc-worker exits 6
+    (no-healthy-pool) instead of hopping to the OpenCode pools. Pace no longer reorders a `claude`
+    chain (it is already cc-only), but the cc hard weekly limit still stops a launch with a clear
+    message (pace-agent-gate still applies on `over`).
+  - `opencode` — today's `CHAINS`; cc agents are never prepended, so a run never touches the Claude
+    subscription.
+
+  `chainFor`'s signature is unchanged; agent IDs are unchanged, so `check-routing` stays green.
+  oc-worker reads `pool_profile` from `ORCH_POOL_PROFILE` (wins), else the `--stream` pointer's
+  `pool_profile` field, else `auto`, builds each role's chain from `PROFILES[profile][role]`, and
+  records `pool_profile` on every receipt. A non-`auto` profile whose pools are all down exits 6
+  (no-healthy-pool) rather than hopping to another harness.
+
   3. **Nvidia 429: wait and resume on the same session, never skip ahead.** worker-nvidia has no monthly
      quota — only per-minute rate limits (429). Pool-health marks it `rate-limit` (short), `oc-worker`
      resumes dropped Nvidia runs on the same session. Per-ticket exception: if worker-nvidia dropped
