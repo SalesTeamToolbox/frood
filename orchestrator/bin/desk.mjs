@@ -911,7 +911,7 @@ export function statusRows(now = nowMs()) {
         ...(state === "dead" ? { live_tree: liveTree } : {}),
       };
     });
-    rows.push({ name: s.name, state: s.state, next: s.next ?? "", unhandled: unhandled(s.name).length, held_by: s.held_by ?? null, runs });
+    rows.push({ name: s.name, state: s.state, next: s.next ?? "", unhandled: unhandled(s.name).length, held_by: s.held_by ?? null, pool_profile: s.pool_profile ?? "auto", runs });
   }
   return rows;
 }
@@ -1070,6 +1070,7 @@ export function buildStatus({ now = nowMs(), runs } = {}) {
       repo: isStr(s.repo) && s.repo ? s.repo : null,
       held_by: s.held_by ?? null,
       held_session: s.held_session ?? null,
+      pool_profile: s.pool_profile ?? "auto",
       orphaned,
       ticket,
       stage,
@@ -1279,7 +1280,9 @@ function cmdStatus(opts) {
   console.log(watchLine(info));
   console.log(reason);
   for (const s of rows) {
-    console.log(`${s.name}  ${s.state}  next: ${cut(s.next, NEXT_CUT)}  unhandled=${s.unhandled}${s.held_by ? ` held=${s.held_by}` : ""}`);
+    // `auto` is the implicit default: only an explicitly chosen profile clutters the text line; --json always carries it.
+    const prof = s.pool_profile && s.pool_profile !== "auto" ? ` pool_profile=${s.pool_profile}` : "";
+    console.log(`${s.name}  ${s.state}  next: ${cut(s.next, NEXT_CUT)}  unhandled=${s.unhandled}${s.held_by ? ` held=${s.held_by}` : ""}${prof}`);
     for (const r of s.runs) console.log(`  ${r.run}  ${r.agent}  ${r.detail ? `${r.state} ${r.detail}` : r.state}  ${r.age_min ?? "-"}m${r.live_tree ? "  dead wrapper, live tree?" : ""}`);
   }
   for (const t of tickets) console.log(`ticket ${t.id}  ${t.stage}  session ${t.session}${t.owner ? `  owner ${t.owner}` : ""}`);
