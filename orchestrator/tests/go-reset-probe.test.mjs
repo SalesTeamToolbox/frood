@@ -132,3 +132,35 @@ test("the default probe runner never throws when the boundary is not due", () =>
     if (savedTo === undefined) delete process.env.ORCH_PROBE_TIMEOUT_MS; else process.env.ORCH_PROBE_TIMEOUT_MS = savedTo;
   }
 });
+
+test("the default probe runner bounds a sleeping systemd-run and never throws", () => {
+  // A fake `systemd-run` on PATH sleeps 60 s: goResetProbeTick's default runner must not wait
+  // for it — the spawnSync timeout bounds the tick and the sync fallback is bounded too. PATH
+  // is only swapped for this test's spawn (restored in the finally); no git call runs here.
+  const statePath = tmpState();
+  fs.writeFileSync(statePath, JSON.stringify({ last_reset_probe: iso(MON) }) + "\n");
+  const after = MON + WEEK + 60_000; // due: fresh boundary, default runner fires
+  const fakeBinDir = fs.mkdtempSync(path.join(os.tmpdir(), "orch-fake-sr-"));
+  fs.writeFileSync(path.join(fakeBinDir, "systemd-run"), "#!/bin/sh\nsleep 60\n", { mode: 0o755 });
+  const savedPath = process.env.PATH;
+  const savedSys = process.env.ORCH_NO_SYSTEMD;
+  const savedSr = process.env.ORCH_SYSTEMD_TIMEOUT_MS;
+  const savedPt = process.env.ORCH_PROBE_TIMEOUT_MS;
+  process.env.PATH = `${fakeBinDir}:${savedPath}`;
+  delete process.env.ORCH_NO_SYSTEMD; // enable the real systemd-run path (finds the fake)
+  process.env.ORCH_SYSTEMD_TIMEOUT_MS = "1000"; // bound the sleeping systemd-run
+  process.env.ORCH_PROBE_TIMEOUT_MS = "1000"; // bound the sync fallback
+  try {
+    const t0 = Date.now();
+    const r = goResetProbeTick({ now: after, limits: {}, statePath });
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 15000, `tick took ${elapsed} ms, systemd-run was not bounded`);
+    assert.deepEqual(r, { ran: true, boundary: MON + WEEK }, JSON.stringify(r));
+    assert.equal(JSON.parse(fs.readFileSync(statePath, "utf8")).last_reset_probe, iso(MON + WEEK));
+  } finally {
+    process.env.PATH = savedPath;
+    if (savedSys === undefined) delete process.env.ORCH_NO_SYSTEMD; else process.env.ORCH_NO_SYSTEMD = savedSys;
+    if (savedSr === undefined) delete process.env.ORCH_SYSTEMD_TIMEOUT_MS; else process.env.ORCH_SYSTEMD_TIMEOUT_MS = savedSr;
+    if (savedPt === undefined) delete process.env.ORCH_PROBE_TIMEOUT_MS; else process.env.ORCH_PROBE_TIMEOUT_MS = savedPt;
+  }
+});

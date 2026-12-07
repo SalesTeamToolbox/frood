@@ -85,6 +85,14 @@ const probeTimeoutMs = () => {
   return Number.isFinite(n) && n > 0 ? n : 90000;
 };
 
+// systemd-run is given its own bounded timeout so a slow or hung `systemd-run` cannot block
+// the desk-check tick. `--collect --quiet` prunes the transient probe unit so failed or stale
+// units do not pile up in the user manager. ORCH_SYSTEMD_TIMEOUT_MS overrides it for tests.
+const systemdRunTimeoutMs = () => {
+  const n = Number(process.env.ORCH_SYSTEMD_TIMEOUT_MS);
+  return Number.isFinite(n) && n > 0 ? n : 10000;
+};
+
 export function goResetProbeTick(deps = {}) {
   try {
     const now = deps.now ?? Date.now();
@@ -101,12 +109,12 @@ export function goResetProbeTick(deps = {}) {
       // never changes desk-check output or exit codes.
       if (process.env.ORCH_NO_SYSTEMD !== "1") {
         try {
-          const srArgs = ["--user"];
+          const srArgs = ["--user", "--collect", "--quiet"];
           if (typeof process.env.ORCH_HOME === "string" && process.env.ORCH_HOME) {
             srArgs.push("--setenv", `ORCH_HOME=${process.env.ORCH_HOME}`);
           }
           srArgs.push(process.execPath, bin, "--probe");
-          const sr = spawnSync("systemd-run", srArgs, { stdio: "ignore", windowsHide: true });
+          const sr = spawnSync("systemd-run", srArgs, { stdio: "ignore", windowsHide: true, timeout: systemdRunTimeoutMs() });
           if (sr.status === 0) return; // its own user unit: outlives the oneshot desk-check service
         } catch { /* systemd-run unavailable: fall through to the sync fallback */ }
       }
