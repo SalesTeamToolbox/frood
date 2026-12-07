@@ -1,4 +1,4 @@
-import test, { after } from "node:test";
+import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -32,6 +32,31 @@ const REAL_HOME = os.homedir();
 after(() => {
   killAll();
   for (const d of CLEAN) fs.rmSync(d, { recursive: true, force: true, maxRetries: 10 });
+});
+// Shared hermetic guard: snapshot the real home's escalations.jsonl rows that could only come
+// from a test leak (rows naming a /tmp path, or whose stream has no stream file under the real
+// home) before this file's tests, and assert they are byte-identical after. Live-desk rows for
+// real streams are excluded so the guard does not flake on concurrent live-daemon activity.
+const deskRealEscFile = path.join(os.homedir(), ".config", "orchestrator", "desk-daemon", "escalations.jsonl");
+let deskRealEscBefore = null;
+function deskRealEscTmpRows() {
+  return (fs.existsSync(deskRealEscFile) ? fs.readFileSync(deskRealEscFile, "utf8") : "")
+    .split("\n")
+    .filter(Boolean)
+    .filter((l) => {
+      try {
+        const e = JSON.parse(l);
+        const s = String(e.reason ?? "") + String(e.key ?? "");
+        if (s.includes(os.tmpdir())) return true;
+        const stream = String(e.stream ?? "");
+        if (stream && !fs.existsSync(path.join(os.homedir(), ".config", "orchestrator", "streams", `${stream}.json`))) return true;
+      } catch {}
+      return false;
+    });
+}
+before(() => { deskRealEscBefore = deskRealEscTmpRows(); });
+after(() => {
+  assert.deepEqual(deskRealEscTmpRows(), deskRealEscBefore, "real-home escalations.jsonl gained tmp-named or streamless rows — an ORCH_HOME leak");
 });
 
 function home() {
