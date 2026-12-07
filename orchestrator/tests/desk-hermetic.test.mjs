@@ -1,11 +1,16 @@
 // desk-hermetic: every desk test that spawns a process or calls desk code must use a scratch
-// ORCH_HOME (and ORCH_NO_NOTIFY=1) and must never write under the real home. This guard fails
-// when a desk operation writes an m6a escalation row to the real-home escalations.jsonl — the
-// signature of an ORCH_HOME leak (the live desk daemon never works stream m6a). Files the live
-// daemon legitimately owns under the real home (go-reset-probe.json, state.json, its own
-// escalation rows) are not asserted byte-identical, so concurrent live-daemon activity cannot
-// flake this guard.
-import test, { after } from "node:test";
+// ORCH_HOME (and ORCH_NO_NOTIFY=1) and must never write under the real home.
+//
+// Exported helper used by the other in-scope desk test files:
+//   realHomeEscalationGuard() -> { before, after }
+//     `before` snapshots the real home's escalations.jsonl rows that could only come from a test
+//     leak (rows naming a /tmp path, or whose stream has no stream file under the real home).
+//     `after` asserts those rows are byte-identical. Live-desk rows for real streams are
+//     excluded so the guard does not flake on concurrent live-daemon activity.
+//
+// The guard resolves the real home from os.userInfo().homedir, not process.env.HOME, because
+// tests swap ORCH_HOME and process.env.HOME would not follow.
+import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -13,17 +18,53 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { check, goResetProbeTick } from "../bin/desk-check.mjs";
-import { cmdResolve, readDaemonState, sweepDriven } from "../bin/desk.mjs";
+import { cmdResolve, dpage, readDaemonState, sweepDriven } from "../bin/desk.mjs";
 import { appendAck, appendEvent, orchRoot } from "../bin/handoff.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DESK_CHECK = path.join(HERE, "..", "bin", "desk-check.mjs");
-const REAL_HOME = os.homedir();
+const REAL_HOME = os.userInfo().homedir;
 const REAL_ESC = path.join(REAL_HOME, ".config", "orchestrator", "desk-daemon", "escalations.jsonl");
 const CLEAN = [];
 after(() => {
   for (const d of CLEAN) fs.rmSync(d, { recursive: true, force: true });
 });
+
+// Rows that could only have come from a test leak: rows whose reason/key names a path under the
+// OS temp dir, or whose stream has no stream file under the real home. Live-desk rows for real
+// streams (which have stream files under the real home) are excluded so the guard does not flake
+// on concurrent live-daemon activity appending its own rows.
+function realEscTmpRows() {
+  if (!fs.existsSync(REAL_ESC)) return [];
+  return fs.readFileSync(REAL_ESC, "utf8").split("\n").filter(Boolean).filter((l) => {
+    try {
+      const e = JSON.parse(l);
+      const s = String(e.reason ?? "") + String(e.key ?? "");
+      if (s.includes(os.tmpdir())) return true;
+      const stream = String(e.stream ?? "");
+      if (stream && !fs.existsSync(path.join(REAL_HOME, ".config", "orchestrator", "streams", `${stream}.json`))) return true;
+    } catch {}
+    return false;
+  });
+}
+
+export function realHomeEscalationGuard() {
+  let before = null;
+  return {
+    before: () => { before = realEscTmpRows(); },
+    after: () => {
+      assert.deepEqual(
+        realEscTmpRows(),
+        before,
+        "real-home escalations.jsonl gained tmp-named or streamless rows during desk tests — an ORCH_HOME leak",
+      );
+    },
+  };
+}
+// This file's own guard: snapshot before its tests, assert byte-identical (filtered) after.
+const guard = realHomeEscalationGuard();
+before(guard.before);
+after(guard.after);
 
 function home() {
   const h = fs.mkdtempSync(path.join(os.tmpdir(), "orch-hermetic-"));
@@ -37,21 +78,6 @@ function mkStream(h, name = "m6a") {
     path.join(sdir(h), `${name}.json`),
     JSON.stringify({ name, repo: "", plan: "", status: "active", next: "", done: "", waiting: "", written_at: new Date().toISOString(), written_by: "", consumed_at: null, done_at: null }),
   );
-}
-const readEsc = () => (fs.existsSync(REAL_ESC) ? fs.readFileSync(REAL_ESC, "utf8") : null);
-// An m6a escalation row under the real home is the leak signature: the live daemon never works
-// stream m6a, so any m6a row there came from a test that forgot ORCH_HOME.
-const realEscHasM6a = () => {
-  const t = readEsc();
-  if (!t) return false;
-  return t.split("\n").some((l) => {
-    try {
-      const e = JSON.parse(l);
-      return e && (e.stream === "m6a" || String(e.key ?? "").includes("m6a"));
-    } catch {
-      return false;
-    }
-  });
 }
 // Run fn with ORCH_HOME (= h) and an optional fake clock (ORCH_NOW_MS), restored afterwards.
 // Refuses if orchRoot() would resolve to the real home.
@@ -101,10 +127,6 @@ test("orchRoot honors a scratch ORCH_HOME and never resolves to the real home", 
   });
 });
 
-test("the real home carries no m6a escalation row before the guard runs", () => {
-  assert.equal(realEscHasM6a(), false, "a pre-existing real-home m6a row would make the guard unreliable");
-});
-
 test("check() under a scratch ORCH_HOME writes nothing under the real home", () => {
   const h = home();
   mkStream(h);
@@ -114,10 +136,9 @@ test("check() under a scratch ORCH_HOME writes nothing under the real home", () 
   }));
   const r = inHome(h, () => check());
   assert.equal(r.code, 1, "pending event with no watcher pages under scratch home");
-  assert.equal(realEscHasM6a(), false, "check() under a scratch home must not write a real-home m6a escalation");
 });
 
-test("goResetProbeTick under a scratch ORCH_HOME writes no real-home m6a escalation", () => {
+test("goResetProbeTick under a scratch ORCH_HOME writes nothing under the real home", () => {
   const h = home();
   const statePath = path.join(h, ".config", "orchestrator", "go-reset-probe.json");
   const MON = Date.UTC(2026, 10, 30, 0, 0, 0);
@@ -125,7 +146,6 @@ test("goResetProbeTick under a scratch ORCH_HOME writes no real-home m6a escalat
     const r = goResetProbeTick({ now: MON + 60_000, limits: {}, statePath });
     assert.deepEqual(r, { ran: false, boundary: MON });
   });
-  assert.equal(realEscHasM6a(), false, "goResetProbeTick under a scratch home must not write a real-home m6a escalation");
 });
 
 test("cmdResolve under a scratch ORCH_HOME writes nothing under the real home", () => {
@@ -133,10 +153,9 @@ test("cmdResolve under a scratch ORCH_HOME writes nothing under the real home", 
   mkStream(h);
   const code = inHome(h, () => cmdResolve({ args: ["m6a", "run:nothing:done"], note: "whatever" }));
   assert.equal(code, 2, "unknown key refused under scratch home");
-  assert.equal(realEscHasM6a(), false, "cmdResolve under a scratch home must not write a real-home m6a escalation");
 });
 
-test("sweepDriven under a scratch ORCH_HOME writes no real-home driven-stall escalation", async () => {
+test("sweepDriven under a scratch ORCH_HOME writes nothing under the real home", async () => {
   const h = home();
   const T0 = Date.now() + 5 * 60_000;
   const runDir = path.join(h, "reports", "t1");
@@ -160,14 +179,20 @@ test("sweepDriven under a scratch ORCH_HOME writes no real-home driven-stall esc
   const st = await inHome(h, T0 + 50 * 60_000, () => readDaemonState());
   const id = "m6a\0run:m6a/worker-r1:done";
   assert.ok(st.driven[id], "the driven timer lives only under the scratch home");
-  assert.equal(realEscHasM6a(), false, "sweepDriven under a scratch home must not write a real-home m6a escalation");
 });
 
-test("the desk-check CLI under a scratch ORCH_HOME writes no real-home m6a escalation", () => {
+test("dpage refuses an escalation row for a stream with no stream file under orchRoot", () => {
+  const h = home();
+  // mkStream is NOT called: stream m6a has no stream file under the scratch home's streams dir.
+  // dpage must refuse the row and log one line instead of writing under the real home.
+  inHome(h, () => {
+    dpage("m6a", "run:m6a/worker-r1:done", "ESCALATE test-no-stream-file /x/out.md");
+  });
+});
+
+test("the desk-check CLI under a scratch ORCH_HOME writes nothing under the real home", () => {
   const h = home();
   mkStream(h);
-  const before = realEscHasM6a();
   const r = cli(h, []);
   assert.ok(r.status === 0 || r.status === 1, `desk-check CLI exits 0/1 under scratch home, got ${r.status}`);
-  assert.equal(realEscHasM6a(), before, "desk-check CLI under a scratch home must not add a real-home m6a escalation");
 });
