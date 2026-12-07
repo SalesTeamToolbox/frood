@@ -211,6 +211,46 @@ test("cwd outside any git repo: nothing in scope, claim refuses", () => {
   assert.match(claimed.stderr, /cross-repo work goes to \/frood-ticket /);
 });
 
+// ---------------------------------------------------------------- 6b. worktree-proof: cwd inside a linked worktree names the main checkout
+
+test("cwd inside a linked worktree: show lists the main repo's streams, claim records held_repo = main root, foreign still refused", () => {
+  const h = home();
+  const a = mkrepo(path.join(h, "a"));
+  const b = mkrepo(path.join(h, "b"));
+  fs.writeFileSync(planOf(a), "# plan\n");
+  fs.writeFileSync(planOf(b), "# plan\n");
+  writeStream(h, a, "a1", planOf(a), a);
+  writeStream(h, b, "b1", planOf(b), b);
+  // repo A needs a commit so a linked worktree can be added (detached from HEAD).
+  spawnSync("git", ["-C", a, "add", "plan.md"], { stdio: "ignore" });
+  spawnSync("git", ["-C", a, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init"], { stdio: "ignore" });
+
+  // A linked worktree of repo A.
+  const wtPath = path.join(h, "wt-of-a");
+  const wtAdd = spawnSync("git", ["-C", a, "worktree", "add", "--detach", wtPath], { encoding: "utf8", timeout: 20000 });
+  assert.equal(wtAdd.status, 0, `git worktree add: ${wtAdd.stderr}`);
+  const wt = fs.realpathSync(wtPath);
+  CLEAN.push(wt);
+
+  // From the worktree cwd, repo scope resolves to repo A's main root: exactly one in-scope pending stream
+  // (a1), so show prints it as JSON (exit 0); b1 is hidden and never reaches the hidden-count line.
+  const shown = run(h, wt, "show");
+  assert.equal(shown.status, 0, shown.stderr);
+  const shownObj = JSON.parse(shown.stdout);
+  assert.equal(shownObj.name, "a1", "worktree cwd resolves to A's main root; a1 is in scope");
+  assert.doesNotMatch(shown.stdout, /b1/, "B's stream is not listed from A's worktree");
+  assert.doesNotMatch(shown.stdout, /hidden/, "no hidden-count line with a single in-scope stream");
+
+  const claimed = run(h, wt, "claim", "--stream", "a1", "--by", "cc", "--session", "sess-a");
+  assert.equal(claimed.status, 0, claimed.stderr);
+  assert.equal(JSON.parse(claimed.stdout).held_repo, a, "held_repo records the main root (realpath), not the worktree path");
+  assert.notEqual(JSON.parse(claimed.stdout).held_repo, wt, "held_repo is not the worktree path");
+
+  const foreign = run(h, wt, "show", "--stream", "b1");
+  assert.equal(foreign.status, 7, foreign.stderr);
+  assert.match(foreign.stderr, /belongs to/);
+});
+
 // ---------------------------------------------------------------- 7. repo_scoped_streams=false: everything behaves as before
 
 test("repo_scoped_streams=false: show lists all, claim/consume of foreign streams succeed", () => {
@@ -260,6 +300,10 @@ test("in-repo claim records held_repo; write and note preserve it", () => {
   const written = run(h, a, "write", "--stream", "a1", "--plan", planOf(a), "--next", "M2");
   assert.equal(written.status, 0, written.stderr);
   assert.equal(JSON.parse(written.stdout).held_repo, a, "write preserves held_repo");
+
+  const released = run(h, a, "release", "--stream", "a1", "--by", "cc");
+  assert.equal(released.status, 0, released.stderr);
+  assert.equal(JSON.parse(released.stdout).held_repo, null, "release clears held_repo like the other lease keys");
 });
 
 // ---------------------------------------------------------------- 9. desk: holder mail gated on held_repo
@@ -285,6 +329,7 @@ test("desk: mails matching and legacy holders, not a holder in another repo; nes
   streamFile("s2", { ...base, name: "s2", repo: a, plan: planOf(a), held_repo: b }); // mismatch: not mailed
   streamFile("s3", { ...base, name: "s3", repo: a, plan: planOf(a) }); // legacy (no held_repo): mailed
   streamFile("s4", { ...base, name: "s4", repo: a, plan: planOf(a), held_repo: b, held_session: "ses-child", held_parent: "local_p1" }); // mismatch + nested parent
+  streamFile("s5", { ...base, name: "s5", repo: a, plan: planOf(a), held_repo: a, held_session: "ses-holder", held_parent: "ses-parent" }); // match + nested parent: parent mailed too
 
   const mailboxPath = path.join(h, ".local", "share", "opencode-peer-mail", "mailbox.db");
   fs.mkdirSync(path.dirname(mailboxPath), { recursive: true });
@@ -314,12 +359,15 @@ test("desk: mails matching and legacy holders, not a holder in another repo; nes
     assert.equal(notifyHeldSession("s3", "run:worker-r2:done", "question r"), true, "legacy holder (no held_repo) is mailed");
     assert.equal(notifyHeldSession("s2", "run:worker-r3:done", "question s"), false, "mismatched holder is not mailed");
     assert.equal(notifyHeldSession("s4", "run:worker-r4:done", "question t"), false, "mismatched holder with nested parent is not mailed");
+    assert.equal(notifyHeldSession("s5", "run:worker-r5:done", "question u"), true, "matching holder with nested parent mails both holder and parent");
   } finally {
     console.error = origError;
     process.env.ORCH_HOME = savedHome;
   }
 
-  assert.equal(messages("ses-holder").length, 2, "matching + legacy holder each got one mail");
+  assert.equal(messages("ses-holder").length, 3, "matching + legacy + s5 holder each got one mail");
+  assert.equal(messages("ses-parent").length, 1, "nested parent of a matching stream is mailed");
+  assert.ok(messages("ses-parent")[0].subject.startsWith("desk: [nested s5]"), "parent mail carries the nested subject");
   assert.ok(messages("ses-holder").some((m) => m.subject === "desk: question q"), "s1's mail has the desk subject");
   assert.ok(messages("ses-holder").some((m) => m.subject === "desk: question r"), "s3's mail has the desk subject");
   assert.equal(messages("ses-child").length, 0, "nested parent of a mismatched stream is not mailed either");

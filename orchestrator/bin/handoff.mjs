@@ -261,11 +261,13 @@ const TITLE_MAX = 60;
 const baseName = (p) => String(p || "").replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "";
 
 // Repo scope (owner rule, 2026-12-03): an orchestrator picks up only streams/tickets of the repo it runs in.
-// "Current repo" = `git rev-parse --show-toplevel` of the process cwd (realpath'd); cwd not in a git repo means
-// no current repo, so nothing is in scope. A stream is in scope when its `repo` (realpath'd, trailing slash
-// stripped) equals the current repo. A stream with an empty `repo` is in scope only if its `plan` path resolves
-// inside the current repo; empty repo and empty/unresolvable plan is out of scope (fail closed). The behaviour is
-// gated on `repo_scoped_streams` (default true) from settings.mjs; false = today's global behaviour.
+// "Current repo" = the main checkout root of the cwd's repo, resolved worktree-proof as the parent of
+// `git rev-parse --path-format=absolute --git-common-dir` (as board.mjs/dispatch.mjs resolve it), so a cwd inside
+// a linked worktree still names its main checkout — not the worktree path. Cwd not in a git repo means no current
+// repo, so nothing is in scope. A stream is in scope when its `repo` (realpath'd, trailing slash stripped) equals
+// the current repo. A stream with an empty `repo` is in scope only if its `plan` path resolves inside the current
+// repo; empty repo and empty/unresolvable plan -> out of scope (fail closed). The behaviour is gated on
+// `repo_scoped_streams` (default true) from settings.mjs; false = today's global behaviour.
 //
 // Cross-repo work goes to `/frood-ticket <repo> <task>` for that repo's next orchestrator, then stop.
 
@@ -277,11 +279,13 @@ const realPath = (p) => {
   }
 };
 
-// The repo the process cwd is in, or null when there is none.
+// The main checkout root of the repo the process cwd is in, or null when there is none. Worktree-proof: from a
+// linked worktree this returns the main checkout root (parent of git-common-dir), not the worktree path — the same
+// root board.mjs/dispatch.mjs resolve, so a stream's `repo` and `held_repo` always name the main checkout.
 export function repoScope(cwd = process.cwd()) {
-  let top;
+  let common;
   try {
-    top = execFileSync("git", ["-C", cwd, "rev-parse", "--show-toplevel"], {
+    common = execFileSync("git", ["-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"], {
       encoding: "utf8",
       timeout: 5000,
       stdio: ["ignore", "pipe", "pipe"], // git's "not a repository" must not leak onto the caller's stderr
@@ -289,8 +293,8 @@ export function repoScope(cwd = process.cwd()) {
   } catch {
     return null;
   }
-  if (!top) return null;
-  return realPath(top) ?? path.resolve(top);
+  if (!common) return null;
+  return realPath(path.dirname(common)) ?? path.resolve(path.dirname(common));
 }
 
 // The repo a stream's `repo` field names, or null when empty or unresolvable.
@@ -792,7 +796,7 @@ export function markDone(name) {
     const { state, ...obj } = cur;
     obj.status = "done";
     obj.done_at = new Date().toISOString();
-    obj.held_by = obj.held_session = obj.held_at = null; // a done stream is not held
+    obj.held_by = obj.held_session = obj.held_at = obj.held_repo = null; // a done stream is not held
     obj.held_parent = null; // like the lease above: a done stream has no parent to wake either
     obj.claim = null; // and nobody is working it
     saveStream(name, obj);
@@ -890,7 +894,7 @@ export function releaseStream(name, by, { to } = {}) {
       if (to === undefined) return { code: 0, value: obj };
       obj.handback_to = to;
     } else if (cur.held_by === by) {
-      Object.assign(obj, { held_by: null, held_session: null, held_at: null, held_parent: null, handback_to: to ?? null, claim: null });
+      Object.assign(obj, { held_by: null, held_session: null, held_at: null, held_parent: null, held_repo: null, handback_to: to ?? null, claim: null });
     } else {
       return { code: 3, msg: heldLine(name, cur) };
     }

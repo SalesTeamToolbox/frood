@@ -21,7 +21,7 @@ function env() {
   const h = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "orch-ho-")));
   const plan = path.join(h, "plan.md");
   fs.writeFileSync(plan, "# plan\n## Handoff\nnext: M5\n");
-  // h is a git repo so `handoff.mjs`'s repo scope (current repo = git toplevel of cwd) sees it: the
+  // h is a git repo so `handoff.mjs`'s repo scope (current repo = h's main checkout root) sees it: the
   // streams written here have empty `repo` and their plan inside h, hence are in scope when run from h.
   spawnSync("git", ["init", "-q"], { cwd: h, stdio: "ignore" });
   // ORCH_REPO makes the hook import this worktree's handoff.mjs, not whatever is installed in the real repo.

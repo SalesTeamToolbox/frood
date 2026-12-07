@@ -586,9 +586,10 @@ decides: a write by the claim holder keeps the claim (refreshing claim.at, keepi
 ### orchestrator handoff claim
 handler: orchestrator/bin/handoff.mjs claimStream and consumeStream (resolveClaim, then the board-ticket guard)
 decides: repo scope first — `handoff.mjs` exports `repoScope(cwd)` / `streamInScope(stream, currentRepo)` implementing
-the owner rule ("Current repo" = `git rev-parse --show-toplevel` of the cwd, realpath'd; nothing in scope when the
-cwd is not in a git repo; a stream is in scope when its `repo` equals the current repo; an empty-`repo` stream is in
-scope only when its `plan` resolves inside the current repo, otherwise fail closed; gated on `repo_scoped_streams`,
+the owner rule ("Current repo" = the main checkout root of the cwd's repo, resolved worktree-proof as the parent of
+`git rev-parse --path-format=absolute --git-common-dir`, as board.mjs/dispatch.mjs resolve it; nothing in scope when
+the cwd is not in a git repo; a stream is in scope when its `repo` equals the current repo; an empty-`repo` stream is
+in scope only when its `plan` resolves inside the current repo, otherwise fail closed; gated on `repo_scoped_streams`,
 default true). claim/consume refuse an out-of-scope stream with exit 7 before any write and before the board-ticket
 guard (`--takeover` does not override), printing `handoff: stream <n> belongs to <repo> — this orchestrator runs in
 <cwd repo>; cross-repo work goes to /frood-ticket <repo>`, leaving pointer and events byte-identical. claim records

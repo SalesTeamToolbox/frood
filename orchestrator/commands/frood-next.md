@@ -19,7 +19,9 @@ The tab title is set by the `orchestrator-handoff.js` hook to `[<stream>] <repo>
 60 chars). This helps distinguish which stream a tab belongs to.
 
 <!-- Repo scope (owner rule, 2026-12-03): an orchestrator picks up only streams/tickets of the repo it runs in.
-   "Current repo" = `git rev-parse --show-toplevel` of the cwd (realpath'd); cwd not in a git repo means nothing is
+   "Current repo" = the main checkout root of the cwd's repo, resolved worktree-proof as the parent of
+   `git rev-parse --path-format=absolute --git-common-dir` (as board.mjs/dispatch.mjs resolve it), so a cwd inside
+   a linked worktree still names its main checkout — not the worktree path. Cwd not in a git repo means nothing is
    in scope. A stream is in scope when its `repo` equals the current repo; an empty-`repo` stream is in scope only
    when its `plan` resolves inside the current repo, otherwise fail closed. The behaviour is gated on
    `repo_scoped_streams` (default true) in `orchestrator/bin/settings.mjs`; `settings.mjs set repo_scoped_streams
