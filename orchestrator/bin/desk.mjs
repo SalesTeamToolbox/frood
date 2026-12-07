@@ -1543,7 +1543,27 @@ function adoptLegacyPaged(state) {
 // dpage itself enforces once-only: every call site may page unconditionally and a stuck key still
 // notifies exactly once, no matter which path (verdict, critic, resume, merge) hits it. Best effort
 // throughout: paging must never crash the loop.
+// True when `<name>.json` exists under the current `orchRoot()` streams dir. A stream with no
+// file there was never created (or ORCH_HOME points elsewhere): no escalation row may be
+// written for it — that is exactly how a test leak lands under the real home (stream m6a,
+// 2026-12-03). Return true when the file exists; the caller logs one line and refuses the row
+// otherwise. Mirrors `notifyRefusedUnderTmp`'s placement: check first, refuse before writing.
+function streamHasFile(name) {
+  try {
+    return fs.existsSync(path.join(streamsDir(), `${name}.json`));
+  } catch {
+    return false;
+  }
+}
+
 export function dpage(stream, key, reason) {
+  // A stream with no stream file under the current orchRoot() streams dir gets no escalation
+  // row: that is exactly how a test leak lands under the real home. Refuse the row and log
+  // one line instead of writing it.
+  if (!streamHasFile(stream)) {
+    console.error(`daemon: escalation refused: no stream ${stream} under ${orchRoot()}`);
+    return;
+  }
   const entry = { at: new Date().toISOString(), stream, key, reason };
   try {
     fs.mkdirSync(daemonDir(), { recursive: true });
@@ -2979,7 +2999,10 @@ function cmdResolve(opts) {
     return 0;
   }
   // A key "has an escalation" when an unresolved ESCALATE line names it, or escalations.jsonl rows it
-  // (a page written before any step ran, or for an event the desk pages directly).
+  // (a page written before any step ran, or for an event the desk pages directly), or it is an open
+  // session-driven ACTION decision (state.driven carries its wake/nudge/orphan timer). A driven ACTION
+  // key has no unresolved ESCALATE line and no escalations.jsonl row: the holder resolves it with this
+  // command instead of hand-editing a resolved ack.
   const decided = lines.find((l) => l.key === key && !l.resolved && String(l.action ?? "").startsWith("ESCALATE"));
   let hasRow = false;
   try {
@@ -2999,7 +3022,13 @@ function cmdResolve(opts) {
       }
     }
   } catch {}
-  if (!decided && !hasRow) {
+  let drivenOpen = false;
+  try {
+    const state = readDaemonState();
+    const driven = state.driven && typeof state.driven === "object" && !Array.isArray(state.driven) ? state.driven : {};
+    drivenOpen = Boolean(driven[wakeId(stream, key)]);
+  } catch {}
+  if (!decided && !hasRow && !drivenOpen) {
     console.error(`desk: no escalation for ${key} on stream ${stream}`);
     return 2;
   }
@@ -3010,9 +3039,22 @@ function cmdResolve(opts) {
     console.error(`desk: cannot ack ${key}: ${e.message}`);
     return 2;
   }
+  // Clear this key's driven timer so no nudge or owner page follows a resolved driven decision.
+  try {
+    const state = readDaemonState();
+    const driven = state.driven && typeof state.driven === "object" && !Array.isArray(state.driven) ? state.driven : {};
+    const id = wakeId(stream, key);
+    if (driven[id]) {
+      delete driven[id];
+      writeDaemonState(state);
+    }
+  } catch {}
   console.log(`RESOLVED ${stream} ${key}`);
   return 0;
 }
+
+// cmdResolve is exported so unit tests can drive a session-driven ACTION key through it in-process.
+export { cmdResolve };
 
 // ---------------------------------------------------------------- verdict and merge-check (the only git here)
 
@@ -3737,6 +3779,12 @@ export function sweepDriven(now = nowMs()) {
           touched = false;
         }
         if (!holder || !holder.alive || !touched) {
+          // A stream with no stream file under the current orchRoot() streams dir gets no
+          // escalation row: refuse it and log one line instead (test-leak backstop).
+          if (!streamHasFile(s.name)) {
+            console.error(`daemon: escalation refused: no stream ${s.name} under ${orchRoot()}`);
+            continue;
+          }
           const run = runOfKey(c.key) ?? c.key;
           const idle = fmtAge(now - entry.wake);
           const reason = `driven-stall ${run} idle ${idle} — /frood-next ${s.name}`;
