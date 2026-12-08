@@ -570,8 +570,8 @@ decides: which agent chain each role uses under each pool profile — `auto` mir
 sibling traps: oc-worker --role worker chain, oc-worker dispatch preflight
 
 ### orchestrator: handoff.mjs pool verb
-handler: orchestrator/bin/handoff.mjs (`cmdPool`: `pool --stream <name> <claude|opencode|auto>`) and `write` (`--pool <claude|opencode|auto>`)
-decides: writes `pool_profile` to the stream pointer and appends a `pool-change` event; `write --pool` sets/preserves the profile; a missing field reads as `auto`
+handler: orchestrator/bin/handoff.mjs (`cmdPool`: `pool --stream <name> <claude|opencode|auto>`) and `write` (`--pool <claude|opencode|auto>`, `--claude`, `--opencode`)
+decides: writes `pool_profile` to the stream pointer and appends a `pool-change` event; `write --pool` / `--claude` / `--opencode` set or preserve the profile; a missing field reads as `auto`
 sibling traps: orchestrator handoff write, orchestrator handoff claim, desk: status.json (daemon-written status snapshot)
 
 ### orchestrator: desk.mjs status pool_profile field
