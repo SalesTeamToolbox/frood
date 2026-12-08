@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -220,8 +221,9 @@ def test_opencode_merge_idempotent(opencode_fixture):
 
 
 def test_opencode_merge_preserves_providers(opencode_fixture):
-    """provider / instructions / server / pre-existing mcp entry all survive wire."""
-    from core.cli_setup import OpenCodeSetup
+    """provider / instructions / server / pre-existing mcp entry all survive wire;
+    frood lands under mcp.servers (V2), not the legacy mcp key."""
+    from core.cli_setup import FROOD_MCP_ENTRY_OPENCODE, OpenCodeSetup
 
     oj = opencode_fixture / "opencode.json"
     OpenCodeSetup(project_paths=[opencode_fixture]).wire()
@@ -232,12 +234,124 @@ def test_opencode_merge_preserves_providers(opencode_fixture):
     assert data["provider"] == {"openai": {"models": {"gpt-4": {"temperature": 0.2}}}}
     assert data["instructions"] == ["AGENTS.md"]
     assert data["server"] == {"host": "localhost"}
-    # Existing MCP entry preserved exactly; frood added alongside
+    # Existing legacy mcp entry preserved exactly; frood added under mcp.servers
     assert data["mcp"]["some-existing"] == {
         "type": "local",
         "command": ["echo", "hi"],
     }
-    assert "frood" in data["mcp"]
+    assert "frood" not in data["mcp"], "legacy mcp.frood key must not exist"
+    assert data["mcp"]["servers"]["frood"] == FROOD_MCP_ENTRY_OPENCODE
+
+
+# ===========================================================================
+# TEST-05 — OpenCode V2 MCP shape (regression coverage for the V2 migration)
+# ===========================================================================
+
+
+def test_opencode_writes_v2_entry_absolute_command_no_dash_m(opencode_fixture):
+    """V2 entry lands under mcp.servers.frood as [sys.executable, <abs mcp_server.py>],
+    with type local + disabled false — never `-m mcp_server`."""
+    from core.cli_setup import FROOD_MCP_ENTRY_OPENCODE, OpenCodeSetup
+
+    oj = opencode_fixture / "opencode.json"
+    OpenCodeSetup(project_paths=[opencode_fixture]).wire()
+
+    data = json.loads(oj.read_text(encoding="utf-8"))
+    entry = data["mcp"]["servers"]["frood"]
+    assert entry == FROOD_MCP_ENTRY_OPENCODE, f"V2 entry mismatch: {entry!r}"
+    assert entry["type"] == "local"
+    assert entry["disabled"] is False
+    assert "-m" not in entry["command"]
+    assert entry["command"][0] == sys.executable
+    assert Path(entry["command"][1]).is_absolute()
+    assert Path(entry["command"][1]).name == "mcp_server.py"
+
+
+def test_opencode_wire_migrates_legacy_frood(opencode_fixture):
+    """A pre-existing legacy mcp.frood is removed and replaced by mcp.servers.frood;
+    other legacy mcp entries survive untouched."""
+    from core.cli_setup import FROOD_MCP_ENTRY_OPENCODE, OpenCodeSetup
+
+    oj = opencode_fixture / "opencode.json"
+    before = json.loads(oj.read_text(encoding="utf-8"))
+    before["mcp"]["frood"] = {
+        "type": "local",
+        "command": ["python", "-m", "mcp_server"],
+        "enabled": True,
+    }
+    oj.write_text(json.dumps(before, indent=2) + "\n", encoding="utf-8")
+
+    OpenCodeSetup(project_paths=[opencode_fixture]).wire()
+
+    data = json.loads(oj.read_text(encoding="utf-8"))
+    assert "frood" not in data["mcp"], f"legacy mcp.frood must be removed: {data['mcp']!r}"
+    assert data["mcp"]["some-existing"] == {"type": "local", "command": ["echo", "hi"]}
+    assert data["mcp"]["servers"]["frood"] == FROOD_MCP_ENTRY_OPENCODE
+
+
+def test_opencode_wire_both_shapes_ends_v2_only(opencode_fixture):
+    """A config holding BOTH legacy mcp.frood and V2 mcp.servers.frood ends with
+    only the V2 entry: legacy removed, V2 normalized, unrelated servers kept."""
+    from core.cli_setup import FROOD_MCP_ENTRY_OPENCODE, OpenCodeSetup
+
+    oj = opencode_fixture / "opencode.json"
+    before = json.loads(oj.read_text(encoding="utf-8"))
+    before["mcp"]["frood"] = {
+        "type": "local",
+        "command": ["python", "-m", "mcp_server"],
+        "enabled": True,
+    }
+    before["mcp"]["servers"] = {
+        "frood": {
+            "type": "local",
+            "command": ["python", "-m", "mcp_server"],
+            "enabled": True,
+        },
+        "other-v2": {"type": "local", "command": ["node", "srv.js"]},
+    }
+    oj.write_text(json.dumps(before, indent=2) + "\n", encoding="utf-8")
+
+    OpenCodeSetup(project_paths=[opencode_fixture]).wire()
+
+    data = json.loads(oj.read_text(encoding="utf-8"))
+    assert "frood" not in data["mcp"]
+    assert data["mcp"]["servers"]["frood"] == FROOD_MCP_ENTRY_OPENCODE
+    assert data["mcp"]["servers"]["other-v2"] == {"type": "local", "command": ["node", "srv.js"]}
+    assert data["mcp"]["some-existing"] == {"type": "local", "command": ["echo", "hi"]}
+
+
+def test_opencode_unwire_without_backup_removes_both_shapes(opencode_fixture):
+    """Unwire with no backup sibling removes legacy mcp.frood AND V2
+    mcp.servers.frood in place, preserving everything else and creating no
+    backup."""
+    from core.cli_setup import FROOD_MCP_ENTRY_OPENCODE, OpenCodeSetup
+
+    oj = opencode_fixture / "opencode.json"
+    before = json.loads(oj.read_text(encoding="utf-8"))
+    before["mcp"]["frood"] = {
+        "type": "local",
+        "command": ["python", "-m", "mcp_server"],
+        "enabled": True,
+    }
+    before["mcp"]["servers"] = {
+        "frood": FROOD_MCP_ENTRY_OPENCODE,
+        "other-v2": {"type": "local", "command": ["node", "srv.js"]},
+    }
+    oj.write_text(json.dumps(before, indent=2) + "\n", encoding="utf-8")
+    assert not list(oj.parent.glob("opencode.json.bak-*")), "fixture sanity: no backup yet"
+
+    result = OpenCodeSetup(project_paths=[opencode_fixture]).unwire()
+    assert result["changed"] is True
+
+    data = json.loads(oj.read_text(encoding="utf-8"))
+    assert "frood" not in data["mcp"]
+    assert "frood" not in data["mcp"]["servers"]
+    assert data["mcp"]["some-existing"] == {"type": "local", "command": ["echo", "hi"]}
+    assert data["mcp"]["servers"]["other-v2"] == {"type": "local", "command": ["node", "srv.js"]}
+    assert data["provider"] == {"openai": {"models": {"gpt-4": {"temperature": 0.2}}}}
+    assert not list(oj.parent.glob("opencode.json.bak-*")), (
+        "unwire-without-backup must not create a backup"
+    )
 
 
 # ===========================================================================

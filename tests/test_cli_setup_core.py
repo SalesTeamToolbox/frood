@@ -203,16 +203,21 @@ def test_claude_code_detect_reports_state(cc_root_with_settings, cc_root_bare):
 # OpenCode adapter — opencode.json merge + AGENTS.md marker block
 # ---------------------------------------------------------------------------
 def test_opencode_wire_merges_into_mcp_key(opencode_project):
-    """Wiring preserves provider block AND existing mcp entries; adds frood."""
-    from core.cli_setup import OpenCodeSetup
+    """Wiring preserves provider block AND existing mcp entries; adds frood under
+    mcp.servers (V2), migrating any legacy mcp.frood away."""
+    from core.cli_setup import FROOD_MCP_ENTRY_OPENCODE, OpenCodeSetup
 
     oc_json = opencode_project / "opencode.json"
     OpenCodeSetup(project_paths=[opencode_project]).wire()
 
     data = json.loads(oc_json.read_text(encoding="utf-8"))
+    # Pre-existing legacy mcp entry preserved (not touched by wire)
     assert "existing" in data["mcp"]
-    assert "frood" in data["mcp"]
-    assert data["mcp"]["frood"]["type"] == "local"
+    assert data["mcp"]["existing"] == {"type": "local", "command": ["echo"]}
+    # No legacy mcp.frood key remains after wire
+    assert "frood" not in data["mcp"]
+    # V2 frood entry installed under mcp.servers
+    assert data["mcp"]["servers"]["frood"] == FROOD_MCP_ENTRY_OPENCODE
     # Provider block untouched
     assert data["provider"] == {"openai": {"models": {"gpt-4": {}}}}
 

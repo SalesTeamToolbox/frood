@@ -74,13 +74,18 @@ FROOD_MCP_ENTRY_CLAUDE: dict[str, Any] = {
     "env": {},
 }
 
-#: Frood's MCP entry for OpenCode's project-local ``opencode.json`` `mcp` map.
-#: OpenCode uses a different schema than Claude Code — it wraps command in an
-#: array and includes ``type: "local"`` + ``enabled``.
+#: Absolute path to Frood's ``mcp_server.py``, derived from this module's
+#: location so the binding works no matter where the Frood repo is checked out.
+FROOD_MCP_SERVER_SCRIPT = Path(__file__).resolve().parent.parent / "mcp_server.py"
+
+#: Frood's MCP entry for OpenCode's project-local ``opencode.json`` ``mcp.servers``
+#: map (V2 schema). OpenCode V2 wraps ``command`` in an array, includes
+#: ``type: "local"`` and ``disabled`` (not ``enabled``), and invokes
+#: ``mcp_server.py`` by absolute path — never ``-m mcp_server``.
 FROOD_MCP_ENTRY_OPENCODE: dict[str, Any] = {
     "type": "local",
-    "command": [sys.executable, "-m", "mcp_server"],
-    "enabled": True,
+    "command": [sys.executable, str(FROOD_MCP_SERVER_SCRIPT)],
+    "disabled": False,
 }
 
 
@@ -373,11 +378,12 @@ def _resolve_project_paths(
 class OpenCodeSetup(CliAdapter):
     """Wires Frood into each project's ``opencode.json`` + ``AGENTS.md``.
 
-    SAFE-03: only ``mcp.frood`` inside opencode.json and the marker-delimited
-    block inside AGENTS.md are ever touched. Providers, instructions, server
-    settings, pre-existing MCP servers, and AGENTS.md content above/below the
-    marker block are preserved byte-for-byte via the backup-restore unwire
-    path.
+    SAFE-03: only ``mcp.servers.frood`` (V2) inside opencode.json and the
+    marker-delimited block inside AGENTS.md are ever touched. A legacy
+    ``mcp.frood`` entry is migrated away (removed) on wire. Providers,
+    instructions, server settings, pre-existing MCP servers (legacy ``mcp.*``
+    and other ``mcp.servers.*``), and AGENTS.md content above/below the marker
+    block are preserved byte-for-byte via the backup-restore unwire path.
     """
 
     name = "opencode"
@@ -442,7 +448,9 @@ class OpenCodeSetup(CliAdapter):
             wired = False
             if installed:
                 data = self._read_opencode(oc_json)
-                wired = "frood" in data.get("mcp", {})
+                mcp = data.get("mcp", {})
+                servers = mcp.get("servers", {}) if isinstance(mcp, dict) else {}
+                wired = isinstance(servers, dict) and "frood" in servers
             projects.append(
                 {
                     "path": str(path),
@@ -462,10 +470,11 @@ class OpenCodeSetup(CliAdapter):
     def wire(self) -> dict[str, Any]:
         """Merge frood into each project's opencode.json + AGENTS.md.
 
-        SAFE-03 note: only mcp.frood is touched inside opencode.json, and only
-        the marker-delimited block is added to AGENTS.md. Every other key /
-        user-written text survives the wire -> unwire round-trip via backup
-        restoration.
+        Writes the V2 ``mcp.servers.frood`` entry and migrates any legacy
+        ``mcp.frood`` out. SAFE-03 note: only the frood keys are touched inside
+        opencode.json, and only the marker-delimited block is added to AGENTS.md.
+        Every other key / user-written text survives the wire -> unwire round-trip
+        via backup restoration.
         """
         targets: list[str] = []
         backups: list[Path] = []
@@ -495,9 +504,17 @@ class OpenCodeSetup(CliAdapter):
         oc_json = self._oc_json(project)
         desired = copy.deepcopy(FROOD_MCP_ENTRY_OPENCODE)
         current = self._read_opencode(oc_json)
-        existing_mcp = current.get("mcp", {})
+        mcp = current.get("mcp", {})
+        if not isinstance(mcp, dict):
+            mcp = {}
+        servers = mcp.get("servers", {})
+        if not isinstance(servers, dict):
+            servers = {}
+        current_v2 = servers.get("frood")
+        legacy_present = "frood" in mcp
 
-        if existing_mcp.get("frood") == desired:
+        # Idempotency — already the correct V2 entry and nothing to migrate.
+        if current_v2 == desired and not legacy_present:
             return {
                 "changed": False,
                 "backup": _find_existing_backup(oc_json),
@@ -506,7 +523,15 @@ class OpenCodeSetup(CliAdapter):
         oc_json.parent.mkdir(parents=True, exist_ok=True)
         backup = _write_backup_if_first(oc_json)
         merged = copy.deepcopy(current) if current else {}
-        merged.setdefault("mcp", {})["frood"] = desired
+        merged_mcp = merged.setdefault("mcp", {})
+        if not isinstance(merged_mcp, dict):
+            merged_mcp = {}
+            merged["mcp"] = merged_mcp
+        # Migrate legacy mcp.frood out, install V2 mcp.servers.frood in.
+        # Every other mcp key (legacy mcp.* and other mcp.servers.*) is
+        # preserved untouched.
+        merged_mcp.pop("frood", None)
+        merged_mcp.setdefault("servers", {})["frood"] = desired
         self._write_opencode(oc_json, merged)
         return {"changed": True, "backup": backup}
 
@@ -542,8 +567,9 @@ class OpenCodeSetup(CliAdapter):
         """Reverse wire for each project. Byte-identical round-trip via backup
         restore when available; else in-place removal of the touched region.
 
-        SAFE-03 note: only the frood mcp key and the marker-delimited AGENTS.md
-        block are removed. Everything else survives.
+        Removes both the legacy ``mcp.frood`` and the V2 ``mcp.servers.frood``
+        entries. SAFE-03 note: only the frood mcp keys and the marker-delimited
+        AGENTS.md block are removed. Everything else survives.
         """
         any_changed = False
         targets: list[str] = []
@@ -567,9 +593,17 @@ class OpenCodeSetup(CliAdapter):
             return True
         data = self._read_opencode(oc_json)
         mcp = data.get("mcp", {})
-        if "frood" not in mcp:
+        removed = False
+        if isinstance(mcp, dict):
+            if "frood" in mcp:
+                del mcp["frood"]
+                removed = True
+            servers = mcp.get("servers")
+            if isinstance(servers, dict) and "frood" in servers:
+                del servers["frood"]
+                removed = True
+        if not removed:
             return False
-        del mcp["frood"]
         self._write_opencode(oc_json, data)
         return True
 
