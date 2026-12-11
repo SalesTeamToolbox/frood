@@ -3,6 +3,10 @@
   "private": true,
   "type": "module",
   "description": "Cross-harness orchestrator (Claude Code + OpenCode): commands, routing rules, agents, board scripts, installer.",
+  "dependencies": {
+    "@microsoft/agent-host-protocol": "1.1.0",
+    "ws": "8.18.3"
+  },
   "scripts": {
     "test": "node --import ./bin/no-window.mjs --import ./tests/support/run-tmp.mjs --test --test-isolation=none \"tests/**/*.test.mjs\"",
     "install-harness": "node bin/install.mjs",
