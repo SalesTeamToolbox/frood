@@ -62,7 +62,7 @@ provider and tier ids — they are not hard-coded here.
 
 ## Codebase Navigation
 
-Repo: `local/frood` (267 files, 5298 symbols). Use standard tools:
+Use the standard tools:
 
 | Need | Tool |
 |------|------|
@@ -122,7 +122,7 @@ New modules need `tests/test_*.py`. Full standards: `.claude/reference/developme
 
 After task completes: `claude plugins disable "<name>@claude-plugins-official"`
 
-## On-Demand MCP Servers (activate with `/mcp-activate <name>`, deactivate with `/mcp-deactivate <name>`)
+## On-Demand MCP Servers (add to a project-root `.mcp.json`; manage with Claude Code's own `/mcp`)
 
 | Server | Use when |
 |--------|----------|
@@ -150,7 +150,7 @@ After task completes: `claude plugins disable "<name>@claude-plugins-official"`
 
 **Frood**
 
-An AI agent platform that operates across 9 LLM providers with tiered routing (L1 workhorse, L2 premium, free fallback), per-agent model configuration, and graceful degradation. Features intelligent memory (ONNX + Qdrant with auto-sync from Claude Code), task-aware learning (effectiveness tracking + proactive injection), and native desktop app experience (PWA).
+An AI agent platform that operates across five direct providers (Zen, NVIDIA, OpenRouter, Anthropic, OpenAI) plus the OpenCode Go gateway with tiered routing (L1 workhorse, L2 premium, free fallback), per-agent model configuration, and graceful degradation. Features intelligent memory (ONNX + Qdrant with auto-sync from Claude Code), task-aware learning (effectiveness tracking + proactive injection), and native desktop app experience (PWA).
 
 **Core Value:** Frood must always be able to run agents reliably, with tiered provider routing (L1 workhorse -> free fallback -> L2 premium) ensuring no single provider outage stops the platform.
 

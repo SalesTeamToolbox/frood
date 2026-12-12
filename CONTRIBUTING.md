@@ -1,103 +1,64 @@
 # Contributing to Frood
 
-Thank you for your interest in contributing to Frood! This guide will walk you through the community PR pathway end-to-end.
+Thanks for helping. Frood is MIT-licensed and small enough that most changes are one focused pull request.
 
-## Quick Start: One-Command Proposal
+## The short version
 
-```bash
-# Propose a community PR with a test plan (required)
-frood-learn <stream> --propose --test-plan "Run lint, test, build, and verify CI passes"
+1. Fork the repo and create a branch (`git checkout -b feature/my-change`).
+2. Set up a dev environment:
 
-# Example:
-frood-learn community-m5 --propose --test-plan "Run lint, test, build, and verify CI passes"
-```
+   ```bash
+   python -m venv .venv && source .venv/bin/activate
+   make install-dev
+   ```
 
-This creates a community PR proposal with your test plan and runs the learning review.
+3. Make your change. New modules need a `tests/test_*.py`.
+4. Run `make check` (ruff lint plus the pytest suite, stops on the first failure).
+5. Open a pull request against `main` with a clear description of what changed and how you checked it.
 
-## Community PR Pathway (End-to-End)
+CI (`.github/workflows/`) runs lint, tests, a security scan and a secret scan on every pull request.
 
-```
-┌─────────────┐     ┌──────────────────┐     ┌─────────────┐     ┌──────────┐
-│  1. Propose │────▶│  2. Webhook      │────▶│  3. CI      │────▶│  4.      │
-│  (--propose)│     │  (GitHub App)    │     │  (Lint/Test/│     │  Review  │
-└─────────────┘     └──────────────────┘     │   Security/ │     └──────────┘
-                                              │   Build)    │
-                                              └─────────────┘
-```
+## Ground rules
 
-### Step 1: Propose Your Change
+- **All I/O is async.** Use `aiofiles`, `httpx` and `asyncio` in tools; no blocking calls.
+- **Config is frozen.** Add settings to the `Settings` dataclass in `core/config.py`, read them in `from_env()`, and
+  document them in `.env.example`.
+- **Degrade, don't crash.** Redis, Qdrant, MCP and every provider key are optional.
+- **Sandbox stays on.** Validate paths through `sandbox.resolve_path()`.
+- **No secrets in the tree.** Keys, tokens, home-directory paths and personal data never go into tracked files, tests,
+  docs or commit messages. The repo's secret scan will block them, and so will the maintainers.
+- **Style.** Ruff for lint and format (100 columns), type hints encouraged. `make format` fixes most things.
 
-```bash
-# Create a proposal with a test plan (required)
-frood-learn <stream> --propose --test-plan "Run lint, test, build, and verify CI passes"
-```
+## Where things live
 
-This creates a proposal file at `.github/community-pr-proposal.json` with your test plan.
+| You want to change | Look in |
+|---|---|
+| Routing, config, sandbox | `core/` |
+| Provider adapters | `providers/` |
+| HTTP API, gateway, dashboard backend | `dashboard/` (the route map is `docs/ATLAS.md`, checked by `tests/test_atlas.py`) |
+| MCP server and its tools | `mcp_server.py`, `tools/` |
+| Skills | `skills/builtins/` (a folder with a `SKILL.md`) |
+| The orchestrator (commands, agents, board, desk) | `orchestrator/` (see its README; tests are `node --test`) |
 
-### Step 2: Webhook & CI
+If you change a route or a script that `docs/ATLAS.md` describes, update the atlas entry in the same pull request.
 
-1. Your proposal triggers the GitHub App webhook
-2. Webhook verifies signature (GitHub App only — PATs rejected)
-3. CI workflow dispatches: `.github/workflows/community-pr.yml`
-4. CI runs: **lint → test → security scan → build**
-
-### Step 3: Review & Credit
-
-- Reviewers see your test plan and attribution
-- First-time contributors are flagged and acknowledged
-- Changelog credits you: `- <change> (@your-handle, #PR)`
-
-## Writing a Good Test Plan
-
-A good test plan answers: **What will you run to verify your change?**
+## Tests
 
 ```bash
-# Good (specific, runnable):
-frood-learn community-m5 --propose --test-plan "Run lint (ruff), test (pytest), build (pyright), verify CI passes"
-
-# Bad (vague):
-frood-learn community-m5 --propose --test-plan "test it works"
+make test               # full pytest suite (waits for the box-wide suite lock where installed)
+make test-security      # security-focused tests
+cd orchestrator && npm ci && npm test   # orchestrator suites
 ```
 
-**Minimum 20 characters required.** Be specific about what commands you'll run.
+Run one heavy suite at a time on a small machine.
 
-## Community PR Checklist
+## Reporting issues
 
-Before submitting, ensure your PR:
+Open a GitHub issue with what you ran, what you expected and what happened. For a security problem, do not open a
+public issue; email security@salesteamtoolbox.com.
 
-- [ ] Test plan is specific and runnable
-- [ ] Affected files are listed in the proposal
-- [ ] Suggested fix addresses the declared symptom
-- [ ] Changelog entry credits you (`- <change> (@handle, #PR)`)
-- [ ] CI passes (lint, test, security, build)
-- [ ] Docs updated if user-facing change
+## Learning reports (optional, advanced)
 
-## Onboarding for First-Time Contributors
-
-1. **Fork the repo** → `git clone <your-fork>`
-2. **Install deps** → `pip install -e .[dev]`
-3. **Run tests** → `pytest tests/`
-4. **Propose your change** → `frood-learn <stream> --propose --test-plan "..."`
-4. **Open PR** via GitHub App (no PATs needed)
-5. **Wait for CI** → lint, test, security, build
-5. **Address review feedback**
-6. **Merge** → changelog credits you automatically
-
-## Need Help?
-
-- **Documentation**: `frood-learn --help`
-- **Phase 1 (foundations)**: `frood-learn <stream> --phase 1`
-- **Phase 2 (delivery)**: `frood-learn <stream> --phase 2`
-- **Phase 3 (community)**: `frood-learn <stream> --phase 3`
-- **Propose a PR**: `frood-learn <stream> --propose --test-plan "..."`
-
-## Community Standards
-
-- **Be respectful** — we're all here to build something great
-- **Test your changes** — the test plan isn't optional
-- **Credit others** — cite related work and prior art
-- **Keep it focused** — one logical change per PR
-
----
-
-*Questions? Open an issue or ask in the community channel. We're happy to help you make your first contribution!*
+`/frood-learn` reviews real session artifacts and writes findings (`node bin/frood-learn.mjs --help`). Its
+`--propose` flag is meant to send findings to a community PR service that is **not deployed yet**, so for now it
+exits non-zero. Turn findings into a normal pull request instead.

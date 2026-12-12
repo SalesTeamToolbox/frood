@@ -83,6 +83,8 @@ def make_fixture(
     (repo / "ops").mkdir()
     shutil.copy(FIXTURE_TRAIN_SH, repo / "ops" / "train.sh")
     (repo / "ops" / "train.sh").chmod(0o755)
+    shutil.copy(FIXTURE_TRAIN_SH.parent / "gate-check.sh", repo / "ops" / "gate-check.sh")
+    (repo / "ops" / "gate-check.sh").chmod(0o755)
     if copy_lock_lib:
         dest = repo / "orchestrator" / "ops" / "workstation" / "suite-lock.sh"
         dest.parent.mkdir(parents=True, exist_ok=True)

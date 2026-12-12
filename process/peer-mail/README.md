@@ -87,7 +87,7 @@ reads/acks (with a reply back to A), and session A's inbox shows the wake-up.
 
 ## Related
 
-- Orchestrator hook: `hooks/peer-mail-session-id.js` (in the orchestrator repo)
+- Orchestrator hook: `orchestrator/hooks/peer-mail-session-id.js`
   injects a session's id at SessionStart and lists unread subjects. That hook also
   upserts the session into the mailbox `peers` table at SessionStart (harness
   `claude`, `directory` = cwd, `branch` = the repo's branch) and refreshes

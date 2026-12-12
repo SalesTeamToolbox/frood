@@ -152,8 +152,8 @@ Claude Code integration (`.mcp.json`):
 }
 ```
 
-- **Tools:** 41+ (filesystem, git, memory, web, devops, and more), prefixed `frood_` (e.g. `frood_read_file`, `frood_shell`).
-- **Prompts:** 43 skills (debugging, code review, security, memory, and more), exposed as MCP prompts.
+- **Tools:** 6, exposed with a `frood_` prefix: `frood_memory`, `frood_knowledge`, `frood_context`, `frood_behaviour`, `frood_node_sync`, `frood_python_exec`. Claude Code already has native file, shell, search, web and git tools, so Frood does not duplicate them; the retired tool modules were removed from the distribution.
+- **Prompts:** 27 skills (debugging, code review, security audit, memory, and more), exposed as MCP prompts named `frood_<skill>`.
 - Every call routes through the `ToolRegistry` with the workspace sandbox, command filter (`deny`/`allowlist`), and rate limiter applied before execution.
 - Tools that fail to import are skipped gracefully, so the MCP server starts even when optional dependencies are missing.
 

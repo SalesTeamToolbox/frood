@@ -609,7 +609,11 @@ class TestSecurityAnalyzerSecrets:
     @pytest.mark.asyncio
     async def test_scan_secrets_finds_private_key(self):
         with open(os.path.join(self.tmpdir, "key.pem"), "w") as f:
-            f.write("-----BEGIN RSA PRIVATE KEY-----\nfakedata\n-----END RSA PRIVATE KEY-----\n")
+            f.write(
+                "-----BEGIN RSA "
+                + "PRIVATE KEY-----\nfakedata\n-----END RSA "
+                + "PRIVATE KEY-----\n"
+            )
         result = await self.tool.execute(action="scan_secrets")
         assert "Private Key" in result.output
 
@@ -665,28 +669,3 @@ class TestSecurityAnalyzerEnhancedPatterns:
             code="password_hash = hashlib.md5(password.encode()).hexdigest()\n",
         )
         assert "MD5" in result.output or "weak" in result.output.lower()
-
-
-# ============================================================================
-# Browser Gateway Token Tests
-# ============================================================================
-
-from tools.browser_tool import BrowserTool
-
-
-class TestBrowserGatewayToken:
-    """Browser gateway token security."""
-
-    def test_browser_tool_has_gateway_token_attribute(self):
-        tool = BrowserTool()
-        assert hasattr(tool, "_gateway_token")
-
-    def test_browser_tool_loads_gateway_token(self):
-        """Gateway token should be loaded from settings."""
-        tool = BrowserTool()
-        # Token is auto-generated in config.py if not set
-        # so it should be a non-empty string
-        from core.config import settings
-
-        assert settings.browser_gateway_token != ""
-        assert tool._gateway_token == settings.browser_gateway_token

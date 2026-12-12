@@ -529,8 +529,8 @@
 }
 </code></pre>
 <ul>
-<li><strong>Tools:</strong> 41+ (filesystem, git, memory, web, devops, and more), prefixed <code>frood_</code> (e.g. <code>frood_read_file</code>, <code>frood_shell</code>).</li>
-<li><strong>Prompts:</strong> 43 skills (debugging, code review, security, memory, and more), exposed as MCP prompts.</li>
+<li><strong>Tools:</strong> 6, exposed with a <code>frood_</code> prefix: <code>frood_memory</code>, <code>frood_knowledge</code>, <code>frood_context</code>, <code>frood_behaviour</code>, <code>frood_node_sync</code>, <code>frood_python_exec</code>.</li>
+<li><strong>Prompts:</strong> 27 skills (debugging, code review, security audit, memory, and more), exposed as MCP prompts named <code>frood_&lt;skill&gt;</code>.</li>
 <li>Every call routes through the <code>ToolRegistry</code> with the workspace sandbox, command filter (<code>deny</code>/<code>allowlist</code>), and rate limiter applied before execution.</li>
 <li>Tools that fail to import are skipped gracefully, so the MCP server starts even when optional dependencies are missing.</li>
 </ul>

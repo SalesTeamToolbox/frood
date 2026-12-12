@@ -1,3 +1,5 @@
+> **Historical:** a planning snapshot from the public-release classification (milestone M1). The shipped tree differs; for what is in the repo today see the README and `orchestrator/README.md`.
+
 # process/IN-OUT.md — Frood public release candidate classification (M1)
 
 **Ticket:** m1-classify (classify + EGM review)

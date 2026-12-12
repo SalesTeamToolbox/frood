@@ -17,7 +17,7 @@
       "args": ["frood-prod", "cd ~/frood && .venv/bin/python mcp_server.py"],
       "env": {}
     },
-    "_comment_remote_sse": "Remote node via SSE (requires frood.py --mcp-http on VPS):",
+    "_comment_remote_sse": "Remote node via SSE (run `python mcp_server.py --transport sse --port 8100` on the remote):",
     "frood-remote-sse": {
       "type": "sse",
       "url": "http://localhost:8100/sse",
