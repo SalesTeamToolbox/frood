@@ -413,6 +413,97 @@ it('permission-denial: read-only / outside-worktree / unknown-command / unknown-
       } finally { stop(); }
     }
   }
+
+  // (i) two-ready denied bash: informational ready then confirmation ready ->
+  //     mediated (denied once), run NOT policy-bypassed
+  {
+    const prompt = tmpFile('p.md', 'run\n## Allowed commands\n`timeout 60 node --test x.test.mjs`\n');
+    const { fh, orchHome, stop } = await startHost({ script: [
+      step(toolCallStart('tc-1', 'bash', '{"command":"echo hi"}'), 0, false),
+      step(toolCallReady('tc-1', '{"command":"echo hi"}', 'not-needed'), 0, false),
+      step(toolCallReady('tc-1', '{"command":"echo hi"}', {
+        confirmationTitle: { markdown: 'Run in terminal: echo hi' },
+        options: [{ id: 'allow-once', label: 'Allow Once', kind: 'approve' }, { id: 'skip', label: 'Skip', kind: 'deny' }],
+      }), 0, true),
+      step(toolCallCompleteAction()), 0, false,
+      step(actionPart('markdown', 'p1', 'ok')), 0, false,
+      step(turnCompleteAction()), 0, false,
+    ] });
+    try {
+      const res = await spawnRunner(['run', '--dir', dir, '--prompt', prompt, '--role', 'worker', '--model', 'auto', '--out', path.join(orchHome, 'out.md')], { env: { ORCH_HOME: orchHome } });
+      assert.equal(res.code, 0, `two-ready denied bash exited ${res.code}: ${res.stderr}`);
+      const tools = eventsOfType(res.events, 'tool_use');
+      assert.ok(tools.some((t) => t.part.state.denial === 'denial:command-not-allowed'), 'bash not denied: ' + JSON.stringify(tools));
+      assert.equal(fh.stats.confirmationsAnswered, 1, 'confirmation not answered exactly once');
+      const receipt = JSON.parse(fs.readFileSync(path.join(orchHome, 'out.md.receipt.json'), 'utf8'));
+      assert.equal(receipt.errorClass, null, 'two-ready denied bash must not be policy-bypassed: ' + JSON.stringify(receipt));
+      assert.equal(lastEvent(res.events).status, 'done');
+    } finally { stop(); }
+  }
+
+  // (j) two-ready allowed view: informational ready (policy allow) then
+  //     confirmation ready -> fine, not bypassed
+  {
+    const { fh, orchHome, stop } = await startHost({ script: [
+      step(toolCallStart('tc-1', 'view', { path: 'a.txt' }), 0, false),
+      step(toolCallReady('tc-1', { path: 'a.txt' }, 'not-needed'), 0, false),
+      step(toolCallReady('tc-1', { path: 'a.txt' }, {
+        confirmationTitle: { markdown: 'View a.txt' },
+        options: [{ id: 'allow-once', label: 'Allow Once', kind: 'approve' }, { id: 'skip', label: 'Skip', kind: 'deny' }],
+      }), 0, true),
+      step(toolCallCompleteAction()), 0, false,
+      step(actionPart('markdown', 'p1', 'ok')), 0, false,
+      step(turnCompleteAction()), 0, false,
+    ] });
+    try {
+      const res = await spawnRunner(['run', '--dir', dir, '--prompt', tmpFile('p.md', 'hi'), '--role', 'worker', '--model', 'auto', '--out', path.join(orchHome, 'out.md')], { env: { ORCH_HOME: orchHome } });
+      assert.equal(res.code, 0, `two-ready allowed view exited ${res.code}: ${res.stderr}`);
+      const tools = eventsOfType(res.events, 'tool_use');
+      assert.ok(tools.some((t) => t.part.state.denial === null), 'view not allowed: ' + JSON.stringify(tools));
+      assert.equal(fh.stats.confirmationsAnswered, 1, 'confirmation not answered exactly once');
+      assert.equal(lastEvent(res.events).status, 'done');
+    } finally { stop(); }
+  }
+
+  // (k) informational-only denied edit completing -> still policy-bypassed/5,
+  //     never answered
+  {
+    const prompt = tmpFile('p.md', 'edit\n## Git mutation\nallow-local-commit: false\n');
+    const { fh, orchHome, stop } = await startHost({ script: [
+      step(toolCallStart('tc-1', 'apply_patch', '*** Update File: a.txt\ncontent'), 0, false),
+      // informational ready only: confirmed:'not-needed', host auto-approves
+      step(toolCallReady('tc-1', '*** Update File: a.txt\ncontent', 'not-needed'), 0, false),
+      step(toolCallCompleteAction()), 0, false,
+      step(actionPart('markdown', 'p1', 'x')), 0, false,
+      step(turnCompleteAction()), 0, false,
+    ] });
+    try {
+      const res = await spawnRunner(['run', '--dir', dir, '--prompt', prompt, '--role', 'critic', '--model', 'auto', '--out', path.join(orchHome, 'out.md')], { env: { ORCH_HOME: orchHome } });
+      assert.equal(res.code, 5, `informational-only denied edit exited ${res.code}: ${res.stderr}`);
+      const last = lastEvent(res.events);
+      assert.equal(last.status, 'error');
+      const receipt = JSON.parse(fs.readFileSync(path.join(orchHome, 'out.md.receipt.json'), 'utf8'));
+      assert.equal(receipt.errorClass, 'policy-bypassed');
+      assert.equal(fh.stats.confirmationsAnswered, 0, 'informational ready must never be answered');
+    } finally { stop(); }
+  }
+
+  // (l) informational-only allowed call -> fine, not bypassed
+  {
+    const { fh, orchHome, stop } = await startHost({ script: [
+      step(toolCallStart('tc-1', 'view', { path: 'a.txt' }), 0, false),
+      step(toolCallReady('tc-1', { path: 'a.txt' }, 'not-needed'), 0, false),
+      step(toolCallCompleteAction()), 0, false,
+      step(actionPart('markdown', 'p1', 'ok')), 0, false,
+      step(turnCompleteAction()), 0, false,
+    ] });
+    try {
+      const res = await spawnRunner(['run', '--dir', dir, '--prompt', tmpFile('p.md', 'hi'), '--role', 'worker', '--model', 'auto', '--out', path.join(orchHome, 'out.md')], { env: { ORCH_HOME: orchHome } });
+      assert.equal(res.code, 0, `informational-only allowed call exited ${res.code}: ${res.stderr}`);
+      assert.equal(lastEvent(res.events).status, 'done');
+      assert.equal(fh.stats.confirmationsAnswered, 0, 'informational ready must never be answered');
+    } finally { stop(); }
+  }
 });
 
 // ── 4. turn-events ──────────────────────────────────────────────────────
