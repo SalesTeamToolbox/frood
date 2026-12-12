@@ -691,6 +691,18 @@ decides: which live VS Code Agent Host is used for a connection: recorded instan
 handler: orchestrator/bin/vscode-ahp-transport.mjs connectHost
 decides: AHP 1.1.0 negotiation over ws (Unix socket or TCP) behind the official @microsoft/agent-host-protocol client, with connect timeout 10 s; returns client, transport, root state, server seq, client id. Maps protocol-mismatch/auth-required to no_pool/6; every error has a redacted message and stack, no token-bearing cause chain; the connection token never appears in a URL that reaches a log, error, argv, or env.
 
+### vscode-ahp-runner.mjs rolePolicy
+handler: orchestrator/bin/vscode-ahp-runner.mjs rolePolicy(role)
+decides: the per-role session/config rules sent at createSession (isolating "folder", mode "interactive", autoApprove "default"; critic deny Edit/WebFetch/Mcp ask Shell; worker deny WebFetch/Mcp ask Edit/Shell). Critic's allow-local-commit is forced false. Recorded exactly in the receipt so the live smoke and tests share one policy. Sibling trap: vscode-ahp-host.mjs selectHost.
+
+### vscode-ahp-runner.mjs evaluateToolCall
+handler: orchestrator/bin/vscode-ahp-runner.mjs evaluateToolCall(toolCall, {worktreeDir, role, allowLocalCommit, allowedCommands})
+decides: each client-side tool confirmation against default-deny role policy. bash allowed only as an exact `timeout <positive-int> ` Allowed-commands line (plus git add/git commit for worker when allow-local-commit); apply_patch/edit-style denied always for critic, else path-checked inside --dir (denial:outside-worktree / denial:unobservable-path); view/list_bash inside --dir; task and anything else denial:unknown-tool. A host auto-approved informational ready our policy denies sets error class policy-bypassed → receipt error/5.
+
+### vscode-ahp-runner.mjs exit mapping
+handler: orchestrator/bin/vscode-ahp-runner.mjs cmdAgents/cmdRun/cmdResume/cmdCancel + failRun/terminalize
+decides: the terminal receipt status/exit for every condition per §2: done/0, no-final-message/3, error/5 (also policy-bypassed), detached-unknown/5, timeout/4 (idle/deadline/SIGTERM→143, SIGINT→130, SIGHUP→129), not-allowed/8 (model-not-allowlisted / policy-unavailable / config-insecure / config-invalid), no_pool/6 (host-absent/host-ambiguous/auth-required/protocol-mismatch), attach-refused/7 (session-unknown/session-mismatch). Usage text (USAGE) ≤150 tokens.
+
 ### Verdict gate (verdict-gate)
 handler: orchestrator/bin/verdict-gate.mjs gate() (CLI `<findings.md> [--free]`; imported by board.mjs, desk.mjs, oc-worker.mjs)
 decides: a findings file's effective verdict — INVALID with no VERDICT line, no BLAST RADIUS entries, no TOKEN SURFACE entries, or a [major]/[blocker] WASTE line without try:/keeps:; CHANGES_REQUESTED for an UNREQUESTED blast line, a numbered [blocker]/[major] finding, or a complete TOKEN SURFACE WASTE line tagged [major]/[blocker]; a numbered [blocker]/[major] line that recaps an earlier finding (`r<N> finding <M>` / `r<N>#<M>`) as FIXED/RESOLVED without a negation (remains, left open and regress* count too) is resolved, not open (`resolved` array), and RESOLVED: section lines never count; a numbered [blocker]/[major] line the critic re-lists as fixed — `fixed`/`resolved` (any case, optionally emphasized) after the first status separator, optionally preceded by `still`/`now`, closed by `:`, ` — `, `.`, `,` or end of line — is also resolved unless a negation (`but`/`however`/`not`/`unfixed`/`unresolved`/`regress*`/`reopen*`/`broken`/`still open|fails|failing|broken|crashes`/`only`/`except`/`remaining`) follows; a bare `fixed` with no separator (e.g. `fixed-size`) stays open; tradeoff and ok never block; --free turns APPROVED into APPROVED_FREE

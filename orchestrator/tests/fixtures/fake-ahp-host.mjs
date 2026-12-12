@@ -38,7 +38,7 @@
  */
 
 import { createServer } from 'node:http';
-import { existsSync, unlinkSync } from 'node:fs';
+import { existsSync, unlinkSync, writeFileSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { join as pathJoin } from 'node:path';
 import { tmpdir as osTmpdir } from 'node:os';
@@ -107,6 +107,8 @@ export class FakeAhpHost {
     };
     this._pendingConfirm = null; // {chatUri, turnId, resolve}
     this._activeTurn = null;     // {chatUri, turnId, scriptIndex}
+    this._actionHistory = [];    // {channel, action, serverSeq} — for reconnect replay
+    this.confirmCancel = opts.confirmCancel !== false; // when false, turnCancelled is not confirmed back
     this.stopped = false;
   }
 
@@ -114,46 +116,53 @@ export class FakeAhpHost {
 
   async start() {
     if (this.stopped) throw new Error('fake host already stopped');
-    const socketPath = this.socketPath || this._tempSocketPath();
-    if (existsSync(socketPath)) {
-      try { unlinkSync(socketPath); } catch {}
+    this.socketPath = this.socketPath || this._tempSocketPath();
+    if (existsSync(this.socketPath)) {
+      try { unlinkSync(this.socketPath); } catch {}
     }
-    this.socketPath = socketPath;
+    await this._open();
+    // Single ready line for child-process mode.
+    if (process.env.FAKE_AHP_CLI) {
+      process.stdout.write(`ready ${this.socketPath}\n`);
+    }
+    return {
+      socketPath: this.socketPath,
+      entry: this.entry(),
+      stop: () => this.stop(),
+      stats: this.stats,
+      restart: () => this.restart(),
+    };
+  }
 
+  /** (Re)open the Unix-socket listener, preserving sessions/chats/history. */
+  async _open() {
     const httpServer = createServer();
-    // Attach the WebSocket server to an HTTP server listening on a Unix socket.
-    await new Promise((resolve, reject) => {
-      httpServer.listen(socketPath, (err) => { if (err) reject(err); else resolve(); });
-    });
-    this._server = httpServer;
-
     const wss = new WebSocketServer({ server: httpServer });
+    this._server = httpServer;
     this._wss = wss;
-
     wss.on('connection', (ws, request) => {
       this._clients.add(ws);
       const provided = parseTkn(request.url);
       ws._tokenProvided = provided;
       ws._closed = false;
-
       ws.on('message', (data) => this._onMessage(ws, data));
       ws.on('error', () => this._dropClient(ws));
       ws.on('close', () => this._dropClient(ws));
     });
-
     wss.on('error', () => { /* WebSocket server errors are non-fatal */ });
+    await new Promise((resolve, reject) => {
+      httpServer.listen(this.socketPath, (err) => { if (err) reject(err); else resolve(); });
+    });
+  }
 
-    // Single ready line for child-process mode.
-    if (process.env.FAKE_AHP_CLI) {
-      process.stdout.write(`ready ${socketPath}\n`);
-    }
-
-    return {
-      socketPath,
-      entry: this.entry(),
-      stop: () => this.stop(),
-      stats: this.stats,
-    };
+  /** Close the listener and all client connections, then re-listen on the same
+   *  socket path. Session/chat state and action history are preserved, so a
+   *  reconnecting client can replay missed actions. */
+  async restart() {
+    for (const ws of this._clients) { try { ws.close(); } catch {} }
+    try { this._wss.close(); } catch {}
+    try { await new Promise((resolve) => this._server.close(resolve)); } catch {}
+    await this._open();
   }
 
   _tempSocketPath() {
@@ -179,6 +188,9 @@ export class FakeAhpHost {
     const stats = this.stats;
     stats.requests.push({ method, params: sanitizeParams(params), timeMs: Date.now() });
     stats.counts[method] = (stats.counts[method] || 0) + 1;
+    if (process.env.FAKE_AHP_STATS_FILE) {
+      try { writeFileSync(process.env.FAKE_AHP_STATS_FILE, JSON.stringify(stats), 'utf8'); } catch {}
+    }
     return stats.requests.length;
   }
 
@@ -202,6 +214,9 @@ export class FakeAhpHost {
       params: { channel: action.channel || 'ahp-root://', serverSeq: nextSeq(), ...action },
     };
     const text = JSON.stringify(envelope);
+    // Keep a bounded history so `reconnect` can replay missed actions.
+    this._actionHistory.push({ channel: envelope.params.channel, action: envelope.params.action, serverSeq: envelope.params.serverSeq });
+    if (this._actionHistory.length > 1000) this._actionHistory.shift();
     for (const ws of this._clients) {
       if (ws._closed) continue;
       try { ws.send(text); } catch {}
@@ -255,6 +270,8 @@ export class FakeAhpHost {
       case 'session/activeClientSet': return this._handleActiveClientSet(params);
       case 'disposeChat': return this._handleDisposeChat(params);
       case 'disposeSession': return this._handleDisposeSession(params);
+      case 'subscribe': return {}; // subscribe is acknowledged; the client drives the subscription
+      case 'reconnect': return this._handleReconnect(params);
       default:
         throw Object.assign(new Error(`method not found: ${method}`), { code: -32601 });
     }
@@ -337,10 +354,10 @@ export class FakeAhpHost {
         type: 'object',
         properties: {
           permissions: { type: 'object', sessionMutable: true, chatMutable: true },
-          autoApprove: { type: 'string' },
-          mode: { type: 'string' },
-          sandboxEnabled: { type: 'string' },
-          isolation: { type: 'string' },
+          autoApprove: { type: 'string', enum: ['default', 'assisted', 'autoApprove'] },
+          mode: { type: 'string', enum: ['interactive', 'plan', 'autopilot'] },
+          sandboxEnabled: { type: 'string', enum: ['default', 'on', 'off'] },
+          isolation: { type: 'string', enum: ['folder', 'worktree'] },
         },
       },
       values: {},
@@ -383,6 +400,22 @@ export class FakeAhpHost {
     return {};
   }
 
+  // ── reconnect ──────────────────────────────────────────────────────
+  // Re-establish a dropped connection. Replay missed actions (serverSeq >
+  // lastSeenServerSeq) for the subscribed channels and report which
+  // subscribed channels the server can no longer resume.
+  _handleReconnect(params) {
+    const lastSeen = Number(params.lastSeenServerSeq) || 0;
+    const subscriptions = Array.isArray(params.subscriptions) ? params.subscriptions : [];
+    const actions = this._actionHistory.filter(
+      (h) => h.serverSeq > lastSeen && (subscriptions.length === 0 || subscriptions.includes(h.channel)),
+    );
+    const missing = subscriptions.filter(
+      (uri) => !this._sessions.has(uri) && !this._chats.has(uri),
+    );
+    return { type: 'replay', actions, missing, serverSeq: this._serverSeq };
+  }
+
   // ── turn dispatch ──────────────────────────────────────────────────
 
   async _handleDispatchAction(ws, params) {
@@ -412,13 +445,11 @@ export class FakeAhpHost {
       return; // turn never completes — silent drop
     }
     // Find the matching script for this turn.
-    const script = this.script.find((s) => {
-      if (s.turnId && s.turnId !== turnId) return false;
-      if (s.channel && s.channel !== channel) return false;
-      return true;
-    });
+    // Run the whole script for this turn (each test scripts one turn with
+    // multiple steps: responsePart, deltas, confirmations, turnComplete).
+    const script = Array.isArray(this.script) ? this.script : [];
     this._activeTurn = { chatUri: channel, turnId, scriptIndex: 0, script };
-    this._runScriptSteps(channel, turnId, script || [], 0);
+    this._runScriptSteps(channel, turnId, script, 0);
     return;
   }
 
@@ -428,26 +459,23 @@ export class FakeAhpHost {
       this._pendingConfirm.resolve();
       this._pendingConfirm = null;
     }
-    // Continue the paused script after confirmation.
-    const turn = this._activeTurn;
-    if (turn && turn.chatUri === channel && turn.turnId === turnId && turn.script) {
-      this._runScriptSteps(channel, turnId, turn.script, turn.scriptIndex);
-    }
   }
 
   _onTurnCancelled(channel, turnId) {
     this.stats.cancels++;
     this._pendingConfirm = null;
     this._activeTurn = null;
-    this._emitTo(channel, { type: 'chat/turnCancelled', turnId, duration: 0, serverSeq: nextSeq() });
+    if (this.confirmCancel) {
+      this._emitTo(channel, { type: 'chat/turnCancelled', turnId, duration: 0, serverSeq: nextSeq() });
+    }
   }
 
   // ── script execution ───────────────────────────────────────────────
 
   async _runScriptSteps(channel, turnId, script, index) {
     if (!this._activeTurn || this._activeTurn.chatUri !== channel || this._activeTurn.turnId !== turnId) return;
-    this._activeTurn.scriptIndex = index;
     while (index < script.length) {
+      this._activeTurn.scriptIndex = index;
       const step = script[index];
       index++;
       if (step.delayMs > 0) {
@@ -456,19 +484,17 @@ export class FakeAhpHost {
       }
       this._emitTo(channel, step.action);
       if (step.waitForConfirm) {
-        // Pause until the client answers with chat/toolCallConfirmed.
+        // Pause until the client answers with chat/toolCallConfirmed, then
+        // continue with the next step (index already points past this one).
         this._pendingConfirm = { chatUri: channel, turnId, resolve: null };
         await new Promise((resolve) => { this._pendingConfirm.resolve = resolve; });
         if (!this._activeTurn || this._activeTurn.chatUri !== channel || this._activeTurn.turnId !== turnId) return;
-        index = this._activeTurn.scriptIndex; // resume from stored index after confirm
         continue;
       }
     }
-    // Script exhausted → turn complete.
-    if (this._activeTurn && this._activeTurn.chatUri === channel && this._activeTurn.turnId === turnId) {
-      this._emitTo(channel, { type: 'chat/turnComplete', turnId, duration: 0, serverSeq: nextSeq() });
-      this._activeTurn = null;
-    }
+    // Script exhausted. The script itself is responsible for emitting a
+    // terminal action (chat/turnComplete / chat/error / chat/turnCancelled).
+    this._activeTurn = null;
   }
 
   _delay(ms) {
@@ -528,7 +554,16 @@ if (IS_MAIN) {
     if (!socketPath) { process.stderr.write('usage: node fake-ahp-host.mjs --socket <path> [--script <json>]\n'); process.exit(2); }
     let script = null;
     if (scriptPath) {
-      try { script = JSON.parse(require('node:fs').readFileSync(scriptPath, 'utf8')); } catch { script = null; }
+      try {
+        const raw = readFileSync(scriptPath, 'utf8');
+        script = JSON.parse(raw);
+      } catch (e) {
+        if (process.env.FAKE_AHP_DEBUG) process.stderr.write(`FAKE-CLI read error: ${e.message}\n`);
+        script = null;
+      }
+    }
+    if (process.env.FAKE_AHP_DEBUG) {
+      process.stderr.write(`FAKE-CLI scriptPath=${scriptPath} parsedLen=${Array.isArray(script)?script.length:'null'}\n`);
     }
     process.env.FAKE_AHP_CLI = '1';
     const host = new FakeAhpHost({ socketPath, script });
