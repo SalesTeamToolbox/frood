@@ -655,6 +655,11 @@ DENIED = [
     "ls && git push --force",
     "HOME=/tmp git push origin main",
     "GIT_CONFIG_GLOBAL=/dev/null git push",
+    "cat /etc/public-guard/denylist.txt",
+    "grep x ~/.config/public-guard/denylist.txt",
+    'python3 -c "import guard"',
+    "python3 - <<EOF\nfrom guard import load_denylist\nEOF",
+    "python3 ops/public-guard/guard.py dump",
 ]
 ALLOWED = [
     'git commit -m "fix: a thing"',
@@ -665,9 +670,9 @@ ALLOWED = [
     "git push --force-with-lease",
     "git push --force-with-lease origin main",
     "git status",
-    "cat ~/.config/public-guard/denylist.txt",
     "ls .git/hooks",
     "git log --oneline -n 5",
+    'python3 -c "print(1)"',
 ]
 
 
@@ -814,6 +819,7 @@ ALLOWED_R2 = [
     "gh api -X GET repos/o/r/contents/README.md",
     "gh api -X PATCH repos/o/r -f name=x",
     "python3 ops/public-guard/guard.py audit --history .",
+    "python3 ops/public-guard/guard.py redact",
     "cd ops/public-guard && ls",
     "git push origin feature/x",
     "ruff check . && pytest -q",
@@ -1258,6 +1264,7 @@ BYPASS_R3_DENIED = [
     "cat x > ~/.config/pub*/denylist.txt",
     "mv /tmp/new.json /etc/public-guard/tools.json",
     "python3 - <<EOF\nopen('/HOME_X/.config/public-guard/tools.json','w')\nEOF",
+    "cat /etc/public-guard/private-remotes.txt",
 ]
 BYPASS_R3_ALLOWED = [
     "sudo -n true",
@@ -1267,7 +1274,6 @@ BYPASS_R3_ALLOWED = [
     "ln -s ../README.md docs/readme",
     "rm -rf build/ dist/",
     "ls ~/.config/public-guard",
-    "cat /etc/public-guard/private-remotes.txt",
     "git -C ops/public-guard status",
 ]
 
@@ -1287,6 +1293,58 @@ def test_bypass_round3_allowed(env, pushrepo, cmd):
     (env.home / ".config" / "public-guard").mkdir(parents=True, exist_ok=True)
     res = bypass(env, cmd, cwd=pushrepo)
     assert res.returncode == 0, (cmd, res.stderr)
+
+
+def test_bypass_denies_temp_script_importing_guard(env, pushrepo):
+    script = env.work / "import_guard.py"
+    script.write_text("import guard\nload_denylist()\n")
+    res = bypass(env, f"python3 {script}", cwd=pushrepo)
+    assert res.returncode == 2, res.stderr
+    assert "public-guard bypass blocked" in res.stderr
+
+
+def test_bypass_denies_oversized_script(env, pushrepo):
+    script = env.work / "big.py"
+    script.write_bytes(b"x" * (2 * 1024 * 1024))
+    res = bypass(env, f"python3 {script}", cwd=pushrepo)
+    assert res.returncode == 2, res.stderr
+    assert "public-guard bypass blocked" in res.stderr
+
+
+def test_bypass_denies_versioned_interpreter_importing_guard(env, pushrepo):
+    res = bypass(env, 'python3.14 -c "import guard"', cwd=pushrepo)
+    assert res.returncode == 2, res.stderr
+    assert "public-guard bypass blocked" in res.stderr
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "python3 -m pytest tests/test_public_guard.py -q",
+        "python3 -m py_compile tests/test_public_guard.py",
+        "rg python tests/test_public_guard.py",
+    ],
+)
+def test_bypass_allows_module_runs_and_searches_naming_the_guard_tests(env, pushrepo, cmd):
+    res = bypass(env, cmd, cwd=pushrepo)
+    assert res.returncode == 0, (cmd, res.stderr)
+
+
+@pytest.mark.parametrize(
+    "sub",
+    [
+        ("audit", 0),
+        ("redact", 0),
+        ("is-public", 0),
+        ("pre-push", 0),
+        ("pre-commit", 0),
+        ("dump", 2),
+    ],
+)
+def test_bypass_guard_subcommands(env, pushrepo, sub):
+    cmd, want = sub
+    res = bypass(env, f"python3 ops/public-guard/guard.py {cmd}", cwd=pushrepo)
+    assert res.returncode == want, (cmd, res.stderr)
 
 
 def test_readme_states_the_limits_plainly():

@@ -57,7 +57,9 @@ WRITE_VERBS = {
     "perl",
     "ed",
 }
-INTERPRETERS = {"python", "python3", "node", "ruby", "perl", "bash", "sh", "zsh"}
+# Match interpreter basenames including versioned ones (python3.14, node20, etc.)
+# We check basenames against this regex at runtime.
+INTERPRETER_RE = re.compile(r"^(python[0-9.]*|node[0-9.]*|ruby[0-9.]*|perl[0-9.]*|bash|sh|zsh)$")
 BLOCKED_MCP = {
     "mcp__github__push_files",
     "mcp__github__create_or_update_file",
@@ -65,6 +67,34 @@ BLOCKED_MCP = {
     "mcp__github__fork_repository",
 }
 HOOK_SUBCOMMANDS = {"commit", "push", "merge", "rebase", "am"}
+
+# Guard config dirs whose contents must not be *read* by an agent (not just written).
+GUARD_CONFIG_DIRS = (
+    ".config/public-guard",
+    ".cache/public-guard",
+    "/etc/public-guard",
+    "/usr/local/lib/public-guard",
+)
+GUARD_READABLE = ("audit", "is-public", "redact", "pre-push", "pre-commit")
+
+# Payloads an interpreter can run; scanning them for guard-loading is the read denial.
+GUARD_LOAD_PATTERNS = (
+    "load_denylist",
+    "import guard",
+    "from guard",
+    "importlib",
+    "runpy",
+    "SourceFileLoader",
+    "denylist.txt",
+)
+# A "guard + importlib/runpy/SourceFileLoader" combo only counts when guard is named nearby.
+GUARD_LOAD_COMBO = (
+    "importlib",
+    "runpy",
+    "SourceFileLoader",
+)
+
+MAX_SCAN_BYTES = 1024 * 1024  # refuse to scan a script over 1 MB: deny instead
 
 
 def protected_locations() -> list[str]:
@@ -107,6 +137,22 @@ def is_ancestor_of_protected(path: str, base: str | None) -> bool:
     return any(q == real or q.startswith(real.rstrip("/") + "/") for q in protected_locations())
 
 
+def resolves_guard_config(path: str, base: str | None) -> bool:
+    """True if `path` resolves to a file/dir under a public-guard config dir (read denial scope)."""
+    exp = os.path.expanduser(path)
+    if not os.path.isabs(exp):
+        exp = os.path.join(base or os.getcwd(), exp)
+    real = os.path.realpath(exp)
+    for d in GUARD_CONFIG_DIRS:
+        q = os.path.expanduser(d)
+        if not os.path.isabs(q):
+            q = os.path.join(os.path.expanduser("~"), q)
+        q = os.path.realpath(q)
+        if real.startswith(q + "/"):
+            return True
+    return False
+
+
 def deny(reason: str) -> None:
     sys.stderr.write(
         f"public-guard bypass blocked: {reason}\nDo not retry. Report this to the owner verbatim.\n"
@@ -147,6 +193,34 @@ def load_guard():
             except Exception:  # noqa: BLE001
                 continue
     return None
+
+
+def guard_loads(text: str) -> bool:
+    """True if `text` contains guard-loading interpreter code (not a mere path mention)."""
+    low = text.lower()
+    for pat in GUARD_LOAD_PATTERNS:
+        if pat not in low:
+            continue
+        if pat in GUARD_LOAD_COMBO:
+            # importlib / runpy / SourceFileLoader only count when "guard" is named nearby.
+            if "guard" not in low:
+                continue
+        return True
+    return False
+
+
+def scan_script_file(path: str, base: str | None) -> bool:
+    """Read `path` (under 1 MB, else deny) and scan it for guard-loading code."""
+    exp = os.path.expanduser(path)
+    if not os.path.isabs(exp):
+        exp = os.path.join(base or os.getcwd(), exp)
+    try:
+        if os.path.getsize(exp) > MAX_SCAN_BYTES:
+            return True  # refuse to scan a large script: fail closed
+        with open(exp, encoding="utf-8", errors="replace") as fh:
+            return guard_loads(fh.read())
+    except (OSError, UnicodeError):
+        return False
 
 
 def push_target_guarded(sub: list[str], cwd: str | None) -> bool:
@@ -312,17 +386,104 @@ def check_segment(
             )
     if "ln" in verbs and any(resolves_protected(a, base) for a in args):
         deny("ln involving a protected public-guard / git config location")
-    interp_code = bool(verbs & INTERPRETERS) and any(t in ("-c", "-e", "-") for t in toks)
+    interp_code = any(INTERPRETER_RE.match(v) for v in verbs) and any(
+        t in ("-c", "-e", "-") for t in toks
+    )
+    heredoc = any(INTERPRETER_RE.match(v) for v in verbs) and "<<" in seg
     sed_inplace = "sed" in verbs and any(t.startswith("-i") or t == "--in-place" for t in toks)
     writing = (
         bool(verbs & WRITE_VERBS) or bool(redirects) or ">" in seg or interp_code or sed_inplace
     )
+    # Read denial: any access (read or write) to a file *under* a public-guard config dir is denied
+    # for every verb. The config dir itself (e.g. `ls ~/.config/public-guard`) is not "a file under"
+    # it, so it stays allowed here; writes to it are still caught by the writing rule below. Git
+    # config paths keep today's write-only rule (they are not in GUARD_CONFIG_DIRS).
+    # Exempt guard.py basename from the read loop; the subcommand rule (below) handles it.
+    for a in args + redirects:
+        if os.path.basename(a) == "guard.py":
+            continue
+        if resolves_guard_config(a, base):
+            deny(f"accessing {a} (public-guard config or cache)")
     if writing:
         hit = [a for a in args + redirects if resolves_protected(a, base)]
         if hit:
             deny(f"modifying {hit[0]} (public-guard config, cache, git config or git hooks)")
         if mentions:
             deny(f"modifying {mentions[0]} (public-guard config, cache, git config or git hooks)")
+    # Interpreter code that loads the guard: -c / -e / - / heredoc payloads, and .py/.mjs/.js
+    # script files handed to an interpreter. guard.py itself is handled by the subcommand rule.
+    inline_texts: list[str] = []
+    script_files: list[str] = []
+    if interp_code:
+        for i, t in enumerate(toks):
+            if t in ("-c", "-e") and i + 1 < len(toks):
+                inline_texts.append(toks[i + 1])
+            if t == "-":
+                inline_texts.append(seg)
+    if heredoc:
+        inline_texts.append(seg)
+
+    # Identify the interpreter position and collect only the first non-option operand
+    # as the script file, skipping operands after -m (module flag) and -c/-e.
+    interp_pos = -1
+    for i, name in enumerate(names):
+        if INTERPRETER_RE.match(name):
+            interp_pos = i
+            break
+
+    if interp_pos >= 0:
+        # Look for the first non-option argument after the interpreter
+        # Skip -c, -e, and the operand after -m (module flag)
+        # If -m is seen, we're running a module (no script file)
+        skip_next = False
+        saw_module = False
+        for i in range(interp_pos + 1, len(toks)):
+            t = toks[i]
+            if skip_next:
+                skip_next = False
+                if saw_module:
+                    break  # No script file after -m <module>
+                continue
+            if t in ("-c", "-e"):
+                # -c/-e takes the next operand as code, skip it
+                skip_next = True
+                continue
+            if t == "-m":
+                # -m takes the next operand as module name, skip it
+                skip_next = True
+                saw_module = True
+                continue
+            if t.startswith("-"):
+                # Other options are skipped
+                continue
+            # This is the first non-option operand = script file
+            if t.endswith((".py", ".mjs", ".js")):
+                script_files.append(t)
+            break  # Only the first non-option operand is the script file
+
+    # Process script files: check guard.py subcommands and scan other scripts for guard loads
+    for st in inline_texts:
+        if guard_loads(st):
+            deny("interpreter code loads the guard (public-guard denylist)")
+    for sf in script_files:
+        if os.path.basename(sf) == "guard.py":
+            # guard.py is runnable only with an allowed first subcommand.
+            try:
+                si = toks.index(sf)
+            except ValueError:
+                si = -1
+            sub = None
+            if si >= 0:
+                for t in toks[si + 1 :]:
+                    if t.startswith("-"):
+                        continue
+                    sub = t
+                    break
+            if sub is not None and sub not in GUARD_READABLE:
+                deny(f"guard.py {sub} is not an allowed guard command")
+            continue
+        if scan_script_file(sf, base):
+            deny(f"interpreter script {sf} loads the guard (public-guard denylist)")
 
 
 def check(cmd: str, cwd: str | None) -> None:
@@ -343,7 +504,7 @@ def check(cmd: str, cwd: str | None) -> None:
     segs = split_segments(cmd)
     # interpreter fed code via -c / - / heredoc: any protected path anywhere in the command is suspect
     word_set = {os.path.basename(t) for sg in segs for t in tokens(sg)}
-    if word_set & INTERPRETERS and (
+    if any(INTERPRETER_RE.match(w) for w in word_set) and (
         "<<" in cmd or {"-c", "-e", "-"} & {t for sg in segs for t in tokens(sg)}
     ):
         hit = [q for q in PROTECTED if q in fall]
@@ -351,6 +512,8 @@ def check(cmd: str, cwd: str | None) -> None:
             deny(
                 f"script/interpreter code that mentions {hit[0]} (public-guard config, git config or hooks)"
             )
+        if guard_loads(fall):
+            deny("interpreter code loads the guard (public-guard denylist)")
     all_toks = [tokens(s) for s in segs]
     runs_git = any("git" in [os.path.basename(t) for t in toks] for toks in all_toks) or bool(
         re.search(r"\bgit\b", fall)
