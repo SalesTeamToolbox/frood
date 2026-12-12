@@ -45,6 +45,10 @@ export const ERROR_CLASS = {
   MODEL_NOT_ALLOWLISTED: 'model-not-allowlisted',
   CONFIG_INSECURE: 'config-insecure',
   CONFIG_INVALID: 'config-invalid',
+  // Session/admission-time policy failures (no session/turn is created).
+  POLICY_UNAVAILABLE: 'policy-unavailable',
+  // Turn-time: the host auto-approved a call our policy would have denied.
+  POLICY_BYPASSED: 'policy-bypassed',
 };
 
 // [errorClass] -> [receipt exit label, exit code]. Anything not listed below
@@ -59,6 +63,8 @@ export const ERROR_TO_EXIT = {
   'model-not-allowlisted': ['not-allowed', 8],
   'config-insecure': ['not-allowed', 8],
   'config-invalid': ['not-allowed', 8],
+  'policy-unavailable': ['not-allowed', 8],
+  'policy-bypassed': ['error', 5],
 };
 
 const DEFAULT_CLASS = 'error';
