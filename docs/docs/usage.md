@@ -42,7 +42,9 @@ Frood routes LLM requests through a tiered chain so no single provider outage st
 
 - **L1 workhorse** — the configured primary provider when set.
 - **Free fallback** — Zen / NVIDIA free models (e.g. `qwen3.6-plus-free`, `minimax-m2.5-free`, `nemotron-3-super-free`, `big-pickle`).
-- **L2 premium** — Claude / OpenRouter paid models (opt-in).
+- **L2 premium** — Anthropic, OpenAI and OpenRouter paid models (opt-in).
+
+Providers with adapters: Zen, NVIDIA, OpenRouter, Anthropic and OpenAI. The `/gw` gateway adds OpenCode Go.
 
 Missing API keys never crash Frood — it degrades gracefully to the next available provider.
 
@@ -53,7 +55,7 @@ Router policy (`MODEL_ROUTING_POLICY`):
 
 Chat-completion endpoints:
 
-All `/llm/*` routes and `/v1/messages` require the gateway token: `Authorization: Bearer <FROOD_GATEWAY_TOKEN>` or `x-api-key: <FROOD_GATEWAY_TOKEN>` (401 when missing or wrong, 503 when `FROOD_GATEWAY_TOKEN` is unset). Claude Code: use the `/gw` gateway (`python frood-cc-launcher.py`).
+All `/llm/*` routes and `/v1/messages` require the gateway token: `Authorization: Bearer <FROOD_GATEWAY_TOKEN>` or `x-api-key: <FROOD_GATEWAY_TOKEN>` (401 when missing or wrong, 503 when `FROOD_GATEWAY_TOKEN` is unset). Claude Code: use the `/gw` gateway (`python frood-cc-launcher.py`), described in [gateway.md](../gateway.md).
 
 - `POST /llm/chat/completions` — OpenAI-compatible chat (capability-ranked provider routing / passthrough).
 - `POST /llm/v1/chat/completions` — same handler as above.
@@ -94,7 +96,7 @@ Set `QDRANT_URL=http://localhost:6333` and/or `REDIS_URL=redis://localhost:6379/
 
 Peer-mail is Frood's cross-session / cross-harness messaging. It carries wake-ups and links between agent sessions; the board and report files are the truth — peer-mail never carries code or secrets.
 
-Each session has an id (`$OPENCODE_SESSION_ID`).
+Each session has an id: Claude Code gets one injected at session start (also in `$CLAUDE_CODE_SESSION_ID`), OpenCode sessions have `$OPENCODE_SESSION_ID`.
 
 - `peer_inbox` — list unread messages first, then recently read.
 - `peer_read` — read a message body.
@@ -122,3 +124,8 @@ Copy `.env.example` to `.env` and replace placeholder values. Key settings:
 | `LOGIN_RATE_LIMIT` | Max login attempts per minute per IP |
 
 Never log API keys, passwords, or tokens — even at DEBUG level.
+
+## Related guides
+
+- [Claude Code gateway, launcher and tray app](../gateway.md)
+- [Orchestrator](../../orchestrator/README.md) — plan, delegate, review and ship with cheap workers

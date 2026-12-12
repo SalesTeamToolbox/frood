@@ -6,25 +6,6 @@
   <em><strong>DON'T PANIC</strong> — Your agents' towel is ready.</em>
 </p>
 
-<p align="center">
-  <a href="https://github.com/SalesTeamToolbox/frood">
-    <img src="https://img.shields.io/github/stars/SalesTeamToolbox/frood?style=for-the-badge&logo=github&color=E8A838" alt="Stars">
-  </a>
-  <a href="https://github.com/SalesTeamToolbox/frood/issues">
-    <img src="https://img.shields.io/github/issues/SalesTeamToolbox/frood?style=for-the-badge&logo=github&color=d63031" alt="Issues">
-  </a>
-  <a href="https://github.com/SalesTeamToolbox/frood/pulls">
-    <img src="https://img.shields.io/github/issues-pr/SalesTeamToolbox/frood?style=for-the-badge&logo=github&color=0984e3" alt="Pull Requests">
-  </a>
-  <br>
-  <a href="https://salesteamtoolbox.com/docs/frood">
-    <img src="https://img.shields.io/badge/📖%20Documentation-frood.st-42b883?style=for-the-badge&logo=readthedocs" alt="Documentation">
-  </a>
-  <a href="https://discord.gg/salesteamtoolbox">
-    <img src="https://img.shields.io/discord/1234567890?label=Discord&logo=discord&style=for-the-badge" alt="Discord">
-  </a>
-</p>
-
 ---
 
 > **"A *frood* is someone who really knows where their towel is."**
@@ -37,8 +18,9 @@
 - **🚀 Tiered Provider Routing** — L1 Workhorse → Free Fallback (Zen/NVIDIA) → L2 Premium (Claude/GPT). Graceful degradation — missing API keys never crash Frood.
 - **🧠 Semantic Memory** — ONNX embeddings + Qdrant vector search (falls back to local JSON). Memories surface *before* the model thinks.
 - **📚 Tool Effectiveness & Learning** — Every invocation tracked; structured learnings extracted, quarantined, validated, then proactively injected into future sessions.
-- **🔧 48 MCP Tools** — Memory, context, code intel, security, browser automation, n8n, vision, content, orchestration.
-- **🎓 46 Built-in Skills** — Development, DevOps, content, analysis, marketing, meta — ready to `frood_skill load`.
+- **🔧 Focused MCP Tools** — Six: memory, knowledge, context, behaviour, node sync and a sandboxed Python executor. Your harness already has the rest.
+- **🎓 27 Built-in Skills** — Development, content, analysis, marketing, meta — served as MCP prompts.
+- **🌉 Cross-harness orchestrator** — Plan, delegate to cheap workers, review with a critic loop, ship with a train. Claude Code and OpenCode.
 - **🛡️ 8-Layer Security** — Sandbox, command filter, approval gate, rate limiter, URL policy, browser-gateway token, spending tracker, login rate limiting.
 
 ## 🎯 Quick Links
@@ -61,9 +43,10 @@ frood/
 ├── core/                # Router, config, settings, providers
 ├── dashboard/           # FastAPI + React PWA (port 8000)
 ├── memory/              # ONNX embeddings, Qdrant, learning
-├── providers/           # LLM provider adapters (9 providers)
-├── skills/              # 46 built-in skills + archive
-├── tools/               # 48 MCP tools
+├── providers/           # LLM provider adapters (Zen, NVIDIA, OpenRouter, Anthropic, OpenAI)
+├── skills/              # 27 built-in skills
+├── tools/               # MCP tools (6 registered)
+├── orchestrator/        # cross-harness orchestrator
 ├── channels/            # WebSocket, CLI
 ├── tests/               # 200+ tests (pytest, asyncio)
 ├── docs/                # Documentation source
@@ -81,7 +64,7 @@ We welcome contributions! Frood is built by the community, for the community.
 3. **Run** `make check` (lint + tests)
 4. **Submit** a PR with a clear description
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for detailed guidelines (coming soon).
+See [CONTRIBUTING.md](https://github.com/SalesTeamToolbox/frood/blob/main/CONTRIBUTING.md).
 
 ## 🛸 The Theme
 

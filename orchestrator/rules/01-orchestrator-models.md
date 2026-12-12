@@ -52,6 +52,8 @@ sessions with re-reviews and re-signs; general-purpose subagents on Fable) and E
 
 ## Vision Dispatch Contract
 
+The Claude models (Opus 5.5 as orchestrator, Sonnet, Haiku, Fable) read images natively: a Claude Code orchestrator or `critic` never needs a vision helper. The contract below is for the OpenCode pools only: `--vision` keeps the chain to agents whose model can see.
+
 When `oc-worker --vision` is set, the worker chain is filtered to agents where **BOTH** conditions hold:
 1. Agent's frontmatter has `vision: true` (or inherits default `false` if missing)
 2. Agent's pinned model is in the router-health vision-capable list (static list: Nemotron 3.5 VL, Muse)

@@ -1,11 +1,10 @@
 """
 Frood MCP Server — exposes Frood tools and skills to Claude Code via MCP.
 
-Phase 4: Skills as MCP Prompts — all tools + 43 skills exposed via MCP protocol.
-
 Capabilities:
-- Tools:   41+ tools (filesystem, git, memory, web, devops, etc.)
-- Prompts: 43 skills (debugging, code-review, security, memory, etc.)
+- Tools:   6 (memory, knowledge, context, behaviour, node_sync, python_exec). The harness
+           already provides file, shell, search, web and git tools.
+- Prompts: every builtin skill (27 today), named frood_<skill>.
 
 Usage:
     python mcp_server.py                     # stdio transport (Claude Code)

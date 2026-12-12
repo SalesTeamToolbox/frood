@@ -1,5 +1,20 @@
 # Changelog — Frood
 
+## [Unreleased] — Gateway, orchestrator streams and a docs refresh
+
+### Added
+- **Claude Code gateway** (`/gw`): strict per-provider routing over OpenCode Go, Zen and NVIDIA, typed SSE translation, and `frood-cc-launcher.py` modes `all`, `go`, `zen`, `nvidia`, `cc`, `status`, `handover`. See `docs/gateway.md`.
+- **Vision delegation** for text-only models (off by default, `VISION_DELEGATION_ENABLED`), and the `frood-vision` OpenCode plugin.
+- **Tray app** (`frood_desktop.py`) and persistence of provider keys from the environment into `.env`.
+- **Orchestrator**: repo-scoped streams, the desk daemon (notices, escalation digest, orphan notices, `status.json`), `/frood-ticket`, nested sessions, the batched train (`train-batch.mjs`), router and pool health, Claude and Go pace models, and a `/frood-learn` sweep. See `orchestrator/README.md`.
+- **Budget guardrails**: one senior pass per ticket, Sonnet for Mandate sessions, Haiku for EGM reviewers, a context-size guard, and a pace gate for subagents.
+- **Experimental**: VS Code Copilot runner over the Agent Host Protocol (milestone 1: transport, host selection, runner CLI).
+- **Workstation guards** (Linux): priority guard, box-wide suite lock, worker slot caps.
+
+### Changed
+- Docs corrected to match the code: the MCP server registers 6 tools and serves 27 skills as prompts (earlier docs said 41-59 tools and 43-46 skills); five direct providers rather than nine; Opus 5.5 is vision-capable, so no vision helper is needed for a Claude orchestrator.
+- `CONTRIBUTING.md` and `ROADMAP.md` rewritten to describe what exists.
+
 ## [v1.1.0] — Skills Migration & Orchestrator Integration
 
 ### Skills Audit & Cleanup

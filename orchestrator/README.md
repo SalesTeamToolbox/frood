@@ -5,7 +5,8 @@ commands, the routing rule, role agents, board and worker scripts, session hooks
 renders them into each harness's config directory. It lives at `orchestrator/` in the Frood repo; edit there,
 run the installer; never hand-edit the installed copies (they are overwritten).
 
-Requires Node >= 22 (`package.json` `engines`). No runtime dependencies.
+Requires Node >= 22 (`package.json` `engines`). Two npm dependencies, both only for the experimental VS Code runner
+(`@microsoft/agent-host-protocol`, `ws`); everything else is plain Node. Run `npm ci` in `orchestrator/` before using it.
 
 ## Architecture
 
@@ -39,6 +40,39 @@ The desktop-app standard is nested sessions: when an orchestrator or ticket comm
 calls `start_session` so the child nests under it in the sidebar (`parentSessionId`). Orphan notices stay top
 level — their parent is dead by definition — and OpenCode is excepted: it has no session tool and keeps opening
 tabs by hand.
+
+## What is in here (feature map)
+
+| Area | Where | In one line |
+|---|---|---|
+| Orchestrate | `/frood-orchestrator`, `/frood-gauntlet` | Discuss, write a plan, then run each module: worker, critic loop, optional senior, board, train. |
+| Tickets | `/frood-ticket`, `bin/board.mjs` | A Mandate plus a board ticket plus a plan stream, so another session can pick it up with `/frood-next`. |
+| Streams | `/frood-next`, `/frood-handback`, `bin/handoff.mjs` | A stream is leased to a harness. Handoffs survive `/clear`. Streams are repo-scoped by default (`repo_scoped_streams`). |
+| Desk | `/frood-desk`, `bin/desk.mjs`, `ops/systemd/` | One watcher follows every stream: wakes holders, relays verdicts, merges signed-off tickets, pages the owner for escalations. |
+| Gates | `bin/verdict-gate.mjs`, `bin/scope-check.mjs`, `bin/merged-gate.mjs` | Mechanical verdicts, blast-radius scope checks, merged-tree gate before a push. |
+| Train | `bin/train-batch.mjs` | Ship every ready ticket with one suite run (scratch merge, serial fallback on red). |
+| Routing | `rules/01-orchestrator-models.md`, `bin/router-health.mjs`, `bin/pool-health.mjs` | Role agents pin their models. Health probes pick the first healthy agent per role and skip models that are down. |
+| Budget guardrails | `bin/cc-pace.mjs`, `bin/go-pace.mjs`, `hooks/pace-agent-gate.js`, `bin/context-size.mjs` | Weekly-allowance pace models for Claude Code and OpenCode Go, one senior pass per ticket, Sonnet for Mandate sessions, Haiku for EGM reviewers, a context-size guard at module boundaries. |
+| Workstation safety | `ops/workstation/` | Priority guard, box-wide suite lock, worker slot caps. See "Workstation guards" below. |
+| Learning | `/frood-learn`, `bin/learn/` | Process-aware review of real session artifacts (receipts, desk logs, peer-mail). |
+| Experimental: VS Code Copilot | `bin/vscode-ahp-*.mjs` | See below. |
+
+Details for each script are in the `bin/` table below and in [`docs/designs/`](docs/designs/board.md).
+
+### Experimental: Copilot workers over VS Code's Agent Host Protocol
+
+`bin/vscode-ahp-runner.mjs` can run one worker or critic turn on a Copilot model inside a running VS Code, through
+VS Code's local Agent Host Protocol. It is **milestone 1 only**: the transport (`vscode-ahp-transport.mjs`), host
+selection and model allowlist (`vscode-ahp-host.mjs`) and a CLI (`agents`, `run`, `resume`, `cancel`). It is not
+installed by `manifest.json`, not part of any role chain, and nothing dispatches to it automatically. Not built yet:
+the `worker-vscode` / `critic-vscode` agents, Copilot-native subagents and nested chats.
+
+Safety properties it does have: prompts are read from a file and never from argv, connection tokens are never
+accepted on a command line and are redacted from logs, the model must be on an owner allowlist
+(`~/.config/orchestrator/vscode-copilot.json`), role permissions are sent at session creation (critic: no edits;
+worker: edits ask), and a tool call the host approves but the role forbids ends the run with `policy-bypassed`.
+Exit codes: `5` error, `6` no host, `7` attach refused, `8` not allowed. It needs VS Code running with Copilot signed
+in.
 
 ## Install
 
@@ -152,8 +186,8 @@ Example (a consuming repo, shipped):
 ### How to add a repo
 
 1. Commit `.opencode/board/adapter.json` with the six keys above.
-2. Add an `ops/board.sh` shim that forwards to this repo's `bin/board.mjs` (`node <orchestrator>/bin/board.mjs "$@"`).
-3. Wire the train (`ops/lib/orch-board.sh` in the design): `board verify <id> --sha <branch head>` at boarding
+2. Optionally add an `ops/board.sh` shim in the consuming repo that forwards to this repo's `bin/board.mjs` (`node <orchestrator>/bin/board.mjs "$@"`); Frood itself calls the script directly.
+3. Wire the consuming repo's train (Frood's own is `ops/train.sh`): `board verify <id> --sha <branch head>` at boarding
    and on each lap, refusing on non-zero; `board shipped <id> --sha <sha>` after a verified deploy. When the train
    refuses a ready ticket's sha, `board reopen <id> --owner <s> --harness <h> --note <why>` returns it to `working`
    (same id and branch; its signoffs are invalidated, so the fix needs a new round, signoff and gates).
