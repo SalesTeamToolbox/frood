@@ -697,6 +697,29 @@ it('host-tool-watchdog: running tool suppresses idle; absolute deadline cancels 
     const progress = eventsOfType(res.events, 'progress');
     assert.ok(progress.length >= 1, 'no progress events');
     assert.ok(progress.some((p) => p.runningTool === true), 'runningTool not observed during the tool');
+
+    // (b) real-scale progress cadence: 15 s ± 1 s (timeScale 1). A tool is held
+    // running past the first heartbeat so idle never fires, then the tool
+    // completes and the turn ends normally. This observes the real (unscaled)
+    // 15 s cadence rather than the 0.05-scaled timer used elsewhere.
+    {
+      const { fh: fh2, orchHome: oh2, stop: stop2 } = await startHost({ script: [
+        step(actionPart('markdown', 'p1', 'held'), 0, false),
+        step(toolCallStart('tc-1', 'bash', '{"command":"sleep 100"}'), 0, false),
+        step(toolCallCompleteAction(), 16000, false), // hold past the 15 s heartbeat
+        step(turnCompleteAction(), 0, false),
+      ] });
+      try {
+        const res2 = await spawnRunner(['run', '--dir', dir, '--prompt', tmpFile('p.md', 'hi'), '--role', 'worker', '--model', 'auto', '--out', path.join(oh2, 'out2.md')], { env: { ORCH_HOME: oh2 }, timeScale: '1', timeoutMs: 25000 });
+        assert.equal(res2.code, 0, `real-scale run exited ${res2.code}: ${res2.stderr}`);
+        const progress2 = eventsOfType(res2.events, 'progress');
+        assert.ok(progress2.length >= 1, 'no progress event at real scale');
+        const first = progress2[0].elapsed;
+        assert.ok(first >= 14 && first <= 16, `first progress heartbeat not 15s ±1s at real scale: ${first}s`);
+        assert.ok(progress2[0].runningTool === true, 'heartbeat did not observe the running tool');
+        assert.equal(lastEvent(res2.events).status, 'done');
+      } finally { stop2(); }
+    }
   } finally { stop(); }
 });
 
