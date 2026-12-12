@@ -123,7 +123,8 @@
 //   receipt (nothing ran).
 // - --agent cc-worker | cc-worker-strong | cc-critic | cc-senior (any key of `cc.models`): the backend is headless
 //   Claude Code, not OpenCode. The cc agents are the keys of `cc.models` in usage-limits.json merged over the default
-//   {"cc-worker":"sonnet","cc-worker-strong":"opus","cc-critic":"opus","cc-senior":"fable"} (only "cc-" keys count);
+//   {"cc-worker":"sonnet","cc-worker-strong":"sonnet","cc-critic":"sonnet","cc-senior":"fable"} (only "cc-" keys count;
+//   owner rule 2026-12-11: no subagent on Fable or Opus except the senior);
 //   the receipt model is cc.models[agent] (or --model on the first hop), never empty. cc-senior runs `opus` instead
 //   while the launch's one pace read says `fable.state: "over"` (a detached child inherits that bit). It runs `claude`
 //   (ORCH_CLAUDE_BIN, else `claude` on PATH) with cwd=<dir>. Writers (cc-worker, cc-worker-strong): `-p <prompt>
@@ -565,7 +566,9 @@ const ccLimit = (key) => {
 
 // The headless Claude Code agents and their models. `cc.models` in usage-limits.json is merged over the default;
 // only keys starting "cc-" and non-empty string values count (the pool group and the read-only rule key on "cc-").
-export const CC_MODELS_DEFAULT = Object.freeze({ "cc-worker": "sonnet", "cc-worker-strong": "opus", "cc-critic": "opus", "cc-senior": "fable" });
+// Owner rule 2026-12-11: no subagent runs on Fable or Opus except the senior (cc-senior), so the strong worker and the
+// headless critic default to Sonnet; a usage-limits.json override still wins.
+export const CC_MODELS_DEFAULT = Object.freeze({ "cc-worker": "sonnet", "cc-worker-strong": "sonnet", "cc-critic": "sonnet", "cc-senior": "fable" });
 export function ccModels() {
   const merged = { ...CC_MODELS_DEFAULT };
   const m = ccLimit("models");

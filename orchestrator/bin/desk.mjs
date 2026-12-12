@@ -2272,6 +2272,27 @@ function boardTicketFor(ticket) {
   }
 }
 
+// One senior pass per ticket (owner rule 2026-12-11), the desk's mirror of board.mjs `ready`: the ticket's senior
+// pass carries to a later sha when `ready` already recorded it there (`senior.carried.sha`), or when the newest
+// live signoff at that sha is a paid critic signed after the pass and every guarded path in the diff was a
+// `guarded path:` reason of the pass. Then a fix round never escalates for a second senior.
+export function seniorPassCarries(boardTicket, sha, paths, patterns) {
+  try {
+    if (!boardTicket || !sha) return false;
+    if (boardTicket.senior && boardTicket.senior.carried && boardTicket.senior.carried.sha === sha) return true;
+    const passes = Array.isArray(boardTicket.senior_passes) ? boardTicket.senior_passes : [];
+    const pass = passes[passes.length - 1];
+    if (!pass || !Array.isArray(pass.reasons)) return false;
+    const live = (Array.isArray(boardTicket.signoffs) ? boardTicket.signoffs : []).filter((s) => s && s.invalidated_by == null);
+    const sig = live[live.length - 1];
+    if (!sig || sig.by !== "critic" || sig.free || sig.reviewed_sha !== sha || !(String(sig.at) > String(pass.at))) return false;
+    const covered = new Set(pass.reasons);
+    return paths.filter((p) => matchAny(p, patterns)).every((p) => covered.has(`guarded path: ${p}`));
+  } catch {
+    return false;
+  }
+}
+
 // The guarded-diff check for an APPROVED verdict: does the reviewed sha touch the adapter's guarded_paths
 // or egm_paths without a live senior/human signoff at that sha? Pure file reads plus one git diff (callers:
 // cmdVerdict and doMerge — never decideStep, which stays pure). Never throws. Fail closed: an empty or absent
@@ -2314,7 +2335,8 @@ export function guardedDiff(ticket, boardTicket, sha) {
     } catch {
       return fail(signed);
     }
-    return { guarded: paths.find((p) => matchAny(p, patterns)) ?? null, guardedCheck: "ok", guardedSigned: signed };
+    const guarded = paths.find((p) => matchAny(p, patterns)) ?? null;
+    return { guarded, guardedCheck: "ok", guardedSigned: signed || seniorPassCarries(boardTicket, sha, paths, patterns) };
   } catch {
     return fail();
   }

@@ -1713,9 +1713,13 @@ test("signoff: needs a round, refuses a CHANGES_REQUESTED round, and a senior ne
   assert.equal(board(c, "signoff", "p2-sign", "--by", "bystander", "--owner", "s1").status, 2);
   const noProof = board(c, "signoff", "p2-sign", "--by", "senior", "--owner", "s1", "--findings", fixture(c, "findings/senior.md"));
   assert.equal(noProof.status, 2, "a senior signoff needs --receipt or --native");
+  // A paid CHANGES_REQUESTED senior reply is recorded as the ticket's one senior pass, with no signoff.
   const badSenior = board(c, "signoff", "p2-sign", "--by", "senior", "--owner", "s1", "--findings", fixture(c, "findings/changes.md"), "--native", "opus");
-  assert.equal(badSenior.status, 1, badSenior.stderr);
-  assert.match(badSenior.stderr, /CHANGES_REQUESTED/);
+  assert.equal(badSenior.status, 0, badSenior.stderr);
+  assert.match(badSenior.stderr, /CHANGES_REQUESTED.*one senior pass/);
+  assert.equal(badSenior.ticket.signoffs.filter((x) => x.by === "senior").length, 0);
+  assert.equal(badSenior.ticket.senior_passes.length, 1);
+  assert.equal(badSenior.ticket.senior_passes[0].verdict, "CHANGES_REQUESTED");
 
   // A human sign-off belongs to no ticket owner, and is bound to the current HEAD.
   const human = board(c, "signoff", "p2-sign", "--by", "human");
@@ -1776,6 +1780,64 @@ test("phase 2 case 13: senior is required by a critic, by a third counted round,
   assert.equal(r3.status, 0, r3.stderr);
   assert.equal(r3.ticket.senior.required, true);
   assert.ok(r3.ticket.senior.reasons.includes("guarded path: ops/release.sh"), JSON.stringify(r3.ticket.senior.reasons));
+});
+
+// A working ticket whose scope covers the guarded ops/** tree as well as bin/**.
+function guardedWorkingTicket(c, id) {
+  created(c, id, "--scope", "bin/**,ops/**");
+  waived(c, id);
+  const r = claim(c, id, "s1");
+  assert.equal(r.status, 0, r.stderr);
+  return r.ticket;
+}
+test("one senior pass per ticket: a second is refused without --override; the critic-verified fix carries the pass", () => {
+  const c = mk();
+  guardedWorkingTicket(c, "p2-once");
+  landBlastFile(c);
+  const sha1 = commitFile(c, "ops/release.sh", "#!/bin/sh\nexit 0\n");
+  assert.equal(round(c, "p2-once", { reviewed: sha1, findingsMarker: "r1" }).status, 0);
+  signedCritic(c, "p2-once");
+  const cr = board(c, "signoff", "p2-once", "--by", "senior", "--owner", "s1", "--findings", fixture(c, "findings/changes.md"), "--native", "fable");
+  assert.equal(cr.status, 0, cr.stderr);
+  assert.deepEqual(cr.ticket.senior_passes.map((p) => [p.verdict, p.reviewed_sha]), [["CHANGES_REQUESTED", sha1]]);
+  assert.ok(cr.ticket.senior_passes[0].reasons.includes("guarded path: ops/release.sh"));
+
+  const again = board(c, "signoff", "p2-once", "--by", "senior", "--owner", "s1", "--findings", fixture(c, "findings/senior.md"), "--native", "fable");
+  assert.equal(again.status, 1, again.stderr);
+  assert.match(again.stderr, /senior already ran on this ticket/);
+  assert.equal(board(c, "signoff", "p2-once", "--by", "senior", "--owner", "s1", "--findings", fixture(c, "findings/senior.md"), "--native", "fable", "--override", "short").status, 2);
+
+  // The fix is verified by the critic, not by a second senior: ready carries the pass.
+  const sha2 = commitFile(c, "ops/release.sh", "#!/bin/sh\nset -e\nexit 0\n");
+  assert.equal(round(c, "p2-once", { reviewed: sha2, findingsMarker: "r2" }).status, 0);
+  signedCritic(c, "p2-once");
+  gatesOk(c, "p2-once");
+  const ok = board(c, "ready", "p2-once", "--owner", "s1");
+  assert.equal(ok.status, 0, ok.stderr);
+  const t = JSON.parse(bytes(ticketFile(c, "p2-once")));
+  assert.equal(t.senior.carried.sha, sha2);
+  assert.equal(t.senior.carried.verdict, "CHANGES_REQUESTED");
+
+  // A guarded path the senior never saw does not carry; --override allows a deliberate second pass.
+  const c2 = mk();
+  guardedWorkingTicket(c2, "p2-new-guard");
+  landBlastFile(c2);
+  const s1 = commitFile(c2, "ops/release.sh", "#!/bin/sh\nexit 0\n");
+  assert.equal(round(c2, "p2-new-guard", { reviewed: s1, findingsMarker: "r1" }).status, 0);
+  signedCritic(c2, "p2-new-guard");
+  assert.equal(board(c2, "signoff", "p2-new-guard", "--by", "senior", "--owner", "s1", "--findings", fixture(c2, "findings/senior.md"), "--native", "fable").status, 0);
+  const s2 = commitFile(c2, "ops/deploy.sh", "#!/bin/sh\nexit 0\n");
+  assert.equal(round(c2, "p2-new-guard", { reviewed: s2, findingsMarker: "r2" }).status, 0);
+  signedCritic(c2, "p2-new-guard");
+  gatesOk(c2, "p2-new-guard");
+  const refused = board(c2, "ready", "p2-new-guard", "--owner", "s1");
+  assert.equal(refused.status, 1, refused.stderr);
+  assert.match(refused.stderr, /senior review is required/);
+  const over = board(c2, "signoff", "p2-new-guard", "--by", "senior", "--owner", "s1", "--findings", fixture(c2, "findings/senior.md"), "--native", "fable", "--override", "new guarded file ops/deploy.sh after the pass");
+  assert.equal(over.status, 0, over.stderr);
+  assert.equal(over.ticket.senior_passes.length, 2);
+  assert.match(over.ticket.senior_passes[1].override, /ops\/deploy\.sh/);
+  assert.equal(board(c2, "ready", "p2-new-guard", "--owner", "s1").status, 0);
 });
 
 test("round: renaming a guarded file to an unguarded path still flags the old guarded path", () => {

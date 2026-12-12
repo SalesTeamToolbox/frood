@@ -157,7 +157,8 @@ fails; never block on it.
    1. Archive each finished child first (Standing rules, `archive_nested_sessions`). Then write the handoff: the
       plan file's `## Handoff` and `handoff.mjs write … --release`. For (a), also the follow-on plan file and its
       stream (`/frood-ticket` when nothing exists yet).
-   2. Start the successor with `start_session`: `initiation: "user_asked"`, `context: "fresh"`, a `title`, a `name`,
+   2. Start the successor with `start_session`: `initiation: "user_asked"`, `context: "fresh"`, a `title`, a `name`
+      (the default model: it orchestrates; a successor that only implements a Mandate gets `model: "sonnet"`),
       `prompt` beginning `/frood-next <stream>` (or `/frood-orchestrator <plan>` for a plan not yet discussed), and
       a complete `background` (≥80 chars: goal, plan path, handoff, what landed). Do NOT add the "report to the
       parent session" line: the successor talks to the owner directly. Add this line instead: "You are a fresh
@@ -205,7 +206,8 @@ fails; never block on it.
    start anything twice.
 
    - **Start the next module in a nested session (Recommended)** — this session calls `start_session` with
-     `initiation: "user_asked"`, `context: "fresh"`, `title: "<Module>: <plain outcome>"` (under 60 chars, readable
+     `initiation: "user_asked"`, `context: "fresh"`, `model: "sonnet"` (Standing rule: never inherit Opus),
+     `title: "<Module>: <plain outcome>"` (under 60 chars, readable
      by a stranger), `name: <stream or ticket slug, ≤24 chars, [a-z0-9-]>`, `prompt` beginning `/frood-next <stream>`
      followed by a short brief, and `background` (≥80 chars: goal, plan path, what landed, and "report to the parent
      session; anything for the owner goes in your report as NEEDS OWNER"). This session stays the owner's
@@ -374,9 +376,14 @@ this session drives itself (its own critic and merge) gets `"driver": "session"`
 4. `CHANGES_REQUESTED` → send the same worker the findings file (round N+1). Max 3
    rounds; then stop for a person with all findings quoted. Never loop silently.
 5. `APPROVED` → **senior** review only if the critic says `SENIOR_REVIEW: needed`, the
-   diff touches a guarded path, or it took >2 rounds.
+   diff touches a guarded path, or it took >2 rounds. **One senior pass per ticket** (Standing rule): never again
+   after fix rounds — if the senior finds blockers, the worker fixes them, the critic verifies, and you merge the
+   reviewed sha. Record the pass with `board signoff --by senior` (APPROVED or CHANGES_REQUESTED); the board refuses
+   a second pass without `--override "<reason>"`, which is the owner's call.
    <!-- cc-only -->
-   Senior = you (Opus), one pass, blockers only.
+   Senior = `Agent(subagent_type: "senior")` (Fable, effort medium), once, only for a guarded path
+   (`guarded_paths`/`egm_paths`) or a money/tenancy trigger; for any other reason (critic's advisory line, >2
+   rounds) you do the one pass yourself, blockers only.
    <!-- /cc-only -->
    <!-- oc-only -->
    Senior = `subagent({ agent: "senior" })` (Go DeepSeek v4 Pro, one pass, blockers only).
@@ -417,6 +424,23 @@ inspection via `show --all-repos` is allowed; `list`/`list --json` keep the glob
 
 ## Standing rules
 
+- **One senior pass per ticket** (owner rule 2026-12-11; `rules/01-orchestrator-models.md` "Claude subscription
+  budget rules"). The senior runs only on guarded paths or money/tenancy triggers, at most once per ticket, and is
+  never re-run after critic or senior fix rounds: the critic verifies the fixes, and you merge the reviewed sha
+  (main moved → merge that sha `--no-ff`, never re-sign). `board.mjs` enforces it: a second `signoff --by senior`
+  is refused without `--override`, and `board ready` carries the pass after a paid critic signs the fixed sha.
+<!-- cc-only -->
+- **Mandate sessions run on Sonnet.** Every `start_session` for a ticket, a module or a `/frood-next` brief passes
+  `model: "sonnet"`; never let it inherit Opus. Only a fresh successor orchestrator (detached, top-level) keeps the
+  default model.
+- **No subagent on Fable or Opus except `senior`.** Spawn `scout`/`worker`/`critic`; give any built-in type
+  (`Explore`, `general-purpose`, `Plan`, `claude`, EGM reviewers) `model: "haiku"` or `model: "sonnet"`, never
+  `opus` or `fable` and never unpinned.
+- **Context guard.** At each module boundary and before each dispatch run `node {{ORCH_REPO}}/bin/context-size.mjs`.
+  Past ~200k (exit 3, `OVER`) stop taking new work: write the handoff (plan `## Handoff` + `handoff.mjs write
+  --release`) and ask the owner for a fresh successor ("Fresh successor" above). Exit 1 (no transcript) is not a
+  reason to stop.
+<!-- /cc-only -->
 - **Held tickets are queued, not waited on.** A ticket dispatch holds goes to the desk start queue
   (`node {{ORCH_REPO}}/bin/desk.mjs enqueue <id> --stream <name> --notify <your peer-mail id>`); the desk daemon
   starts it when dispatch allows. A session never keeps a watcher or a sleep loop on `dispatch.mjs plan`.
@@ -691,8 +715,9 @@ worker starts, check these triggers and record the result:
 
 - **Pre-gauntlet (required tickets):** EGM review of the plan
   <!-- cc-only -->
-  (`/egm:egm-review <plan>`; dispatch reviewers with `model: "haiku"` — the plugin's
-  agents are `model: inherit` and would otherwise run on Opus)
+  (`/egm:egm-review <plan>`; dispatch every reviewer with `model: "haiku"` — the plugin's
+  agents are `model: inherit` and would otherwise run on Opus. The same holds for the in-gauntlet
+  `/egm:egm-review-loop` and the post-ship `/egm:egm-drift-report`)
   <!-- /cc-only -->
   <!-- oc-only -->
   (`/frood-egm-review <plan>`)

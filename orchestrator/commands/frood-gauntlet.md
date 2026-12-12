@@ -53,6 +53,27 @@ boundary, call the `get_usage` tool and pipe its JSON to
 fails; never block on it.
 <!-- /cc-only -->
 
+## Reviews and model budget (owner rule 2026-12-11)
+
+- **Senior: one pass per ticket**, only when the diff touches a guarded path (the adapter's `guarded_paths` /
+  `egm_paths`) or a money/tenancy trigger. Never re-run it after critic or senior fix rounds: the worker fixes the
+  blockers, the critic verifies the fixes, and you merge the reviewed sha. Record the pass with
+  `board.mjs signoff --by senior` (APPROVED or CHANGES_REQUESTED); a second one is refused without
+  `--override "<reason>"` (owner's call), and `board ready` carries the pass once a paid critic signs the fixed sha.
+<!-- cc-only -->
+  Claude Code: `Agent(subagent_type: "senior")` (Fable, effort medium), once.
+- **EGM reviewers on Haiku.** The in-gauntlet review loop (`/egm:egm-review-loop <changed files>`) and any other EGM
+  dispatch passes `model: "haiku"` explicitly to every reviewer: the plugin's agents are `model: inherit` and would
+  run on Opus.
+- **No subagent on Fable or Opus except `senior`**; built-in types get `model: "haiku"` or `model: "sonnet"`.
+- **This session runs on Sonnet** when it implements a Mandate; a `start_session` it makes passes `model: "sonnet"`.
+- **Context guard:** at the module boundary run `node {{ORCH_REPO}}/bin/context-size.mjs`; on `OVER` (exit 3, past
+  ~200k) write the handoff and ask for a fresh successor instead of starting the next module here.
+<!-- /cc-only -->
+<!-- oc-only -->
+  OpenCode: `subagent({ agent: "senior" })`, once. EGM reviewers use the models pinned in the `frood-egm-*` wrappers.
+<!-- /oc-only -->
+
 ## Per-module loop
 
 1. Build on the existing stack (reuse, do not greenfield).
