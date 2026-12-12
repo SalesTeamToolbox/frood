@@ -773,7 +773,7 @@ Diagnostics to stderr; NDJSON events to stdout and <out>.events.jsonl.
 // ── CLI argument parsing ────────────────────────────────────────────────
 
 function usageError(msg) {
-  process.stderr.write(`usage: ${msg}\n`);
+  process.stderr.write(`usage: ${msg}\n\n${USAGE}\n`);
   return 2;
 }
 
