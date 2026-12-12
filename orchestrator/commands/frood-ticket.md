@@ -104,7 +104,8 @@ the daemon starts the ticket and the desk mails the notify session. `desk.mjs qu
 <!-- cc-only -->
 Offer to start the work now, nested under this session: call `start_session` with `initiation: "offer"` and
 `title: "<Ticket>: <plain outcome>"` (under 60 chars) alone. If the owner picks **New session**, send the brief with
-the returned `proposal_id`: `context: "fresh"`, `name: <slug ≤24 chars, [a-z0-9-]>`, `prompt: /frood-next <name>`
+the returned `proposal_id`: `context: "fresh"`, `model: "sonnet"` (a Mandate session never inherits Opus — owner rule
+2026-12-11), `name: <slug ≤24 chars, [a-z0-9-]>`, `prompt: /frood-next <name>`
 and `background` (≥80 chars: goal, plan path, what is on disk, and "report to the parent session; anything for the
 owner goes in your report as NEEDS OWNER" — this session then relays those items to the owner and answers back with
 `SendMessage`). Once `start_session` succeeds, the child records itself on the stream in `/frood-next` (after its

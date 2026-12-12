@@ -31,9 +31,16 @@
 //   round <id> --owner <s> --worker-receipt <path> --findings <path> --reviewed-sha <sha>
 //                       (--critic-receipt <path> | --native-critic sonnet|haiku|opus)
 //   signoff <id> --by critic|senior|human [--owner <s>]
-//   signoff <id> --by senior --owner <s> --findings <path> (--receipt <path> | --native <alias>)
+//   signoff <id> --by senior --owner <s> --findings <path> (--receipt <path> | --native <alias>) [--override "<reason>"]
+//          (ONE senior pass per ticket, owner rule 2026-12-11: every paid senior reply — APPROVED or not — is kept
+//           in `senior_passes`; a second one is refused unless --override "<reason ≥20 chars>". A CHANGES_REQUESTED
+//           reply is recorded as the pass and adds no signoff (exit 0, note on stderr). The senior is never re-run
+//           after fix rounds: the critic verifies the fixes, and `ready` carries the pass — see below)
 //   gates <id> --owner <s>       |   ready <id> --owner <s> [--senior-skip "<reason>"]
 //                             (accepted only when every senior reason starts with `critic:`)
+//                             (a required senior is also met by the ticket's earlier senior pass when the newest
+//                              live signoff is a paid critic signed after that pass and every current
+//                              `guarded path:` reason was in the pass's reasons; recorded as `senior.carried`)
 //   verify <id> --sha <sha>      |   shipped <id> --sha <sha>
 //   reopen <id> --owner <s> --harness claude|opencode --note <why> [--worktree <path>]
 //          (ready -> working after the train refused the sha: every live signoff is invalidated, the round cap
@@ -335,6 +342,7 @@ const TICKET_RULES = [
   ["senior", (v) => v && isBool(v.required) && isArr(v.reasons) && (v.skipped === undefined || isObjOrNull(v.skipped)), "{required, reasons, skipped?}"],
   ["max_rounds", (v) => v === undefined || v === null || (Number.isInteger(v) && v >= 1 && v <= 5), "an integer 1..5 or null"],
   ["extensions", (v) => v === undefined || isArr(v), "an array"],
+  ["senior_passes", (v) => v === undefined || isArr(v), "an array"],
   ["created", isIso, TS],
   ["updated", isIso, TS],
 ];
@@ -1352,7 +1360,8 @@ function cmdRound(ctx, id) {
   });
 }
 
-// A senior reply is a review like any other except that it is never free: it must gate APPROVED as written.
+// A senior reply is a review like any other except that it is never free. An APPROVED reply becomes a signoff; any
+// other paid reply is recorded as the ticket's one senior pass without a signoff (verdict "CHANGES_REQUESTED").
 function seniorSignoff(o) {
   const findingsPath = path.resolve(need(o, "findings"));
   if (!isFile(findingsPath)) throw new Usage(`findings not found: ${findingsPath}`);
@@ -1361,17 +1370,24 @@ function seniorSignoff(o) {
   if (Boolean(receiptArg) === Boolean(native)) {
     throw new Usage("--by senior needs exactly one of --receipt or --native");
   }
-  const g = gate(fs.readFileSync(findingsPath, "utf8"), { free: false });
-  if (!String(g.effective).startsWith("APPROVED")) {
-    const why = g.reasons.length ? ` (${g.reasons.join("; ")})` : "";
-    throw new Refuse(`senior findings gate ${g.effective}${why}`);
+  let proof;
+  if (native) proof = { model: native, free: false, free_source: `native:${native}` };
+  else {
+    const receipt = readReceipt(receiptArg, "senior receipt");
+    const f = criticFree(receipt.agent, receipt.model);
+    // A senior signoff is the shipping-policy guard: a free one would let the free-review loophole back in.
+    if (f.free) throw new Refuse(`a senior signoff must be a paid review, not ${f.free_source}`);
+    proof = { model: f.model, free: f.free, free_source: f.free_source };
   }
-  if (native) return { model: native, free: false, free_source: `native:${native}` };
-  const receipt = readReceipt(receiptArg, "senior receipt");
-  const f = criticFree(receipt.agent, receipt.model);
-  // A senior signoff is the shipping-policy guard: a free one would let the free-review loophole back in.
-  if (f.free) throw new Refuse(`a senior signoff must be a paid review, not ${f.free_source}`);
-  return { model: f.model, free: f.free, free_source: f.free_source };
+  const g = gate(fs.readFileSync(findingsPath, "utf8"), { free: false });
+  const approved = String(g.effective).startsWith("APPROVED");
+  const why = g.reasons.length ? ` (${g.reasons.join("; ")})` : "";
+  return { ...proof, approved, verdict: approved ? "APPROVED" : String(g.effective || "CHANGES_REQUESTED"), why };
+}
+// The ticket's recorded senior passes. Tickets from before `senior_passes` existed count their senior signoffs.
+function seniorPasses(t) {
+  if (isArr(t.senior_passes)) return t.senior_passes;
+  return t.signoffs.filter((s) => s.by === "senior" && !s.free).map((s) => ({ verdict: "APPROVED", model: s.model, reviewed_sha: s.reviewed_sha, reasons: [], at: s.at }));
 }
 function cmdSignoff(ctx, id) {
   const o = ctx.o;
@@ -1379,8 +1395,11 @@ function cmdSignoff(ctx, id) {
   if (!["critic", "senior", "human"].includes(by)) throw new Usage("--by must be critic, senior or human");
   const owner = by === "human" ? null : need(o, "owner"); // a human sign-off belongs to no ticket owner
   const senior = by === "senior" ? seniorSignoff(o) : null;
+  const override = by === "senior" ? text(o, "override") : "";
+  if (override && override.length < 20) throw new Usage("--override needs a reason of at least 20 characters");
+  if (by !== "senior" && o.override !== undefined) throw new Usage("--override is only for --by senior");
 
-  return write(ctx, id, o, "signoff", (t) => {
+  const out = write(ctx, id, o, "signoff", (t) => {
     assertFrom("signoff", t);
     if (by !== "human") needOwner(t, owner);
     if (!t.rounds.length) throw new Refuse(`signoff needs at least one round`);
@@ -1394,12 +1413,33 @@ function cmdSignoff(ctx, id) {
       if (!verdict.startsWith("APPROVED")) throw new Refuse(`the latest counted round is ${verdict}, not APPROVED`);
       s = { model: r.critic.model, free: r.critic.free, free_source: r.critic.free_source, reviewed_sha: r.reviewed_sha };
     } else if (by === "senior") {
-      s = { model: senior.model, free: senior.free, free_source: senior.free_source, reviewed_sha: headOf(wt) };
+      // One senior pass per ticket (owner rule 2026-12-11): re-running the senior after fix rounds is what drained
+      // the Fable budget. The critic verifies the fixes; `ready` carries the pass.
+      const prior = seniorPasses(t);
+      if (prior.length && !override) {
+        const p = prior[prior.length - 1];
+        throw new Refuse(
+          `senior already ran on this ticket (${p.verdict} at ${p.reviewed_sha ?? "?"}, ${p.at}) — one senior pass per ticket; ` +
+            `let the critic verify the fixes and run ready, or pass --override "<reason>" (owner decision)`,
+        );
+      }
+      const pass = { verdict: senior.verdict, model: senior.model, reviewed_sha: headOf(wt), reasons: [...t.senior.reasons], at: now() };
+      if (override) pass.override = override;
+      t.senior_passes = [...prior, pass];
+      if (!senior.approved) return; // recorded as the pass; no signoff
+      s = { model: senior.model, free: senior.free, free_source: senior.free_source, reviewed_sha: pass.reviewed_sha };
     } else {
       s = { model: null, free: false, free_source: null, reviewed_sha: headOf(wt) };
     }
     t.signoffs.push({ by, ...s, at: now(), invalidated_by: null });
   });
+  if (senior && !senior.approved) {
+    process.stderr.write(
+      `board: senior ${senior.verdict}${senior.why} recorded as ${id}'s one senior pass — no signoff. ` +
+        `Fix the blockers, have the critic verify them (round + signoff --by critic), then ready; do not re-run the senior.\n`,
+    );
+  }
+  return out;
 }
 
 // Live descendants of one pid, read-only via `ps` (never throws; off Linux or when `ps`
@@ -1613,7 +1653,22 @@ function cmdReady(ctx, id) {
     const seniorSameSha = live.some(
       (s) => (s.by === "senior" || s.by === "human") && !s.free && s.reviewed_sha === sig.reviewed_sha,
     );
+    // One senior pass per ticket: after the senior ran, the fixes are verified by a paid critic, never by a
+    // second senior. The pass carries when the newest live signoff is a paid critic signed after it, and every
+    // guarded path the diff touches now was already a reason when the senior looked.
+    let carried = null;
     if (t.senior.required && !seniorSameSha) {
+      const passes = seniorPasses(t);
+      const pass = passes[passes.length - 1];
+      if (pass && sig.by === "critic" && !sig.free && String(sig.at) > String(pass.at)) {
+        const covered = new Set(isArr(pass.reasons) ? pass.reasons : []);
+        const uncovered = t.senior.reasons.filter((r) => r.startsWith("guarded path:") && !covered.has(r));
+        if (!uncovered.length && isArr(pass.reasons)) carried = { pass_at: pass.at, verdict: pass.verdict, sha: sig.reviewed_sha, at: now() };
+      }
+    }
+    if (carried) {
+      t.senior.carried = carried; // a --senior-skip given as well is not needed and is ignored
+    } else if (t.senior.required && !seniorSameSha) {
       // --senior-skip is an explicit, recorded override for the one senior trigger that comes from reading
       // the diff (a critic's `critic: SENIOR_REVIEW needed` line). It is allowed only when every live senior
       // reason starts with `critic:`; a guarded-path or counted-rounds reason still needs a paid senior or a

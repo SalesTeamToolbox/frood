@@ -97,7 +97,7 @@ const WRITER_TOOLS = ["--tools", "Read,Grep,Glob,Edit,Write,Bash", "--strict-mcp
 // ---- unit: names, regexes, models, tools ----
 
 test("cc agents: default cc.models keys; readers are cc-critic/cc-senior; slot keys cc / ccread", () => {
-  assert.deepEqual(ccModels(), { "cc-worker": "sonnet", "cc-worker-strong": "opus", "cc-critic": "opus", "cc-senior": "fable" });
+  assert.deepEqual(ccModels(), { "cc-worker": "sonnet", "cc-worker-strong": "sonnet", "cc-critic": "sonnet", "cc-senior": "fable" });
   for (const a of ["cc-worker", "cc-worker-strong", "cc-critic", "cc-senior"]) assert.ok(isCcAgent(a), a);
   for (const a of ["worker", "critic", "cc-nope", "", undefined]) assert.ok(!isCcAgent(a), String(a));
   assert.deepEqual(["cc-worker", "cc-worker-strong", "cc-critic", "cc-senior"].map(isCcReader), [false, false, true, true]);
@@ -105,7 +105,7 @@ test("cc agents: default cc.models keys; readers are cc-critic/cc-senior; slot k
   assert.ok(!"ccread".startsWith("cc-"), "ccread is not under the provider-cc- prefix");
   assert.equal(ccModelFor("cc-senior"), "fable");
   assert.equal(ccModelFor("cc-senior", { fableOver: true }), "opus");
-  assert.equal(ccModelFor("cc-critic", { fableOver: true }), "opus");
+  assert.equal(ccModelFor("cc-critic", { fableOver: true }), "sonnet");
   assert.deepEqual(ccToolArgs("cc-worker"), WRITER_TOOLS);
   assert.deepEqual(ccToolArgs("cc-worker-strong"), WRITER_TOOLS);
   assert.ok(isCcPool("cc-critic") && !isCcPool("ccread") && !isCcPool("opencode-go/x"));
@@ -155,7 +155,7 @@ test("cc-worker argv is unchanged (writer tools, acceptEdits, sonnet)", () => {
   assert.equal(r.receipt.gate, null);
 });
 
-test("--agent cc-critic: opus, reader tools, no acceptEdits; receipt model opus and a gate; detached by default", () => {
+test("--agent cc-critic: sonnet, reader tools, no acceptEdits; receipt model sonnet and a gate; detached by default", () => {
   const home = tmp();
   const r = runSync(home, "cc-critic", "c");
   assert.equal(r.status, 0, r.stderr);
@@ -163,7 +163,7 @@ test("--agent cc-critic: opus, reader tools, no acceptEdits; receipt model opus 
   const argv = r.argv;
   assert.equal(argv[0], "-p");
   assert.match(argv[1], /read-only role[\s\S]*ORCH_SCRATCH/, "the read-only footer is in the prompt");
-  assert.equal(val(argv, "--model"), "opus");
+  assert.equal(val(argv, "--model"), "sonnet");
   assert.equal(val(argv, "--tools"), "Read,Grep,Glob,Bash");
   assert.equal(val(argv, "--allowedTools"), "Bash");
   assert.equal(val(argv, "--disallowedTools"), "Edit,Write,NotebookEdit");
@@ -172,20 +172,20 @@ test("--agent cc-critic: opus, reader tools, no acceptEdits; receipt model opus 
   assert.equal(val(argv, "--output-format"), "stream-json");
   assert.ok(argv.includes("--strict-mcp-config") && argv.includes("--verbose"));
   assert.equal(r.receipt.agent, "cc-critic");
-  assert.equal(r.receipt.model, "opus");
+  assert.equal(r.receipt.model, "sonnet");
   assert.ok(r.receipt.gate && typeof r.receipt.gate === "object", "a cc critic gets the verdict gate");
   assert.ok(!r.receipt.readonly_violation);
   assert.deepEqual(fs.readdirSync(slotsOf(home)).filter((n) => !n.startsWith("clear-state.json")), [], "slots released");
 });
 
-test("--agent cc-worker-strong: opus with writer tools", () => {
+test("--agent cc-worker-strong: sonnet with writer tools", () => {
   const home = tmp();
   const r = runSync(home, "cc-worker-strong", "s", ["--no-detach"]);
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(val(r.argv, "--model"), "opus");
+  assert.equal(val(r.argv, "--model"), "sonnet");
   assert.deepEqual(r.argv.slice(r.argv.indexOf("--tools"), r.argv.indexOf("--tools") + WRITER_TOOLS.length), WRITER_TOOLS);
   assert.ok(!r.argv.includes("--disallowedTools"));
-  assert.equal(r.receipt.model, "opus");
+  assert.equal(r.receipt.model, "sonnet");
   assert.equal(r.receipt.gate, null);
 });
 
@@ -337,7 +337,7 @@ test("a lone cc-critic whose ccread wait times out ends with exit cc-slot-timeou
   const r = runSync(home, "cc-critic", "lone", ["--no-detach"]);
   assert.equal(r.status, 6, r.stderr);
   assert.equal(r.receipt.exit, "cc-slot-timeout");
-  assert.equal(r.receipt.model, "opus", "the cc model, not (agent default)");
+  assert.equal(r.receipt.model, "sonnet", "the cc model, not (agent default)");
   const saved = JSON.parse(fs.readFileSync(r.out + ".receipt.json", "utf8"));
   assert.equal(saved.exit, "cc-slot-timeout");
   assert.equal(r.argv, null, "claude never started");
