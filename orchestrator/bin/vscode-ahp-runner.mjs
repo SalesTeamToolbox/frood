@@ -446,6 +446,12 @@ async function runTurn(opts) {
     bypassed: false, bypassReason: null,
     cancelling: false, cancelReason: null, cancelSignal: null,
     processedSeqs: new Set(),
+    // toolCallId → { decision, toolName } for calls seen only via an
+    // informational toolCallReady (confirmed:"not-needed"). A confirmation
+    // ready for the same id removes it (consent path, not a bypass). At
+    // toolCallComplete an entry still present whose policy decision was deny
+    // means the host ran it without asking → policy-bypassed.
+    pendingInfo: new Map(),
     instanceId, channel: chatUri, turnId, token,
     startTime: Date.now(),
     timers: { progress: null, idle: null, deadline: null, cancelConfirm: null },
@@ -584,6 +590,16 @@ async function runTurn(opts) {
     const { type } = action;
     switch (type) {
       case 'chat/turnComplete': {
+        // Any informational-only call that never got a confirmation request
+        // and that our policy would deny is host-bypassed (covers calls with
+        // no chat/toolCallComplete event).
+        for (const pending of turn.pendingInfo.values()) {
+          if (!pending.decision.allow) {
+            turn.bypassed = true;
+            turn.bypassReason = pending.decision.denial;
+            break;
+          }
+        }
         // Post-turn model check (§2b): the host chooses the concrete model per turn
         // and advertises it in chat/usage (autoModeResolved.chosenModel / modelCall.model).
         // If the actual model is present and not on the owner allowlist, end the run
@@ -652,12 +668,19 @@ async function runTurn(opts) {
         const { toolCallId, confirmed, toolInput, turnId } = action;
         const toolName = (toolCallId != null && turn.toolNames.has(toolCallId)) ? turn.toolNames.get(toolCallId) : '';
         if (confirmed === 'not-needed') {
-          // Informational: never answered. Record bypass if our policy would deny.
+          // Informational: never answered. Do not mark bypassed yet — a
+          // confirmation ready for the same id means the host asked for
+          // consent (normal mediation). Record the policy decision; a deny
+          // becomes bypassed only if the call completes without a consent
+          // request (checked at toolCallComplete / turnComplete).
           const decision = evaluateToolCall({ toolName, toolInput, toolCallId }, { worktreeDir, role, allowLocalCommit, allowedCommands });
-          if (!decision.allow) { turn.bypassed = true; turn.bypassReason = decision.denial; }
+          if (toolCallId != null) turn.pendingInfo.set(toolCallId, { decision, toolName });
+          else if (!decision.allow) { turn.bypassed = true; turn.bypassReason = decision.denial; }
           break;
         }
-        // Real confirmation request: answer exactly once.
+        // Real confirmation request: consent path — not a bypass. Clear any
+        // informational pending entry for this id, then answer exactly once.
+        if (toolCallId != null) turn.pendingInfo.delete(toolCallId);
         if (toolCallId != null && turn.answeredIds.has(toolCallId)) break;
         if (toolCallId != null) turn.answeredIds.add(toolCallId);
         turn.runningTool = true;
@@ -678,6 +701,16 @@ async function runTurn(opts) {
       case 'chat/toolCallComplete':
         turn.runningTool = false;
         scheduleIdle();
+        // A call seen only via an informational ready whose policy decision
+        // was deny was run by the host without asking → policy-bypassed.
+        if (action.toolCallId != null) {
+          const pending = turn.pendingInfo.get(action.toolCallId);
+          if (pending && !pending.decision.allow) {
+            turn.bypassed = true;
+            turn.bypassReason = pending.decision.denial;
+          }
+          turn.pendingInfo.delete(action.toolCallId);
+        }
         break;
       default:
         break;
