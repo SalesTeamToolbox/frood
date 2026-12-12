@@ -24,7 +24,6 @@ import { spawn } from 'node:child_process';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { installFixtureGuard } from './fixtures/fixture-guard.mjs';
-import { startFakeHost } from './fixtures/fake-ahp-host.mjs';
 
 installFixtureGuard();
 
@@ -94,6 +93,12 @@ function tmpFile(name, content) {
 // ── Start a fake host + register it in an ORCH_HOME ─────────────────────
 
 async function startHost(opts = {}) {
+  // Lazy import: fake-ahp-host.mjs pulls in `ws` (orchestrator/node_modules),
+  // which is absent on fresh / public trees. Only load it when a case actually
+  // runs — which only happens when HAS_DEPS is true (see the `it = ... ? test :
+  // test.skip` switch above). This keeps the file loadable without node_modules
+  // (every case then skips) while behaving exactly as before with deps.
+  const { startFakeHost } = await import('./fixtures/fake-ahp-host.mjs');
   const token = opts.token || `tkn-test-${cryptoRandom(12)}`;
   const instanceId = opts.instanceId || `inst-test-${cryptoRandom(6)}`;
   const fh = await startFakeHost({
