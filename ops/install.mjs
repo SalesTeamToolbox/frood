@@ -42,7 +42,6 @@ export const VENDORED = [
   ".claude/commands/frood-train.md",
   ".claude/commands/frood-peer-mail.md",
   ".claude/commands/frood-egm.md",
-  ".claude/commands/frood-deploy.md",
   ".claude/commands/frood-setup.md",
   ".claude/commands/frood-health.md",
   ".claude/commands/frood-cc.md",

@@ -92,6 +92,10 @@ of the repo: it assumes you use git worktrees and are happy to let a desk daemon
 [its README](orchestrator/README.md) before installing, and note that the VS Code Copilot runner in there is
 experimental (milestone 1 only).
 
+The moving parts are plain Node scripts: `orchestrator/bin/oc-worker.mjs` launches a headless worker,
+`orchestrator/bin/board.mjs` is the ticket board, and `orchestrator/bin/router-health.mjs` picks the first healthy
+model per role.
+
 > *Mostly harmless: it never pushes, merges or deploys without the train, and a free model can never sign off on
 > its own work.*
 
