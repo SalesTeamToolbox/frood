@@ -995,10 +995,11 @@ async function cmdResume(args) {
   writeStateFile(token, { ...state, updatedAt: new Date().toISOString() });
   openEventsStream();
 
+  const resumeTurnId = `turn-${crypto.randomBytes(4).toString('hex')}`;
   const result = await runTurn({
     client: connection.client, transport: connection.transport, entry,
     clientId: connection.clientId, chatUri: state.chatUri, sessionUri: state.sessionUri,
-    turnId: `turn-${crypto.randomBytes(4).toString('hex')}`, prompt, resolvedModel: state.resolvedModel,
+    turnId: resumeTurnId, prompt, resolvedModel: state.resolvedModel,
     role: state.role, worktreeDir: state.worktree,
     allowedCommands: parseAllowedCommands(prompt),
     allowLocalCommit: parseAllowLocalCommit(prompt, state.role),
@@ -1006,12 +1007,13 @@ async function cmdResume(args) {
     timeoutMs: DEFAULT_TIMEOUT_S * 1000,
     idleMs: DEFAULT_IDLE_S * 1000,
     requestedModel: state.requestedModel,
+    allowedModels: state.allowedModels || [],
     sessionConfig: { ...rolePolicy(state.role), permissions: { ...rolePolicy(state.role).permissions } },
     instanceDrift: null,
   });
 
   const s2 = readStateFile(token);
-  if (s2) { s2.updatedAt = new Date().toISOString(); s2.lastTurn = { turnId: result.exitCode, status: result.status }; writeStateFile(token, s2); }
+  if (s2) { s2.updatedAt = new Date().toISOString(); s2.lastTurn = { turnId: resumeTurnId, status: result.status }; writeStateFile(token, s2); }
   process.exit(result.exitCode);
 }
 
