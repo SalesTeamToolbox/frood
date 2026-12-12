@@ -158,6 +158,7 @@ learning, `tools/` MCP tools, `skills/` builtin skills, `orchestrator/` the cros
 | [Installation](docs/docs/installation.md), [Usage](docs/docs/usage.md), [API reference](docs/docs/api-reference.md) | Day-to-day use and every endpoint |
 | [Gateway, launcher, tray app](docs/gateway.md) | Running Claude Code on other providers |
 | [Orchestrator](orchestrator/README.md) | Plans, tickets, desk, board, routing, workstation guards |
+| [What ships and what does not](docs/distribution.md) | The tool and skill review: keep, remove, private |
 | [Changelog](docs/changelog.md), [Roadmap](ROADMAP.md) | What changed and what is next |
 | [`CLAUDE.md`](CLAUDE.md), [`AGENTS.md`](AGENTS.md) | Instructions for agents working in this repo |
 

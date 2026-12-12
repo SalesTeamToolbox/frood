@@ -122,7 +122,7 @@ New modules need `tests/test_*.py`. Full standards: `.claude/reference/developme
 
 After task completes: `claude plugins disable "<name>@claude-plugins-official"`
 
-## On-Demand MCP Servers (activate with `/mcp-activate <name>`, deactivate with `/mcp-deactivate <name>`)
+## On-Demand MCP Servers (add to a project-root `.mcp.json`; manage with Claude Code's own `/mcp`)
 
 | Server | Use when |
 |--------|----------|

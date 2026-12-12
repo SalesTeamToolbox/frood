@@ -289,35 +289,6 @@ class TestWorktreePathSanitization:
             _sanitize_task_id("task id with spaces")
 
 
-class TestSSRFProtection:
-    """Tests for SSRF protection in WebFetch tool."""
-
-    def test_blocks_localhost(self):
-        from tools.web_search import _is_ssrf_target
-
-        result = _is_ssrf_target("http://127.0.0.1/secret")
-        assert result is not None
-        assert "private" in result.lower() or "blocked" in result.lower()
-
-    def test_blocks_metadata_endpoint(self):
-        from tools.web_search import _is_ssrf_target
-
-        result = _is_ssrf_target("http://169.254.169.254/latest/meta-data/")
-        assert result is not None
-
-    def test_blocks_private_ip(self):
-        from tools.web_search import _is_ssrf_target
-
-        result = _is_ssrf_target("http://192.168.1.1/admin")
-        assert result is not None
-
-    def test_allows_public_url(self):
-        from tools.web_search import _is_ssrf_target
-
-        result = _is_ssrf_target("https://example.com/page")
-        assert result is None
-
-
 try:
     from dashboard.auth import _login_attempts, check_rate_limit, verify_password
 
@@ -613,51 +584,6 @@ class TestCommandFilterNewPatterns:
 
 
 # ---------------------------------------------------------------------------
-# NEW: Git tool argument sanitization
-# ---------------------------------------------------------------------------
-
-
-class TestGitToolSanitization:
-    """Tests for git tool argument injection prevention."""
-
-    def setup_method(self):
-        from tools.git_tool import GitTool
-
-        self.tool = GitTool("/tmp/test_workspace")  # nosec B108
-
-    def test_blocks_upload_pack_flag(self):
-        err = self.tool._sanitize_args("--upload-pack='evil_script'")
-        assert err is not None
-        assert "dangerous" in err.lower()
-
-    def test_blocks_exec_flag(self):
-        err = self.tool._sanitize_args("--exec=/bin/evil")
-        assert err is not None
-
-    def test_blocks_config_flag(self):
-        err = self.tool._sanitize_args("-c core.editor=evil")
-        assert err is not None
-
-    def test_allows_normal_args(self):
-        err = self.tool._sanitize_args("main --oneline -20")
-        assert err is None
-
-    def test_allows_file_paths(self):
-        err = self.tool._sanitize_args("src/main.py")
-        assert err is None
-
-    def test_allows_branch_name(self):
-        err = self.tool._sanitize_args("feature/new-thing")
-        assert err is None
-
-    @pytest.mark.asyncio
-    async def test_execute_blocks_dangerous_args(self):
-        result = await self.tool.execute(action="log", args="--upload-pack=evil")
-        assert not result.success
-        assert "dangerous" in result.error.lower() or "Blocked" in result.error
-
-
-# ---------------------------------------------------------------------------
 # NEW: Shell /tmp removal
 # ---------------------------------------------------------------------------
 
@@ -725,99 +651,6 @@ class TestSecurityAnalyzerPathTraversal:
             f.write("x = 1\n")
         result = await self.tool.execute(action="scan_file", path="safe.py")
         assert result.success
-
-
-class TestSummarizerPathTraversal:
-    """Verify summarizer blocks absolute paths outside workspace."""
-
-    def setup_method(self):
-        from tools.summarizer_tool import SummarizerTool
-
-        self.tmpdir = tempfile.mkdtemp()
-        self.tool = SummarizerTool(self.tmpdir)
-
-    @pytest.mark.asyncio
-    async def test_blocks_absolute_path(self):
-        result = await self.tool.execute(action="file", path="/etc/passwd")
-        assert not result.success
-        assert "outside" in result.error.lower() or "Blocked" in result.error
-
-    @pytest.mark.asyncio
-    async def test_blocks_traversal(self):
-        result = await self.tool.execute(action="file", path="../../../etc/hosts")
-        assert not result.success
-        assert "outside" in result.error.lower() or "Blocked" in result.error
-
-    @pytest.mark.asyncio
-    async def test_allows_workspace_file(self):
-        import os
-
-        test_file = os.path.join(self.tmpdir, "readme.md")
-        with open(test_file, "w") as f:
-            f.write("# Hello\nThis is a test file.\n")
-        result = await self.tool.execute(action="file", path="readme.md")
-        assert result.success
-
-
-# ---------------------------------------------------------------------------
-# NEW: SSRF improvements
-# ---------------------------------------------------------------------------
-
-
-class TestSSRFImprovements:
-    """Test expanded SSRF protection."""
-
-    def test_blocks_localhost_hostname(self):
-        from tools.web_search import _is_ssrf_target
-
-        result = _is_ssrf_target("http://localhost/admin")
-        assert result is not None
-        assert "localhost" in result.lower()
-
-    def test_blocks_localhost_localdomain(self):
-        from tools.web_search import _is_ssrf_target
-
-        result = _is_ssrf_target("http://localhost.localdomain/secret")
-        assert result is not None
-
-    def test_blocks_ipv4_mapped_ipv6_loopback(self):
-        import ipaddress
-
-        from tools.web_search import _BLOCKED_IP_RANGES
-
-        # Verify the IPv4-mapped loopback range is in the blocklist
-        test_ip = ipaddress.ip_address("::ffff:127.0.0.1")
-        blocked = any(test_ip in net for net in _BLOCKED_IP_RANGES)
-        assert blocked
-
-    def test_blocks_ipv4_mapped_ipv6_private(self):
-        import ipaddress
-
-        from tools.web_search import _BLOCKED_IP_RANGES
-
-        test_ip = ipaddress.ip_address("::ffff:10.0.0.1")
-        blocked = any(test_ip in net for net in _BLOCKED_IP_RANGES)
-        assert blocked
-
-
-# ---------------------------------------------------------------------------
-# NEW: Git commit message length validation
-# ---------------------------------------------------------------------------
-
-
-class TestGitCommitMessageLength:
-    """Verify commit message length is validated."""
-
-    def setup_method(self):
-        from tools.git_tool import GitTool
-
-        self.tool = GitTool("/tmp/test_workspace")  # nosec B108
-
-    @pytest.mark.asyncio
-    async def test_blocks_very_long_message(self):
-        result = await self.tool.execute(action="commit", args="x" * 20000)
-        assert not result.success
-        assert "too long" in result.error.lower()
 
 
 # ---------------------------------------------------------------------------

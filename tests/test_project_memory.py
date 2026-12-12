@@ -181,33 +181,6 @@ class TestProjectMemoryConfig:
 
 
 # ---------------------------------------------------------------------------
-# TeamContext: project_id propagation
-# ---------------------------------------------------------------------------
-
-
-class TestTeamContextProjectId:
-    """Test that TeamContext propagates project_id into role context."""
-
-    def test_build_role_context_includes_project_id(self):
-        from tools.team_tool import TeamContext
-
-        ctx = TeamContext(
-            task_description="Write a report",
-            project_id="proj-team-1",
-        )
-        role_ctx = ctx.build_role_context("researcher")
-        assert "proj-team-1" in role_ctx
-        assert "Project" in role_ctx
-
-    def test_build_role_context_no_project_id(self):
-        from tools.team_tool import TeamContext
-
-        ctx = TeamContext(task_description="Write a report")
-        role_ctx = ctx.build_role_context("researcher")
-        assert "Project" not in role_ctx
-
-
-# ---------------------------------------------------------------------------
 # SubagentTool / RLM recompression tests removed — depend on modules deleted
 # in v2.0 MCP pivot (core.task_queue, agents.iteration_engine).
 # ---------------------------------------------------------------------------
