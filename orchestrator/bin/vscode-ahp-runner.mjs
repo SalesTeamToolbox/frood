@@ -433,7 +433,7 @@ async function runTurn(opts) {
   const {
     client, transport, entry, clientId, chatUri, sessionUri, turnId, prompt,
     resolvedModel, role, worktreeDir, allowedCommands, allowLocalCommit,
-    instanceId, hostType, token, outPath, timeoutMs, idleMs,
+    allowedModels, instanceId, hostType, token, outPath, timeoutMs, idleMs,
   } = opts;
 
   const turnDeadlineAt = Date.now() + timeoutMs;
@@ -583,15 +583,24 @@ async function runTurn(opts) {
     if (turn.terminal) return;
     const { type } = action;
     switch (type) {
-      case 'chat/turnComplete':
+      case 'chat/turnComplete': {
+        // Post-turn model check (§2b): the host chooses the concrete model per turn
+        // and advertises it in chat/usage (autoModeResolved.chosenModel / modelCall.model).
+        // If the actual model is present and not on the owner allowlist, end the run
+        // not-allowed/8 with error class model-not-allowlisted. The text is still
+        // written to <out>; the receipt says why.
+        const allowed = Array.isArray(allowedModels) ? new Set(allowedModels.map(String)) : new Set();
         if (turn.bypassed) {
           terminalize({ status: 'error', exitCode: 5, exitLabel: 'error', errorClass: ERROR_CLASS.POLICY_BYPASSED, reason: 'policy-bypassed', message: 'host auto-approved a call the policy would deny' });
+        } else if (turn.actualModel != null && !allowed.has(String(turn.actualModel))) {
+          terminalize({ status: 'not-allowed', exitCode: 8, exitLabel: 'not-allowed', errorClass: ERROR_CLASS.MODEL_NOT_ALLOWLISTED, reason: 'model-not-allowlisted', message: `actual model ${String(turn.actualModel)} is not allowlisted` });
         } else if (turn.finalText && turn.finalText.length > 0) {
           terminalize({ status: 'done', exitCode: 0, exitLabel: 'done' });
         } else {
           terminalize({ status: 'no-final-message', exitCode: 3, exitLabel: 'no-final-message' });
         }
         break;
+      }
       case 'chat/turnCancelled':
         if (turn.cancelling) {
           clearTimeout(turn.timers.cancelConfirm);
@@ -919,6 +928,7 @@ async function cmdRun(args) {
     schemaVersion: 1, token, sessionUri, chatUri,
     host: { type: selection.entry.type, instanceId: selection.entry.instanceId },
     role: args.role, requestedModel: resolved.requested, resolvedModel: resolved.resolved,
+    allowedModels: config.allowedModels.map((m) => String(m && m.id)),
     worktree: worktreeDir, worktreeUri: dirUri(args.dir),
     createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
     lastTurn: null,
@@ -941,6 +951,7 @@ async function cmdRun(args) {
     timeoutMs: (Number.isFinite(args.timeoutS) && args.timeoutS > 0 ? args.timeoutS : DEFAULT_TIMEOUT_S) * 1000,
     idleMs: (Number.isFinite(args.idleS) && args.idleS > 0 ? args.idleS : DEFAULT_IDLE_S) * 1000,
     requestedModel: resolved.requested,
+    allowedModels: config.allowedModels.map((m) => String(m && m.id)),
     sessionConfig: sessionConfigValue,
     instanceDrift: selection.instanceDrift || null,
   });

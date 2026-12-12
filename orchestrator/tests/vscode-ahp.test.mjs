@@ -451,6 +451,40 @@ it('turn-events: delayed deltas, seed+deltas, tool confirmation, usage null vs p
       assert.equal(lastEvent(res.events).status, 'done');
     } finally { stop(); }
   }
+  // (b-ii) actualModel present and allowed -> done/0 (actualModel recorded)
+  {
+    const { fh, orchHome, stop } = await startHost({ script: [
+      step(actionPart('markdown', 'p1', 'chosen-ok'), 0, false),
+      step(usageAction({ input_tokens: 3, output_tokens: 5, autoModeResolved: { chosenModel: 'mai-code-2-flash' } }), 0, false),
+      step(turnCompleteAction()), 0, false,
+    ] });
+    try {
+      const res = await spawnRunner(['run', '--dir', dir, '--prompt', tmpFile('p.md', 'hi'), '--role', 'worker', '--model', 'auto', '--out', path.join(orchHome, 'out.md')], { env: { ORCH_HOME: orchHome } });
+      assert.equal(res.code, 0, `actualModel-allowed exited ${res.code}: ${res.stderr}`);
+      const receipt = JSON.parse(fs.readFileSync(path.join(orchHome, 'out.md.receipt.json'), 'utf8'));
+      assert.equal(receipt.actualModel, 'mai-code-2-flash', 'receipt actualModel not recorded');
+      assert.equal(lastEvent(res.events).actualModel, 'mai-code-2-flash', 'result actualModel not recorded');
+      assert.equal(lastEvent(res.events).status, 'done');
+    } finally { stop(); }
+  }
+  // (b-iii) actualModel present and NOT allowlisted -> not-allowed/8, text still written
+  {
+    const { fh, orchHome, stop } = await startHost({ script: [
+      step(actionPart('markdown', 'p1', 'chosen-bad'), 0, false),
+      step(usageAction({ input_tokens: 3, output_tokens: 5, autoModeResolved: { chosenModel: 'forbidden-model' } }), 0, false),
+      step(turnCompleteAction()), 0, false,
+    ] });
+    try {
+      const res = await spawnRunner(['run', '--dir', dir, '--prompt', tmpFile('p.md', 'hi'), '--role', 'worker', '--model', 'auto', '--out', path.join(orchHome, 'out.md')], { env: { ORCH_HOME: orchHome } });
+      assert.equal(res.code, 8, `actualModel-not-allowlisted exited ${res.code}: ${res.stderr}`);
+      assert.equal(lastEvent(res.events).status, 'not-allowed');
+      const receipt = JSON.parse(fs.readFileSync(path.join(orchHome, 'out.md.receipt.json'), 'utf8'));
+      assert.equal(receipt.errorClass, 'model-not-allowlisted');
+      assert.equal(receipt.exitCode, 8);
+      // text still written to <out>
+      assert.equal(fs.readFileSync(path.join(orchHome, 'out.md'), 'utf8'), 'chosen-bad');
+    } finally { stop(); }
+  }
   {
     const { fh, orchHome, stop } = await startHost({ script: immediate(actionPart('markdown', 'p1', 'no-usage'), turnCompleteAction()) });
     try {
