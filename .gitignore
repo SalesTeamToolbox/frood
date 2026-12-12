@@ -167,6 +167,8 @@ arianna_email_cycle_state.json
 .opencode/board/.watch.json
 .opencode/reports/
 .opencode/plans/
+# Orchestrator plan files: local working notes with machine paths; never public
+.claude/plans/
 
 # Rewritten by the learning-engine Stop hook every session
 .claude/learned-patterns.json
