@@ -464,17 +464,18 @@ it('turn-events: delayed deltas, seed+deltas, tool confirmation, usage null vs p
   // (c) reconnect with replayed serverSeqs -> text not duplicated; one turn
   {
     const { fh, orchHome, stop } = await startHost({ script: [
-      step(actionPart('markdown', 'p1', 'seed'), 0, false),
-      step(actionPart('markdown', 'p2', 'part-two'), 20, false),
-      step(turnCompleteAction(), 500, false),
+      step(actionPart('markdown', 'p1', 'seed'), 0, false),           // seq 1, received live
+      step({ type: '__drop_socket' }), // socket loss mid-turn
+      step(actionPart('markdown', 'p2', 'part-two'), 0, false),        // seq 2, history only (replayed)
+      step(turnCompleteAction(), 0, false),                            // seq 3, history only (replayed)
     ] });
     try {
-      const res = await spawnRunner(['run', '--dir', dir, '--prompt', tmpFile('p.md', 'hi'), '--role', 'worker', '--model', 'auto', '--out', path.join(orchHome, 'out.md')], { env: { ORCH_HOME: orchHome, timeScale: '0.5' } });
+      const res = await spawnRunner(['run', '--dir', dir, '--prompt', tmpFile('p.md', 'hi'), '--role', 'worker', '--model', 'auto', '--out', path.join(orchHome, 'out.md')], { env: { ORCH_HOME: orchHome } });
       assert.equal(res.code, 0, `reconnect exited ${res.code}: ${res.stderr}`);
       const text = fs.readFileSync(path.join(orchHome, 'out.md'), 'utf8');
       assert.equal(text, 'seedpart-two', `final text ${JSON.stringify(text)}`);
       const textEvents = eventsOfType(res.events, 'text');
-      // each source part emitted exactly once
+      // each source part emitted exactly once despite replay
       assert.equal(textEvents.filter((e) => e.partId === 'p1').length, 1, 'p1 text duplicated');
       assert.equal(textEvents.filter((e) => e.partId === 'p2').length, 1, 'p2 text duplicated');
       assert.equal(lastEvent(res.events).status, 'done');

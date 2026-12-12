@@ -208,14 +208,29 @@ export class FakeAhpHost {
 
   /** Send an AHP action notification to all connected clients. */
   _emit(action) {
+    // Special script action: drop every client connection mid-turn so the
+    // runner exercises reconnect with lastSeenServerSeq replay.
+    if (action.type === '__drop_socket') {
+      for (const ws of this._clients) {
+        ws._closed = true;
+        // Hard-close the TCP connection. A graceful `ws.close()` waits for the
+        // peer's close frame (which the runner's minimal transport never sends),
+        // so the loss would not surface until the close handshake times out.
+        try { if (typeof ws.terminate === 'function') ws.terminate(); else ws.close(); } catch {}
+      }
+      this._clients.clear();
+      return;
+    }
     const envelope = {
       jsonrpc: '2.0',
       method: 'action',
       params: { channel: action.channel || 'ahp-root://', serverSeq: nextSeq(), ...action },
     };
     const text = JSON.stringify(envelope);
-    // Keep a bounded history so `reconnect` can replay missed actions.
-    this._actionHistory.push({ channel: envelope.params.channel, action: envelope.params.action, serverSeq: envelope.params.serverSeq });
+    // Keep a bounded history so `reconnect` can replay missed actions. The
+    // stored `action` is the notification payload itself (type/part/...), which
+    // is what a reconnecting client re-processes.
+    this._actionHistory.push({ channel: envelope.params.channel, action, serverSeq: envelope.params.serverSeq });
     if (this._actionHistory.length > 1000) this._actionHistory.shift();
     for (const ws of this._clients) {
       if (ws._closed) continue;
@@ -408,7 +423,7 @@ export class FakeAhpHost {
     const lastSeen = Number(params.lastSeenServerSeq) || 0;
     const subscriptions = Array.isArray(params.subscriptions) ? params.subscriptions : [];
     const actions = this._actionHistory.filter(
-      (h) => h.serverSeq > lastSeen && (subscriptions.length === 0 || subscriptions.includes(h.channel)),
+      (h) => h.serverSeq > lastSeen && (subscriptions.length === 0 || subscriptions.includes(h.channel) || h.channel === 'ahp-root://'),
     );
     const missing = subscriptions.filter(
       (uri) => !this._sessions.has(uri) && !this._chats.has(uri),
