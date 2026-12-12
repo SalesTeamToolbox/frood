@@ -683,6 +683,14 @@ handler: orchestrator/bin/desk.mjs `cmdStatus` (readPace + cc-pace statusLine, r
 decides: text mode's first stdout line is `pace: <cc-pace status line>`, before the watch line, omitted when the state is `off`; `--json` adds a top-level `pace` key, absent on `off`; a failed read prints `pace: UNKNOWN (pace read failed: …)` and status still exits 0
 trap: reuses orchestrator/bin/pace-read.mjs's single child process (10 s timeout, never throws) — spawn nothing new; existing status tests in orchestrator/tests/desk.test.mjs pin `ORCH_NO_PACE=1` so the watch line stays first there; pace cases live in orchestrator/tests/desk-pace.test.mjs
 
+### vscode-ahp-host.mjs selectHost
+handler: orchestrator/bin/vscode-ahp-host.mjs selectHost
+decides: which live VS Code Agent Host is used for a connection: recorded instanceId, single-live with instanceDrift, host-ambiguous (refused), or host-absent (no wait/retry). Standalone entries are never selected for type editor; both host-absent and host-ambiguous map to receipt no_pool/exit 6.
+
+### vscode-ahp-transport.mjs connectHost
+handler: orchestrator/bin/vscode-ahp-transport.mjs connectHost
+decides: AHP 1.1.0 negotiation over ws (Unix socket or TCP) behind the official @microsoft/agent-host-protocol client, with connect timeout 10 s; returns client, transport, root state, server seq, client id. Maps protocol-mismatch/auth-required to no_pool/6; every error has a redacted message and stack, no token-bearing cause chain; the connection token never appears in a URL that reaches a log, error, argv, or env.
+
 ### Verdict gate (verdict-gate)
 handler: orchestrator/bin/verdict-gate.mjs gate() (CLI `<findings.md> [--free]`; imported by board.mjs, desk.mjs, oc-worker.mjs)
 decides: a findings file's effective verdict — INVALID with no VERDICT line, no BLAST RADIUS entries, no TOKEN SURFACE entries, or a [major]/[blocker] WASTE line without try:/keeps:; CHANGES_REQUESTED for an UNREQUESTED blast line, a numbered [blocker]/[major] finding, or a complete TOKEN SURFACE WASTE line tagged [major]/[blocker]; a numbered [blocker]/[major] line that recaps an earlier finding (`r<N> finding <M>` / `r<N>#<M>`) as FIXED/RESOLVED without a negation (remains, left open and regress* count too) is resolved, not open (`resolved` array), and RESOLVED: section lines never count; a numbered [blocker]/[major] line the critic re-lists as fixed — `fixed`/`resolved` (any case, optionally emphasized) after the first status separator, optionally preceded by `still`/`now`, closed by `:`, ` — `, `.`, `,` or end of line — is also resolved unless a negation (`but`/`however`/`not`/`unfixed`/`unresolved`/`regress*`/`reopen*`/`broken`/`still open|fails|failing|broken|crashes`/`only`/`except`/`remaining`) follows; a bare `fixed` with no separator (e.g. `fixed-size`) stays open; tradeoff and ok never block; --free turns APPROVED into APPROVED_FREE
