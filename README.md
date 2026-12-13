@@ -225,8 +225,8 @@ Then, in Claude Code or OpenCode:
 | `/frood-harness` | Dashboard of OpenCode and Claude Code sessions, peer-mail, trains and runs |
 | `/frood-egm-*` | Elephant-Goldfish reviews: plans before the gauntlet, loops inside it, drift after ship |
 
-The moving parts are plain Node scripts: `oc-worker.mjs` launches a headless worker, `board.mjs` is the ticket board,
-`router-health.mjs` probes models and picks the first healthy one per role. Streams are harness-agnostic: one started
+The moving parts are plain Node scripts: `orchestrator/bin/oc-worker.mjs` launches a headless worker, `orchestrator/bin/board.mjs` is the ticket board,
+`orchestrator/bin/router-health.mjs` probes models and picks the first healthy one per role. Streams are harness-agnostic: one started
 in Claude Code can finish in OpenCode and back. Model choices per role live in one file,
 [`orchestrator/rules/01-orchestrator-models.md`](orchestrator/rules/01-orchestrator-models.md).
 
