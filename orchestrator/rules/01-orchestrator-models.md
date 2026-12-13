@@ -25,6 +25,10 @@ Every role is a named agent with its model pinned in its definition, so a spawn 
 
 Claude Code `Agent`/`Task` takes `subagent_type: "<agent>"`. If a raw `model` is ever passed it must be an alias — `haiku`, `sonnet`, `opus`, `fable` — never a full ID like `claude-sonnet-4-5` (invalid there). OpenCode `subagent({ agent: "<agent>" })` uses the pinned model; pass `model:` only to override deliberately (and say why in the receipt).
 
+## Kaggle box (opt-in, in no default chain)
+
+`worker-kaggle` and `critic-kaggle` (`kaggle/qwen4-35b-a3b`, Qwen on a Kaggle 2xT4 notebook over the tailnet) are named only with `--agent`; they are in no `CHAINS` role and no `--fallback`. Use them for free, slow, low-stakes work (small Mandates, an extra advisory critic read) and only while the box is up: `~/projects/kaggle/bin/kq status`. Roughly 10-20 tokens/s, 64k context, FREE (cannot sign off). `oc-worker` probes `GET /health` (2.5 s per request, up to two requests: `/health`, then `/v1/models` with the bearer key) before a `kaggle/*` hop; a box that does not answer is skipped with no attempt counted and no pool-health mark, so the run ends fast with `no-healthy-pool` (`router-health` prints `kaggle box: up|down`). Pick the model per run with `--kaggle-model qwen3.8-27b` (or `--model kaggle/qwen3.8-27b`; the router swaps the loaded model on that request, the first token then takes minutes) and the slot with `--kaggle-slot <slot>` (host `kaggle-<slot>`, default `qwen`). The box stops itself after 20 idle minutes (`KQ_IDLE_MIN` at `kq start`) so unused GPU time is not burned; when a run ends and no more kaggle work is queued, run `~/projects/kaggle/bin/kq stop` instead of waiting. Never put a kaggle agent in a default chain or auto-resume loop: registering the provider in `providers.json` and any chain change need an owner decision.
+
 ## Claude subscription budget rules (owner, 2026-12-11)
 
 The 2026-12-11 Max-plan limit audit (weighted tokens) found Opus main sessions ~68% of use (Mandates implemented in
