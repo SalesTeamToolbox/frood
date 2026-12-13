@@ -128,7 +128,7 @@ test("profileChain: copies (not live references), empty for a missing role, thro
 
 test("chainFor unchanged", () => {
   assert.deepEqual(chainFor("worker"), TODAY);
-  assert.deepEqual(chainFor("critic"), ["critic", "critic-go", "critic-nvidia", "critic-free"]);
+  assert.deepEqual(chainFor("critic"), ["critic", "critic-go", "critic-free", "critic-nvidia"]);
 });
 
 test("paceChain: profile claude/opencode never prepends cc; auto still does under an under pace", () => {

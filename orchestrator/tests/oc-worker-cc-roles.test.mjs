@@ -350,7 +350,7 @@ test("A4 --session: --role critic --session <Claude id> → cc-critic first in e
   const prompt = path.join(home, "m.md");
   fs.writeFileSync(prompt, "Review.");
   const CLAUDE = "7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f";
-  const CRITIC = ["critic", "critic-go", "critic-nvidia", "critic-free"];
+  const CRITIC = ["critic", "critic-go", "critic-free", "critic-nvidia"];
   const dry = (role, session, pace) => {
     let reads = 0;
     const a = parseArgs(["--role", role, "--session", session, "--dir", home, "--prompt", prompt, "--out", path.join(home, "o.md")], { pace: () => (reads++, pace) });
