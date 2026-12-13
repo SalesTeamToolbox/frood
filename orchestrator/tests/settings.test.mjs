@@ -175,6 +175,7 @@ test("list prints the effective settings as JSON", () => {
     assert.equal(r.status, 0, r.stderr);
     assert.deepEqual(JSON.parse(r.stdout), {
       archive_nested_sessions: true,
+      archive_finished_sessions: true,
       auto_next_module: true,
       auto_push: true,
       fresh_successor: true,
@@ -203,6 +204,48 @@ test("repo_scoped_streams: set false then get prints false", () => {
     const list = JSON.parse(cli(["list"], h).stdout);
     assert.equal(list.repo_scoped_streams, false);
     assert.equal(list.auto_next_module, true);
+  });
+});
+
+test("archive_finished_sessions: default true with no settings file", () => {
+  withHome((h) => {
+    const r = cli(["get", "archive_finished_sessions"], h);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trim(), "true");
+    assert.equal(getSetting("archive_finished_sessions"), true);
+  });
+});
+
+test("archive_finished_sessions: set false round-trips; file stays valid JSON and keeps other keys", () => {
+  withHome((h) => {
+    const file = settingsFile(h);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ archive_nested_sessions: true, other: "keep me" }), "utf8");
+
+    const set = cli(["set", "archive_finished_sessions", "false"], h);
+    assert.equal(set.status, 0, set.stderr);
+
+    const got = cli(["get", "archive_finished_sessions"], h);
+    assert.equal(got.status, 0, got.stderr);
+    assert.equal(got.stdout.trim(), "false");
+
+    const content = fs.readFileSync(file, "utf8");
+    const parsed = JSON.parse(content); // must be valid JSON
+    assert.equal(parsed.archive_finished_sessions, false);
+    assert.equal(parsed.archive_nested_sessions, true, "other keys in the file are kept");
+    assert.equal(parsed.other, "keep me", "other keys in the file are kept");
+
+    // getSetting import returns the same value
+    assert.equal(getSetting("archive_finished_sessions"), false);
+
+    // list shows the key false with the others true
+    const list = JSON.parse(cli(["list"], h).stdout);
+    assert.equal(list.archive_finished_sessions, false);
+    assert.equal(list.archive_nested_sessions, true);
+    assert.equal(list.auto_next_module, true);
+    assert.equal(list.auto_push, true);
+    assert.equal(list.fresh_successor, true);
+    assert.equal(list.repo_scoped_streams, true);
   });
 });
 
