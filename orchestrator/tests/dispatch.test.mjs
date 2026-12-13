@@ -279,6 +279,28 @@ test("plan: path overlap survives a bare basename, absolute paths, .. segments a
   assert.deepEqual(plan(r, "abs-two", "ok-one").groups, [["abs-two", "ok-one"]], "disjoint paths still group");
 });
 
+test("plan: a bare caller name never overlaps a wildcard-only glob like docs/atlas/** (2026-12-13 false hold)", () => {
+  const r = mk();
+  const apart = (x, y) => plan(r, x, y).groups.length === 2;
+  ticket(r, "atlas-one", { scope: ["docs/atlas/**"] });
+  ticket(r, "bare-one", { scope: ["lib/mcp/tools.ts"], callers: ["`dispatch()` in `dispatch.ts`", "`GET` in route.ts and page.tsx"] });
+  assert.ok(!apart("atlas-one", "bare-one"), "bare dispatch.ts vs docs/atlas/** groups together");
+  ticket(r, "star-one", { scope: ["docs/*"] });
+  assert.ok(!apart("star-one", "bare-one"), "bare names vs docs/* group together");
+  ticket(r, "full-one", { scope: ["lib/x.ts"], callers: ["`dispatch()` in `docs/atlas/dispatch.ts`"] });
+  assert.ok(apart("atlas-one", "full-one"), "a full path inside the glob still overlaps");
+  ticket(r, "out-one", { scope: ["lib/y.ts"], callers: ["`x()` in `docs/other/dispatch.ts`"] });
+  assert.ok(!apart("atlas-one", "out-one"), "a full path outside the glob's prefix does not overlap");
+  ticket(r, "ext-one", { scope: ["orchestrator/bin/*.mjs"] });
+  ticket(r, "ext-two", { scope: ["a.ts"], callers: ["`cmdStatus` in `desk.mjs`"] });
+  assert.ok(apart("ext-one", "ext-two"), "a glob with a literal last segment (*.mjs) still matches the bare name it fits");
+  ticket(r, "edit-one", { scope: ["docs/atlas/**"] });
+  ticket(r, "edit-two", { scope: ["docs/atlas/agents.md"] });
+  assert.ok(apart("edit-one", "edit-two"), "real file overlap under the glob still holds");
+  ticket(r, "root-one", { scope: ["."] });
+  assert.ok(apart("root-one", "bare-one"), "a whole-repo scope still overlaps everything");
+});
+
 test("plan: depends: none is no dependency; an id not on the board is reported as unknown, not grouped", () => {
   const r = mk();
   const f = (id, v) => {

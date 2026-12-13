@@ -2720,6 +2720,21 @@ function scopeMandate(c, name, scopeBody) {
   return board(c, "create", name, "--mandate", mandate, "--scope", "bin/**");
 }
 
+test("create warns (and still creates) when a blast-radius caller names a bare file; a full path does not warn", () => {
+  const c = mk();
+  const write = (name, caller) => {
+    const m = path.join(c.root, `${name}.md`);
+    fs.writeFileSync(m, `# Ticket x\n\n**Atlas refs consulted / updated?** no map\n\n**Token surface:** none\n\n**Blast radius:**\n\n- ${caller} — unchanged; test: bin/demo.test.mjs\n`);
+    return board(c, "create", name, "--mandate", m, "--scope", "bin/**");
+  };
+  const bare = write("bare-caller", "`dispatch()` in `dispatch.ts`");
+  assert.equal(bare.status, 0, bare.stderr);
+  assert.match(bare.stderr, /board: warning: blast-radius caller "`dispatch\(\)` in `dispatch.ts`" names dispatch.ts with no directory/);
+  const full = write("full-caller", "`dispatch()` in `lib/agent/dispatch.ts`");
+  assert.equal(full.status, 0, full.stderr);
+  assert.doesNotMatch(full.stderr, /warning/);
+});
+
 test("scope create: an open-ended grant under a ### sub-heading of ## Scope is refused", () => {
   const c = mk();
   const r = scopeMandate(c, "scope-sub", "## Scope\n\n### May touch\n- README.md, and any doc line found");

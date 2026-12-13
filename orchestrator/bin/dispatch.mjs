@@ -19,7 +19,8 @@
 //   edit-vs-read and a glob or directory scope over the file still conflict. A blast-radius test outside the ticket's
 //   scope is run-only: it counts as neither an edit nor a read.
 //   Paths are compared normalised (posix, `..` collapsed, repo/worktree prefix stripped, case-insensitive); an entry
-//   without a `/` (a bare `desk.mjs`) overlaps any path with that last segment.
+//   without a `/` (a bare `desk.mjs`) overlaps any path with that last segment, but never a glob whose last segment
+//   is only wildcards (`docs/atlas/**`): that names no file. `board create`/`scope` warn on a bare caller name.
 //   Output: ordered `groups`; every ticket in a group can run at once, and group N+1 starts only when every ticket
 //   of group N is shipped (groups run one after another). `held` (not grouped): a ticket that depends on a board
 //   ticket outside the argument list which is not `shipped` or `closed`, or whose files overlap a ticket already in flight on
@@ -143,10 +144,16 @@ const lastSeg = (p) => p.split("/").pop();
 export function pathsOverlap(a, b) {
   if (a === b) return true;
   // A bare name (no `/`) may be any directory's file: it overlaps whatever ends in the same last segment.
+  // A last segment that is only wildcards (`docs/atlas/**`, `src/*`) names no file, so it says nothing about
+  // whether that directory holds a file of the bare name: it matches no bare name. Matching it held every ticket
+  // whose blast-radius caller names a bare `server.ts` against every `dir/**` scope (2026-12-13, pst-t4-* holding
+  // agent-mcp-m6-*). A last segment with a literal part (`*.mjs`) still matches the bare names it fits.
   if (!a.includes("/") !== !b.includes("/")) {
     const [bare, other] = a.includes("/") ? [b, a] : [a, b];
     const seg = lastSeg(other);
-    if (bare === seg || path.posix.matchesGlob(seg, bare) || path.posix.matchesGlob(bare, seg)) return true;
+    if (bare === seg) return true;
+    const named = (g) => /[^*?]/.test(g);
+    if (named(seg) && named(bare) && (path.posix.matchesGlob(seg, bare) || path.posix.matchesGlob(bare, seg))) return true;
   }
   const la = literal(a);
   const lb = literal(b);

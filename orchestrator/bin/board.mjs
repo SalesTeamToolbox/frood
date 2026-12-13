@@ -646,6 +646,22 @@ function write(ctx, id, o, cmd, fn, drop = false) {
 
 // ---------- create
 // Mandate blast radius: a heading line, then "- " bullets until the next non-bullet, non-blank line.
+// Blast-radius callers that name a file with no directory (`server.ts`, not `app/api/server.ts`). dispatch reads
+// caller paths to decide what may run at once, and a bare name can only be matched by its last segment, so it may
+// hold an unrelated ticket that edits another file of that name. The regex is dispatch.mjs's PATH_RE: a match with
+// no `/` is a bare name. A warning only: the ticket is still created.
+const CALLER_PATH_RE = /[\w.@-]+\/[\w./*@-]+|\b[\w-]+\.(?:mjs|js|cjs|ts|tsx|py|md|json|sh|css|html|yml|yaml|toml)\b/g;
+function warnBareCallers(blast) {
+  for (const b of blast) {
+    const bare = (String(b.caller ?? "").match(CALLER_PATH_RE) ?? []).filter((m) => !m.includes("/"));
+    if (bare.length) {
+      process.stderr.write(
+        `board: warning: blast-radius caller "${b.caller}" names ${bare.join(", ")} with no directory; ` +
+          `write the repo path (dir/${bare[0]}) so dispatch matches the right file\n`,
+      );
+    }
+  }
+}
 function parseBlastRadius(md) {
   const lines = String(md).replace(/\r\n/g, "\n").split("\n");
   const out = [];
@@ -882,6 +898,7 @@ function cmdCreate(ctx) {
       throw new Refuse(`blast radius "${b.caller}" changes expectations but names no test path`);
     }
   }
+  warnBareCallers(blast);
   // The Atlas line is the Mandate's map answer; `no map` is an answer, silence is not (atlas-m1).
   if (!parseAtlasRefs(mand)) throw new Refuse('mandate has no Atlas line ("Atlas refs consulted / updated?" — write "no map" when the repo has none)');
   // Token surface: the Mandate states its token surface up front; `none` is an answer, silence is refused.
@@ -1863,6 +1880,7 @@ function cmdScope(ctx, id) {
           throw new Refuse(`blast radius "${b.caller}" changes expectations but names no test path`);
         }
       }
+      warnBareCallers(freshBlast);
     }
     // The triggers `create` would compute on the new scope.
     const fresh = [];
