@@ -581,7 +581,7 @@ test("ccPaceRecord.shadow: numbers from a pace with ledger, null without; a reco
 
 // ---- cc-pacing-v2 A4: the pace policy table, role × state × Fable × session ----
 test("A4 table: role × pace state × Fable × session gives exactly the policy (chain, prepended, reads)", () => {
-  const CH = { worker: TODAY, "worker-strong": ["worker-strong", "worker-nvidia", "worker-free"], critic: ["critic", "critic-go", "critic-nvidia", "critic-free"], senior: ["senior", "senior-nvidia", "senior-free"], scout: ["scout", "worker-nvidia", "critic-nvidia"], orchestrator: ["orchestrator", "orchestrator-nvidia", "orchestrator-free"] };
+  const CH = { worker: TODAY, "worker-strong": ["worker-strong", "worker-nvidia", "worker-free"], critic: ["critic", "critic-go", "critic-free", "critic-nvidia"], senior: ["senior", "senior-nvidia", "senior-free"], scout: ["scout", "worker-nvidia", "critic-nvidia"], orchestrator: ["orchestrator", "orchestrator-nvidia", "orchestrator-free"] };
   const CC = { worker: "cc-worker", "worker-strong": "cc-worker-strong", critic: "cc-critic", senior: "cc-senior" };
   let cases = 0;
   for (const role of Object.keys(CH)) {

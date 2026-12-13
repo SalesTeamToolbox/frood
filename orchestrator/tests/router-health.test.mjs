@@ -589,8 +589,9 @@ test("headroom: a Go pool near its cap is skipped for a healthy paid fallback", 
   } finally { db.close(); }
   const r = run(h, Object.values(ALL));
   assert.match(r.stdout, /^worker\s+use worker-nvidia\s*(?:👁)?\s*\[skipped worker: low-headroom/m, r.stdout);
-  // critic and critic-go both ride the same exhausted Go pool, so both are skipped — use falls to critic-nvidia.
-  assert.match(r.stdout, /^critic\s+use critic-nvidia\s*(?:👁)?\s+\[skipped critic: low-headroom[^\]]*critic-go: low-headroom/m, r.stdout);
+  // critic and critic-go both ride the same exhausted Go pool, so both are skipped — use falls to critic-free
+  // (ahead of Nvidia since the 2026-12-11 bake-off reorder).
+  assert.match(r.stdout, /^critic\s+use critic-free\s*(?:👁)?\s+\[skipped critic: low-headroom[^\]]*critic-go: low-headroom/m, r.stdout);
   assert.equal(r.status, 0);
 });
 

@@ -12,8 +12,10 @@ export const CHAINS = {
   worker: ["worker-nvidia", "worker", "worker-free"],
   // worker-strong: Nvidia + Zen free fallbacks (was all-paid, dead when Go caps)
   "worker-strong": ["worker-strong", "worker-nvidia", "worker-free"],
-  // critic: Go Haiku first, then Go DeepSeek (cross-family), then Nvidia, then Zen free
-  critic: ["critic", "critic-go", "critic-nvidia", "critic-free"],
+  // critic: Claude Code Sonnet first, then Go DeepSeek (cross-family), then Zen free DeepSeek, then Nvidia Nemotron last
+  // (bake-off 2026-12-11: DeepSeek free found 10/13 production bugs vs Nemotron Super's 2/13, so critic-free
+  //  runs ahead of critic-nvidia; Nemotron stays last and advisory only)
+  critic: ["critic", "critic-go", "critic-free", "critic-nvidia"],
   // scout: Zen free first; Nvidia fallbacks (was Zen-only, dead when Zen caps)
   scout: ["scout", "worker-nvidia", "critic-nvidia"],
   senior: ["senior", "senior-nvidia", "senior-free"],

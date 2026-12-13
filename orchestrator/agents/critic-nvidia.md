@@ -1,5 +1,5 @@
 ---
-description: Nvidia-hosted fallback code critic on Nemotron 3.5 Super (bake-off 2026-11-18 pass — CHANGES_REQUESTED with the defect named, 41s; same contract as critic) — last link in the critic chain when paid pools and Zen free are out. Counts as FREE (advisory only, cannot sign off: APPROVED needs bin/verdict-gate.mjs --free plus a paid/human sign-off before boarding). Fast but rate-limited; keep the diff small.
+description: Nvidia-hosted fallback code critic on Nemotron 3.5 Super (bake-off 2026-12-11: 2/13 production bugs found; bake-off 2026-11-18 pass — CHANGES_REQUESTED with the defect named, 41s; same contract as critic) — last link in the critic chain now that critic-free runs ahead of it. Counts as FREE (advisory only, cannot sign off: APPROVED needs bin/verdict-gate.mjs --free plus a paid/human sign-off before boarding). Fast but rate-limited; keep the diff small.
 mode: subagent  # oc-only
 model: nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b  # oc-only
 vision: true  # oc-only

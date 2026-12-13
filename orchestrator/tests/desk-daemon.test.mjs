@@ -707,7 +707,7 @@ test("doCritic and the critic retry spawn oc-worker with --stream <stream>", { s
     const alt = all[1];
     assert.ok(alt, "the critic retry was spawned");
     assert.equal(alt[alt.indexOf("--agent") + 1], "critic-go");
-    assert.equal(alt[alt.indexOf("--fallback") + 1], "critic-nvidia,critic-free");
+    assert.equal(alt[alt.indexOf("--fallback") + 1], "critic-free,critic-nvidia");
     assert.equal(alt[alt.indexOf("--out") + 1], path.join(runDir, "findings-r1-alt.md"));
     assert.equal(alt[alt.indexOf("--stream") + 1], "m6a", JSON.stringify(alt));
     // The retry spawn also never queued: a second critic-spawn-failed row lands in this scratch home.
@@ -722,7 +722,7 @@ test("doCritic and the critic retry spawn oc-worker with --stream <stream>", { s
 });
 
 // A failed `critic-nvidia` run retries with CHAINS.critic minus critic-nvidia: critic first, then
-// critic-go,critic-free (never critic-free ahead of Nvidia).
+// critic-go,critic-free (critic-free now runs ahead of Nvidia in the chain itself).
 test("critic retry after a failed critic-nvidia run spawns critic first", { skip: process.platform === "win32" ? "POSIX stub" : false }, async () => {
   const h = home();
   mkStream(h);

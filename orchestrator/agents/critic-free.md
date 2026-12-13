@@ -1,5 +1,5 @@
 ---
-description: Free-tier code critic on DeepSeek v4.1 Flash (bake-off 2026-11-18 pass — CHANGES_REQUESTED with the defect named, 33s; same contract as critic). Its APPROVED counts only after bin/verdict-gate.mjs --free and a paid/human sign-off before boarding. Code critic — one review pass of a worker's diff against the Mandate and tests. Returns APPROVED or CHANGES_REQUESTED with numbered file:line findings. Never edits code.
+description: Free-tier code critic on DeepSeek v4.1 Flash (bake-off 2026-12-11: 10/13 production bugs found, verdict 3/3, 0 false positives, ~9 min; bake-off 2026-11-18 pass — CHANGES_REQUESTED with the defect named, 33s; same contract as critic). Its APPROVED counts only after bin/verdict-gate.mjs --free and a paid/human sign-off before boarding. Code critic — one review pass of a worker's diff against the Mandate and tests. Returns APPROVED or CHANGES_REQUESTED with numbered file:line findings. Never edits code.
 mode: subagent  # oc-only
 model: opencode/deepseek-v4.1-flash-free  # oc-only
 vision: false  # oc-only
