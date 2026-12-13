@@ -98,17 +98,17 @@ test("opencode stream receipt records pool_profile opencode and never prepends c
   assert.equal(r.receipt.cc_pace.prepended, false);
 });
 
-test("opencode: worker-nvidia dropped twice is removed from the chain (nvidiaDropCount applies)", () => {
+test("opencode: worker-nvidia stays in the chain after drops (two-strike removal removed; Nvidia resumes unlimited)", () => {
   const h = tmp();
   streamFile(h, "w", "opencode");
-  // Two prior worker-nvidia drop receipts in the run dir
+  // Two prior worker-nvidia drop receipts in the run dir no longer remove it from the chain
   const runDir = path.join(h, "run");
   fs.mkdirSync(runDir, { recursive: true });
   for (let i = 0; i < 2; i++) {
     fs.writeFileSync(path.join(runDir, `worker-r${i + 1}.md.receipt.json`), JSON.stringify({ agent: "worker-nvidia", exit: "stalled" }));
   }
   const r = ocwStream(h, "w", ["--role", "worker"]);
-  assert.equal(r.receipt.agent, "worker", `expected worker (nvidia dropped), got ${JSON.stringify(r.receipt)}`);
+  assert.equal(r.receipt.agent, "worker-nvidia", `expected worker-nvidia (no two-strike removal), got ${JSON.stringify(r.receipt)}`);
   assert.equal(r.receipt.pool_profile, "opencode");
 });
 

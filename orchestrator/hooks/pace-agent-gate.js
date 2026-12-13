@@ -24,7 +24,13 @@
  * Override: a prompt line `PACE_GATE: guarded <non-empty reason>` allows (a: critic/senior only) and (b).
  * It never allows worker/worker-strong.
  *
- * Off switch: <ORCH_HOME or ~>/.config/orchestrator/pace-gate.off exists → allow everything.
+ * Hard Fable policy (checked before the off switch and the pace read, so pace-gate.off never bypasses it):
+ * Fable is denied by default on every Claude Code top-level flow. Allowed only via:
+ *   a. subagent_type === "senior" + a prompt line `PACE_GATE: guarded <non-empty reason>`, or
+ *   b. any role + a prompt line `FABLE: user-requested <non-empty reason>` (the only non-senior exception).
+ * The exception is logged (without the prompt); everything else using model `fable` is denied.
+ *
+ * Off switch: <ORCH_HOME or ~>/.config/orchestrator/pace-gate.off exists → allow everything except Fable.
  *
  * Fails open: any error, timeout, unparsable output, missing cc-pace, state not over, non-Agent tool →
  * exit 0 with no output. It never throws, never blocks a call because the pace could not be read.
@@ -133,6 +139,15 @@ function overrideAllowed(prompt) {
   return Boolean(m && m[1] && m[1].trim().length > 0);
 }
 
+// Fable user-requested exception: a nonempty prompt line `FABLE: user-requested <reason>`.
+// This is the only Fable exception available to non-senior roles; it is checked before the
+// pace-gate.off switch so the off switch can never enable Fable.
+function fableUserRequested(prompt) {
+  if (typeof prompt !== "string" || !prompt) return false;
+  const m = prompt.match(/^[ \t]*FABLE:[ \t]*user-requested[ \t]+(\S.*)/m);
+  return Boolean(m && m[1] && m[1].trim().length > 0);
+}
+
 function logDecision(sessionId, subagentType, model, decision) {
   try {
     const log = logPath();
@@ -175,22 +190,44 @@ function allow() {
 
 async function main() {
   try {
-    // Off switch allows everything and is not a decision we log.
-    if (fs.existsSync(offSwitchPath())) return allow();
-
     const raw = await readStdin();
     let payload;
     try { payload = JSON.parse(raw || "{}"); } catch { return allow(); }
     if (!payload || typeof payload !== "object") return allow();
 
     const toolName = payload.tool_name;
+    const sessionId = payload.session_id;
+
+    // --- Hard Fable policy (before the off switch and the pace read) ---
+    // Fable is denied by default on every Claude Code top-level flow. Allowed only via:
+    //   (a) subagent_type === "senior" + a "PACE_GATE: guarded <reason>" prompt line, or
+    //   (b) any role + a "FABLE: user-requested <reason>" prompt line (the only non-senior exception).
+    // Logs the exception without logging the prompt. pace-gate.off never bypasses this.
+    if (toolName === "Agent" || toolName === "Task") {
+      const input = payload.tool_input && typeof payload.tool_input === "object" ? payload.tool_input : {};
+      const subagentType = input.subagent_type;
+      const model = input.model;
+      const prompt = typeof input.prompt === "string" ? input.prompt : "";
+      if (model === "fable") {
+        const seniorGuarded = subagentType === "senior" && overrideAllowed(prompt);
+        const userRequested = fableUserRequested(prompt);
+        if (seniorGuarded || userRequested) {
+          return allowLogged(sessionId, subagentType, model);
+        }
+        const reason = `Fable is denied by default: use "PACE_GATE: guarded <reason>" with subagent senior, or "FABLE: user-requested <reason>" for an explicit owner request.`;
+        return deny(reason, sessionId, subagentType, model);
+      }
+    }
+
+    // Off switch allows everything except Fable (handled above) and is not a decision we log.
+    if (fs.existsSync(offSwitchPath())) return allow();
+
     if (toolName !== "Agent" && toolName !== "Task") return allow();
 
     const input = payload.tool_input && typeof payload.tool_input === "object" ? payload.tool_input : {};
     const subagentType = input.subagent_type;
     const model = input.model;
     const prompt = typeof input.prompt === "string" ? input.prompt : "";
-    const sessionId = payload.session_id;
 
     // The calling session's held stream pins the harness it may run on. An opencode stream never spawns a
     // Claude Code agent — deny deny-roles outright without reading the pace (no spawn needed). Non-deny

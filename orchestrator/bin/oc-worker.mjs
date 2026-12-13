@@ -71,14 +71,15 @@
 //   Receipt max_silence_s is the longest stdout silence seen, for tuning the default.
 // - --resume <n> (default 1, 0 disables): a run that dropped (ECONNRESET, socket hang up, ...), stalled, or died
 //   mid-run on a transient pool error (quota/rate-limit, provider 5xx/overload) after producing output and a session
-//   id is resumed with --session after 30 s (ORCH_RESUME_WAIT_MS), inside the same slot: the manual "nudge it along",
-//   automatic. For `*-nvidia` agents the default is 3 instead of 1; explicit --resume always wins. After a
-//   quota/rate-limit death the wait is max(ORCH_RESUME_WAIT_MS, ORCH_RATE_LIMIT_WAIT_MS), the latter default
-//   60000: a 429 window is longer than a dropped socket. An Nvidia 429 BEFORE any output is also retried, fresh (the
-//   original prompt, no --session), after the same wait, inside the --resume budget — it is a momentary rate limit
-//   that recovers on its own, so the chain no longer hops off Nvidia (and marks it down) on the first one. Deterministic failures (unknown/retired model, not-in-plan)
-//   and clean finishes never resume. --timeout-min is one wall-clock budget for all attempts together. Receipt:
-//   resumed [{session, reason, seconds}] and attempts (spawns). On a resumed run, errors, first_line and verdict
+//   id is resumed with --session after a bounded exponential backoff (ORCH_RESUME_WAIT_MS is the base), inside the
+//   same slot: the manual "nudge it along", automatic. For `*-nvidia` agents the default is unlimited instead of 1;
+//   explicit --resume always wins, and --resume 0 disables recovery. After a quota/rate-limit death the wait is
+//   max(backoff, ORCH_RATE_LIMIT_WAIT_MS): a 429 window is longer than a dropped socket. An Nvidia 429 BEFORE any
+//   output is also retried, fresh (the original prompt, no --session), inside the --resume budget — it is a momentary
+//   rate limit that recovers on its own, so the chain no longer hops off Nvidia (and marks it down) on the first one.
+//   Deterministic failures (unknown/retired model, not-in-plan) and clean finishes never resume. Each resume attempt
+//   gets its own --timeout-min window: there is no total retry/time budget for default Nvidia recovery. Receipt:
+//   resumed [{session, reason, waitMs, seconds}] and attempts (spawns). On a resumed run, errors, first_line and verdict
 //   come from the last attempt only; tokens and cost are summed. stderr is always listed in errors but counts as
 //   pool-health evidence only when the run did not finish cleanly (exit 0 with a final message). A stalled run
 //   exits 4 like a timeout.
@@ -376,6 +377,12 @@ export function sleepExtensionMs(totalSleptMs, gapMs, capMs) {
   const add = Math.max(0, Math.min(Math.max(gapMs, 0), capMs - totalSleptMs));
   return { add, total: totalSleptMs + add };
 }
+// Pure: capped exponential backoff for resume waits. `attempt` is the number of prior resumes
+// (0 for the first retry). Returns baseMs * 2^attempt, capped at maxMs. No randomness: the delay
+// is deterministic and grows with each resume, so the unlimited loop never hammers Nvidia.
+export function resumeBackoffMs(attempt, { baseMs = 30_000, maxMs = 5 * 60_000 } = {}) {
+  return Math.min(baseMs * Math.pow(2, Math.max(0, Number(attempt) || 0)), maxMs);
+}
 // The watchdog ticks every 5 s; sleepGapMs subtracts exactly one tick so a normal tick
 // never counts as sleep.
 const WATCHDOG_MS = 5000;
@@ -467,9 +474,6 @@ export function args(argv, opts = {}) {
       } else {
         // opencode: today's CHAINS, cc agents never prepended, but Go-pace reorder still applies.
         chain = chainFor(a.role); // throws on unknown role
-        const provisionalOut = a.out || path.join(path.dirname(path.resolve(a.prompt)), `${chain[0]}-out.md`);
-        const outDir = path.dirname(path.resolve(provisionalOut));
-        if (chain[0] === "worker-nvidia" && nvidiaDropCount(outDir) >= 2) chain = chain.slice(1);
         const pace = typeof opts.pace === "function" ? opts.pace() : opts.pace;
         const goPace = typeof opts.goPace === "function" ? opts.goPace() : opts.goPace;
         const route = pacedChain(a.role, chain, { cc: pace, go: goPace, session: false, profile: "opencode" });
@@ -479,9 +483,6 @@ export function args(argv, opts = {}) {
       }
     } else {
       chain = chainFor(a.role); // throws on unknown role
-      const provisionalOut = a.out || path.join(path.dirname(path.resolve(a.prompt)), `${chain[0]}-out.md`);
-      const outDir = path.dirname(path.resolve(provisionalOut));
-      if (chain[0] === "worker-nvidia" && nvidiaDropCount(outDir) >= 2) chain = chain.slice(1);
       if (Object.hasOwn(PACE_POLICY, a.role) && a.session && !a.session.startsWith("ses_")) {
         // A non-`ses_` session is a Claude Code session (a cc-* round): resume it on the role's cc agent (rule 5, same
         // agent and session) whatever the pace; fallback hops start fresh OpenCode sessions. Not a pace decision.
@@ -512,7 +513,8 @@ export function args(argv, opts = {}) {
   // Nvidia agents (`*-nvidia`) get tighter stall defaults: idle-min 6, resume 3. Explicit flags win.
   if (isNvidiaAgent(a.agent)) {
     if (!a.idleMinSet) a.idleMin = 6;
-    if (!a.resumeSet) a.resume = 3;
+    // Unlimited same-session Nvidia recovery: no attempt counter may terminate it. --resume 0 still disables.
+    if (!a.resumeSet) a.resume = Infinity;
   } else if (isKaggleAgent(a.agent) || isKaggleModel(a.model)) {
     // The box swaps a model in on the first request (minutes of silence) and runs ~10-20 tok/s: patient idle window.
     if (!a.idleMinSet) a.idleMin = 40;
@@ -638,7 +640,7 @@ const ccLimit = (key) => {
 // only keys starting "cc-" and non-empty string values count (the pool group and the read-only rule key on "cc-").
 // Owner rule 2026-12-11: no subagent runs on Fable or Opus except the senior (cc-senior), so the strong worker and the
 // headless critic default to Sonnet; a usage-limits.json override still wins.
-export const CC_MODELS_DEFAULT = Object.freeze({ "cc-worker": "sonnet", "cc-worker-strong": "sonnet", "cc-critic": "sonnet", "cc-senior": "fable" });
+export const CC_MODELS_DEFAULT = Object.freeze({ "cc-worker": "sonnet", "cc-worker-strong": "sonnet", "cc-critic": "sonnet", "cc-senior": "opus" });
 export function ccModels() {
   const merged = { ...CC_MODELS_DEFAULT };
   const m = ccLimit("models");
@@ -1338,11 +1340,10 @@ export function resumableReason(errors, model = null) {
   return r === "dropped" || r === "quota" || r === "rate-limit" || r === "provider-error" ? r : null;
 }
 
-// Per-ticket Nvidia drop rule (routing rule point 3): count receipts in the run dir whose
-// agent is worker-nvidia and whose exit is a drop (timeout / stalled). When a run dir has 2
-// such receipts, worker-nvidia is left out of the worker chain on the next dispatch — oc-worker
-// resumes dropped Nvidia runs on the same session instead of skipping ahead, so after 2 drops
-// on this ticket the orchestrator moves to the next pool.
+// Per-ticket Nvidia drop counter: counts receipts in the run dir whose agent is worker-nvidia
+// and whose exit is a drop (timeout / stalled). The two-strike chain removal that used this is
+// gone — retryable Nvidia failures now resume unlimited times on the same session instead of
+// falling through to another pool. The function is retained for tests and external callers.
 export function nvidiaDropCount(outDir) {
   let count = 0;
   try {
@@ -2423,6 +2424,9 @@ export async function runWorker(a) {
     for (;;) {
       if (sig.name) break;
       attempts++;
+      // Each attempt gets its own --timeout-min window: there is no total retry/time budget for default
+      // Nvidia recovery, so the deadline is restarted on every resume.
+      effectiveDeadline = Date.now() + a.timeoutMin * 60000;
       const t0 = Date.now();
       r = await attempt(cli);
       // Worktree fence: scan this attempt's events for exact escapes; check main for suspected dirt.
@@ -2447,17 +2451,31 @@ export async function runWorker(a) {
         errors.push(r.stderr.slice(-500));
         if (!clean) classifyErrors.push(r.stderr.slice(-500));
       }
-      const resumeReason = !clean && !r.killReason ? resumableReason(classifyErrors, wanted || (isNvidiaAgent(a.agent) ? `nvidia/${a.agent}` : null)) : null;
+      // A stall or an attempt timeout is retryable: resume the same session after backoff. A pool-side
+      // error (rate-limit/429, drop, provider 5xx/overload) with no killReason is also retryable.
+      // Deterministic config/auth/invalid-request/not-in-plan failures are not (resumeReason stays null).
+      let resumeReason;
+      if (!clean && !r.killReason) {
+        resumeReason = resumableReason(classifyErrors, wanted || (isNvidiaAgent(a.agent) ? `nvidia/${a.agent}` : null));
+      } else if (r.killReason === "stalled" || r.killReason === "timeout") {
+        resumeReason = r.killReason;
+      } else {
+        resumeReason = null;
+      }
+      const interrupted = resumeReason != null;
       // An Nvidia rate limit shrinks the machine-wide Nvidia cap for the next admissions (slots.mjs nvidiaCap).
       if ((isNvidiaModel(wanted) || isNvidiaAgent(a.agent)) && (resumeReason === "quota" || resumeReason === "rate-limit")) {
         try { recordNvidia429(slotDir()); } catch {}
       }
-      const interrupted = r.killReason === "stalled" || resumeReason != null;
-      const plainWaitMs = Number(process.env.ORCH_RESUME_WAIT_MS ?? 30_000);
-      // A 429 window outlasts a dropped socket: wait it out rather than nudge into the same limit.
-      const waitMs = resumeReason === "quota" || resumeReason === "rate-limit"
-        ? Math.max(plainWaitMs, Number(process.env.ORCH_RATE_LIMIT_WAIT_MS ?? 60_000))
-        : plainWaitMs;
+      // Capped exponential backoff over the number of prior resumes, so the unlimited loop never
+      // hammers Nvidia. baseMs defaults to ORCH_RESUME_WAIT_MS (30 s); rate-limit/quota also honors
+      // ORCH_RATE_LIMIT_WAIT_MS as a floor. No provider retry-after is extracted here yet; the env
+      // floor is the operator's retry-after when no per-error value is available.
+      const baseWaitMs = Number(process.env.ORCH_RESUME_WAIT_MS ?? 30_000);
+      const rateLimitFloorMs = (resumeReason === "quota" || resumeReason === "rate-limit")
+        ? Number(process.env.ORCH_RATE_LIMIT_WAIT_MS ?? 60_000)
+        : 0;
+      const waitMs = Math.max(resumeBackoffMs(resumed.length, { baseMs: baseWaitMs }), rateLimitFloorMs);
       // A stalled run may be nudged before it produced output (silent stall) only if it has a session id:
       // resuming without one would start a fresh agent whose whole prompt is "Continue…" — it never saw the
       // Mandate. A dropped run also needs output. No session id => no resume (the run fails as stalled).
@@ -2465,22 +2483,24 @@ export async function runWorker(a) {
       // An Nvidia 429 before any output is a momentary rate limit (other runs hold the key's budget), not an outage:
       // it recovers on its own. Wait it out and start the SAME agent fresh (the original prompt; a "Continue…" resume
       // would carry no Mandate) instead of marking Nvidia down and hopping to a pool that may really be exhausted.
-      // Counts against --resume (3 for *-nvidia), so a 429 that persists still ends here and the chain decides.
+      // Counts against --resume (unlimited for *-nvidia), so a 429 that persists still ends here and the chain decides.
       const freshRetry429 = !sig.name && resumeReason === "rate-limit" && (isNvidiaModel(wanted) || isNvidiaAgent(a.agent)) && !sum.all.trim()
-        && resumed.length < resumeMax && Date.now() + waitMs < effectiveDeadline;
+        && resumed.length < resumeMax;
       if (freshRetry429) {
-        resumed.push({ session: sum.session || null, reason: "nvidia 429 before output — fresh retry", seconds: Math.round((Date.now() - t0) / 1000) });
+        resumed.push({ session: sum.session || null, reason: "nvidia 429 before output — fresh retry", waitMs, seconds: Math.round((Date.now() - t0) / 1000) });
         progressEmit(`retry ${a.agent} (nvidia 429, waiting ${Math.round(waitMs / 1000)} s)`);
         if (waitMs > 0) await new Promise((res) => { const t = setTimeout(res, waitMs); sig.wake = () => { clearTimeout(t); res(); }; });
         sig.wake = null;
         cli = cliFor(a.session, base);
         continue;
       }
-      if (sig.name || !interrupted || (!sum.all.trim() && !canResumeSilent) || !sum.session || resumed.length >= resumeMax || Date.now() + waitMs >= effectiveDeadline) break;
+      // No total retry/time budget: only owner interruption, a non-retryable failure, missing output/session,
+      // or an explicit --resume cap stops recovery. Each attempt keeps its own --timeout-min window.
+      if (sig.name || !interrupted || (!sum.all.trim() && !canResumeSilent) || !sum.session || (resumeMax !== Infinity && resumed.length >= resumeMax)) break;
       const why = r.killReason === "stalled" ? `no output for ${idleMin} min`
         : resumeReason === "truncated" ? "output token limit"
         : (classifyErrors.find((e) => classify([e])?.reason === resumeReason) || errors[0] || "dropped").slice(0, 80);
-      resumed.push({ session: sum.session, reason: why, seconds: Math.round((Date.now() - t0) / 1000) });
+      resumed.push({ session: sum.session, reason: why, waitMs, seconds: Math.round((Date.now() - t0) / 1000) });
       progressEmit(`retry ${a.agent} (${maskSecrets(why)})`);
       if (waitMs > 0) await new Promise((res) => { const t = setTimeout(res, waitMs); sig.wake = () => { clearTimeout(t); res(); }; });
       sig.wake = null;

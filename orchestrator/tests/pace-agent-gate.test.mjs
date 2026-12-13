@@ -482,3 +482,67 @@ test("deny and override are logged, plain allows are not", () => {
   // iso time prefix
   assert.match(lines[0], /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z /, lines[0]);
 });
+
+// ---------------------------------------------------------------- hard Fable policy
+
+test("over + general-purpose model fable -> deny (Fable denied by default)", () => {
+  const { home, pace } = makeHome();
+  const r = runHook(home, pace, agentInput({ subagent_type: "general-purpose", model: "fable" }));
+  assertDeny(r, "general-purpose fable", ["Fable is denied by default"]);
+  logContains(home, `${SESSION} general-purpose fable deny`);
+});
+
+test("over + senior model fable no marker -> deny", () => {
+  const { home, pace } = makeHome();
+  const r = runHook(home, pace, agentInput({ subagent_type: "senior", model: "fable" }));
+  assertDeny(r, "senior fable no marker", ["Fable is denied by default"]);
+});
+
+test("over + senior model fable + PACE_GATE: guarded -> allow + override log", () => {
+  const { home, pace } = makeHome();
+  const r = runHook(home, pace, agentInput({ subagent_type: "senior", model: "fable", prompt: "PACE_GATE: guarded billing.py\nreview the diff" }));
+  assertAllow(r, "senior fable guarded");
+  logContains(home, `${SESSION} senior fable override`);
+});
+
+test("over + worker model fable + FABLE: user-requested -> allow + override log", () => {
+  const { home, pace } = makeHome();
+  const r = runHook(home, pace, agentInput({ subagent_type: "worker", model: "fable", prompt: "FABLE: user-requested deep dive on billing.py" }));
+  assertAllow(r, "worker fable user-requested");
+  logContains(home, `${SESSION} worker fable override`);
+});
+
+test("over + critic model fable + FABLE: user-requested -> allow", () => {
+  const { home, pace } = makeHome();
+  const r = runHook(home, pace, agentInput({ subagent_type: "critic", model: "fable", prompt: "FABLE: user-requested review" }));
+  assertAllow(r, "critic fable user-requested");
+});
+
+test("over + senior model fable + PACE_GATE: guarded logs without the prompt", () => {
+  const { home, pace } = makeHome();
+  const r = runHook(home, pace, agentInput({ subagent_type: "senior", model: "fable", prompt: "PACE_GATE: guarded secret\nmy secret prompt content" }));
+  assertAllow(r, "senior fable guarded no prompt log");
+  const log = fs.readFileSync(logPath(home), "utf8");
+  assert.ok(!log.includes("secret"), "prompt must not be logged:\n" + log);
+  assert.ok(log.includes(`${SESSION} senior fable override`), log);
+});
+
+test("pace-gate.off does not bypass Fable deny", () => {
+  const { home, pace } = makeHome();
+  const r = runHook(home, pace, agentInput({ subagent_type: "senior", model: "fable" }), { offSwitch: true });
+  assertDeny(r, "off switch fable", ["Fable is denied by default"]);
+  logContains(home, `${SESSION} senior fable deny`);
+});
+
+test("pace-gate.off + FABLE: user-requested -> allow", () => {
+  const { home, pace } = makeHome();
+  const r = runHook(home, pace, agentInput({ subagent_type: "worker", model: "fable", prompt: "FABLE: user-requested explicit" }), { offSwitch: true });
+  assertAllow(r, "off switch fable user-requested");
+});
+
+test("unknown pace state + fable -> deny (Fable check precedes pace read)", () => {
+  const { home } = makeHome(false);
+  fs.writeFileSync(path.join(home, "fake-pace.mjs"), `console.log(JSON.stringify(${JSON.stringify({ state: "unknown", reason: "no snapshots" })}));\nprocess.exit(0);\n`);
+  const r = runHook(home, path.join(home, "fake-pace.mjs"), agentInput({ subagent_type: "senior", model: "fable" }));
+  assertDeny(r, "unknown pace fable", ["Fable is denied by default"]);
+});

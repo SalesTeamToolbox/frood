@@ -19,7 +19,7 @@ Every role is a named agent with its model pinned in its definition, so a spawn 
 | Worker strong — high-allowance strength for harder tickets | — | `worker-strong` (`opencode-go/muse-spark-1.3-contributor`) → `worker-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`) → `worker-free` (`opencode/deepseek-v4.1-flash-free`) | worker-nvidia ✓ |
 | Critic — 1 review pass: verdict + findings, no edits | `critic` (`sonnet`) | `critic` (`opencode-go/deepseek-v4.1-flash`) → `critic-go` (`opencode-go/deepseek-v4.1-flash`) → `critic-free` (`opencode/deepseek-v4.1-flash-free`) → `critic-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`) | critic ✓, critic-nvidia ✓ |
 | Critic go — second Go critic, cross-family (verdicts count) | — | `critic-go` (see its agent file) | no |
-| Senior — final sign-off only, when triggered; ONE pass per ticket | `senior` (`fable`, effort medium) for guarded paths / money / tenancy, once per ticket; otherwise the orchestrator itself | `senior` (`opencode-go/deepseek-v4-pro`) → `senior-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`) → `senior-free` (`opencode/deepseek-v4.1-flash-free`) | senior ✓, senior-nvidia ✓ |
+| Senior — final sign-off only, when triggered; ONE pass per ticket | `senior` (`opus`, effort medium) for guarded paths / money / tenancy, once per ticket; otherwise the orchestrator itself | `senior` (`opencode-go/deepseek-v4-pro`) → `senior-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`) → `senior-free` (`opencode/deepseek-v4.1-flash-free`) | senior ✓, senior-nvidia ✓ |
 | Orchestrator (OpenCode) | — | `orchestrator` (`opencode-go/muse-spark-1.3-contributor`) → `orchestrator-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`) → `orchestrator-free` (`opencode/deepseek-v4.1-flash-free`) | orchestrator ✓, orchestrator-nvidia ✓ |
 | Free tier (last resort) | — | `worker-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`), `worker-free` (`opencode/deepseek-v4.1-flash-free`), `critic-free` (`opencode/deepseek-v4.1-flash-free`, bake-off 2026-11-18 pass), `critic-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`, bake-off 2026-11-18 pass, advisory only) | worker-nvidia ✓, critic-nvidia ✓ |
 
@@ -44,10 +44,12 @@ sessions with re-reviews and re-signs; general-purpose subagents on Fable) and E
    `/frood-next` passes `model: "sonnet"` — never inherit Opus. Only a fresh successor *orchestrator* (top-level,
    detached, `/frood-orchestrator`) keeps the default model. A `/frood-next` session that finds itself on Opus or
    Fable while it implements a Mandate switches itself to Sonnet (`set_session_model`) or says so in one line.
-3. **No subagent on Fable or Opus except `senior`.** Spawn the role agents; a built-in type (`Explore`,
-   `general-purpose`, `Plan`, `claude`, EGM reviewers) always gets `model: "haiku"` (search/read/review) or
-   `model: "sonnet"` (code). The headless `cc-worker-strong` and `cc-critic` default to Sonnet (`CC_MODELS_DEFAULT`
-   in `bin/oc-worker.mjs`).
+3. **Fable is denied by default** on Claude Code top-level and OpenCode/headless flows. It is used only for a
+   deterministic guarded-senior exception (`subagent_type === "senior"` with a `PACE_GATE: guarded <reason>`
+   prompt line) or an explicit user/owner request (`FABLE: user-requested <reason>` prompt line). The
+   pace-agent-gate hook enforces this before the pace-gate.off switch; `cc-senior` now resolves to Opus by agent
+   definition (`CC_MODELS_DEFAULT` in `bin/oc-worker.mjs`), and an explicit `--model fable` or `cc.models` override
+   remains an explicit owner choice. No subagent on Fable or Opus except `senior`.
 4. **EGM reviewers on Haiku.** Every EGM dispatch (`/egm:egm-review`, `-review-loop`, `-drift-report`, `-brainstorm`)
    passes `model: "haiku"` explicitly: the plugin's agents are `model: inherit`.
 5. **Context guard.** An orchestrator checks `node bin/context-size.mjs` at each module boundary and before each
@@ -113,9 +115,11 @@ Orchestrator writes the ticket + Mandate → **worker** codes in the ticket work
 
   3. **Nvidia 429: wait and resume on the same session, never skip ahead.** worker-nvidia has no monthly
      quota — only per-minute rate limits (429). Pool-health marks it `rate-limit` (short), `oc-worker`
-     resumes dropped Nvidia runs on the same session. Per-ticket exception: if worker-nvidia dropped
-     (receipt exit `timeout`/`stalled`) on 2 earlier rounds of the same run dir, the next round leaves
-     worker-nvidia out.
+     resumes dropped Nvidia runs on the same session an unlimited number of times with bounded exponential
+     backoff (provider retry-after wins when available). No attempt counter may terminate recovery, no silent
+     fallback/model switch for retryable failures, and each attempt keeps its own `--timeout-min` window
+     (no total retry/time budget). `--resume 0` disables recovery for tests/manual use. The per-ticket two-strike
+     chain removal is removed: Nvidia stays in the chain no matter how many times it drops.
   4. **Headless Claude Code agents are never a fallback; preferred first only when pace is UNDER.**
      The pace role table (`PACE_POLICY`, `bin/pace-read.mjs`): `worker` → `cc-worker`, `worker-strong` →
      `cc-worker-strong`, `critic` → `cc-critic`, `senior` → `cc-senior` (not while Fable is over).
@@ -127,7 +131,9 @@ Orchestrator writes the ticket + Mandate → **worker** codes in the ticket work
      While the pace is OVER, the hooks/pace-agent-gate.js PreToolUse gate refuses Agent(worker|worker-strong|critic|senior)
      and unpinned Claude built-ins (general-purpose/Explore/Plan/claude with no model, or opus/sonnet/fable); a
      `PACE_GATE: guarded <reason>` prompt line releases critic/senior only (never worker/worker-strong), and
-     ~/.config/orchestrator/pace-gate.off disables the gate. The gate fails open and is not registered until the owner
+     ~/.config/orchestrator/pace-gate.off disables the pace gate — but never the hard Fable default: model `fable`
+     is denied unless `subagent_type === "senior"` with `PACE_GATE: guarded <reason>`, or any role with
+     `FABLE: user-requested <reason>`. The gate fails open and is not registered until the owner
      adds it to ~/.claude/settings.json.
      A revision round after a cc receipt is `--agent <cc agent> --session <id>`.
      The desk's critic launch (`--role critic`) gets `cc-critic` by itself on UNDER. Its critic retry uses

@@ -97,13 +97,14 @@ const WRITER_TOOLS = ["--tools", "Read,Grep,Glob,Edit,Write,Bash", "--strict-mcp
 // ---- unit: names, regexes, models, tools ----
 
 test("cc agents: default cc.models keys; readers are cc-critic/cc-senior; slot keys cc / ccread", () => {
-  assert.deepEqual(ccModels(), { "cc-worker": "sonnet", "cc-worker-strong": "sonnet", "cc-critic": "sonnet", "cc-senior": "fable" });
+  assert.deepEqual(ccModels(), { "cc-worker": "sonnet", "cc-worker-strong": "sonnet", "cc-critic": "sonnet", "cc-senior": "opus" });
   for (const a of ["cc-worker", "cc-worker-strong", "cc-critic", "cc-senior"]) assert.ok(isCcAgent(a), a);
   for (const a of ["worker", "critic", "cc-nope", "", undefined]) assert.ok(!isCcAgent(a), String(a));
   assert.deepEqual(["cc-worker", "cc-worker-strong", "cc-critic", "cc-senior"].map(isCcReader), [false, false, true, true]);
   assert.deepEqual(["cc-worker", "cc-worker-strong", "cc-critic", "cc-senior"].map(ccSlotKey), ["cc", "cc", "ccread", "ccread"]);
   assert.ok(!"ccread".startsWith("cc-"), "ccread is not under the provider-cc- prefix");
-  assert.equal(ccModelFor("cc-senior"), "fable");
+  // Default cc senior review moves to Opus; fableOver no longer changes it (Fable denied by default).
+  assert.equal(ccModelFor("cc-senior"), "opus");
   assert.equal(ccModelFor("cc-senior", { fableOver: true }), "opus");
   assert.equal(ccModelFor("cc-critic", { fableOver: true }), "sonnet");
   assert.deepEqual(ccToolArgs("cc-worker"), WRITER_TOOLS);
@@ -199,23 +200,30 @@ test("FAKE_CC_MODE=edit on cc-critic → readonly_violation and an INVALID gate"
   assert.ok(r.receipt.gate.reasons.includes("readonly_violation"));
 });
 
-test("cc-senior: fable by default; opus when the pace says fable.state over (ORCH_PACE_BIN)", () => {
+test("cc-senior: opus by default regardless of pace (Fable denied by default)", () => {
   const home = tmp();
   const pace = (fable) => {
     const p = path.join(home, `pace-${fable}.mjs`);
     fs.writeFileSync(p, `console.log(JSON.stringify({ state: "on", weekly: 1, projected: 2, at: "t", fable: { state: ${JSON.stringify(fable)} } }));\n`);
     return p;
   };
+  // pace fable over: cc-senior still opus (Fable denied by default; the fableOver fast-path is gone)
   const over = runSync(home, "cc-senior", "so", [], { ORCH_NO_PACE: undefined, ORCH_PACE_BIN: pace("over") });
   assert.equal(over.status, 0, over.stderr);
   assert.equal(val(over.argv, "--model"), "opus");
   assert.equal(over.receipt.model, "opus");
   assert.equal(val(over.argv, "--tools"), "Read,Grep,Glob,Bash");
+  // pace fable on: still opus
   const on = runSync(home, "cc-senior", "sn", [], { ORCH_NO_PACE: undefined, ORCH_PACE_BIN: pace("on") });
-  assert.equal(val(on.argv, "--model"), "fable");
-  assert.equal(on.receipt.model, "fable");
+  assert.equal(val(on.argv, "--model"), "opus");
+  assert.equal(on.receipt.model, "opus");
+  // no pace: opus
   const off = runSync(home, "cc-senior", "sf");
-  assert.equal(off.receipt.model, "fable");
+  assert.equal(off.receipt.model, "opus");
+  // an explicit --model fable remains an explicit owner choice
+  const expl = runSync(home, "cc-senior", "ex", ["--model", "fable"]);
+  assert.equal(val(expl.argv, "--model"), "fable");
+  assert.equal(expl.receipt.model, "fable");
 });
 
 test("cc.max_readers 1: a second reader waits on ccread while a cc-worker runs alongside", async () => {

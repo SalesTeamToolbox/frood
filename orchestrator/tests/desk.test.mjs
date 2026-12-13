@@ -771,10 +771,11 @@ test("step: worker-nvidia timed-out run resumes with --role worker --session, fr
   const line = cliLines(h, ["step", name, "run:worker-r1:done"]).lines[0];
   assert.equal(
     line,
-    `ACTION resume-worker node ${OC_WORKER} --role worker --dir ${fwd(runDir)} --prompt ${fwd(path.join(runDir, "mandate.md"))} --report ${fwd(path.join(runDir, "report.md"))} --out ${fwd(path.join(runDir, "worker-r2.md"))} --session ses_nvidia --stream ${name} --timeout-min 60`,
+    `ACTION resume-worker node ${OC_WORKER} --role worker --dir ${fwd(runDir)} --prompt ${fwd(path.join(runDir, "mandate.md"))} --report ${fwd(path.join(runDir, "report.md"))} --out ${fwd(path.join(runDir, "worker-r2.md"))} --session ses_nvidia --stream ${name}`,
   );
   assert.ok(!line.includes("--fallback"), "no hand-typed paid-first fallback");
   assert.ok(!line.includes("worker-prompt-r1"), "prompt is the Mandate, never the unwritten worker-prompt-r1.md");
+  assert.ok(!line.includes("--timeout-min"), "no total recovery budget: each attempt keeps its own timeout");
 });
 
 test("step: a worker-nvidia run that escaped its worktree pages the owner, never auto-resumes", () => {
@@ -796,7 +797,7 @@ test("step: a timed-out worker-nvidia run resumes on a fresh out, never DONE on 
     appendEvent(name, evDone("worker-r1", runDir, { agent: "worker-nvidia", outcome: "timeout", session: "ses_nvidia" }));
   });
   const first = cliLines(h, ["step", name, "run:worker-r1:done"]).lines[0];
-  assert.match(first, new RegExp(`^ACTION resume-worker node ${OC_WORKER} --role worker --dir ${fwd(runDir)} --prompt ${fwd(path.join(runDir, "mandate.md"))} --report ${fwd(path.join(runDir, "report.md"))} --out ${fwd(path.join(runDir, "worker-r2.md"))} --session ses_nvidia --stream ${name} --timeout-min 60$`));
+  assert.match(first, new RegExp(`^ACTION resume-worker node ${OC_WORKER} --role worker --dir ${fwd(runDir)} --prompt ${fwd(path.join(runDir, "mandate.md"))} --report ${fwd(path.join(runDir, "report.md"))} --out ${fwd(path.join(runDir, "worker-r2.md"))} --session ses_nvidia --stream ${name}$`));
   // Replay: the fresh out worker-r2.md has no queued event, so effectPresent is false and the stored line
   // repeats (not DONE, not resume-inflight) — doResume would spawn it.
   const second = cliLines(h, ["step", name, "run:worker-r1:done"]).lines[0];

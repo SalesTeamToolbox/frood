@@ -412,7 +412,7 @@ test("unknown role is refused (usage exit 2)", () => {
   assert.match(r.stderr, /oc-worker: unknown role/);
 });
 
-test("two prior worker-nvidia stalled receipts drop worker-nvidia; one does not", () => {
+test("two prior worker-nvidia stalled receipts do not drop worker-nvidia (two-strike removal removed)", () => {
   const dir = tmp();
   const outDir = path.join(dir, "out");
   fs.mkdirSync(outDir, { recursive: true });
@@ -421,15 +421,15 @@ test("two prior worker-nvidia stalled receipts drop worker-nvidia; one does not"
   const one = spawnRole(dir, "--role", "worker", "--out", path.join(outDir, "worker-r2.md"));
   assert.equal(receiptOf(one).agent, "worker-nvidia", "one stall does not drop worker-nvidia");
 
-  // A timeout receipt also counts as a drop
+  // Two stalled receipts: worker-nvidia still used (Nvidia resumes unlimited on the same session)
   fs.writeFileSync(path.join(outDir, "worker-r2.md.receipt.json"), JSON.stringify({ agent: "worker-nvidia", exit: "timeout" }));
   const two = spawnRole(dir, "--role", "worker", "--out", path.join(outDir, "worker-r3.md"));
-  assert.equal(receiptOf(two).agent, "worker", "two stalls drop worker-nvidia, fall to worker");
+  assert.equal(receiptOf(two).agent, "worker-nvidia", "two stalls do not drop worker-nvidia; Nvidia stays in the chain");
 });
 
 
 test("timeout keeps partial output, clearly marked BLOCKED", () => {
-  const r = run({ FAKE_OC_MODE: "hang-after-text" }, "--timeout-min", "0.03", "--grace-min", "0");
+  const r = run({ FAKE_OC_MODE: "hang-after-text" }, "--timeout-min", "0.03", "--grace-min", "0", "--resume", "0");
   assert.equal(r.status, 4);
   const receipt = JSON.parse(r.stdout.trim());
   assert.equal(receipt.partial, true);
@@ -645,23 +645,23 @@ test("hang-after-text with --idle-min is killed as stalled and keeps its partial
 });
 
 test("--idle-min 0 never stalls: the run ends on the timeout", () => {
-  const r = run({ FAKE_OC_MODE: "hang-after-text" }, "--idle-min", "0", "--timeout-min", "0.1", "--grace-min", "0");
+  const r = run({ FAKE_OC_MODE: "hang-after-text" }, "--idle-min", "0", "--timeout-min", "0.1", "--grace-min", "0", "--resume", "0");
   assert.equal(r.status, 4);
   assert.equal(JSON.parse(r.stdout.trim()).exit, "timeout");
 });
 
 // ---------------------------------------------------------------- worker-liveness: Nvidia idle/resume defaults
 
-test("nvidia agent defaults: idle-min 6, resume 3 (explicit flags still win)", () => {
+test("nvidia agent defaults: idle-min 6, resume unlimited (explicit flags still win)", () => {
   const dir = tmp();
   const prompt = path.join(dir, "mandate.md");
   fs.writeFileSync(prompt, "Review the diff.");
   const nv = args(["--agent", "worker-nvidia", "--dir", dir, "--prompt", prompt]);
   assert.equal(nv.idleMin, 6, "worker-nvidia idle-min default is 6");
-  assert.equal(nv.resume, 3, "worker-nvidia resume default is 3");
+  assert.equal(nv.resume, Infinity, "worker-nvidia resume default is unlimited");
   const nvc = args(["--agent", "critic-nvidia", "--dir", dir, "--prompt", prompt]);
   assert.equal(nvc.idleMin, 6, "critic-nvidia idle-min default is 6");
-  assert.equal(nvc.resume, 3, "critic-nvidia resume default is 3");
+  assert.equal(nvc.resume, Infinity, "critic-nvidia resume default is unlimited");
   const plain = args(["--agent", "critic", "--dir", dir, "--prompt", prompt]);
   assert.equal(plain.idleMin, 20, "non-nvidia idle-min default stays 20");
   assert.equal(plain.resume, 1, "non-nvidia resume default stays 1");

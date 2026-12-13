@@ -13,6 +13,8 @@ import {
   REPO_FWD,
   plan,
   globalCollisions,
+  registerOpencodePlugin,
+  checkOpencodePlugin,
 } from "../bin/install.mjs";
 import { renderGlobal, globalPlan as globalPlanOps } from "../../ops/install.mjs";
 
@@ -620,4 +622,118 @@ test("T5 globalCollisions is empty for the real repo and detects shared targets"
     else process.env.ORCH_HOME = prevHome;
   }
   assert.deepEqual(globalCollisions(["/a", "/b"], ["/b", "/c"]), ["/b"]);
+});
+
+// --------------------------------------------------------------- session-supervisor plugin registration
+
+function ocJson(home, content) {
+  const p = path.join(home, ".config", "opencode", "opencode.json");
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(p, content);
+  return p;
+}
+
+test("registerOpencodePlugin adds the plugin to opencode.json plugins, preserving unrelated settings", () => {
+  const home = freshHome();
+  const prev = process.env.ORCH_HOME;
+  process.env.ORCH_HOME = home;
+  try {
+    const p = ocJson(home, JSON.stringify({ mcp: { servers: {} }, providers: {}, instructions: ["AGENTS.md"] }));
+    const r = registerOpencodePlugin({ dryRun: false, log: () => {} });
+    assert.equal(r.registered, true, `expected registered, got ${JSON.stringify(r)}`);
+    const written = JSON.parse(fs.readFileSync(p, "utf8"));
+    assert.ok(Array.isArray(written.plugins), "plugins must be an array");
+    assert.equal(written.plugins.length, 1);
+    assert.ok(written.plugins[0].includes("frood-session-supervisor"), `plugin entry: ${written.plugins[0]}`);
+    assert.ok(written.mcp);
+    assert.ok(written.providers);
+    assert.deepEqual(written.instructions, ["AGENTS.md"]);
+  } finally {
+    if (prev === undefined) delete process.env.ORCH_HOME;
+    else process.env.ORCH_HOME = prev;
+  }
+});
+
+test("registerOpencodePlugin is idempotent: second call reports unchanged", () => {
+  const home = freshHome();
+  const prev = process.env.ORCH_HOME;
+  process.env.ORCH_HOME = home;
+  try {
+    ocJson(home, "{}");
+    const r1 = registerOpencodePlugin({ dryRun: false, log: () => {} });
+    assert.equal(r1.registered, true);
+    const r2 = registerOpencodePlugin({ dryRun: false, log: () => {} });
+    assert.equal(r2.registered, true);
+    assert.equal(r2.unchanged, true);
+    const written = JSON.parse(fs.readFileSync(path.join(home, ".config", "opencode", "opencode.json"), "utf8"));
+    assert.equal(written.plugins.length, 1, "plugin not duplicated");
+  } finally {
+    if (prev === undefined) delete process.env.ORCH_HOME;
+    else process.env.ORCH_HOME = prev;
+  }
+});
+
+test("registerOpencodePlugin --dry-run writes nothing", () => {
+  const home = freshHome();
+  const prev = process.env.ORCH_HOME;
+  process.env.ORCH_HOME = home;
+  try {
+    ocJson(home, "{}");
+    const r = registerOpencodePlugin({ dryRun: true, log: () => {} });
+    assert.equal(r.registered, false);
+    assert.equal(r.dryRun, true);
+    const written = JSON.parse(fs.readFileSync(path.join(home, ".config", "opencode", "opencode.json"), "utf8"));
+    assert.equal(written.plugins, undefined, "dry-run must not write");
+  } finally {
+    if (prev === undefined) delete process.env.ORCH_HOME;
+    else process.env.ORCH_HOME = prev;
+  }
+});
+
+test("registerOpencodePlugin: unparseable opencode.json warns and leaves it untouched", () => {
+  const home = freshHome();
+  const prev = process.env.ORCH_HOME;
+  process.env.ORCH_HOME = home;
+  try {
+    const p = ocJson(home, "{ not valid json");
+    const logs = [];
+    const r = registerOpencodePlugin({ dryRun: false, log: (m) => logs.push(m) });
+    assert.equal(r.registered, false);
+    assert.equal(r.skipped, true);
+    assert.ok(logs.some((l) => /WARN/.test(l) && /opencode\.json/.test(l)), `expected WARN log: ${logs.join(" | ")}`);
+    assert.equal(fs.readFileSync(p, "utf8"), "{ not valid json", "unparseable file left untouched");
+  } finally {
+    if (prev === undefined) delete process.env.ORCH_HOME;
+    else process.env.ORCH_HOME = prev;
+  }
+});
+
+test("checkOpencodePlugin detects missing registration", () => {
+  const home = freshHome();
+  const prev = process.env.ORCH_HOME;
+  process.env.ORCH_HOME = home;
+  try {
+    ocJson(home, "{}");
+    const c = checkOpencodePlugin();
+    assert.equal(c.ok, false, "missing plugin registration is not ok");
+  } finally {
+    if (prev === undefined) delete process.env.ORCH_HOME;
+    else process.env.ORCH_HOME = prev;
+  }
+});
+
+test("checkOpencodePlugin passes when plugin is registered", () => {
+  const home = freshHome();
+  const prev = process.env.ORCH_HOME;
+  process.env.ORCH_HOME = home;
+  try {
+    ocJson(home, "{}");
+    const r = registerOpencodePlugin({ dryRun: false, log: () => {} });
+    assert.equal(r.registered, true, "registration must succeed");
+    const c = checkOpencodePlugin();
+    assert.equal(c.ok, true, `expected ok, got ${JSON.stringify(c)}`);
+  } finally {
+    if (prev === undefined) delete process.env.ORCH_HOME;
+    else process.env.ORCH_HOME = prev;
+  }
 });

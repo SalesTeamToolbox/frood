@@ -215,7 +215,65 @@ export function install({ dryRun = false, log = console.log } = {}) {
   if (!changes.length && !orphans.length) log("up to date — nothing to change");
   // Not a file this install owns: Claude Code's user-scope MCP list. Never fails the install.
   const mcp = process.env.ORCH_SKIP_MCP ? "skipped" : registerPeerMail({ home: homeDir(), dryRun, log });
-  return { changes: changes.length, orphans: orphans.length, mcp };
+  // Register the OpenCode session-supervisor plugin in opencode.json (plain JSON: warn and leave
+  // untouched if it cannot be parsed; never corrupt JSONC).
+  const plugin = registerOpencodePlugin({ dryRun, log });
+  return { changes: changes.length, orphans: orphans.length, mcp, plugin };
+}
+
+// ---------------------------------------------------------------------------
+// OpenCode session-supervisor plugin registration in ~/.config/opencode/opencode.json
+// ---------------------------------------------------------------------------
+
+// The session-supervisor plugin lives in the repo; opencode.json references it by absolute path.
+export const SESSION_SUPERVISOR_PLUGIN = "frood.session-supervisor";
+function pluginDir() { return path.join(REPO, "plugins", "frood-session-supervisor"); }
+function pluginEntry() { return path.join(pluginDir(), "index.ts"); }
+function opencodeJsonPath() { return path.join(homeDir(), ".config", "opencode", "opencode.json"); }
+
+// Read opencode.json, return { plugins, raw }. Returns null when the file cannot be read at all
+// (missing or unparseable); the caller decides whether that is drift.
+function readOpencodeJson() {
+  const p = opencodeJsonPath();
+  let raw;
+  try { raw = fs.readFileSync(p, "utf8"); } catch { return null; }
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch { return { p, raw, parsed: null, unparseable: true }; }
+  return { p, raw, parsed, unparseable: false };
+}
+// Ensure the plugin is registered in opencode.json's plugins list. Returns { registered, skipped, dryRun }.
+export function registerOpencodePlugin({ dryRun = false, log = console.log } = {}) {
+  const current = readOpencodeJson();
+  if (!current) {
+    log(`WARN: cannot read ${opencodeJsonPath()}; skipping session-supervisor plugin registration`);
+    return { registered: false, skipped: true };
+  }
+  if (current.unparseable) {
+    log(`WARN: cannot parse ${opencodeJsonPath()}; skipping session-supervisor plugin registration`);
+    return { registered: false, skipped: true };
+  }
+  const plugins = Array.isArray(current.parsed.plugins) ? [...current.parsed.plugins] : [];
+  const entry = pluginEntry();
+  if (plugins.includes(entry)) return { registered: true, unchanged: true };
+  if (dryRun) {
+    log(`would add plugin ${entry} to ${opencodeJsonPath()}`);
+    return { registered: false, dryRun: true };
+  }
+  const next = { ...current.parsed, plugins: [...plugins, entry] };
+  fs.mkdirSync(path.dirname(opencodeJsonPath()), { recursive: true });
+  const tmp = opencodeJsonPath() + ".orch-tmp";
+  fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + "\n");
+  fs.renameSync(tmp, opencodeJsonPath());
+  return { registered: true };
+}
+// Check whether the plugin is registered in opencode.json. Used by --check.
+// A missing or unreadable opencode.json is not drift (nothing to check); a present, parseable
+// file without the plugin is.
+export function checkOpencodePlugin() {
+  const current = readOpencodeJson();
+  if (!current || current.unparseable) return { ok: true };
+  const plugins = Array.isArray(current.parsed.plugins) ? current.parsed.plugins : [];
+  return { ok: plugins.includes(pluginEntry()) };
 }
 
 // Pure intersection of the orchestrator install targets and the global /frood-* command targets.
@@ -254,7 +312,9 @@ export function check({ log = console.log } = {}) {
   // --check, so a failing check here would page on each merge.
   const mcp = process.env.ORCH_SKIP_MCP ? null : peerMailDrift(homeDir());
   if (mcp) log(`WARN MCP peer-mail ${mcp.registered ? "differs from" : "not registered in"} Claude Code user scope (OpenCode runs: ${[mcp.wanted.command, ...mcp.wanted.args].join(" ")}) — run install`);
-  const ok = !changes.length && !orphans.length && routingOk;
+  const pluginOk = checkOpencodePlugin();
+  if (!pluginOk.ok) log(`DRIFT missing: opencode.json plugin registration for ${pluginEntry()} (${pluginOk.reason || ""})`);
+  const ok = !changes.length && !orphans.length && routingOk && pluginOk.ok;
   log(ok ? "check: OK — installed files match the repo" : "check: FAILED — run install (or fix routing) and re-check");
   return ok;
 }

@@ -2734,15 +2734,15 @@ export function decideStep(stream, key, events, lines) {
     if (ev.exit === "escaped-worktree") return { action: `ESCALATE worktree-escape ${out}`, ticket: slug };
     // Worker errored: try auto-resume on the next round before paging the owner.
     // A run that timed out or dropped (worker-nvidia or worker-free) resumes on the
-    // same worker role with `--role worker --session` — oc-worker's Nvidia drop rule
-    // handles repeated Nvidia stalls (2 stalled/timeout receipts leave worker-nvidia
-    // out). Paid workers and runs without a session are escalated with their
-    // original outcome; paid-worker errors keep escalating as today.
+    // same worker role with `--role worker --session` — oc-worker resumes retryable
+    // Nvidia failures unlimited times on the same session instead of falling through
+    // to another pool. Retryable Nvidia failures never escalate on a second timeout:
+    // they keep resuming until a free slot runs out or the run finishes. Paid workers
+    // and runs without a session are escalated with their original outcome.
     //
-    // Timeout resume: a first timeout resumes once on the same session with
-    // --timeout-min 60 (doubled from oc-worker's 30 default); a second timeout
-    // (any earlier run-done event for this ticket exited timeout/stalled)
-    // escalates worker-timeout. Non-timeout worker errors keep today's behaviour.
+    // Timeout resume: resumes on the same session with the default --timeout-min
+    // (each attempt gets its own window; no --timeout-min 60 total recovery budget).
+    // Non-timeout worker errors keep today's behaviour.
     const m = run.match(/worker-r(\d+)$/);
     const workerRound = m ? Number(m[1]) : round;
     const wagent = ev.agent;
@@ -2751,30 +2751,16 @@ export function decideStep(stream, key, events, lines) {
     if ((wagent === "worker-nvidia" || wagent === "worker-free") && wsession) canResume = true;
     const isTimeout = ev.exit === "timeout" || ev.exit === "stalled" || ev.outcome === "timeout";
     if (canResume && isTimeout) {
-      // Second timeout: an earlier run-done event for this ticket (a lower worker-r<N>) already timed out.
-      const thisN = workerRound;
-      const earlierTimeout = [...events.values()].some((e) => {
-        if (e.kind !== "run-done") return false;
-        const ei = e.exit === "timeout" || e.exit === "stalled" || e.outcome === "timeout";
-        if (!ei) return false;
-        const er = runOfKey(e.key) ?? e.run;
-        if (typeof er !== "string" || !er.startsWith(`${slug}/`)) return false;
-        const erN = Number(er.match(/worker-r(\d+)$/)?.[1]);
-        return erN !== null && erN < thisN;
-      });
-      if (earlierTimeout) {
-        return { action: `ESCALATE worker-timeout ${out}`, ticket: slug };
-      }
-      // First timeout: resume once on the same session with doubled --timeout-min.
+      // Resume on the next free slot, same session, same agent role. No second-timeout
+      // escalation: a retryable Nvidia timeout keeps resuming until slots are exhausted.
       let nr = workerRound;
       while (nr < max && nextOutTaken(runDir, nr, events, run)) nr++;
       if (nr < max && !nextOutTaken(runDir, nr, events, run)) {
         // nextOutTaken(nr) checks worker-r<nr+1>.md, so the fresh slot is r<nr+1> (never the timed-out run's own out).
         // The prompt is the Mandate: it always exists, and step stays pure (an interactive desk runs this verbatim).
-        // --timeout-min 60 goes at the END (after --stream) so doResume's `--out … --session ` parse keeps working.
         const next = path.join(runDir, `worker-r${nr + 1}.md`);
         const prompt = ticket.mandate;
-        const cmd = `node ${OC_WORKER} --role worker --dir ${ticket.worktree} --prompt ${prompt} --report ${ticket.report} --out ${next} --session ${wsession} --stream ${stream} --timeout-min 60`;
+        const cmd = `node ${OC_WORKER} --role worker --dir ${ticket.worktree} --prompt ${prompt} --report ${ticket.report} --out ${next} --session ${wsession} --stream ${stream}`;
         return { action: `ACTION resume-worker ${cmd}`, ticket: slug };
       }
     }

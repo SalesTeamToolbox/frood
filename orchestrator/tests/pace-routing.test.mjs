@@ -278,8 +278,9 @@ test("oc-worker: under + --session → today's chain (no read); under + worker-s
   assert.deepEqual(s.chain, TODAY);
   assert.equal(s.reads, 0, "--session pins the backend: the role expansion does not consult the pace");
   assert.deepEqual(dryRun(["--role", "worker-strong"], { state: "under" }).chain, ["cc-worker-strong", "worker-strong", "worker-nvidia", "worker-free"]);
-  assert.deepEqual(dryRun(["--role", "worker"], { state: "under" }, { drops: 2 }).chain, ["cc-worker", "worker", "worker-free"]);
-  assert.deepEqual(dryRun(["--role", "worker"], { state: "on" }, { drops: 2 }).chain, ["worker", "worker-free"]);
+  // two Nvidia drop receipts no longer remove worker-nvidia from the chain (unlimited same-session resume)
+  assert.deepEqual(dryRun(["--role", "worker"], { state: "under" }, { drops: 2 }).chain, ["cc-worker", "worker-nvidia", "worker", "worker-free"]);
+  assert.deepEqual(dryRun(["--role", "worker"], { state: "on" }, { drops: 2 }).chain, ["worker-nvidia", "worker", "worker-free"]);
   // --agent launches and a launch without opts are today's behaviour
   assert.deepEqual(dryRun(["--agent", "worker", "--fallback", "worker-free"], { state: "under" }).chain, ["worker", "worker-free"]);
   const h = tmp();
@@ -533,7 +534,7 @@ test("dry: --role worker --session <non-ses_ id> → [cc-worker, today's chain] 
     assert.equal(r.prepended, false);
     assert.equal(r.reads, 0);
   }
-  assert.deepEqual(dryRun(["--role", "worker", "--session", CLAUDE_SES], { state: "over" }, { drops: 2 }).chain, ["cc-worker", "worker", "worker-free"]);
+  assert.deepEqual(dryRun(["--role", "worker", "--session", CLAUDE_SES], { state: "over" }, { drops: 2 }).chain, ["cc-worker", "worker-nvidia", "worker", "worker-free"]);
   assert.deepEqual(dryRun(["--role", "worker", "--session", "ses_x"], { state: "under" }).chain, TODAY);
   assert.deepEqual(dryRun(["--role", "worker-strong", "--session", CLAUDE_SES], { state: "under" }).chain, ["cc-worker-strong", "worker-strong", "worker-nvidia", "worker-free"]);
 });
