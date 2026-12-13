@@ -28,6 +28,7 @@
 // --free: prints a FREE INVENTORY section after the role lines (also included in default output)
 // --probe-free: probes every unused, allowed free model (max 12, serial), writes free-inventory.json, never marks down/up
 // Exit: 0 every role has a healthy agent, 1 some role has none, 2 usage error.
+import { probeKaggle, isKaggleModel } from "./kaggle-probe.mjs";
 import "./no-window.mjs"; // hide console windows of every child process (Windows)
 import fs from "node:fs";
 import os from "node:os";
@@ -461,6 +462,13 @@ export async function check({ probeModels = false, probeAll = false, models = un
     }
     const use = rows.find((r) => r.state === "healthy");
     report.roles[role] = { use: use ? use.agent : null, chain: rows };
+  }
+  // The Kaggle box is opt-in (worker-kaggle / critic-kaggle, in no chain): report whether it answers, never probe it
+  // with a model run, and never let it mark a pool down. oc-worker asks the same probe before every kaggle hop.
+  if (live && [...live].some((m) => isKaggleModel(m))) {
+    const k = await probeKaggle();
+    report.kaggle = { up: k.up, why: k.why, base: k.base };
+    report.notes.push(k.up ? `kaggle box: up (${k.base})` : `kaggle box: down (${k.why}); worker-kaggle/critic-kaggle are skipped until it answers`);
   }
   report.usage = usage.pools ? { floor_pct: Math.round(floor * 100), ...usage } : usage;
   fs.mkdirSync(path.dirname(stampPath()), { recursive: true });

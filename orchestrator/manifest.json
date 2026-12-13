@@ -198,6 +198,20 @@
       ]
     },
     {
+      "src": "agents/worker-kaggle.md",
+      "kind": "agents",
+      "harness": [
+        "oc"
+      ]
+    },
+    {
+      "src": "agents/critic-kaggle.md",
+      "kind": "agents",
+      "harness": [
+        "oc"
+      ]
+    },
+    {
       "src": "agents/critic-nvidia.md",
       "kind": "agents",
       "harness": [

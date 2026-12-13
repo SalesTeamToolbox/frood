@@ -207,6 +207,7 @@ import { appendEvent, atomicWrite, streamsDir, checkName } from "./handoff.mjs";
 import { workerOutcome } from "./outcome.mjs";
 import { CHAINS, chainFor, PROFILES, profileChain, POOL_PROFILES } from "./chains.mjs";
 import { readPace, readGoPace, paceChain, ccPaceRecord, goPaceRecord, pacedChain, PACE_POLICY } from "./pace-read.mjs";
+import { probeKaggle, isKaggleModel, isKaggleAgent, kaggleModelId, slotConfigOverride } from "./kaggle-probe.mjs";
 import { readSample, slotConfig, allowedSlots, decisionLog, heldCount, readClearState, writeClearState, nvidiaCapNow, recordNvidia429 } from "./slots.mjs";
 import { allowedRoots, findMain, gitStatusZ, parseStatusZ, footer, mergeEditFence, foldEscapes, finalizeEscapes, hasCompletedWrite } from "./worktree-fence.mjs";
 
@@ -395,6 +396,8 @@ export function args(argv, opts = {}) {
     else if (k === "--out") a.out = v();
     else if (k === "--session") a.session = v();
     else if (k === "--model") a.model = v();
+    else if (k === "--kaggle-model") a.model = kaggleModelId(v()); // router mode swaps the loaded model on this request
+    else if (k === "--kaggle-slot") a.kaggleSlot = v(); // box host kaggle-<slot>
     else if (k === "--ticket") a.ticket = v();
     else if (k === "--owner") a.owner = v();
     else if (k === "--stream") a.stream = v();
@@ -510,6 +513,10 @@ export function args(argv, opts = {}) {
   if (isNvidiaAgent(a.agent)) {
     if (!a.idleMinSet) a.idleMin = 6;
     if (!a.resumeSet) a.resume = 3;
+  } else if (isKaggleAgent(a.agent) || isKaggleModel(a.model)) {
+    // The box swaps a model in on the first request (minutes of silence) and runs ~10-20 tok/s: patient idle window.
+    if (!a.idleMinSet) a.idleMin = 40;
+    if (!a.resumeSet) a.resume = 1;
   } else {
     if (!a.idleMinSet) a.idleMin = 20;
     if (!a.resumeSet) a.resume = 1;
@@ -646,7 +653,7 @@ export const isCcAgent = (agent) => typeof agent === "string" && Object.hasOwn(c
 export const isCcReader = (agent) => isCcAgent(agent) && READONLY_AGENT_RE.test(agent);
 // The verdict gate's free-ness for a run. A cc agent bills the Claude subscription: paid, explicitly (it has no
 // OpenCode pin, so the model lookup alone would only be false by accident).
-export const gateFree = (a) => !isCcAgent(a.agent) && (/-free$/.test(a.agent) || /^opencode\/.*-free$/.test(a.model || "") || isPolicyFree(a.model || agentModel(a.agent) || ""));
+export const gateFree = (a) => !isCcAgent(a.agent) && (/-free$/.test(a.agent) || isKaggleAgent(a.agent) || isKaggleModel(a.model || "") || /^opencode\/.*-free$/.test(a.model || "") || isPolicyFree(a.model || agentModel(a.agent) || ""));
 // The machine-wide provider slot of a cc agent: writers share `cc`, readers share `ccread` (not `cc-read`:
 // providerHeld/providerHolders match the `provider-cc-` prefix, so `cc-read` dirs would count as writer slots).
 export const ccSlotKey = (agent) => (isCcReader(agent) ? "ccread" : "cc");
@@ -1673,6 +1680,16 @@ async function runChain(a) {
         continue;
       }
     }
+    // The Kaggle box exists only while a Kaggle session runs: one short probe, then skip like an absent model
+    // (no attempt counted, no pool-health mark: the next run asks again).
+    if (model && !cc && isKaggleModel(model)) {
+      const k = await probeKaggle({ slot: a.kaggleSlot });
+      if (!k.up) {
+        hops.push({ agent, model, skipped: true, reason: `unreachable: kaggle box down (${k.why}, ${k.base})` });
+        chainProgress(`${agent}: kaggle box not answering (${k.why}), skipped`);
+        continue;
+      }
+    }
     let down = isDown(poolKey);
     // A short Nvidia rate-limit mark is another run's momentary 429 on the shared key: it clears on its own in
     // minutes. Wait it out rather than skip Nvidia (and, with nothing else healthy, refuse the launch with exit 6).
@@ -1772,9 +1789,11 @@ function noPoolErrors(hops) {
   const why = !absent.length ? "known-down (pool-health); run router-health or wait"
     : absent.length === hops.length ? "absent from opencode models"
     : "absent from opencode models or known-down (pool-health)";
-  const errors = [`every agent in the chain is ${why}`];
+  const unreachable = hops.filter((h) => /^unreachable:/.test(h.reason || ""));
+  const errors = [unreachable.length && unreachable.length === hops.length ? "every agent in the chain is unreachable (kaggle box down)" : `every agent in the chain is ${why}`];
   for (const h of hops) if (/^cc-(slot-timeout|no-contract)/.test(h.reason || "")) errors.push(h.reason);
   if (absent.length) errors.push(`absent from opencode models: ${absent.join(", ")}`);
+  for (const h of unreachable) errors.push(h.reason);
   return errors;
 }
 
@@ -2165,6 +2184,13 @@ export async function runWorker(a) {
       const childEnv = isReadOnly ? { ...workerEnv(), ORCH_SCRATCH: scratchDir, ...visionEnv } : { ...workerEnv(), ...visionEnv };
       if (isCc) childEnv.PEER_WAKE_MAX_MIN = "0"; // backstop for the hook-free flag: no peer-mail wake keeps the run alive
       // Opt-in OpenCode edit fence: merge per-run edit permissions into OPENCODE_CONFIG_CONTENT.
+      // --kaggle-slot <s>: point the `kaggle` provider at host kaggle-<s> for this run only.
+      const slotCfg = slotConfigOverride(a.kaggleSlot);
+      if (slotCfg) {
+        let cur = {};
+        try { cur = JSON.parse(childEnv.OPENCODE_CONFIG_CONTENT || "{}"); } catch {}
+        childEnv.OPENCODE_CONFIG_CONTENT = JSON.stringify({ ...cur, provider: { ...(cur.provider || {}), ...slotCfg.provider } });
+      }
       if (process.env.ORCH_EDIT_FENCE === "1") {
         const existing = childEnv.OPENCODE_CONFIG_CONTENT;
         childEnv.OPENCODE_CONFIG_CONTENT = mergeEditFence(existing, dir, out);
