@@ -173,8 +173,16 @@ fails; never block on it.
       check it again before following the nested-session rules."
    3. Immediately call `detach_session` on the returned `local_…` id. The successor is then top-level: not nested,
       not archived with this session, and it owns the train and pushes (`auto_next_module`, `auto_push`).
-   4. Tell the owner in one line that this session can now be closed, and offer to archive it. Archive it only on
-      the owner's yes; a session never archives itself without it.
+   4. Self-archive when the default is on: run `node {{ORCH_REPO}}/bin/settings.mjs get archive_finished_sessions`;
+      when it prints `true`, the successor was started and detached (or the stream was written `--status done` with
+      nothing left), and every exit check above step 1 holds — no live run (`node {{ORCH_REPO}}/bin/oc-worker.mjs active`
+      shows no non-STALE row ending in `| stream <stream>`), no unanswered `NEEDS OWNER` item, no working/unmerged
+      child — write the final message first (what shipped, the successor link), then call `archive_session` with
+      `session_id: "self"` as the LAST tool call. When the successor is only a proposed card (not started), or
+      `detach_session` failed, do NOT self-archive: this session stays open. When the setting prints `false`, keep
+      today's behaviour: tell the owner this session can be closed and offer to archive it on the owner's yes.
+      `archive_session` is a Claude Code desktop-app tool — OpenCode/terminal sessions just say the session can be
+      closed.
    **Desktop limit** applies here too: on a turn started by an automated event (`<side-sessions-event>` etc.) the
    app refuses `start_session`. Propose the successor as an `own_initiative` card and record "proposed as card
    <task_id>" in the `## Handoff` and `handoff.mjs write --next`. When the owner says go or clicks it, start it
@@ -536,8 +544,12 @@ inspection via `show --all-repos` is allowed; `list`/`list --json` keep the glob
   the owner as before. When it applies:
 <!-- cc-only -->
   it archives each finished child, writes the handoff, starts a fresh successor (`start_session`, `context: "fresh"`, prompt
-  `/frood-next <stream>`), calls `detach_session` on it at once so it is top-level, and tells the owner this session
-  can be closed (archive only on the owner's yes). On an automated-event turn it proposes the successor as a card,
+  `/frood-next <stream>`), calls `detach_session` on it at once so it is top-level, then self-archives when
+  `archive_finished_sessions` is `true` and every exit check holds — write the final message first (what shipped,
+  the successor link), then `archive_session` with `session_id: "self"` as the last tool call. When the setting is
+  `false`, or the successor is only a proposed card or `detach_session` failed, it stays open and tells the owner this
+  session can be closed (archive only on the owner's yes). App backstop: the owner's app setting "Archive inactive
+  sessions" = 1 day archives anything idle a day. On an automated-event turn it proposes the successor as a card,
   then starts and detaches it on the owner's go; if detaching fails, this session stays open until the successor
   finishes. Details: module boundary item 5, **Fresh successor**. A nested session never starts a successor
   (one-level rule): it reports to its parent, and the parent decides.
