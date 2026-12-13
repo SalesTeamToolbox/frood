@@ -28,8 +28,8 @@
 // --free: prints a FREE INVENTORY section after the role lines (also included in default output)
 // --probe-free: probes every unused, allowed free model (max 12, serial), writes free-inventory.json, never marks down/up
 // Exit: 0 every role has a healthy agent, 1 some role has none, 2 usage error.
-import { probeKaggle, isKaggleModel } from "./kaggle-probe.mjs";
 import "./no-window.mjs"; // hide console windows of every child process (Windows)
+import { probeKaggle, isKaggleModel } from "./kaggle-probe.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
