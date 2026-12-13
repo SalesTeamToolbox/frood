@@ -68,6 +68,11 @@ const LEASE_KEYS = ["held_by", "held_session", "held_at", "taken_from", "handbac
 const CLAIM_KEYS = ["session", "at", "taken_from"];
 const CHILD_HARNESSES = ["opencode", "claude-code"];
 const CHILD_ROLES = ["worker", "critic", "scout", "senior", "nested", "orchestrator"];
+// The three pool profiles. `auto` (today's behaviour, cross-harness hopping) is the default; a missing
+// `pool_profile` field on a pointer reads as `auto`. `claude` pins the stream to headless Claude Code
+// agents only, `opencode` pins it to OpenCode-connected providers and never prepends a cc agent.
+const POOL_PROFILES = Object.freeze(["auto", "claude", "opencode"]);
+const DEFAULT_POOL = "auto";
 
 // ---------------------------------------------------------------- paths
 
@@ -90,7 +95,7 @@ const acksFile = (name) => path.join(streamsDir(), `${name}.acks.jsonl`);
 const leaseFile = (name) => path.join(streamsDir(), `${name}.lease.jsonl`);
 const lockDir = (name) => path.join(streamsDir(), `${name}.lock`);
 
-function checkName(name) {
+export function checkName(name) {
   if (typeof name !== "string" || !NAME_RE.test(name)) throw new Error(`bad stream name ${JSON.stringify(name)}`);
   return name;
 }
@@ -647,7 +652,7 @@ export function appendAck(name, key, action = "", { resolved = false, ticket } =
 // 2026-11-25 a `child` event reached the desk's decideStep and paged "ESCALATE unknown-event child:…".
 // `claim` (handoff.mjs claim) records who held the stream, for /frood-learn: also never something to act on.
 export const isBookkeepingEvent = (e) =>
-  e?.kind === "queued" || e?.kind === "child" || e?.event === "child" || e?.kind === "claim" || e?.event === "claim";
+  e?.kind === "queued" || e?.kind === "child" || e?.event === "child" || e?.kind === "claim" || e?.event === "claim" || e?.kind === "pool-change";
 export function unhandled(name) {
   const acks = readAcks(name);
   return readEvents(name).filter((e) => !isBookkeepingEvent(e) && !acks.has(e.key));
@@ -725,8 +730,60 @@ export function writeStream(name, fields = {}) {
     if (cur?.noted_at) obj.noted_at = cur.noted_at;
     for (const k of LEASE_KEYS) obj[k] = cur?.[k] ?? null;
     obj.followups_deferred = fields.followupsDeferred !== undefined ? fields.followupsDeferred : (cur?.followups_deferred ?? null);
+    // Resolve the effective pool from --pool and the --claude/--opencode aliases. Both aliases together,
+    // or an alias conflicting with a --pool value, is a usage error.
+    let pool = fields.pool;
+    if (fields.claude && fields.opencode) throw new Error("--claude and --opencode cannot be passed together");
+    if (fields.claude) {
+      if (pool !== undefined && pool !== "claude") throw new Error(`--claude conflicts with --pool ${pool}; pass one only`);
+      pool = "claude";
+    }
+    if (fields.opencode) {
+      if (pool !== undefined && pool !== "opencode") throw new Error(`--opencode conflicts with --pool ${pool}; pass one only`);
+      pool = "opencode";
+    }
+    if (pool !== undefined) {
+      if (!POOL_PROFILES.includes(pool)) throw new Error(`bad --pool ${pool}; expected ${POOL_PROFILES.join(", ")}`);
+      obj.pool_profile = pool;
+    } else if (cur?.pool_profile !== undefined) {
+      obj.pool_profile = cur.pool_profile; // preserve an existing profile; a missing field reads as `auto`
+    }
     saveStream(name, obj);
+    // Log a pool-change event when the profile actually changes (bookkeeping: the desk must not
+    // page on it). appendEvent would re-acquire the stream lock, so append directly under this lock.
+    const previous = cur?.pool_profile ?? "auto";
+    if (pool !== undefined && previous !== pool) {
+      fs.appendFileSync(eventsFile(name), JSON.stringify({ key: `pool-change:${name}:${Date.now()}`, kind: "pool-change", stream: name, pool_profile: pool, at: now }) + "\n");
+    }
     return obj;
+  });
+}
+
+/** `handoff.mjs pool --stream <n> <claude|opencode|auto>`: writes pool_profile to the pointer and appends
+ *  a `pool-change` event. Rewrites nothing else on the pointer. The profile is a positional argument.
+ */
+function cmdPool(argv) {
+  let name, pool;
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--stream") name = argv[++i];
+    else if (!argv[i].startsWith("--")) pool = argv[i];
+    else throw new Error(`unexpected argument ${JSON.stringify(argv[i])}`);
+  }
+  if (!name) throw new Error("--stream is required");
+  name = checkName(name);
+  if (!pool) throw new Error(`--pool is required (one of ${POOL_PROFILES.join(", ")})`);
+  if (!POOL_PROFILES.includes(pool)) throw new Error(`bad --pool ${pool}; expected ${POOL_PROFILES.join(", ")}`);
+  return withStreamLock(name, () => {
+    const cur = readStream(name);
+    if (!cur) {
+      console.error(`handoff: no stream ${name}`);
+      return 1;
+    }
+    const obj = { ...cur, pool_profile: pool };
+    saveStream(name, obj);
+    fs.appendFileSync(eventsFile(name), JSON.stringify({ key: `pool-change:${name}:${Date.now()}`, kind: "pool-change", stream: name, pool_profile: pool, at: new Date().toISOString() }) + "\n");
+    console.log(JSON.stringify(obj));
+    return 0;
   });
 }
 
@@ -942,7 +999,9 @@ function usage() {
   console.error(
     "usage: handoff.mjs write --stream <n> --plan <p> --next <text> [--done <text>] [--waiting <text>] [--repo <dir>]\n" +
       "                  [--status active|parked|done] [--written-by <id>] [--session <id>] [--release]\n" +
+      "                  [--pool auto|claude|opencode] [--claude | --opencode]\n" +
     "                  [--followups-deferred <reason>]   (only meaningful with --status done; see the follow-ups gate)\n" +
+      "       handoff.mjs pool --stream <n> <auto|claude|opencode>   (writes pool_profile to the pointer and appends a pool-change event)\n" +
       "       handoff.mjs note --stream <n> [--next <text>] [--done <text>] [--waiting <text>]\n" +
       "       handoff.mjs show [--stream <n>] | consume [--stream <n>] | list [--json]\n" +
       "       handoff.mjs ack --stream <n> --key <k> [--action <line>] [--ticket <slug>] [--resolved]\n" +
@@ -1042,6 +1101,9 @@ function cmdWrite(a, name) {
     status,
     writtenBy: a.get("written-by"),
     by,
+    pool: a.get("pool"),
+    claude: a.has("claude"),
+    opencode: a.has("opencode"),
     followupsDeferred: deferredInfo,
   });
   console.log(JSON.stringify(obj));
@@ -1247,9 +1309,12 @@ function cmdChild(a) {
 
 function main(argv) {
   const [cmd, ...rest] = argv;
+  migrate();
+  // `pool` takes a positional profile arg (`pool --stream <n> <profile>`), which parseArgs rejects;
+  // it parses its own argv.
+  if (cmd === "pool") return cmdPool(rest);
   const a = parseArgs(rest);
   const name = a.get("stream") ?? "default";
-  migrate();
   switch (cmd) {
     case "write":
       return cmdWrite(a, checkName(name));

@@ -21,10 +21,34 @@ export const CHAINS = {
   orchestrator: ["orchestrator", "orchestrator-nvidia", "orchestrator-free"],
 };
 
+// One chain source per pool profile beside CHAINS.
+//   auto   - today's CHAINS; pace-read may prepend a cc agent on an `under` pace (unchanged behaviour).
+//   claude - each role on its headless-Claude agent only (cc-worker, cc-worker-strong, cc-critic,
+//            cc-senior from PACE_POLICY). scout and orchestrator have no cc twin: they are absent
+//            on purpose, so their chain is empty and oc-worker exits 6 (no-healthy-pool) instead of
+//            hopping to the OpenCode pools.
+//   opencode - today's CHAINS; cc agents are never prepended under this profile.
+export const PROFILES = Object.freeze({
+  auto: { worker: CHAINS.worker.slice(), "worker-strong": CHAINS["worker-strong"].slice(), critic: CHAINS.critic.slice(), scout: CHAINS.scout.slice(), senior: CHAINS.senior.slice(), orchestrator: CHAINS.orchestrator.slice() },
+  claude: { worker: ["cc-worker"], "worker-strong": ["cc-worker-strong"], critic: ["cc-critic"], senior: ["cc-senior"] },
+  opencode: { worker: CHAINS.worker.slice(), "worker-strong": CHAINS["worker-strong"].slice(), critic: CHAINS.critic.slice(), scout: CHAINS.scout.slice(), senior: CHAINS.senior.slice(), orchestrator: CHAINS.orchestrator.slice() },
+});
+export const POOL_PROFILES = Object.freeze(["auto", "claude", "opencode"]);
+
 export function chainFor(role) {
   const chain = CHAINS[role];
   if (!chain) throw new Error(`unknown role ${role}; known roles: ${Object.keys(CHAINS).join(", ")}`);
   return chain;
+}
+
+/** The chain for one role under one pool profile (`auto`, `claude`, `opencode`). A profile without
+ *  the role (scout/orchestrator under `claude`) yields an empty chain: oc-worker turns it into a
+ *  no-healthy-pool receipt (exit 6) instead of hopping to another harness. Throws on an unknown
+ *  profile; unknown roles yield the empty chain. */
+export function profileChain(profile, role) {
+  if (!Object.hasOwn(PROFILES, profile)) throw new Error(`unknown pool profile ${profile}; known profiles: ${Object.keys(PROFILES).join(", ")}`);
+  const chain = PROFILES[profile][role];
+  return chain ? chain.slice() : [];
 }
 
 export default CHAINS;

@@ -176,6 +176,8 @@
 //   any `--session` launch never pace-prepend. A `--role <r> --session <id>` (r in the table) whose id does not
 //   start with `ses_` is a Claude session: the chain becomes [<r's cc agent>, <today's chain>] so the resume goes
 //   to that cc agent, in every pace state, without a pace decision; a `ses_` id keeps today's chain.
+//   Pool profile pinning applies only to `--role` launches: `--agent`/`--fallback` bypass the profile and run
+//   the named agents regardless of the stream's `pool_profile`. Use `--role` to pin a stream to one harness.
 //   With --vision (or an image Mandate) cc-worker counts as vision-capable; a first hop that is not the agent
 //   gets cc_pace {state, weekly, projected, at, prepended, role, shadow} (role: the --role, null for --agent) and
 //   go_pace {state, mode, line, at, reason, reordered, would_chain} (go-pacing G4b shadow: read once per launch
@@ -201,9 +203,9 @@ export { suiteLockState };
 import { diff, homeDir } from "./install.mjs";
 import { agentModel, classify, isDown, isPolicyFree, markDown, markGroupDown, markUp, modelAllowed, policyReason, providerOf, hasRestrictivePolicy, readHealth, isCcPool } from "./pool-health.mjs";
 import crypto from "node:crypto";
-import { appendEvent, atomicWrite, streamsDir } from "./handoff.mjs";
+import { appendEvent, atomicWrite, streamsDir, checkName } from "./handoff.mjs";
 import { workerOutcome } from "./outcome.mjs";
-import { CHAINS, chainFor } from "./chains.mjs";
+import { CHAINS, chainFor, PROFILES, profileChain, POOL_PROFILES } from "./chains.mjs";
 import { readPace, readGoPace, paceChain, ccPaceRecord, goPaceRecord, pacedChain, PACE_POLICY } from "./pace-read.mjs";
 import { readSample, slotConfig, allowedSlots, decisionLog, heldCount, readClearState, writeClearState, nvidiaCapNow, recordNvidia429 } from "./slots.mjs";
 import { allowedRoots, findMain, gitStatusZ, parseStatusZ, footer, mergeEditFence, foldEscapes, finalizeEscapes, hasCompletedWrite } from "./worktree-fence.mjs";
@@ -411,37 +413,97 @@ export function args(argv, opts = {}) {
     else if (k === "--no-detach") a.detach = false;
     else throw new Error(`unknown flag ${k}`);
   }
-  // --role <name> expands to --agent <first> --fallback <rest> from CHAINS[role].
-  // It refuses --agent/--fallback together (usage exit 2) and an unknown role.
-  // It applies the per-ticket Nvidia drop rule: if worker-nvidia dropped (exit timeout/stalled)
-  // on 2 earlier rounds in this run dir, the next round leaves worker-nvidia out.
+  // pool profile: ORCH_POOL_PROFILE wins, else the --stream pointer's pool_profile field, else `auto`
+  // (a missing pointer reads as `auto` — backward compatible). When the pointer exists but cannot be
+  // read or parsed, refuse to launch (exit 2) rather than silently falling back to auto and re-enabling
+  // cross-harness hopping. An invalid value is a usage error.
+  let profile = "auto";
+  if (process.env.ORCH_POOL_PROFILE === undefined && a.stream) {
+    // Validate the stream name before joining it into a path.
+    checkName(a.stream);
+    const streamPath = path.join(streamsDir(), `${a.stream}.json`);
+    if (fs.existsSync(streamPath)) {
+      let raw;
+      try { raw = fs.readFileSync(streamPath, "utf8"); } catch {
+        throw new Error(`stream ${a.stream} pointer is unreadable — refusing to launch`);
+      }
+      let s;
+      try { s = JSON.parse(raw); } catch {
+        throw new Error(`stream ${a.stream} pointer is not valid JSON — refusing to launch`);
+      }
+      profile = s.pool_profile ?? "auto";
+    }
+  }
+  if (process.env.ORCH_POOL_PROFILE !== undefined) profile = process.env.ORCH_POOL_PROFILE;
+  if (!POOL_PROFILES.includes(profile)) throw new Error(`invalid pool profile ${JSON.stringify(profile)}; expected ${POOL_PROFILES.join(", ")}`);
+  a.poolProfile = profile;
+
+  // --role <name> expands to --agent <first> --fallback <rest>. Under `claude`/`opencode` the chain comes from
+  // PROFILES[profile][role] and cc is never prepended; under `auto` it is CHAINS[role] plus today's pace prepend.
+  // A detached child keeps the launcher's chain (opts.chain) and never re-reads the pace or the profile.
   if (a.role) {
     if (a.agent || a.fallback) throw new Error("--role may not be combined with --agent or --fallback");
-    let chain = chainFor(a.role); // throws on unknown role
-    const provisionalOut = a.out || path.join(path.dirname(path.resolve(a.prompt)), `${chain[0]}-out.md`);
-    const outDir = path.dirname(path.resolve(provisionalOut));
-    if (chain[0] === "worker-nvidia" && nvidiaDropCount(outDir) >= 2) chain = chain.slice(1);
+    let chain;
     if (Array.isArray(opts.chain) && opts.chain.length) {
       chain = [...opts.chain]; // detached child: the launcher's decision, never a second pace read
-    } else if (Object.hasOwn(PACE_POLICY, a.role) && a.session && !a.session.startsWith("ses_")) {
-      // A non-`ses_` session is a Claude Code session (a cc-* round): resume it on the role's cc agent (rule 5, same
-      // agent and session) whatever the pace; fallback hops start fresh OpenCode sessions. Not a pace decision.
-      const cc = PACE_POLICY[a.role];
-      if (chain[0] !== cc) chain = [cc, ...chain];
-    } else if (!a.session && opts.pace !== undefined) {
-      // Pace-aware routing (M4, v2 A4): an `under` pace puts the role's cc agent first (PACE_POLICY). --session pins
-      // the backend (a revision round stays on its agent and session), so it never prepends. Go pacing (G5b,
-      // shadow by default): `pacedChain` composes paceChain with goTail; mode `shadow` keeps the chain and records
-      // `would_chain`, mode `on` reorders worker/worker-strong by Go state. A launch reads the Go pace at most once.
-      const pace = typeof opts.pace === "function" ? opts.pace() : opts.pace;
-      const goPace = typeof opts.goPace === "function" ? opts.goPace() : opts.goPace;
-      const route = pacedChain(a.role, chain, { cc: pace, go: goPace, session: false });
-      chain = route.chain;
-      a.pacePrepended = route.prepended === true;
-      a.goRoute = { reordered: route.reordered === true, would_chain: route.would_chain };
+    } else if (a.poolProfile !== "auto") {
+      if (a.poolProfile === "claude") {
+        // One pool only: scout/orchestrator under claude have no cc twin → empty chain → exit 6
+        // no-healthy-pool at launch instead of hopping to the OpenCode pools.
+        chain = profileChain(a.poolProfile, a.role);
+        a.pacePrepended = false;
+        a.goRoute = { reordered: false, would_chain: null };
+        // Claude pace over on a claude-pinned stream: no cc agent is available, so refuse with a
+        // no-healthy-pool receipt instead of hopping to OpenCode. --role launches only (opts.pace
+        // is undefined for detached children and --agent launches, which bypass the profile).
+        const pace = typeof opts.pace === "function" ? opts.pace() : opts.pace;
+        if (pace && pace.state === "over") {
+          chain = [];
+          a.claudePaceOver = true;
+        }
+      } else {
+        // opencode: today's CHAINS, cc agents never prepended, but Go-pace reorder still applies.
+        chain = chainFor(a.role); // throws on unknown role
+        const provisionalOut = a.out || path.join(path.dirname(path.resolve(a.prompt)), `${chain[0]}-out.md`);
+        const outDir = path.dirname(path.resolve(provisionalOut));
+        if (chain[0] === "worker-nvidia" && nvidiaDropCount(outDir) >= 2) chain = chain.slice(1);
+        const pace = typeof opts.pace === "function" ? opts.pace() : opts.pace;
+        const goPace = typeof opts.goPace === "function" ? opts.goPace() : opts.goPace;
+        const route = pacedChain(a.role, chain, { cc: pace, go: goPace, session: false, profile: "opencode" });
+        chain = route.chain;
+        a.pacePrepended = route.prepended === true;
+        a.goRoute = { reordered: route.reordered === true, would_chain: route.would_chain };
+      }
+    } else {
+      chain = chainFor(a.role); // throws on unknown role
+      const provisionalOut = a.out || path.join(path.dirname(path.resolve(a.prompt)), `${chain[0]}-out.md`);
+      const outDir = path.dirname(path.resolve(provisionalOut));
+      if (chain[0] === "worker-nvidia" && nvidiaDropCount(outDir) >= 2) chain = chain.slice(1);
+      if (Object.hasOwn(PACE_POLICY, a.role) && a.session && !a.session.startsWith("ses_")) {
+        // A non-`ses_` session is a Claude Code session (a cc-* round): resume it on the role's cc agent (rule 5, same
+        // agent and session) whatever the pace; fallback hops start fresh OpenCode sessions. Not a pace decision.
+        const cc = PACE_POLICY[a.role];
+        if (chain[0] !== cc) chain = [cc, ...chain];
+      } else if (!a.session && opts.pace !== undefined) {
+        // Pace-aware routing (M4, v2 A4): an `under` pace puts the role's cc agent first (PACE_POLICY). --session pins
+        // the backend (a revision round stays on its agent and session), so it never prepends. Go pacing (G5b,
+        // shadow by default): `pacedChain` composes paceChain with goTail; mode `shadow` keeps the chain and records
+        // `would_chain`, mode `on` reorders worker/worker-strong by Go state. A launch reads the Go pace at most once.
+        const pace = typeof opts.pace === "function" ? opts.pace() : opts.pace;
+        const goPace = typeof opts.goPace === "function" ? opts.goPace() : opts.goPace;
+        const route = pacedChain(a.role, chain, { cc: pace, go: goPace, session: false });
+        chain = route.chain;
+        a.pacePrepended = route.prepended === true;
+        a.goRoute = { reordered: route.reordered === true, would_chain: route.would_chain };
+      }
     }
     a.agent = chain[0];
     a.fallback = chain.slice(1);
+    if (!a.agent && a.poolProfile !== "auto") {
+      // An empty profile chain is not a usage error: runChain turns it into exit 6 no-healthy-pool so the
+      // stream never hops to another harness.
+      a.emptyChain = true;
+    }
   }
 
   // Nvidia agents (`*-nvidia`) get tighter stall defaults: idle-min 6, resume 3. Explicit flags win.
@@ -453,7 +515,8 @@ export function args(argv, opts = {}) {
     if (!a.resumeSet) a.resume = 1;
   }
 
-  for (const req of ["agent", "dir", "prompt"]) if (!a[req]) throw new Error(`--${req} is required`);
+  for (const req of ["dir", "prompt"]) if (!a[req]) throw new Error(`--${req} is required`);
+  if (!a.agent && !a.emptyChain) throw new Error("--agent is required");
   if (a.ticket && !a.owner) throw new Error("--ticket needs --owner");
 
   a.out ||= path.join(path.dirname(path.resolve(a.prompt)), `${a.agent}-out.md`);
@@ -1582,7 +1645,7 @@ async function runChain(a) {
   const chainProgress = process.env.ORCH_PROGRESS !== "0"
     ? (body) => process.stderr.write(progressFormat(Date.now() - chainStart, body) + "\n")
     : () => {};
-  const fullChain = [a.agent, ...(a.fallback || [])];
+  const fullChain = [a.agent, ...(a.fallback || [])].filter(Boolean); // an empty profile chain (scout/orchestrator under `claude`) runs nothing
   const { chain, fallback } = filterVisionChain(fullChain, a);
   const hops = [];
   let r = null;
@@ -1660,16 +1723,25 @@ async function runChain(a) {
   if (fallback && r) {
     visionFallbackWarning = true;
   }
-  if (!r && hops.every((h) => /^policy:/.test(h.reason))) {
-    const m = hops[0]?.model || a.model || agentModel(a.agent);
-    r = notAllowedReceipt(a, m);
-  }
   if (!r) {
-    // every pool in the chain is known-down: fail fast, no calls made. When every hop was a cc reader that gave up
-    // waiting for its ccread slot (a lone cc-critic with the slot held), the exit names that instead.
-    const slotTimeout = hops.length > 0 && hops.every((h) => /^cc-slot-timeout/.test(h.reason || ""));
-    const m = isCcAgent(a.agent) ? a.model || ccModelFor(a.agent, a) : a.model || agentModel(a.agent);
-    r = { agent: a.agent, model: m || "(agent default)", session: null, exit: slotTimeout ? "cc-slot-timeout" : "no-healthy-pool", seconds: 0, tokens: null, cost: 0, first_line: "", verdict: null, out: null, partial: false, errors: noPoolErrors(hops), status: 6 };
+    if (hops.length === 0) {
+      // No agent was ever eligible: an empty profile chain (scout/orchestrator under `claude`) or a chain
+      // whose every hop was skipped before a single attempt. Fail fast with no-healthy-pool instead of
+      // hopping to another harness.
+      const m = isCcAgent(a.agent) ? a.model || ccModelFor(a.agent, a) : a.model || agentModel(a.agent);
+      let noPoolReason = `no agent in the ${a.poolProfile} chain for role ${a.role}`;
+      if (a.claudePaceOver) noPoolReason = `claude pace is over: no cc agent available for role ${a.role}`;
+      r = { agent: a.agent === undefined ? null : a.agent, model: m || "(agent default)", session: null, exit: "no-healthy-pool", seconds: 0, tokens: null, cost: 0, first_line: "", verdict: null, out: null, partial: false, attempts: 0, pool_profile: a.poolProfile, errors: [noPoolReason], status: 6 };
+    } else if (hops.every((h) => /^policy:/.test(h.reason))) {
+      const m = hops[0]?.model || a.model || agentModel(a.agent);
+      r = notAllowedReceipt(a, m);
+    } else {
+      // every pool in the chain is known-down: fail fast, no calls made. When every hop was a cc reader that gave up
+      // waiting for its ccread slot (a lone cc-critic with the slot held), the exit names that instead.
+      const slotTimeout = hops.length > 0 && hops.every((h) => /^cc-slot-timeout/.test(h.reason || ""));
+      const m = isCcAgent(a.agent) ? a.model || ccModelFor(a.agent, a) : a.model || agentModel(a.agent);
+      r = { agent: a.agent, model: m || "(agent default)", session: null, exit: slotTimeout ? "cc-slot-timeout" : "no-healthy-pool", seconds: 0, tokens: null, cost: 0, first_line: "", verdict: null, out: null, partial: false, attempts: 0, pool_profile: a.poolProfile, errors: noPoolErrors(hops), status: 6 };
+    }
   }
   if (hops.length) r.repooled_from = hops;
   if (notes.length) r.notes = notes;
@@ -2579,6 +2651,8 @@ export async function runWorker(a) {
       cc_pace: a.ccPace ?? ccPaceRecord(null, false, a.role ?? null),
       // Go pace at launch (G4b shadow): read once per launch, never fails the run. G5b wires routing.
       go_pace: a.goPace ?? goPaceRecord(null),
+      // The stream's pool profile (auto | claude | opencode): which pool harness this run was pinned to.
+      pool_profile: a.poolProfile,
       // Critics: the mechanical decision, not the critic's own claim (free critics find, then approve).
       gate: gateResult,
       // Vision metadata

@@ -53,6 +53,25 @@ function configDir() {
 }
 function offSwitchPath() { return path.join(configDir(), "pace-gate.off"); }
 function logPath() { return path.join(configDir(), "pace-gate.log"); }
+function streamsDir() { return path.join(configDir(), "streams"); }
+
+// The stream this session holds (held_session or claim.session) and its pool_profile. null when the session
+// holds no stream. A missing pool_profile reads as `auto`.
+function streamForSession(sessionId) {
+  if (!sessionId) return null;
+  let names;
+  try { names = fs.readdirSync(streamsDir()); } catch { return null; }
+  for (const file of names) {
+    if (!file.endsWith(".json")) continue;
+    let s;
+    try { s = JSON.parse(fs.readFileSync(path.join(streamsDir(), file), "utf8")); } catch { continue; }
+    if (!s || typeof s !== "object" || Array.isArray(s)) continue;
+    if (s.held_session !== sessionId && !(s.claim && s.claim.session === sessionId)) continue;
+    const v = s.pool_profile;
+    return { name: file.slice(0, -5), pool_profile: typeof v === "string" ? v : null };
+  }
+  return null;
+}
 
 function timeoutMs() {
   const t = Number(process.env.PACE_GATE_TIMEOUT_MS);
@@ -172,6 +191,17 @@ async function main() {
     const model = input.model;
     const prompt = typeof input.prompt === "string" ? input.prompt : "";
     const sessionId = payload.session_id;
+
+    // The calling session's held stream pins the harness it may run on. An opencode stream never spawns a
+    // Claude Code agent — deny deny-roles outright without reading the pace (no spawn needed). Non-deny
+    // roles (scout, builtins) fall through to today's pace gate below, so an Opus/default-model built-in at
+    // pace OVER is still denied on an opencode stream, matching auto behaviour. A claude stream, or no
+    // stream / auto, falls through to today's pace gate below.
+    const held = streamForSession(sessionId);
+    if (held && held.pool_profile === "opencode" && DENY_ROLES.has(subagentType)) {
+      const reason = `stream ${held.name} is pinned to the opencode pool (pool_profile opencode): do not spawn a Claude Code agent; run node ${path.join(repoRoot(), "bin", "oc-worker.mjs")} --role ${subagentType} --dir <worktree> --prompt <file> --out <file> instead`;
+      return deny(reason, sessionId, subagentType, model);
+    }
 
     const pace = readPace();
     if (pace.state !== "over") return allow();

@@ -201,3 +201,32 @@ test("check-routing: installed agent pinned to Claude-via-Go yields exactly one 
     else process.env.ORCH_HOME = savedHome;
   }
 });
+
+// ---- pool profiles (chains.mjs PROFILES): agent IDs unchanged so check-routing stays green ----
+
+test("check-routing: cc-* agents are known non-chain agents, never flagged", () => {
+  const r = run({
+    "commands/w.md": 'run node bin/oc-worker.mjs --agent cc-worker\nrun node bin/oc-worker.mjs --agent cc-critic --fallback cc-senior\n',
+  });
+  assert.deepEqual(r.problems, []);
+});
+
+test("check-routing: documenting the three pool profiles does not flag bare CC or unknown models", () => {
+  const rule = `# routing
+
+The three pool profiles are auto (today's cross-harness hopping, the default),
+claude (headless Claude Code agents only) and opencode (OpenCode-connected
+providers, cc agents never prepended). Worker uses --role worker; critic uses
+--role critic; never write bare "CC".
+`;
+  const r = run({ "rules/01-orchestrator-models.md": rule, "commands/w.md": "use --role worker or --role opencode" });
+  assert.deepEqual(r.problems, []);
+  assert.deepEqual(r.warn.filter((w) => /unknown model/.test(w)), []);
+});
+
+test("check-routing: --role worker/critic chains are not flagged", () => {
+  for (const role of ["worker", "worker-strong", "critic", "senior", "scout", "orchestrator"]) {
+    const r = run({ "commands/w.md": `run node bin/oc-worker.mjs --role ${role} --dir wt --prompt p --out o` });
+    assert.deepEqual(r.problems, [], `role ${role}`);
+  }
+});

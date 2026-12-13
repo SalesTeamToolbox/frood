@@ -90,6 +90,23 @@ Orchestrator writes the ticket + Mandate → **worker** codes in the ticket work
   - routine (`worker`): `worker-nvidia` → `worker` → `worker-free`
   - hard (`worker-strong`): `worker-strong` → `worker-nvidia` → `worker-free`
 
+  ## Pool profiles (auto | claude | opencode)
+
+  `bin/chains.mjs` defines `PROFILES` beside `CHAINS`. A stream's `pool_profile` (default `auto`) pins every
+  desk-run role to one harness's pools; `oc-worker` reads `ORCH_POOL_PROFILE` (wins), else the `--stream`
+  pointer's `pool_profile` field, else `auto`, and records `pool_profile` on receipts:
+
+  - `auto` — today's `CHAINS`; pace may prepend a cc agent on `under` (unchanged; cross-harness hopping).
+  - `claude` — each role on its cc agent only (worker→cc-worker, …, senior→cc-senior from `PACE_POLICY`);
+    scout/orchestrator have no cc twin → empty chain → exit 6 no-healthy-pool. Pace no longer reorders;
+    cc pace OVER still stops a launch with a clear message.
+  - `opencode` — today's `CHAINS`; cc agents never prepended; Nvidia drop rule and Go-pace reorder still
+    apply; a run never touches the Claude subscription.
+
+  Agent IDs are unchanged, so `check-routing` stays green. `--agent`/`--fallback` launches bypass the
+  profile; only `--role` is pinned. See `orchestrator/commands/frood-orchestrator.md` for `--claude`/
+  `--opencode` at stream start.
+
   3. **Nvidia 429: wait and resume on the same session, never skip ahead.** worker-nvidia has no monthly
      quota — only per-minute rate limits (429). Pool-health marks it `rate-limit` (short), `oc-worker`
      resumes dropped Nvidia runs on the same session. Per-ticket exception: if worker-nvidia dropped

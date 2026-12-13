@@ -73,6 +73,13 @@ fails; never block on it.
    progress write — the session keeps working — passes `--session <id>` without `--release`, which keeps the claim
    (refreshing `at`) and keeps `consumed_at`, so the stream reads consumed not pending. `<id>` is the same session id passed
    to `claim --session`; a mismatch silently releases the claim.
+   To pin the stream to one harness, add `--pool <claude|opencode|auto>` (or the shorthand `--claude` /
+   `--opencode`) to the write: `claude` runs the stream's workers/critics/seniors on headless Claude Code
+   agents only, `opencode` runs them on OpenCode-connected providers and never prepends a cc agent, and
+   `auto` (the default) keeps today's cross-harness hopping. `--pool` writes `pool_profile` to the stream
+   pointer; switch it later with `node {{ORCH_REPO}}/bin/handoff.mjs pool --stream <effort-name>
+   <claude|opencode|auto>` (appends a `pool-change` event). `desk.mjs status` shows `pool_profile` per
+   stream.
    <!-- oc-only -->
    Then retitle this session's tab to the next module (same shape as the CC hook title, ≤60 chars, plain words):
    `node {{ORCH_REPO}}/bin/session-title.mjs --title "[<stream>] <repo>: <next module> — <first step>"`.

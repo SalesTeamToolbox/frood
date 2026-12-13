@@ -115,7 +115,7 @@ import { holderSession, openEscalations, orphanLedgerKey, parentSession, resolve
 export { streamOrphaned } from "./orphan.mjs";
 import { killPid, processStart, isZombie, sameStart } from "./proc-tree.mjs";
 import { agentModel, isPolicyFree, isDown, modelAllowed, policyReason } from "./pool-health.mjs";
-import { chainFor } from "./chains.mjs";
+import { chainFor, profileChain } from "./chains.mjs";
 import { slotConfig, readSample, allowedSlots, heldCount } from "./slots.mjs";
 import { readPace } from "./pace-read.mjs";
 import { statusLine as paceStatusLine } from "./cc-pace.mjs";
@@ -911,7 +911,7 @@ export function statusRows(now = nowMs()) {
         ...(state === "dead" ? { live_tree: liveTree } : {}),
       };
     });
-    rows.push({ name: s.name, state: s.state, next: s.next ?? "", unhandled: unhandled(s.name).length, held_by: s.held_by ?? null, runs });
+    rows.push({ name: s.name, state: s.state, next: s.next ?? "", unhandled: unhandled(s.name).length, held_by: s.held_by ?? null, pool_profile: s.pool_profile ?? "auto", runs });
   }
   return rows;
 }
@@ -1070,6 +1070,7 @@ export function buildStatus({ now = nowMs(), runs } = {}) {
       repo: isStr(s.repo) && s.repo ? s.repo : null,
       held_by: s.held_by ?? null,
       held_session: s.held_session ?? null,
+      pool_profile: s.pool_profile ?? "auto",
       orphaned,
       ticket,
       stage,
@@ -1279,7 +1280,9 @@ function cmdStatus(opts) {
   console.log(watchLine(info));
   console.log(reason);
   for (const s of rows) {
-    console.log(`${s.name}  ${s.state}  next: ${cut(s.next, NEXT_CUT)}  unhandled=${s.unhandled}${s.held_by ? ` held=${s.held_by}` : ""}`);
+    // `auto` is the implicit default: only an explicitly chosen profile clutters the text line; --json always carries it.
+    const prof = s.pool_profile && s.pool_profile !== "auto" ? ` pool_profile=${s.pool_profile}` : "";
+    console.log(`${s.name}  ${s.state}  next: ${cut(s.next, NEXT_CUT)}  unhandled=${s.unhandled}${s.held_by ? ` held=${s.held_by}` : ""}${prof}`);
     for (const r of s.runs) console.log(`  ${r.run}  ${r.agent}  ${r.detail ? `${r.state} ${r.detail}` : r.state}  ${r.age_min ?? "-"}m${r.live_tree ? "  dead wrapper, live tree?" : ""}`);
   }
   for (const t of tickets) console.log(`ticket ${t.id}  ${t.stage}  session ${t.session}${t.owner ? `  owner ${t.owner}` : ""}`);
@@ -4000,13 +4003,33 @@ async function verdictFlow(stream, key, state) {
       dpage(stream, key, `findings-hashed ${alt}`);
       return { stream, key, line: "", outcome: "findings-hashed", detail: altHashed.why };
     }
+    // Build the retry chain from the stream's pool profile (auto = CHAINS.critic, claude = cc-critic
+    // only, opencode = CHAINS.critic with cc never prepended), minus the failed run's agent. If the
+    // profile chain is empty (e.g. cc-critic failed on a claude stream), page instead of hopping to
+    // another harness. This check runs before the dry-run early return so a claude stream always
+    // pages rather than hopping to OpenCode.
+    const failed = (events.get(key) ?? {}).agent || null;
+    let chain;
+    const streamState = readStream(stream);
+    const profile = streamState ? (streamState.pool_profile ?? "auto") : "auto";
+    try {
+      if (profile !== "auto") {
+        chain = profileChain(profile, "critic").filter((a) => failed ? a !== failed : true);
+      } else {
+        chain = chainFor("critic").filter((a) => failed ? a !== failed : true);
+      }
+    } catch {
+      // An invalid pool_profile on the stream must not crash the desk: page instead.
+      dpage(stream, key, `critic-retry-invalid-profile ${profile}`);
+      return { stream, key, line: "", outcome: "paged" };
+    }
+    if (chain.length === 0) {
+      dpage(stream, key, `critic-retry-no-agent ${profile}`);
+      return { stream, key, line: "", outcome: "paged" };
+    }
     state.retries[retryId] = (state.retries[retryId] ?? 0) + 1;
     writeDaemonState(state);
     if (DAEMON_DRY()) return { stream, key, line: "retry critic", outcome: "critic-retry" };
-    // Build the retry chain from CHAINS.critic with the failed run's agent removed (the run-done event's `agent`;
-    // if unknown, remove nothing), then spawn `--agent <first> --fallback <rest>`.
-    const failed = (events.get(key) ?? {}).agent || null;
-    const chain = chainFor("critic").filter((a) => failed ? a !== failed : true);
     const [retryAgent, ...retryFallback] = chain;
     detached(process.execPath, [OC_WORKER, "--agent", retryAgent, "--fallback", retryFallback.join(","), "--dir", ticket.worktree, "--prompt", promptFor(ticket, findings), "--out", alt, "--stream", stream]);
     if (!(await awaitQueued(stream, runIdOf(alt)))) {

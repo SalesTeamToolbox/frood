@@ -68,6 +68,13 @@ The tab title is set by the `orchestrator-handoff.js` hook to `[<stream>] <repo>
    (the `OPENCODE_SESSION_ID` environment variable of the shell tool). If `echo $OPENCODE_SESSION_ID` prints
    nothing, run the claim without `--session`.
    <!-- /oc-only -->
+   The stream's `pool_profile` (set with `handoff.mjs write --pool <claude|opencode|auto>` (or the
+   shorthand `--claude` / `--opencode`) or `handoff.mjs pool --stream <name> <claude|opencode|auto>`)
+   is inherited by `/frood-next`: workers, critics and seniors you launch with `--stream` run on that
+   profile only — `claude` pins them to headless Claude Code agents, `opencode` pins them to
+   OpenCode-connected providers (cc never prepended), and `auto` keeps today's cross-harness hopping.
+   A missing `pool_profile` reads as `auto`. `desk.mjs status` shows `pool_profile` per stream, so you
+   can confirm which harness a stream is pinned to before dispatching.
    - Exit 0: the stream is ours; continue at step 4.
      <!-- cc-only -->
      If `get_session self` shows `parentSessionId`, this session is nested: after the claim (or the
