@@ -580,6 +580,19 @@ test("ccPaceRecord.shadow: numbers from a pace with ledger, null without; a reco
   assert.deepEqual(paceChain("worker", TODAY, pace), TODAY, "the shadow never routes");
 });
 
+test("ccPaceRecord.shadow: a stale-derived ledger (unknown state, weekly null) still flows into receipt shadow without routing/prepend changes", () => {
+  // Mirrors cc-pace.mjs main(): a stale snapshot keeps state=unknown/weekly=null but exposes a
+  // fresh-transcript ledger estimate through the existing ledger/shadow contract.
+  const pace = { state: "unknown", reason: "stale 3h", weekly: null, projected: null, at: "2026-01-07T16:30:00.000Z", ledger: { k: 1e-4, rms: 0, pairs: 3, unmetered: 0, scanned_at: "s", nowcast_weekly: 37.2, ledger_rate: 0.6 } };
+  const rec = ccPaceRecord(pace, false);
+  assert.equal(rec.state, "unknown");
+  assert.equal(rec.weekly, null);
+  assert.deepEqual(rec.shadow, { nowcast_weekly: 37.2, ledger_rate: 0.6 }, "stale-derived ledger exposed as shadow");
+  // No routing/prepend change: an unknown pace never prepends the cc agent.
+  assert.deepEqual(paceChain("worker", TODAY, pace), TODAY, "stale-derived shadow never routes");
+  assert.deepEqual(rec, { state: "unknown", weekly: null, projected: null, at: "2026-01-07T16:30:00.000Z", prepended: false, role: null, shadow: { nowcast_weekly: 37.2, ledger_rate: 0.6 } });
+});
+
 // ---- cc-pacing-v2 A4: the pace policy table, role × state × Fable × session ----
 test("A4 table: role × pace state × Fable × session gives exactly the policy (chain, prepended, reads)", () => {
   const CH = { worker: TODAY, "worker-strong": ["worker-strong", "worker-nvidia", "worker-free"], critic: ["critic", "critic-go", "critic-free", "critic-nvidia"], senior: ["senior", "senior-nvidia", "senior-free"], scout: ["scout", "worker-nvidia", "critic-nvidia"], orchestrator: ["orchestrator", "orchestrator-nvidia", "orchestrator-free"] };

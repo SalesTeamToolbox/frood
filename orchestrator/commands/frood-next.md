@@ -212,9 +212,11 @@ The tab title is set by the `orchestrator-handoff.js` hook to `[<stream>] <repo>
 
 <!-- cc-only -->
 **Claude plan usage (Claude Code desktop only).** At session start, before each dispatch and at each module
-boundary, call the `get_usage` tool and pipe its JSON to
-`node {{ORCH_REPO}}/bin/cc-usage.mjs snapshot --from-app -`. Skip silently where the tool is absent or the call
-fails; never block on it.
+boundary, call the `get_usage` tool and write its JSON through
+`tee {{HOME}}/.config/orchestrator/cc-app-usage.json` before piping it to
+`node {{ORCH_REPO}}/bin/cc-usage.mjs snapshot --from-app -` (equivalently, write the file then import it).
+Skip silently where the tool is absent or the call fails; never block on it. This only makes future app
+snapshots available to the deterministic desk tick — it does not create data when `get_usage` is unavailable.
 <!-- /cc-only -->
 
 Extra instructions from the owner (optional): $ARGUMENTS

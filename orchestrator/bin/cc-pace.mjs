@@ -158,6 +158,27 @@ export function ledgerShadow(r, ledgerState, snapshots, cfg, now) {
   };
 }
 
+/** When paceState returned `unknown` because the newest snapshot is stale
+ *  (`reason` starts with `stale `), return `{ weekly, at }` taken from that same
+ *  newest stale record — so `ledgerShadow` can nowcast from a real weekly window
+ *  even though the pace itself stays `unknown` with `weekly: null`. Returns null
+ *  when there is no usable stale snapshot (no weekly/at, reset-past window, or
+ *  not the stale case). The pace result is never altered by this. */
+export function staleWeeklyBase(r, snaps, now = Date.now()) {
+  if (!r || typeof r !== "object" || r.state !== "unknown") return null;
+  if (typeof r.reason !== "string" || !r.reason.startsWith("stale ")) return null;
+  const list = (Array.isArray(snaps) ? snaps : []).filter(usable).sort((a, b) => ms(a.at) - ms(b.at));
+  const cur = list.length ? list[list.length - 1] : null;
+  if (!cur) return null;
+  const wk = cur.weekly;
+  if (!wk || typeof wk !== "object" || !Number.isFinite(wk.pct)) return null;
+  const at = ms(cur.at);
+  if (!Number.isFinite(at)) return null;
+  const resets = typeof wk.resets_at === "string" ? Date.parse(wk.resets_at) : NaN;
+  if (!Number.isFinite(resets) || resets <= now) return null; // reset-past: never nowcast across a weekly reset
+  return { weekly: wk.pct, at: cur.at };
+}
+
 const statePath = () => path.join(orchDir(), "cc-pace-state.json");
 
 export function readState() {
@@ -210,9 +231,15 @@ export function main(argv) {
     console.log(statusLine(r));
     return 0;
   }
-  // Shadow (A2): the ledger nowcast and the text line ride along in --json only. Read-only: status never scans.
+  // Shadow (A2): the ledger nowcast rides along in --json only. When the newest snapshot is stale
+  // (pace stays UNKNOWN with weekly: null) the stale record's own weekly/at still nowcasts from the
+  // fresh transcript ledger; the pace result and the text line are unchanged. Read-only: status never scans.
   let ledger = null;
-  try { ledger = ledgerShadow(r, loadLedgerState(), snaps, cfg, now); } catch { ledger = null; }
+  try {
+    const swb = staleWeeklyBase(r, snaps, now);
+    const base = swb ? { ...r, weekly: swb.weekly, at: swb.at } : r;
+    ledger = ledgerShadow(base, loadLedgerState(), snaps, cfg, now);
+  } catch { ledger = null; }
   console.log(JSON.stringify({ ...r, ledger, line: statusLine(r) }));
   return 0;
 }

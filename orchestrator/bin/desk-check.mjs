@@ -24,7 +24,7 @@ import path from "node:path";
 import { listStreams } from "./handoff.mjs";
 import { statusRows, watchInfo } from "./desk.mjs";
 import { readService, syncAllStreamTitles } from "./session-title.mjs";
-import { importStatusline } from "./cc-usage.mjs";
+import { importStatusline, importAppSnapshot } from "./cc-usage.mjs";
 import { handoverNotifyTick } from "./cc-handover-notify.mjs";
 import { scan as ledgerScan } from "./cc-ledger.mjs";
 import { weekBounds, periodBounds, goConfig } from "./go-pace.mjs";
@@ -57,6 +57,20 @@ export function ledgerTick(deps = {}) {
   } catch {
     return null;
   }
+}
+
+/** One Claude app-spool usage tick (cc-pacing-v2 B2). Imports the statusline sidecar as today AND
+ *  the deterministic app spool, each independently best-effort and silent: one failure never blocks
+ *  the other. `deps.importStatusline` / `deps.importAppSnapshot` are injected by tests; defaults read
+ *  the real spool (no network, no process spawn). Returns { statusline, app } (each a store() result
+ *  or null). Called in main before ledgerTick. */
+export function ccUsageTick(deps = {}) {
+  const doStatusline = deps.importStatusline ?? importStatusline;
+  const doApp = deps.importAppSnapshot ?? importAppSnapshot;
+  let statusline = null, app = null;
+  try { statusline = doStatusline(); } catch { statusline = null; }
+  try { app = doApp(); } catch { app = null; }
+  return { statusline, app };
 }
 
 /**
@@ -314,11 +328,11 @@ export async function main(argv) {
         ]);
       }
     } catch {}
-    // Claude plan-usage snapshot from the statusline sidecar: best effort, silent, local file reads only
-    // (no network, so nothing to time out on); a missing sidecar or bad JSON changes nothing.
-    try {
-      importStatusline();
-    } catch {}
+    // Claude plan-usage snapshots: the statusline sidecar and the deterministic app spool,
+    // each imported independently and silently (no network, local file reads only); a missing
+    // sidecar, bad JSON or an unavailable plan changes nothing. Best effort, never changes output
+    // or exit code.
+    try { ccUsageTick(); } catch {}
     // Claude weekly handover warning (cc-handover M2): one desktop notice with a "Move sessions to terminal"
     // button at 95% and 99% weekly, once per threshold per weekly window; silent, never changes output or exit code.
     try { handoverNotifyTick(); } catch {}

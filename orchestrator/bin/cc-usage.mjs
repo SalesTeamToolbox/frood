@@ -117,6 +117,28 @@ export function importStatusline(p = sidecarPath()) {
   return rec ? store(rec) : null;
 }
 
+/** Deterministic app-spool path: <orchDir()>/cc-app-usage.json, overridable via CC_APP_SPOOL for tests. */
+export function appSpoolPath() {
+  return process.env.CC_APP_SPOOL || path.join(orchDir(), "cc-app-usage.json");
+}
+
+/** Import one app snapshot from the deterministic spool. The file's mtime becomes the record `at`
+ *  (never Date.now()), so a stale spool is not re-imported as fresh on every tick. `appStatusProblem`
+ *  (plan.status other than "ok") and a missing weekly window both yield null. Best-effort: an absent,
+ *  unreadable or unparseable file gives null, never a throw. `store()` keeps newest-wins, so re-importing
+ *  the same file/mtime is a no-op. Returns store()'s result or null. */
+export function importAppSnapshot(p = appSpoolPath()) {
+  let json, stat;
+  try {
+    json = JSON.parse(fs.readFileSync(p, "utf8"));
+    stat = fs.statSync(p);
+  } catch { return null; }
+  const bad = appStatusProblem(json);
+  if (bad) return null;
+  const rec = normalizeApp(json, stat.mtimeMs);
+  return rec ? store(rec) : null;
+}
+
 function readInput(src) {
   return src === "-" ? fs.readFileSync(0, "utf8") : fs.readFileSync(src, "utf8");
 }

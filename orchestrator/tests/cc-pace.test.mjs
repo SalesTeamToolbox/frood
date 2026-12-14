@@ -287,7 +287,7 @@ test("CLI: removed subcommands advise / reset-used exit 2 with usage and write n
 });
 
 // ---------------------------------------------------------------- ledger shadow (cc-pacing-v2 A2)
-import { ledgerShadow, withDefaults, main as paceMain } from "../bin/cc-pace.mjs";
+import { ledgerShadow, withDefaults, main as paceMain, staleWeeklyBase } from "../bin/cc-pace.mjs";
 import { DEFAULT_WEIGHTS } from "../bin/cc-ledger.mjs";
 
 const MIN = 60 * 1000;
@@ -355,7 +355,148 @@ test("ledger: nowcast never below weekly (w = 0 since the snapshot -> exactly we
   near(l.ledger_rate, (l.k * 138000) / 24);
 });
 
-// In-process status runs at a fixed clock, so outputs with and without a ledger compare byte for byte.
+// ---- A: stale-snapshot shadow telemetry (cc-pacing-v2 A3) ----
+/** A snapshot `ageH` hours old (stale when > stale_hours=2), weekly reset H hours after now. */
+function staleSnap({ now = NOW, ageH = 3, weekly = 30, H = 20.5 } = {}) {
+  return snap({ now, ageH, weekly, H, resets: iso(now + H * HOUR) });
+}
+/** Stale sequence: newest snapshot is 3 h old (stale), earlier ones give fit pairs => k = 1e-4. */
+function staleLedgerSnaps({ now = NOW } = {}) {
+  return [[12, 30], [9, 31.8], [6, 33.6], [3, 35.4]].map(([ageH, weekly]) =>
+    snap({ now, ageH, weekly, H: 20.5, resets: iso(now + 20.5 * HOUR) }));
+}
+
+test("stale snapshot + fresh eligible ledger: state stays unknown/UNKNOWN but ledger is a non-null estimate", () => {
+  const snaps = staleLedgerSnaps(); // newest at NOW - 3 h, weekly 35.4
+  const r = pace(snaps);
+  assert.equal(r.state, "unknown");
+  assert.equal(r.reason, "stale 3h");
+  assert.equal(r.weekly, null);
+  assert.equal(statusLine(r), "UNKNOWN (stale 3h)");
+  // Mirror main(): derive a usable base from the stale record, then shadow it.
+  const swb = staleWeeklyBase(r, snaps, NOW);
+  assert.notEqual(swb, null);
+  const base = { ...r, weekly: swb.weekly, at: swb.at };
+  const l = ledgerShadow(base, ledgerOf(NOW), snaps, DEFAULTS, NOW);
+  assert.notEqual(l, null);
+  near(l.k, 1e-4, 1e-12);
+  assert.equal(l.pairs, 3);
+  // nowcast from the stale record's real weekly (35.4), never below it; 3 h of buckets since at.
+  near(l.nowcast_weekly, Math.max(35.4, 35.4 + l.k * 18000));
+  near(l.ledger_rate, 0.6, 1e-9);
+  assert.equal(l.scanned_at, iso(NOW - MIN));
+});
+
+test("stale snapshot + stale ledger (beyond fresh_minutes) => ledger null", () => {
+  const snaps = staleLedgerSnaps();
+  const r = pace(snaps);
+  assert.equal(r.state, "unknown");
+  assert.equal(ledgerShadow(r, ledgerOf(NOW, { scannedAgoMin: 31 }), snaps, DEFAULTS, NOW), null);
+});
+
+test("stale snapshot + k-null ledger (one snapshot: no pairs) => ledger null", () => {
+  const snaps = [staleSnap()];
+  const r = pace(snaps);
+  assert.equal(r.state, "unknown");
+  assert.equal(ledgerShadow(r, ledgerOf(NOW), snaps, DEFAULTS, NOW), null);
+});
+
+test("no snapshot => ledger null (reason 'no snapshot' is not a stale case)", () => {
+  const r = pace([]);
+  assert.equal(r.reason, "no snapshot");
+  assert.equal(ledgerShadow(r, ledgerOf(NOW), [], DEFAULTS, NOW), null);
+});
+
+test("reset-past stale snapshot => ledger null (never nowcast across a weekly reset)", () => {
+  // Staleness (ageH > stale_hours) fires before the weekly-reset check, so a stale snapshot
+  // reports "stale 3h"; the ledger must still be null because the reset is past.
+  const snaps = staleLedgerSnaps().map((s) => ({ ...s, weekly: { pct: s.weekly.pct, resets_at: iso(NOW - HOUR) } }));
+  const r = pace(snaps);
+  assert.equal(r.state, "unknown");
+  assert.match(r.reason, /^stale /);
+  assert.equal(ledgerShadow(r, ledgerOf(NOW), snaps, DEFAULTS, NOW), null);
+});
+
+test("stale snapshot missing weekly/at => ledger null", () => {
+  const noWeekly = { ...staleSnap(), weekly: null };
+  const r1 = pace([noWeekly]);
+  assert.equal(r1.state, "unknown");
+  assert.equal(r1.weekly, null);
+  assert.equal(ledgerShadow(r1, ledgerOf(NOW), [noWeekly], DEFAULTS, NOW), null);
+  const noAt = { ...staleSnap(), at: "nope" };
+  const r2 = pace([noAt]);
+  assert.equal(r2.state, "unknown");
+  assert.equal(r2.weekly, null);
+  assert.equal(ledgerShadow(r2, ledgerOf(NOW), [noAt], DEFAULTS, NOW), null);
+});
+
+test("fresh snapshot behavior unchanged: staleWeeklyBase does not apply, ledger as before", () => {
+  const snaps = ledgerSnaps(); // newest 1 h old, fresh
+  const r = pace(snaps);
+  assert.equal(r.state, "under");
+  assert.equal(r.weekly, 36.6);
+  const l = ledgerShadow(r, ledgerOf(NOW), snaps, DEFAULTS, NOW);
+  assert.notEqual(l, null);
+  near(l.nowcast_weekly, 36.6 + l.k * 6000);
+  near(l.ledger_rate, 0.6, 1e-9);
+});
+
+// CLI: stale snapshot + fresh ledger -> text/state byte-identical to the no-ledger run,
+// only --json `ledger` becomes non-null; pre-existing keys unchanged.
+test("status: stale snapshot + fresh ledger -> UNKNOWN text + state file unchanged, ledger non-null only in --json", () => {
+  const now = NOW;
+  const snaps = staleLedgerSnaps({ now });
+  const newest = snaps[snaps.length - 1]; // the stale record, at now - 3 h
+  const a = fixtureHome("under", now, false);
+  fs.writeFileSync(path.join(a.dir, "cc-usage.jsonl"), snaps.map((s) => JSON.stringify(s)).join("\n") + "\n");
+  fs.writeFileSync(path.join(a.dir, "cc-usage.json"), JSON.stringify(newest));
+  fs.writeFileSync(path.join(a.dir, "cc-ledger.json"), JSON.stringify(ledgerOf(now)));
+  const ta = runStatus(a.home, ["status"], now);
+  const ja = JSON.parse(runStatus(a.home, ["status", "--json"], now).stdout);
+  assert.equal(ta.code, 0);
+  assert.equal(ta.stdout.trim(), "UNKNOWN (stale 3h)", "text is UNKNOWN");
+  assert.equal(ja.state, "unknown");
+  assert.equal(ja.line, ta.stdout.trim(), "line equals the text output");
+  assert.notEqual(ja.ledger, null, "ledger estimate exposed for the stale snapshot");
+  const strip = ({ ledger, line, ...rest }) => rest;
+  const noLedger = fixtureHome("under", now, false);
+  fs.writeFileSync(path.join(noLedger.dir, "cc-usage.jsonl"), snaps.map((s) => JSON.stringify(s)).join("\n") + "\n");
+  fs.writeFileSync(path.join(noLedger.dir, "cc-usage.json"), JSON.stringify(newest));
+  const jb = JSON.parse(runStatus(noLedger.home, ["status", "--json"], now).stdout);
+  assert.equal(jb.ledger, null, "no ledger => ledger null");
+  assert.deepEqual(strip(jb), strip(ja), "pre-existing keys unchanged");
+  assert.equal(fs.readFileSync(a.statePath, "utf8"), fs.readFileSync(noLedger.statePath, "utf8"), "state file bytes identical");
+  assert.equal(fs.readFileSync(a.statePath, "utf8"), JSON.stringify({ state: "unknown", at: newest.at, updated: iso(now) }) + "\n", "state file holds unknown");
+});
+
+// In-process: state file bytes identical between with/without a fresh ledger for a stale snapshot.
+test("status: state file bytes identical with and without a fresh ledger for a stale snapshot", () => {
+  const now = NOW;
+  const snaps = staleLedgerSnaps({ now });
+  const newest = snaps[snaps.length - 1];
+  const a = fixtureHome("under", now, false);
+  fs.writeFileSync(path.join(a.dir, "cc-usage.jsonl"), snaps.map((s) => JSON.stringify(s)).join("\n") + "\n");
+  fs.writeFileSync(path.join(a.dir, "cc-usage.json"), JSON.stringify(newest));
+  const b = fixtureHome("under", now, false);
+  fs.writeFileSync(path.join(b.dir, "cc-usage.jsonl"), snaps.map((s) => JSON.stringify(s)).join("\n") + "\n");
+  fs.writeFileSync(path.join(b.dir, "cc-usage.json"), JSON.stringify(newest));
+  fs.writeFileSync(b.ledgerFile, JSON.stringify(ledgerOf(now)));
+  runStatus(a.home, ["status", "--json"], now);
+  runStatus(b.home, ["status", "--json"], now);
+  assert.equal(fs.readFileSync(a.statePath, "utf8"), fs.readFileSync(b.statePath, "utf8"), "state file bytes identical");
+});
+
+// staleWeeklyBase direct: null unless state is unknown with a stale reason and a usable stale record.
+test("staleWeeklyBase: null unless state is unknown with a stale reason and a usable stale record", () => {
+  assert.equal(staleWeeklyBase(pace([snap()]), [snap()], NOW), null, "fresh under state");
+  assert.equal(staleWeeklyBase(pace([]), [], NOW), null, "no snapshot");
+  assert.equal(staleWeeklyBase({ state: "unknown", reason: "no weekly window", weekly: null, at: iso(NOW) }, [staleSnap()], NOW), null, "unknown but not stale");
+  const snaps = staleLedgerSnaps();
+  const r = pace(snaps);
+  assert.deepEqual(staleWeeklyBase(r, snaps, NOW), { weekly: 35.4, at: snaps[snaps.length - 1].at });
+  assert.deepEqual(staleWeeklyBase(r, snaps, NOW), staleWeeklyBase(r, snaps, NOW), "deterministic");
+});
+
 function runStatus(home, args, now) {
   const saved = { home: process.env.ORCH_HOME, nopace: process.env.ORCH_NO_PACE, now: Date.now, log: console.log };
   const out = [];

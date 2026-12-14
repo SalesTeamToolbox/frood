@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { appSpoolPath, importAppSnapshot, normalizeApp, appStatusProblem } from "../bin/cc-usage.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BIN = path.join(HERE, "..", "bin", "cc-usage.mjs");
@@ -142,4 +143,121 @@ test("a duplicate snapshot does not rewrite the files; CC_SIDECAR overrides the 
   const before = fs.statSync(path.join(s.dir, "cc-usage.jsonl")).ino;
   assert.equal(run().stdout.trim(), "older");
   assert.equal(fs.statSync(path.join(s.dir, "cc-usage.jsonl")).ino, before);
+});
+
+// ---- app spool ----
+const appPayload = {
+  plan: { status: "ok", plan: "Max" },
+  windows: [
+    { label: "5-hour limit", percentUsed: 40, resetsAt: "2026-01-07T05:00:00.000Z" },
+    { label: "Weekly · all models", percentUsed: 42, resetsAt: "2026-01-08T12:00:00.000Z" },
+  ],
+};
+
+function spoolSandbox() {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccspool-"));
+  const dir = path.join(home, ".config", "orchestrator");
+  fs.mkdirSync(dir, { recursive: true });
+  const prevHome = process.env.ORCH_HOME;
+  const prevSpool = process.env.CC_APP_SPOOL;
+  process.env.ORCH_HOME = home;
+  delete process.env.CC_APP_SPOOL;
+  return { home, dir, prevHome, prevSpool, cleanup: () => {
+    fs.rmSync(home, { recursive: true, force: true });
+    if (prevHome === undefined) delete process.env.ORCH_HOME; else process.env.ORCH_HOME = prevHome;
+    if (prevSpool === undefined) delete process.env.CC_APP_SPOOL; else process.env.CC_APP_SPOOL = prevSpool;
+  }};
+}
+
+test("appSpoolPath: default under ORCH_HOME, CC_APP_SPOOL overrides", () => {
+  const s = spoolSandbox();
+  try {
+    assert.equal(appSpoolPath(), path.join(s.dir, "cc-app-usage.json"));
+    process.env.CC_APP_SPOOL = path.join(s.home, "custom", "cc-app-usage.json");
+    assert.equal(appSpoolPath(), path.join(s.home, "custom", "cc-app-usage.json"));
+  } finally { s.cleanup(); }
+});
+
+test("importAppSnapshot: normalizes app JSON, uses file mtime as `at`, store newest-wins", () => {
+  const s = spoolSandbox();
+  try {
+    const spool = path.join(s.dir, "cc-app-usage.json");
+    const mtimeMs = 1767765600000; // 2026-01-07T06:00:00Z
+    fs.writeFileSync(spool, JSON.stringify(appPayload));
+    fs.utimesSync(spool, mtimeMs / 1000, mtimeMs / 1000);
+    const res = importAppSnapshot();
+    assert.equal(res, "stored");
+    const rec = JSON.parse(fs.readFileSync(path.join(s.dir, "cc-usage.json"), "utf8"));
+    assert.equal(rec.source, "app");
+    assert.equal(rec.at, new Date(mtimeMs).toISOString(), "at is the file mtime, not now");
+    assert.deepEqual(rec.weekly, { pct: 42, resets_at: "2026-01-08T12:00:00.000Z" });
+    // Same file/mtime => older/no duplicate (ino unchanged).
+    const before = fs.statSync(path.join(s.dir, "cc-usage.jsonl")).ino;
+    assert.equal(importAppSnapshot(), "older");
+    assert.equal(fs.statSync(path.join(s.dir, "cc-usage.jsonl")).ino, before);
+  } finally { s.cleanup(); }
+});
+
+test("importAppSnapshot: plan.status other than ok => null, files untouched", () => {
+  const s = spoolSandbox();
+  try {
+    const spool = path.join(s.dir, "cc-app-usage.json");
+    fs.writeFileSync(spool, JSON.stringify({ plan: { status: "not_applicable" }, windows: [] }));
+    assert.equal(importAppSnapshot(spool), null);
+    assert.equal(fs.existsSync(path.join(s.dir, "cc-usage.json")), false);
+    assert.equal(fs.existsSync(path.join(s.dir, "cc-usage.jsonl")), false);
+  } finally { s.cleanup(); }
+});
+
+test("importAppSnapshot: missing/bad JSON and no-weekly payload => null, no crash", () => {
+  const s = spoolSandbox();
+  try {
+    const missing = path.join(s.dir, "missing.json");
+    assert.equal(importAppSnapshot(missing), null);
+    const bad = path.join(s.dir, "bad.json");
+    fs.writeFileSync(bad, "not json");
+    assert.equal(importAppSnapshot(bad), null);
+    const noWeekly = path.join(s.dir, "no-weekly.json");
+    fs.writeFileSync(noWeekly, JSON.stringify({ plan: { status: "ok" }, windows: [{ label: "5-hour limit", percentUsed: 1, resetsAt: "2026-01-07T05:00:00Z" }] }));
+    assert.equal(importAppSnapshot(noWeekly), null);
+    assert.equal(fs.existsSync(path.join(s.dir, "cc-usage.json")), false);
+  } finally { s.cleanup(); }
+});
+
+test("importAppSnapshot: stale spool is not refreshed by wall clock; newer mtime wins", () => {
+  const s = spoolSandbox();
+  try {
+    const spool = path.join(s.dir, "cc-app-usage.json");
+    const oldMtime = 1767765600000; // 2026-01-07T06:00:00Z
+    fs.writeFileSync(spool, JSON.stringify(appPayload));
+    fs.utimesSync(spool, oldMtime / 1000, oldMtime / 1000);
+    assert.equal(importAppSnapshot(), "stored");
+    const first = JSON.parse(fs.readFileSync(path.join(s.dir, "cc-usage.json"), "utf8"));
+    assert.equal(first.at, new Date(oldMtime).toISOString());
+    // Re-importing the same file (same mtime) later is a no-op even though wall clock advanced.
+    const before = fs.statSync(path.join(s.dir, "cc-usage.jsonl")).ino;
+    assert.equal(importAppSnapshot(), "older");
+    assert.equal(fs.statSync(path.join(s.dir, "cc-usage.jsonl")).ino, before);
+    // A newer mtime on the same path wins.
+    const newMtime = oldMtime + 2 * 60 * 60 * 1000; // +2 h
+    fs.writeFileSync(spool, JSON.stringify({ ...appPayload, windows: [{ label: "Weekly · all models", percentUsed: 99, resetsAt: "2026-01-08T12:00:00.000Z" }] }));
+    fs.utimesSync(spool, newMtime / 1000, newMtime / 1000);
+    assert.equal(importAppSnapshot(), "stored");
+    const second = JSON.parse(fs.readFileSync(path.join(s.dir, "cc-usage.json"), "utf8"));
+    assert.equal(second.at, new Date(newMtime).toISOString());
+    assert.equal(second.weekly.pct, 99);
+  } finally { s.cleanup(); }
+});
+
+test("normalizeApp / appStatusProblem direct: unsupported status and missing weekly", () => {
+  assert.equal(appStatusProblem({ plan: { status: "unavailable" } }), "unavailable");
+  assert.equal(appStatusProblem({ plan: { status: "ok" } }), null);
+  assert.equal(appStatusProblem({}), null);
+  assert.equal(appStatusProblem(null), null);
+  assert.equal(normalizeApp({ plan: { status: "ok" }, windows: [] }), null);
+  assert.equal(normalizeApp("not an object"), null);
+  const rec = normalizeApp(appPayload, 1767765600000);
+  assert.equal(rec.at, new Date(1767765600000).toISOString());
+  assert.equal(rec.source, "app");
+  assert.deepEqual(rec.weekly, { pct: 42, resets_at: "2026-01-08T12:00:00.000Z" });
 });

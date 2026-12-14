@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { check, ledgerTick } from "../bin/desk-check.mjs";
+import { check, ledgerTick, ccUsageTick } from "../bin/desk-check.mjs";
 import { appendAck, appendEvent, orchRoot } from "../bin/handoff.mjs";
 import { processStart } from "../bin/proc-tree.mjs";
 
@@ -218,4 +218,42 @@ test("ledgerTick (real scan, hermetic): writes the ledger under ORCH_HOME and ne
   const r = inHome(h, () => ledgerTick());
   assert.ok(r && typeof r === "object" && r.partial === false, JSON.stringify(r));
   assert.ok(fs.existsSync(path.join(h, ".config", "orchestrator", "cc-ledger.json")));
+});
+
+// ---- ccUsageTick (cc-pacing-v2 B2) ----
+test("ccUsageTick: imports statusline and app independently; one failure does not block the other", () => {
+  const calls = [];
+  const r = ccUsageTick({
+    importStatusline: () => (calls.push("statusline"), "stored"),
+    importAppSnapshot: () => { calls.push("app"); throw new Error("boom"); },
+  });
+  assert.deepEqual(calls, ["statusline", "app"], "both imports attempted independently");
+  assert.deepEqual(r, { statusline: "stored", app: null }, "app failure swallowed, statusline result kept");
+});
+
+test("ccUsageTick: both imports failing yields nulls and never throws", () => {
+  const r = ccUsageTick({
+    importStatusline: () => { throw new Error("a"); },
+    importAppSnapshot: () => { throw new Error("b"); },
+  });
+  assert.deepEqual(r, { statusline: null, app: null });
+});
+
+test("ccUsageTick: default imports are silent with no spool/sidecar (no network, no process call)", () => {
+  const prevHome = process.env.ORCH_HOME;
+  const prevSidecar = process.env.CC_SIDECAR;
+  const prevSpool = process.env.CC_APP_SPOOL;
+  const h = fs.mkdtempSync(path.join(os.tmpdir(), "ccquiet-"));
+  try {
+    process.env.ORCH_HOME = h;
+    process.env.CC_SIDECAR = path.join(h, "no-sidecar.json");
+    process.env.CC_APP_SPOOL = path.join(h, "no-spool.json");
+    const r = ccUsageTick();
+    assert.deepEqual(r, { statusline: null, app: null });
+  } finally {
+    if (prevHome === undefined) delete process.env.ORCH_HOME; else process.env.ORCH_HOME = prevHome;
+    if (prevSidecar === undefined) delete process.env.CC_SIDECAR; else process.env.CC_SIDECAR = prevSidecar;
+    if (prevSpool === undefined) delete process.env.CC_APP_SPOOL; else process.env.CC_APP_SPOOL = prevSpool;
+    fs.rmSync(h, { recursive: true, force: true });
+  }
 });
