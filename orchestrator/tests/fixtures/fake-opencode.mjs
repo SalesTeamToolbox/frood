@@ -113,6 +113,41 @@ if (mode === "drop-once") {
     mode = "drop";
   } else mode = "ok";
 }
+if (mode === "drop-nosession-once") {
+  // First call: a pre-output drop that never emitted a session id (nothing to resume in place).
+  // A Nvidia retire must rerun the ORIGINAL prompt on the same agent; the resumed call finishes ok.
+  const dir = process.env.FAKE_OC_STATE_DIR;
+  fs.appendFileSync(path.join(dir, "calls.jsonl"), JSON.stringify(argv) + "\n");
+  const marker = path.join(dir, "dropped-nosession");
+  if (!fs.existsSync(marker)) {
+    fs.writeFileSync(marker, "1");
+    process.stdout.write(JSON.stringify({ type: "error", error: { name: "UnknownError", message: "read ECONNRESET" } }) + "\n");
+    process.exit(1);
+  } else mode = "ok";
+}
+if (mode === "hang-nosession-once") {
+  // First call: no output at all, then silence (a timeout with no session id). The resumed call finishes ok.
+  const dir = process.env.FAKE_OC_STATE_DIR;
+  fs.appendFileSync(path.join(dir, "calls.jsonl"), JSON.stringify(argv) + "\n");
+  const marker = path.join(dir, "hung-nosession");
+  if (!fs.existsSync(marker)) {
+    fs.writeFileSync(marker, "1");
+    setInterval(() => {}, 1000);
+    await new Promise(() => {}); // hang until the timeout kills us (never fall through to the ok branch)
+  } else mode = "ok";
+}
+// nv-multi-fail: the first four calls fail retryably (429, drop, provider 5xx, stall), the fifth finishes ok.
+// Proves a Nvidia run recovers past three attempts, keeps the same session once established, and never hops.
+if (mode === "nv-multi-fail") {
+  const dir = process.env.FAKE_OC_STATE_DIR;
+  fs.appendFileSync(path.join(dir, "calls.jsonl"), JSON.stringify(argv) + "\n");
+  const countFile = path.join(dir, "nvcalls");
+  let n = 0;
+  try { n = Number(fs.readFileSync(countFile, "utf8")) || 0; } catch {}
+  n += 1;
+  fs.writeFileSync(countFile, String(n));
+  mode = n === 1 ? "rate429" : n === 2 ? "drop" : n === 3 ? "provider-error" : n === 4 ? "hang-after-text" : "ok";
+}
 if (mode === "edit-installed" || mode === "edit-worktree") {
   fs.writeFileSync(process.env.FAKE_OC_TARGET, mode === "edit-installed" ? "modified by fake\n" : "modified\n");
   mode = "ok";
@@ -188,6 +223,14 @@ else if (mode === "quota") {
 } else if (mode === "rate429") {
   const body = JSON.stringify({ status: 429, title: "Too Many Requests" });
   process.stdout.write(JSON.stringify({ type: "error", sessionID: session, error: { type: "provider.rate-limit", message: `Provider request failed with HTTP 429: ${body}`, status: 429, response: { body } } }) + "\n");
+  process.exit(1);
+} else if (mode === "provider-error") {
+  // A provider-side 5xx with no status field: retryable (provider.error) unless terminal evidence exists.
+  process.stdout.write(JSON.stringify({ type: "error", sessionID: session, error: { type: "provider.error", message: "Internal Server Error" } }) + "\n");
+  process.exit(1);
+} else if (mode === "invalid-request") {
+  // A deterministic bad request (message shape rejected): terminal, never resumed, never retried.
+  process.stdout.write(JSON.stringify({ type: "error", sessionID: session, error: { type: "provider.invalid-request", message: "messages.3.role is invalid", status: 400 } }) + "\n");
   process.exit(1);
 } else if (mode === "hang") setInterval(() => {}, 1000);
 else if (mode === "text-then-quota") {

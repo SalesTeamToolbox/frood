@@ -233,21 +233,35 @@ export function pluginEntry() { return pluginDir(); }
 function opencodeJsonPath() { return path.join(homeDir(), ".config", "opencode", "opencode.json"); }
 
 // Read opencode.json, return { plugins, raw }. Returns null when the file cannot be read at all
-// (missing or unparseable); the caller decides whether that is drift.
+// (missing); the caller decides whether that is drift. A present but unparseable or non-object
+// file (e.g. `JSON.parse("null")` → null) is reported as unparseable: `.plugins` would otherwise
+// throw on a non-object.
 function readOpencodeJson() {
   const p = opencodeJsonPath();
   let raw;
   try { raw = fs.readFileSync(p, "utf8"); } catch { return null; }
   let parsed;
   try { parsed = JSON.parse(raw); } catch { return { p, raw, parsed: null, unparseable: true }; }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { p, raw, parsed: null, unparseable: true };
+  }
   return { p, raw, parsed, unparseable: false };
 }
 // Ensure the plugin is registered in opencode.json's plugins list. Returns { registered, skipped, dryRun }.
 export function registerOpencodePlugin({ dryRun = false, log = console.log } = {}) {
   const current = readOpencodeJson();
   if (!current) {
-    log(`WARN: cannot read ${opencodeJsonPath()}; skipping session-supervisor plugin registration`);
-    return { registered: false, skipped: true };
+    // No opencode.json yet: create it with the plugin registered (install owns this registration).
+    const next = { plugins: [pluginEntry()] };
+    if (dryRun) {
+      log(`would create ${opencodeJsonPath()} with plugin ${pluginEntry()}`);
+      return { registered: false, dryRun: true };
+    }
+    fs.mkdirSync(path.dirname(opencodeJsonPath()), { recursive: true });
+    const tmp = opencodeJsonPath() + ".orch-tmp";
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + "\n");
+    fs.renameSync(tmp, opencodeJsonPath());
+    return { registered: true };
   }
   if (current.unparseable) {
     log(`WARN: cannot parse ${opencodeJsonPath()}; skipping session-supervisor plugin registration`);
@@ -268,11 +282,12 @@ export function registerOpencodePlugin({ dryRun = false, log = console.log } = {
   return { registered: true };
 }
 // Check whether the plugin is registered in opencode.json. Used by --check.
-// A missing or unreadable opencode.json is not drift (nothing to check); a present, parseable
-// file without the plugin is.
+// A missing or unparseable opencode.json is drift (the plugin should be registered); a present,
+// parseable file without the plugin is also drift.
 export function checkOpencodePlugin() {
   const current = readOpencodeJson();
-  if (!current || current.unparseable) return { ok: true };
+  if (!current) return { ok: false, reason: `missing ${opencodeJsonPath()}` };
+  if (current.unparseable) return { ok: false, reason: `unparseable ${opencodeJsonPath()}` };
   const plugins = Array.isArray(current.parsed.plugins) ? current.parsed.plugins : [];
   return { ok: plugins.includes(pluginEntry()) };
 }

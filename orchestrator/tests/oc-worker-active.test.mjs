@@ -129,6 +129,28 @@ test("activeRuns states: RUNNING, QUIET, STALE, OVERDUE, HEARTBEAT-STALE, STARTI
   assert.equal(by["w title"].elapsed, "26m");
 });
 
+test("activeRuns: an unlimited Nvidia recovery is OVERDUE from its current attempt, never from total elapsed", () => {
+  const h = home();
+  const out = (name) => mkOut(h, name, 3 * 60_000);
+  const recs = {
+    // Healthy long-lived recovery: started 90 min ago (well past timeout-min 30), but the CURRENT attempt
+    // began 2 min ago. Total elapsed must not mark it OVERDUE; the per-attempt clock is what counts.
+    unlimited: baseRec({ out: out("u1"), title: "unlimited recovery", started: NOW - 90 * 60_000, attemptStarted: NOW - 2 * 60_000, timeoutMin: 30, unlimited: true }),
+    // Same shape but the current attempt itself overran its own window: this one IS overdue.
+    attemptOver: baseRec({ out: out("u2"), title: "attempt overran", started: NOW - 91 * 60_000, attemptStarted: NOW - 40 * 60_000, timeoutMin: 30, unlimited: true }),
+    // A legacy row with no attemptStarted keeps the start-based check.
+    legacyStart: baseRec({ out: out("u3"), title: "legacy start", started: NOW - 40 * 60_000, timeoutMin: 30 }),
+  };
+  const dir = path.join(h, ".config", "orchestrator", "runs");
+  fs.mkdirSync(dir, { recursive: true });
+  for (const r of Object.values(recs)) fs.writeFileSync(path.join(dir, `${r.pid}-${r.started}.json`), JSON.stringify(r));
+  const by = Object.fromEntries(inHome(h, () => activeRuns(NOW)).map((r) => [r.title, r]));
+  assert.equal(by["unlimited recovery"].state, "RUNNING", "a healthy unlimited recovery is not OVERDUE from total elapsed");
+  assert.equal(by["attempt overran"].state, "OVERDUE", "the current attempt overrunning its window is still OVERDUE");
+  assert.match(by["attempt overran"].detail, /current attempt/);
+  assert.equal(by["legacy start"].state, "OVERDUE", "a row without attemptStarted keeps the start-based check");
+});
+
 test("active CLI prints text rows and --json", () => {
   const h = home();
   // The CLI reads the live clock, so anchor this test to a fresh now (not the module's NOW, which can be

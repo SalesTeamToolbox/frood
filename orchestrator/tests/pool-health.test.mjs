@@ -96,12 +96,12 @@ test("an Nvidia 429 marks only that model down, as a 5-minute rate limit — not
   const h = home();
   fs.writeFileSync(path.join(h, ".config", "opencode", "agents", "critic.md"), "---\ndescription: x\nmode: subagent\nmodel: nvidia/nvidia/nemotron-test\n---\nbody\n");
   const before = Date.now();
-  // A persistent 429: oc-worker first retries Nvidia fresh (an early Nvidia 429 is momentary), then hops.
-  const r = run(h, { FAKE_OC_MODE: "rate429-critic", ORCH_RESUME_WAIT_MS: "0", ORCH_RATE_LIMIT_WAIT_MS: "0" }, "--fallback", "critic-alt");
-  assert.equal(r.status, 0, r.stdout + r.stderr);
+  // A persistent 429 on the Nvidia model: it is retryable, so it never hops to the fallback pool. The run
+  // stays on Nvidia; the point of this test is the pool-health mark's reason and scope.
+  const r = run(h, { FAKE_OC_MODE: "rate429-critic", ORCH_RESUME_WAIT_MS: "0", ORCH_RATE_LIMIT_WAIT_MS: "0" }, "--fallback", "critic-alt", "--resume", "0");
   const receipt = JSON.parse(r.stdout.trim());
-  assert.equal(receipt.agent, "critic-alt");
-  assert.match(JSON.stringify(receipt.repooled_from ?? []), /429/, "Nvidia was tried before the hop");
+  assert.equal(receipt.agent, "critic", "a retryable Nvidia 429 never hops to the fallback pool");
+  assert.deepEqual(receipt.repooled_from ?? [], [], "no fallback hop on a retryable Nvidia failure");
   process.env.ORCH_HOME = h;
   const down = isDown("nvidia/nvidia/nemotron-test");
   assert.equal(down.reason, "rate-limit");
@@ -111,7 +111,7 @@ test("an Nvidia 429 marks only that model down, as a 5-minute rate limit — not
   delete process.env.ORCH_HOME;
 });
 
-test("a short Nvidia rate-limit mark is waited out, not skipped: the run goes to Nvidia", () => {
+test("a Nvidia rate-limit mark does not skip or sleep: the run proceeds straight to Nvidia", () => {
   const h = home();
   fs.writeFileSync(path.join(h, ".config", "opencode", "agents", "critic.md"), "---\ndescription: x\nmode: subagent\nmodel: nvidia/nvidia/nemotron-test\n---\nbody\n");
   process.env.ORCH_HOME = h;
@@ -121,19 +121,25 @@ test("a short Nvidia rate-limit mark is waited out, not skipped: the run goes to
   const r = run(h, {});
   assert.equal(r.status, 0, r.stdout + r.stderr);
   const receipt = JSON.parse(r.stdout.trim());
-  assert.equal(receipt.agent, "critic");
-  assert.ok(Date.now() - t0 >= 1500, "waited for the mark");
-  assert.match(JSON.stringify(receipt.notes ?? []), /rate-limit mark/);
+  assert.equal(receipt.agent, "critic", "the run goes to Nvidia, never skipped");
+  // No fixed sleep: the mark is not waited out before the spawn (a 1500 ms mark would blow this budget).
+  assert.ok(Date.now() - t0 < 1500, `must not sleep on the mark, elapsed ${Date.now() - t0} ms`);
+  assert.match(JSON.stringify(receipt.notes ?? []), /Nvidia rate-limit mark/);
 });
 
-test("a Nvidia rate-limit mark longer than the wait cap is still skipped (exit 6)", () => {
+test("a long Nvidia rate-limit mark still proceeds to Nvidia, never exit 6", () => {
   const h = home();
   fs.writeFileSync(path.join(h, ".config", "opencode", "agents", "critic.md"), "---\ndescription: x\nmode: subagent\nmodel: nvidia/nvidia/nemotron-test\n---\nbody\n");
   process.env.ORCH_HOME = h;
   markDown("nvidia/nvidia/nemotron-test", { reason: "rate-limit", ms: 600_000 });
   delete process.env.ORCH_HOME;
+  const t0 = Date.now();
   const r = run(h, { ORCH_NVIDIA_MARK_WAIT_MAX_MS: "1000" });
-  assert.equal(r.status, 6, r.stdout + r.stderr);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const receipt = JSON.parse(r.stdout.trim());
+  assert.equal(receipt.agent, "critic", "a long mark never skips Nvidia to exit 6");
+  assert.ok(Date.now() - t0 < 10_000, `must not sleep on the mark, elapsed ${Date.now() - t0} ms`);
+  assert.match(JSON.stringify(receipt.notes ?? []), /Nvidia rate-limit mark/);
 });
 
 test("every pool known-down: exit 6, no call made", () => {

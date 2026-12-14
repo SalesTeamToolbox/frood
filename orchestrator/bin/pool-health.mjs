@@ -128,7 +128,10 @@ export function classify(errors = [], model = null) {
   }
   // Restored 2026-11-24: these two branches were dropped by an unrelated commit on 2026-11-21 (the
   // /orchestrator-learn import), so a retired model or a broken provider never marked the pool down.
-  if (/model.{0,40}(not found|unknown|unsupported|does not exist|no longer|deprecated|retired)|ModelNotFound|unknown model|404/i.test(text)) {
+  // A 404 is a real "model gone" signal only in HTTP/status/not-found context. A bare `404` also
+  // matches a log line ("line 404", "404 items"), which must not turn a retryable drop into a
+  // terminal "unavailable" (R3 finding 5).
+  if (/model.{0,40}(not found|unknown|unsupported|does not exist|no longer|deprecated|retired)|ModelNotFound|unknown model|(?:http|status(?:\s+code)?|error|code)[\s:=#-]*404\b|\b404[\s:]+(?:not found|page not found|no such)/i.test(text)) {
     return { reason: "unavailable", ms: 24 * HOUR };
   }
   // Any other provider-side failure (e.g. CommandCode's Anthropic shim rejecting a message shape:

@@ -784,7 +784,7 @@ test("worker-nvidia nudge: a silent fake is nudged then finishes (resumed.length
   assert.ok(fs.existsSync(path.join(state, "nudged")), "nudged marker should exist after the resumed call");
 });
 
-test("worker-nvidia: a 429 before any output waits and retries Nvidia fresh — no hop, no pool-health mark", () => {
+test("worker-nvidia: a 429 before any output preserves the existing session and resumes it — no hop, no pool-health mark", () => {
   const state = tmp();
   CLEAN.push(state);
   const r = run({ FAKE_OC_MODE: "once-rate429", FAKE_OC_STATE_DIR: state, ORCH_RESUME_WAIT_MS: "0", ORCH_RATE_LIMIT_WAIT_MS: "0" },
@@ -794,11 +794,102 @@ test("worker-nvidia: a 429 before any output waits and retries Nvidia fresh — 
   assert.equal(receipt.agent, "worker-nvidia", `stayed on Nvidia: ${r.stdout}`);
   assert.deepEqual(receipt.repooled_from ?? [], [], "no fallback hop");
   assert.equal(receipt.resumed.length, 1);
-  assert.match(receipt.resumed[0].reason, /nvidia 429 before output/);
+  assert.match(receipt.resumed[0].reason, /429|rate/i);
   const calls = fs.readFileSync(path.join(state, "calls.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
   assert.equal(calls.length, 2);
-  assert.ok(!calls[1].includes("--session"), "the retry starts fresh, not a Continue… resume");
-  assert.equal(calls[1].at(-1), calls[0].at(-1), "the retry carries the original prompt");
+  // The 429 named a session, so it is preserved: the retry resumes that session in place, never a fresh restart.
+  assert.equal(calls[1][calls[1].indexOf("--session") + 1], "ses_fake123", "the existing session is preserved on a pre-output 429");
+  assert.notEqual(calls[1].at(-1), calls[0].at(-1), "a same-session resume carries the resume message, not the original prompt");
+});
+
+test("worker-nvidia: a drop with no session reruns the original prompt on the same agent (fresh retry, no hop)", () => {
+  const state = tmp();
+  CLEAN.push(state);
+  const r = run({ FAKE_OC_MODE: "drop-nosession-once", FAKE_OC_STATE_DIR: state, ORCH_RESUME_WAIT_MS: "0" },
+    "--agent", "worker-nvidia", "--fallback", "worker-free", "--timeout-min", "2", "--resume", "4");
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const receipt = JSON.parse(r.stdout.trim());
+  assert.equal(receipt.agent, "worker-nvidia", `stayed on Nvidia: ${r.stdout}`);
+  assert.deepEqual(receipt.repooled_from ?? [], [], "no fallback hop");
+  assert.equal(receipt.resumed.length, 1);
+  assert.match(receipt.resumed[0].reason, /before any session/i);
+  const calls = fs.readFileSync(path.join(state, "calls.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(calls.length, 2);
+  assert.ok(!calls[1].includes("--session"), "a no-session drop retries fresh (no --session to resume)");
+  assert.equal(calls[1].at(-1), calls[0].at(-1), "the fresh retry carries the original prompt");
+});
+
+test("worker-nvidia: a timeout with no session reruns the original prompt on the same agent (fresh retry, no hop)", () => {
+  const state = tmp();
+  CLEAN.push(state);
+  const r = run({ FAKE_OC_MODE: "hang-nosession-once", FAKE_OC_STATE_DIR: state, ORCH_RESUME_WAIT_MS: "0" },
+    "--agent", "worker-nvidia", "--fallback", "worker-free", "--timeout-min", "0.03", "--grace-min", "0", "--resume", "4");
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const receipt = JSON.parse(r.stdout.trim());
+  assert.equal(receipt.agent, "worker-nvidia", `stayed on Nvidia: ${r.stdout}`);
+  assert.deepEqual(receipt.repooled_from ?? [], [], "no fallback hop");
+  assert.equal(receipt.resumed.length, 1);
+  assert.match(receipt.resumed[0].reason, /timeout.*before any session|before any session.*timeout/i);
+  const calls = fs.readFileSync(path.join(state, "calls.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(calls.length, 2);
+  assert.ok(!calls[1].includes("--session"), "a no-session timeout retries fresh (no --session to resume)");
+});
+
+test("worker-nvidia: more than three retryable failures then success (same session, growing backoff, no hop)", () => {
+  const state = tmp();
+  CLEAN.push(state);
+  const r = run({ FAKE_OC_MODE: "nv-multi-fail", FAKE_OC_STATE_DIR: state, ORCH_RESUME_WAIT_MS: "50", ORCH_RATE_LIMIT_WAIT_MS: "0" },
+    "--agent", "worker-nvidia", "--fallback", "worker-free", "--idle-min", "0.02", "--timeout-min", "2", "--grace-min", "0", "--resume", "6");
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const receipt = JSON.parse(r.stdout.trim());
+  assert.equal(receipt.agent, "worker-nvidia", `stayed on Nvidia: ${r.stdout}`);
+  assert.deepEqual(receipt.repooled_from ?? [], [], "no fallback hop across any retryable failure");
+  assert.ok(receipt.resumed.length >= 4, `expected >= 4 retries, got ${receipt.resumed.length}: ${JSON.stringify(receipt.resumed)}`);
+  // Once the first attempt established a session, every retry resumes the SAME session — never a fresh restart.
+  for (const rs of receipt.resumed) assert.equal(rs.session, "ses_fake123", `retry kept session ${rs.session}`);
+  // The backoff grows with each retry (resumeBackoffMs on the real runWorker path), and never shrinks.
+  const waits = receipt.resumed.map((x) => x.waitMs);
+  for (let i = 1; i < waits.length; i++) assert.ok(waits[i] > waits[i - 1], `waitMs must grow: ${waits.join(",")}`);
+  const calls = fs.readFileSync(path.join(state, "calls.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.ok(calls.length >= 5, `expected >= 5 spawns (4 retryable failures + success), got ${calls.length}`);
+});
+
+test("worker-nvidia: --resume 0 never licenses a fallback hop on a retryable failure", () => {
+  const state = tmp();
+  CLEAN.push(state);
+  const r = run({ FAKE_OC_MODE: "once-rate429", FAKE_OC_STATE_DIR: state, ORCH_RESUME_WAIT_MS: "0", ORCH_RATE_LIMIT_WAIT_MS: "0" },
+    "--agent", "worker-nvidia", "--fallback", "worker-free", "--timeout-min", "2", "--resume", "0");
+  // Recovery was disabled, so the run fails on Nvidia — but it must NOT hop to worker-free.
+  const receipt = JSON.parse(r.stdout.trim());
+  assert.equal(receipt.agent, "worker-nvidia", `no fallback hop with --resume 0: ${r.stdout}`);
+  assert.deepEqual(receipt.repooled_from ?? [], [], "no fallback hop");
+  assert.equal(receipt.resumed.length, 0, "no resume with --resume 0");
+});
+
+test("worker-nvidia: a deterministic invalid-request is one attempt — no resume, no hop", () => {
+  const state = tmp();
+  CLEAN.push(state);
+  const r = run({ FAKE_OC_MODE: "invalid-request", FAKE_OC_STATE_DIR: state },
+    "--agent", "worker-nvidia", "--fallback", "worker-free", "--timeout-min", "2", "--resume", "4");
+  const receipt = JSON.parse(r.stdout.trim());
+  // A terminal failure never resumes (one spawn) and never hops while it is the Nvidia model.
+  assert.equal(receipt.agent, "worker-nvidia", r.stdout);
+  assert.equal(receipt.attempts, 1, "a deterministic invalid-request is exactly one attempt");
+  assert.deepEqual(receipt.resumed, [], "terminal failure does not resume");
+  assert.deepEqual(receipt.repooled_from ?? [], [], "terminal failure does not hop off Nvidia");
+});
+
+test("non-nvidia agent: a timeout exits 4 with no second spawn", () => {
+  const state = tmp();
+  CLEAN.push(state);
+  const r = run({ FAKE_OC_MODE: "silent-no-session", FAKE_OC_STATE_DIR: state, ORCH_RESUME_WAIT_MS: "0" },
+    "--agent", "critic", "--timeout-min", "0.03", "--grace-min", "0", "--resume", "3");
+  assert.equal(r.status, 4, r.stdout + r.stderr);
+  const receipt = JSON.parse(r.stdout.trim());
+  assert.equal(receipt.exit, "timeout");
+  assert.equal(receipt.resumed.length, 0, "a non-Nvidia timeout is not resumed");
+  const calls = fs.readFileSync(path.join(state, "calls.jsonl"), "utf8").trim().split("\n");
+  assert.equal(calls.length, 1, "no second spawn for a non-Nvidia timeout");
 });
 
 test("worker-nvidia: OpenCode's own retry 429s reach the machine-wide Nvidia cap, throttled per run", async () => {

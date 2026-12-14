@@ -742,3 +742,58 @@ test("checkOpencodePlugin passes when plugin is registered", () => {
     else process.env.ORCH_HOME = prev;
   }
 });
+
+test("checkOpencodePlugin: JSON.parse('null') opencode.json is not ok (crash fix)", () => {
+  const home = freshHome();
+  const prev = process.env.ORCH_HOME;
+  process.env.ORCH_HOME = home;
+  try {
+    const p = ocJson(home, "null");
+    const c = checkOpencodePlugin();
+    assert.equal(c.ok, false, `null opencode.json is not ok, got ${JSON.stringify(c)}`);
+    assert.equal(fs.readFileSync(p, "utf8"), "null", "null file left untouched");
+  } finally {
+    if (prev === undefined) delete process.env.ORCH_HOME;
+    else process.env.ORCH_HOME = prev;
+  }
+});
+
+test("checkOpencodePlugin: missing opencode.json is not ok (drift)", () => {
+  const home = freshHome();
+  const prev = process.env.ORCH_HOME;
+  process.env.ORCH_HOME = home;
+  try {
+    // No opencode.json at all.
+    assert.ok(!fs.existsSync(opencodeJsonPath(home)));
+    const c = checkOpencodePlugin();
+    assert.equal(c.ok, false, `missing opencode.json is not ok, got ${JSON.stringify(c)}`);
+  } finally {
+    if (prev === undefined) delete process.env.ORCH_HOME;
+    else process.env.ORCH_HOME = prev;
+  }
+});
+
+test("registerOpencodePlugin creates opencode.json when missing (install-time creation)", () => {
+  const home = freshHome();
+  const prev = process.env.ORCH_HOME;
+  process.env.ORCH_HOME = home;
+  try {
+    assert.ok(!fs.existsSync(opencodeJsonPath(home)), "no opencode.json yet");
+    const r = registerOpencodePlugin({ dryRun: false, log: () => {} });
+    assert.equal(r.registered, true, "registration creates the file");
+    assert.ok(fs.existsSync(opencodeJsonPath(home)), "opencode.json created");
+    const written = JSON.parse(fs.readFileSync(opencodeJsonPath(home), "utf8"));
+    assert.ok(Array.isArray(written.plugins) && written.plugins.length === 1, "plugins array has the entry");
+    assert.ok(written.plugins[0].includes("frood-session-supervisor"), `entry: ${written.plugins[0]}`);
+    // --check now passes
+    const c = checkOpencodePlugin();
+    assert.equal(c.ok, true, `--check ok after install created opencode.json`);
+  } finally {
+    if (prev === undefined) delete process.env.ORCH_HOME;
+    else process.env.ORCH_HOME = prev;
+  }
+});
+
+function opencodeJsonPath(home) {
+  return path.join(home, ".config", "opencode", "opencode.json");
+}

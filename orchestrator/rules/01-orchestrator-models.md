@@ -106,20 +106,24 @@ Orchestrator writes the ticket + Mandate → **worker** codes in the ticket work
   - `claude` — each role on its cc agent only (worker→cc-worker, …, senior→cc-senior from `PACE_POLICY`);
     scout/orchestrator have no cc twin → empty chain → exit 6 no-healthy-pool. Pace no longer reorders;
     cc pace OVER still stops a launch with a clear message.
-  - `opencode` — today's `CHAINS`; cc agents never prepended; Nvidia drop rule and Go-pace reorder still
-    apply; a run never touches the Claude subscription.
+  - `opencode` — today's `CHAINS`; cc agents never prepended; Nvidia rate-limit marks and Go-pace reorder
+    still apply (a retryable Nvidia failure never hops pools); a run never touches the Claude subscription.
 
   Agent IDs are unchanged, so `check-routing` stays green. `--agent`/`--fallback` launches bypass the
   profile; only `--role` is pinned. See `orchestrator/commands/frood-orchestrator.md` for `--claude`/
   `--opencode` at stream start.
 
   3. **Nvidia 429: wait and resume on the same session, never skip ahead.** worker-nvidia has no monthly
-     quota — only per-minute rate limits (429). Pool-health marks it `rate-limit` (short), `oc-worker`
-     resumes dropped Nvidia runs on the same session an unlimited number of times with bounded exponential
-     backoff (provider retry-after wins when available). No attempt counter may terminate recovery, no silent
-     fallback/model switch for retryable failures, and each attempt keeps its own `--timeout-min` window
-     (no total retry/time budget). `--resume 0` disables recovery for tests/manual use. The per-ticket two-strike
-     chain removal is removed: Nvidia stays in the chain no matter how many times it drops.
+     quota — only per-minute rate limits (429). Pool-health marks it `rate-limit` (short), and `oc-worker`
+     does NOT sleep on or skip a retryable rate-limit mark: the hop proceeds straight into the supervised run,
+     which backs off on the next 429. It resumes dropped Nvidia runs on the same session an unlimited number of
+     times with bounded exponential backoff (provider retry-after wins when available). When a retryable Nvidia
+     failure has NO session at all (pre-output drop/provider-error/timeout), oc-worker reruns the ORIGINAL
+     prompt on the SAME agent with the same unlimited backoff instead of exiting or hopping. No attempt counter
+     may terminate recovery, no silent fallback/model switch for retryable failures, and each attempt keeps its
+     own `--timeout-min` window (no total retry/time budget). `--resume 0` stops the resume loop, but a
+     chain-level guard still refuses a fallback hop for any retryable Nvidia result. The per-ticket two-strike
+     chain removal is gone: Nvidia stays in the chain no matter how many times it drops.
   4. **Headless Claude Code agents are never a fallback; preferred first only when pace is UNDER.**
      The pace role table (`PACE_POLICY`, `bin/pace-read.mjs`): `worker` → `cc-worker`, `worker-strong` →
      `cc-worker-strong`, `critic` → `cc-critic`, `senior` → `cc-senior`. cc-senior runs Opus (Fable denied

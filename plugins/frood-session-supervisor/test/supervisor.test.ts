@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import test, { afterEach } from "node:test";
 import {
   backoffMs,
   createSupervisor,
@@ -53,7 +53,7 @@ function makeScheduler() {
   return {
     scheduler: {
       setTimeout: (fn: () => void, ms: number) => { const i = id++; timers.set(i, { fn, ms }); return { cancel: () => { timers.delete(i); } }; },
-      clearTimeout: (h) => { h.cancel?.(); },
+      clearTimeout: (h: { cancel?: () => void }) => { h.cancel?.(); },
     },
     timers,
     runTimerByMs: (ms: number) => { for (const [i, t] of timers) { if (t.ms === ms) { timers.delete(i); t.fn(); return true; } } return false; },
@@ -67,13 +67,28 @@ function makeScheduler() {
 // Mutable clock for stall/watchdog tests.
 function mutableNow(start: number) { let n = start; return { get: () => n, set: (v: number) => { n = v; } }; }
 
-function makeCtx(opts: { now?: () => number; scheduler?: ReturnType<typeof makeScheduler>["scheduler"] } = {}): CtxLike & {
+type CtxOpts = {
+  now?: () => number;
+  scheduler?: ReturnType<typeof makeScheduler>["scheduler"];
+  contexts?: Map<string, Array<Record<string, unknown>>>;
+  listBare?: boolean;            // ctx.session.list returns a bare Session.Info[] (one real V2 shape)
+  getGate?: Promise<void>;       // get() waits for this before resolving (delayed-get race tests)
+  hookRejects?: boolean;         // ctx.session.hook("retry", ...) rejects
+  toolHookRejects?: boolean;     // ctx.tool.hook("execute.before", ...) rejects
+  subscribeThrows?: boolean;     // ctx.event.subscribe throws
+  promptRejections?: number;     // the first N prompt calls reject (busy/owner-resumed)
+};
+
+function makeCtx(opts: CtxOpts = {}): CtxLike & {
+  ctx: CtxLike;
   stream: FakeEventStream;
   prompts: Array<{ sessionID: string; text: string }>;
   interrupts: Array<{ sessionID: string }>;
   gets: Array<{ sessionID: string }>;
   sessions: SessionInfo[];
   hookHandlers: Map<string, any>;
+  contexts: Map<string, Array<Record<string, unknown>>>;
+  logs: string[];
   flush: () => Promise<void>;
 } {
   const stream = new FakeEventStream();
@@ -82,22 +97,48 @@ function makeCtx(opts: { now?: () => number; scheduler?: ReturnType<typeof makeS
   const gets: Array<{ sessionID: string }> = [];
   const sessions: SessionInfo[] = [];
   const hookHandlers = new Map<string, any>();
+  const contexts = opts.contexts ?? new Map<string, Array<Record<string, unknown>>>();
+  const logs: string[] = [];
+  let promptRejections = opts.promptRejections ?? 0;
   const now = opts.now ?? (() => Date.now());
   const flush = () => Promise.resolve();
   const ctx: CtxLike = {
-    event: { subscribe: (_opts: { types: string[]; signal?: AbortSignal }) => { if (_opts.signal) _opts.signal.addEventListener("abort", () => stream.end()); return stream as unknown as AsyncIterableIterator<V2Event>; } },
+    event: {
+      subscribe: (_opts: { types: string[]; signal?: AbortSignal }) => {
+        if (opts.subscribeThrows) throw new Error("event stream unavailable");
+        if (_opts.signal) _opts.signal.addEventListener("abort", () => stream.end());
+        return stream as unknown as AsyncIterableIterator<V2Event>;
+      },
+    },
     session: {
-      hook: (event: string, handler: any, _opts?: any) => { hookHandlers.set(event, handler); return { dispose: () => { hookHandlers.delete(event); } }; },
-      list: async () => ({ data: [...sessions], cursor: null }),
-      get: async ({ sessionID }) => { gets.push({ sessionID }); return sessions.find((s) => s.id === sessionID) ?? null; },
-      prompt: async (o) => { prompts.push({ sessionID: o.sessionID, text: o.text }); },
+      hook: (event: string, handler: any, _opts?: any) => {
+        if (opts.hookRejects) throw new Error("hook registration unavailable");
+        hookHandlers.set(event, handler);
+        return Promise.resolve({ dispose: () => { hookHandlers.delete(event); } });
+      },
+      list: async () => (opts.listBare ? [...sessions] : { data: [...sessions], cursor: null }),
+      get: async ({ sessionID }) => {
+        gets.push({ sessionID });
+        if (opts.getGate) await opts.getGate;
+        return sessions.find((s) => s.id === sessionID) ?? null;
+      },
+      context: async ({ sessionID }) => (contexts.get(sessionID) ?? []) as any,
+      prompt: async (o) => {
+        if (promptRejections > 0) { promptRejections--; throw new Error("session is busy"); }
+        prompts.push({ sessionID: o.sessionID, text: o.text });
+      },
       interrupt: async (o) => { interrupts.push({ sessionID: o.sessionID }); return { interrupted: true }; },
     },
-    tool: { hook: () => ({ dispose: () => {} }) },
+    tool: {
+      hook: () => {
+        if (opts.toolHookRejects) throw new Error("tool hook registration unavailable");
+        return { dispose: () => {} };
+      },
+    },
     scheduler: opts.scheduler,
-    log: () => {},
+    log: (m: string) => { logs.push(m); },
   };
-  return { ctx, stream, prompts, interrupts, gets, sessions, hookHandlers, flush } as any;
+  return { ctx, stream, prompts, interrupts, gets, sessions, hookHandlers, contexts, logs, flush } as any;
 }
 
 async function push(stream: FakeEventStream, event: V2Event): Promise<void> {
@@ -111,14 +152,32 @@ function errorOf(opts: { type?: string; status?: number | null; message?: string
 }
 
 // Build a supervisor and drive it through the fake event stream.
-async function build(opts: { now?: () => number; scheduler?: ReturnType<typeof makeScheduler>["scheduler"]; baseWaitMs?: number; maxWaitMs?: number; idleMin?: number; seedSessions?: SessionInfo[] } = {}) {
-  const h = makeCtx({ now: opts.now, scheduler: opts.scheduler });
+// Teardowns registered by build() and always run by afterEach, so a failing assertion can never leave a
+// real 5s/30s interval running and hang the test file.
+const pendingTeardowns = new Set<() => Promise<void>>();
+afterEach(async () => {
+  for (const t of pendingTeardowns) { try { await t(); } catch {} }
+  pendingTeardowns.clear();
+});
+
+async function build(opts: CtxOpts & { baseWaitMs?: number; maxWaitMs?: number; idleMin?: number; seedSessions?: SessionInfo[] } = {}) {
+  const h = makeCtx(opts);
   if (opts.seedSessions) h.sessions.push(...opts.seedSessions);
   const sup = createSupervisor(h.ctx, { now: opts.now, baseWaitMs: opts.baseWaitMs, maxWaitMs: opts.maxWaitMs, idleMin: opts.idleMin });
-  const teardown = await sup.setup();
+  const rawTeardown = await sup.setup();
+  let done = false;
+  const teardown = async (): Promise<void> => {
+    if (done) return;
+    done = true;
+    pendingTeardowns.delete(teardown);
+    await rawTeardown();
+  };
+  pendingTeardowns.add(teardown);
   for (let i = 0; i < 4; i++) await h.flush();
   return { ...h, teardown } as any;
 }
+
+const sleep = (ms: number) => new Promise<void>((res) => setTimeout(res, ms));
 
 // ---------------------------------------------------------------------------
 // unit predicates
@@ -140,6 +199,16 @@ test("isRetryableFailure: retryable", () => {
   assert.equal(isRetryableFailure(errorOf({ message: "timed out waiting" })), true);
   assert.equal(isRetryableFailure(errorOf({ message: "overloaded" })), true);
   assert.equal(isRetryableFailure(errorOf({ status: 429, retryAfterMs: 120_000 })), true);
+  // Structured retryable types are retryable even when status is absent (item 12).
+  assert.equal(isRetryableFailure(errorOf({ type: "provider.error", message: "Internal Server Error", status: null })), true);
+  assert.equal(isRetryableFailure(errorOf({ type: "provider.dropped", message: "stream dropped", status: null })), true);
+  assert.equal(isRetryableFailure(errorOf({ type: "provider.timeout", message: "no first token", status: null })), true);
+  assert.equal(isRetryableFailure(errorOf({ type: "provider.unavailable", message: "gone", status: null })), true);
+  assert.equal(isRetryableFailure(errorOf({ type: "provider.overloaded", message: "busy", status: null })), true);
+  assert.equal(isRetryableFailure(errorOf({ type: "provider.rate-limit", message: "429", status: null })), true);
+  // A terminal type still wins over a provider.error-shell: no retry on deterministic config errors.
+  assert.equal(isRetryableFailure(errorOf({ type: "provider.invalid-request", message: "Internal Server Error" })), false);
+  assert.equal(isRetryableFailure(errorOf({ type: "provider.error", message: "not in your plan" })), false);
 });
 
 test("isRetryableFailure: non-retryable / deterministic terminal", () => {
@@ -150,9 +219,10 @@ test("isRetryableFailure: non-retryable / deterministic terminal", () => {
   assert.equal(isRetryableFailure(errorOf({ message: "forbidden" })), false);
   assert.equal(isRetryableFailure(errorOf({ status: 403 })), false);
   assert.equal(isRetryableFailure(""), false);
-  // /5\d\d/ false positives: "exit 512" / "line 500" must not look like HTTP 5xx.
-  assert.equal(isRetryableFailure(errorOf({ message: "process exited with code 512" })), false);
-  assert.equal(isRetryableFailure(errorOf({ message: "see line 500 of the file" })), false);
+  // /5\d\d/ false positives: "exit 512" / "line 500" must not look like HTTP 5xx. Use a neutral type so the
+  // message heuristic is what is under test (a retryable provider.* type is retryable by design, item 12).
+  assert.equal(isRetryableFailure(errorOf({ type: "", message: "process exited with code 512" })), false);
+  assert.equal(isRetryableFailure(errorOf({ type: "", message: "see line 500 of the file" })), false);
 });
 
 test("backoffMs: grows exponentially and is capped", () => {
@@ -231,16 +301,12 @@ test("supervisor: retry hook sets event.decision with growing delay and provider
   // First retry (attempt 1): backoff base 10ms, retryAfterMs 1000 wins -> delay 1000.
   const ev1: any = { data: { sessionID: sid, error: errorOf({ status: 429, retryAfterMs: 1000 }), attempt: 1 } };
   handler(ev1);
-  assert.equal(ev1.decision.retry, true);
-  assert.equal(ev1.decision.delay, 1000);
-  assert.equal(ev1.decision.retryAfterMs, 1000);
-  assert.equal(ev1.decision.attempt, 1);
+  // Exact V2 RetryDecision shape: {retry, delay} only — no extra retryAfterMs/attempt fields.
+  assert.deepEqual(ev1.decision, { retry: true, delay: 1000 });
   // Second retry (attempt 2): backoff 20ms, no retry-after -> delay 20.
   const ev2: any = { data: { sessionID: sid, error: errorOf({ status: 503 }), attempt: 2 } };
   handler(ev2);
-  assert.equal(ev2.decision.retry, true);
-  assert.equal(ev2.decision.delay, 20);
-  assert.equal(ev2.decision.retryAfterMs, null);
+  assert.deepEqual(ev2.decision, { retry: true, delay: 20 });
   // Non-retryable: no decision set.
   const ev3: any = { data: { sessionID: sid, error: errorOf({ type: "provider.invalid-request", status: 400 }), attempt: 3 } };
   handler(ev3);
@@ -384,7 +450,12 @@ test("supervisor: watchdog interrupts a stalled Nvidia session then schedules sa
 
 test("supervisor: reconcile schedules recovery for failed Nvidia sessions only", async () => {
   const sched = makeScheduler();
-  const h = await build({ scheduler: sched.scheduler, baseWaitMs: 10, now: () => 1000, seedSessions: [
+  const contexts = new Map<string, Array<Record<string, unknown>>>([
+    ["ses_old", [{ type: "idle", outcome: "failed", error: errorOf({ type: "provider.rate-limit", status: 429, message: "HTTP 429" }) }]],
+    ["ses_healthy", [{ type: "idle", outcome: "succeeded" }]],
+    ["ses_bad", [{ type: "idle", outcome: "failed", error: errorOf({ status: 429 }) }]],
+  ]);
+  const h = await build({ scheduler: sched.scheduler, baseWaitMs: 10, now: () => 1000, contexts, seedSessions: [
     { ...nvidiaSession("ses_old"), outcome: "failed" },
     { ...nvidiaSession("ses_healthy"), outcome: "succeeded" },
     { ...nonNvidiaSession("ses_bad"), outcome: "failed" },
@@ -396,6 +467,143 @@ test("supervisor: reconcile schedules recovery for failed Nvidia sessions only",
   assert.equal(h.prompts.length, 1);
   assert.equal(h.prompts[0].sessionID, "ses_old");
   assert.equal(h.prompts[0].text, "resume");
+  // The per-session attempt counter grew on the reconciliation schedule: a later failure resumes at
+  // attempt 1 (waitMs 20), never back at the flat attempt 0.
+  await push(h.stream, { type: "session.execution.failed", data: { sessionID: "ses_old", error: errorOf({ status: 503, message: "overloaded" }), attempt: 0 } });
+  assert.ok(sched.hasTimerMs(20), "attempts grow from the reconciliation schedule (10 -> 20)");
+  await h.teardown();
+});
+
+test("supervisor: reconcile fails safe — bare list, no evidence, terminal, busy, never-run, interrupted", async () => {
+  const sched = makeScheduler();
+  const contexts = new Map<string, Array<Record<string, unknown>>>([
+    ["ses_ok", [{ type: "idle", outcome: "failed", error: errorOf({ status: 429 }) }]],
+    ["ses_terminal", [{ type: "idle", outcome: "failed", error: errorOf({ type: "provider.invalid-request", status: 400, message: "invalid request" }) }]],
+    // ses_unknown has no context evidence at all: must be skipped (never resume an unknown failure).
+    ["ses_non_nvidia", [{ type: "idle", outcome: "failed", error: errorOf({ status: 429 }) }]],
+  ]);
+  const h = await build({
+    scheduler: sched.scheduler,
+    baseWaitMs: 10,
+    now: () => 1000,
+    contexts,
+    listBare: true,
+    seedSessions: [
+      { ...nvidiaSession("ses_ok"), outcome: "failed" },
+      { ...nvidiaSession("ses_unknown"), outcome: "failed" },
+      { ...nvidiaSession("ses_terminal"), outcome: "failed" },
+      { ...nvidiaSession("ses_busy"), outcome: "failed", time: { busy: 200, idle: 100 } },
+      { ...nvidiaSession("ses_never_run") },
+      { ...nvidiaSession("ses_interrupted"), outcome: "interrupted" },
+      { ...nvidiaSession("ses_succeeded"), outcome: "succeeded" },
+      { ...nonNvidiaSession("ses_non_nvidia"), outcome: "failed" },
+    ],
+  } as any);
+  assert.ok(sched.hasTimerMs(10), "only the provably retryable failed Nvidia session is scheduled");
+  assert.ok(!sched.hasTimerMs(20) && !sched.hasTimerMs(40), "no other recovery timers");
+  assert.ok(sched.runTimerByMs(10));
+  assert.equal(h.prompts.length, 1);
+  assert.equal(h.prompts[0].sessionID, "ses_ok", "just the one provable session is resumed");
+  await h.teardown();
+});
+
+test("supervisor: a busy session is never prompted — recovery reschedules instead", async () => {
+  const sched = makeScheduler();
+  const sid = "ses_busy";
+  const h = await build({
+    scheduler: sched.scheduler,
+    baseWaitMs: 10,
+    now: () => 1000,
+    seedSessions: [{ ...nvidiaSession(sid), time: { busy: 200, idle: 100 } }],
+  } as any);
+  await push(h.stream, { type: "session.execution.started", data: { sessionID: sid } });
+  await h.ctx.session.get({ sessionID: sid });
+  await push(h.stream, { type: "session.execution.failed", data: { sessionID: sid, error: errorOf({ status: 429 }), attempt: 0 } });
+  assert.ok(sched.hasTimerMs(10), "recovery scheduled after the failure");
+  assert.ok(sched.runTimerByMs(10));
+  await sleep(0);
+  assert.equal(h.prompts.length, 0, "a busy session is never prompted");
+  assert.ok(sched.hasTimerMs(20), "recovery is rescheduled with the next growing backoff");
+  await h.teardown();
+});
+
+test("supervisor: a rejected prompt is rescheduled on the same session, never dropped", async () => {
+  const sched = makeScheduler();
+  const sid = "ses_reject";
+  const h = await build({ scheduler: sched.scheduler, baseWaitMs: 10, now: () => 1000, promptRejections: 1, seedSessions: [nvidiaSession(sid)] });
+  await push(h.stream, { type: "session.execution.started", data: { sessionID: sid } });
+  await h.ctx.session.get({ sessionID: sid });
+  await push(h.stream, { type: "session.execution.failed", data: { sessionID: sid, error: errorOf({ status: 429 }), attempt: 0 } });
+  assert.ok(sched.runTimerByMs(10));
+  await sleep(0);
+  assert.equal(h.prompts.length, 0, "the rejected prompt did not land");
+  assert.ok(sched.hasTimerMs(20), "recovery rescheduled with the next backoff");
+  assert.ok(sched.runTimerByMs(20));
+  await sleep(0);
+  assert.equal(h.prompts.length, 1, "the retry prompted the same session");
+  assert.equal(h.prompts[0].sessionID, sid);
+  await h.teardown();
+});
+
+test("supervisor: immediate started -> failed with a delayed get is not dropped (race)", async () => {
+  const sched = makeScheduler();
+  const sid = "ses_race";
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  const h = await build({ scheduler: sched.scheduler, baseWaitMs: 10, now: () => 1000, getGate: gate, seedSessions: [nvidiaSession(sid)] });
+  // started and failed land back-to-back while session.get is still pending (the old bug dropped recovery).
+  h.stream.push({ type: "session.execution.started", data: { sessionID: sid } });
+  h.stream.push({ type: "session.execution.failed", data: { sessionID: sid, error: errorOf({ status: 429 }), attempt: 0 } });
+  await sleep(0);
+  assert.ok(!sched.hasTimerMs(10), "no recovery while the get is still pending");
+  release();
+  await sleep(0);
+  await sleep(0);
+  assert.ok(sched.hasTimerMs(10), "the failed event resolves the session info itself and schedules recovery");
+  await h.teardown();
+});
+
+test("supervisor: real global timers resume a failed Nvidia session and teardown clears them", async () => {
+  const sid = "ses_real";
+  const h = await build({ baseWaitMs: 10, maxWaitMs: 40, seedSessions: [nvidiaSession(sid)] }); // no scheduler: real timers
+  try {
+    await push(h.stream, { type: "session.execution.started", data: { sessionID: sid } });
+    await h.ctx.session.get({ sessionID: sid });
+    await push(h.stream, { type: "session.execution.failed", data: { sessionID: sid, error: errorOf({ status: 429 }), attempt: 0 } });
+    await sleep(80);
+    assert.equal(h.prompts.length, 1, "the real global recovery timer fired");
+    assert.equal(h.prompts[0].sessionID, sid);
+    assert.equal(h.prompts[0].text, "resume");
+    await h.teardown();
+    await sleep(60);
+    assert.equal(h.prompts.length, 1, "teardown cleared the real timers (no further prompt)");
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("supervisor: hook and subscription registration failures are logged, never leak or abort recovery", async () => {
+  const sched = makeScheduler();
+  const contexts = new Map<string, Array<Record<string, unknown>>>([
+    ["ses_old", [{ type: "idle", outcome: "failed", error: errorOf({ status: 429 }) }]],
+  ]);
+  const h = await build({
+    scheduler: sched.scheduler,
+    baseWaitMs: 10,
+    now: () => 1000,
+    contexts,
+    hookRejects: true,
+    toolHookRejects: true,
+    subscribeThrows: true,
+    seedSessions: [{ ...nvidiaSession("ses_old"), outcome: "failed" }],
+  } as any);
+  assert.ok(h.logs.some((l: string) => /Fable tool hook registration failed/.test(l)), "a failed Fable registration is logged");
+  assert.ok(h.logs.some((l: string) => /retry hook registration failed/.test(l)), "a failed retry registration is logged");
+  // With no event stream and no retry hook, reconciliation still drives recovery.
+  assert.ok(sched.hasTimerMs(10), "reconciliation still schedules the failed Nvidia session");
+  assert.ok(sched.runTimerByMs(10));
+  await sleep(0);
+  assert.equal(h.prompts.length, 1, "recovery still prompts without the optional registrations");
   await h.teardown();
 });
 

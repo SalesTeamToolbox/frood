@@ -74,9 +74,10 @@
 //   id is resumed with --session after a bounded exponential backoff (ORCH_RESUME_WAIT_MS is the base), inside the
 //   same slot: the manual "nudge it along", automatic. For `*-nvidia` agents the default is unlimited instead of 1;
 //   explicit --resume always wins, and --resume 0 disables recovery. After a quota/rate-limit death the wait is
-//   max(backoff, ORCH_RATE_LIMIT_WAIT_MS): a 429 window is longer than a dropped socket. An Nvidia 429 BEFORE any
-//   output is also retried, fresh (the original prompt, no --session), inside the --resume budget — it is a momentary
-//   rate limit that recovers on its own, so the chain no longer hops off Nvidia (and marks it down) on the first one.
+//   max(backoff, ORCH_RATE_LIMIT_WAIT_MS): a 429 window is longer than a dropped socket. A retryable Nvidia failure
+//   with NO session id (a pre-output 429, drop, provider error or timeout) is retried fresh — the original prompt on
+//   the same agent — because a "Continue…" resume has no session to continue; when a session id exists it is always
+//   preserved and resumed in place. A retryable Nvidia failure never falls through to another pool.
 //   Deterministic failures (unknown/retired model, not-in-plan) and clean finishes never resume. Each resume attempt
 //   gets its own --timeout-min window: there is no total retry/time budget for default Nvidia recovery. Receipt:
 //   resumed [{session, reason, waitMs, seconds}] and attempts (spawns). On a resumed run, errors, first_line and verdict
@@ -354,9 +355,11 @@ export function usage() {
 
 // Agents whose name ends `-nvidia` (worker-nvidia, critic-nvidia) run on Nvidia models whose steps take
 // 2-50 s with silences up to ~5 min, so their stall defaults are tighter: idle-min 6 (the worst healthy
-// silence is ~80 s, so 6 min catches real stalls fast) and resume 3 (repeated nudges inside the same
-// wall-clock budget). Explicit --idle-min / --resume flags always win; non-Nvidia agents keep idle 20 /
-// resume 1. `isNvidiaAgent` is also applied after `--role` expansion (the agent is only known then).
+// silence is ~80 s, so 6 min catches real stalls fast) and resume unlimited — the same session (or the
+// original prompt when no session exists yet) is retried until the task completes, with capped exponential
+// backoff, and never falls through to another pool. Explicit --idle-min / --resume flags always win;
+// non-Nvidia agents keep idle 20 / resume 1. `isNvidiaAgent` is also applied after `--role` expansion (the
+// agent is only known then).
 function isNvidiaAgent(agent) {
   return typeof agent === "string" && /-nvidia$/.test(agent);
 }
@@ -510,7 +513,7 @@ export function args(argv, opts = {}) {
     }
   }
 
-  // Nvidia agents (`*-nvidia`) get tighter stall defaults: idle-min 6, resume 3. Explicit flags win.
+  // Nvidia agents (`*-nvidia`) get tighter stall defaults: idle-min 6 and unlimited resume. Explicit flags win.
   if (isNvidiaAgent(a.agent)) {
     if (!a.idleMinSet) a.idleMin = 6;
     // Unlimited same-session Nvidia recovery: no attempt counter may terminate it. --resume 0 still disables.
@@ -659,9 +662,9 @@ export const gateFree = (a) => !isCcAgent(a.agent) && (/-free$/.test(a.agent) ||
 // The machine-wide provider slot of a cc agent: writers share `cc`, readers share `ccread` (not `cc-read`:
 // providerHeld/providerHolders match the `provider-cc-` prefix, so `cc-read` dirs would count as writer slots).
 export const ccSlotKey = (agent) => (isCcReader(agent) ? "ccread" : "cc");
-// The model a cc agent runs: cc.models[agent]; cc-senior runs Opus (Fable denied by default).
-export function ccModelFor(agent, { fableOver = false } = {}) {
-  if (agent === "cc-senior" && fableOver) return "opus";
+// The model a cc agent runs: cc.models[agent]; cc-senior runs Opus (Fable denied by default, so no Fable-over
+// exception is needed or honoured here).
+export function ccModelFor(agent) {
   return ccModels()[agent] || "sonnet";
 }
 // --tools and permission flags: writers keep cc-worker's argv; readers get no Edit/Write and no acceptEdits.
@@ -1326,6 +1329,7 @@ export function isQuotaError(receipt) {
 
 /** Classify-and-decide for the resume gate above: transient pool-side failures (quota, rate-limit,
  * dropped, provider-error), plus `truncated` for an output-token limit runWorker can resume past. */
+export const RETRYABLE_POOL_REASONS = Object.freeze(new Set(["dropped", "quota", "rate-limit", "provider-error"]));
 export function resumableReason(errors, model = null) {
   const text = errors.join("\n");
   // Output-token truncation (e.g. "Response still truncated after two output token limit
@@ -1337,11 +1341,13 @@ export function resumableReason(errors, model = null) {
   // Deterministic config/auth/invalid-request/forbidden/model-not-found/not-in-plan failures are
   // terminal: never resume and never fall back through them as retryable (R2 blocker: these must
   // not loop forever on a bad model or a rejected request).
-  if (/provider\.invalid-request|provider\.authentication|not in (your )?plan|not-in-plan|model not found|unknown model|\b404\b|forbidden|unauthorized|permission denied|model\.invalid-request/i.test(text)) return null;
+  // A 404 is terminal only in HTTP/status/not-found context: a bare `\b404\b` also matches a log
+  // line ("404 items", "line 404"), which must not turn a retryable drop into a terminal failure.
+  if (/provider\.invalid-request|provider\.authentication|not in (your )?plan|not-in-plan|model not found|unknown model|(?:http|status(?:\s+code)?|error|code)[\s:=#-]*404\b|\b404[\s:]+(?:not found|page not found|no such)|forbidden|unauthorized|permission denied|model\.invalid-request/i.test(text)) return null;
   // The model that was called: Nvidia's real 429 body names no model, so without it classify() reads the 429 as a
   // 1-hour "quota" instead of the short "rate-limit" it is.
   const r = classify(errors, model)?.reason;
-  return r === "dropped" || r === "quota" || r === "rate-limit" || r === "provider-error" ? r : null;
+  return RETRYABLE_POOL_REASONS.has(r) ? r : null;
 }
 
 // Per-ticket Nvidia drop counter: counts receipts in the run dir whose agent is worker-nvidia
@@ -1695,24 +1701,17 @@ async function runChain(a) {
         continue;
       }
     }
-    let down = isDown(poolKey);
+    const down = isDown(poolKey);
     // A pre-existing Nvidia rate-limit mark is another run's momentary 429 on the shared key: it clears
-    // on its own in minutes. Wait it out rather than skip Nvidia or fall back — retryable Nvidia
-    // rate-limit never silently falls through to another pool. Proceed into the supervised runWorker
-    // whose own retry loop is signal-aware (finding: do not cap the wait at ORCH_NVIDIA_MARK_WAIT_MAX_MS
-    // and then skip).
-    let nvidiaMarkWaited = false;
-    if (down && down.reason === "rate-limit" && (providerOf(model) === "nvidia" || isNvidiaAgent(agent))) {
-      const waitMs = Date.parse(down.until) - Date.now();
-      if (waitMs > 0) {
-        chainProgress(`${agent}: Nvidia rate-limit mark, waiting ${Math.ceil(waitMs / 1000)} s for it to clear`);
-        await new Promise((res) => setTimeout(res, waitMs + 1000));
-        notes.push(`waited ${Math.ceil(waitMs / 1000)} s for a Nvidia rate-limit mark to clear`);
-      }
-      down = isDown(poolKey);
-      nvidiaMarkWaited = true;
+    // on its own in minutes. Never skip Nvidia or fall back on it, and do not sleep here either: a fixed
+    // wait is uninterruptible and would stall the launch for the mark's whole retry window. Proceed
+    // straight into the supervised runWorker, whose own resume loop is signal-aware and backs off on the
+    // next 429.
+    const nvidiaRateMark = Boolean(down) && down.reason === "rate-limit" && (providerOf(model) === "nvidia" || isNvidiaAgent(agent));
+    if (nvidiaRateMark) {
+      notes.push(`proceeded past a Nvidia rate-limit mark (until ${down.until}); the run backs off on a 429`);
     }
-    if (down && !nvidiaMarkWaited) {
+    if (down && !nvidiaRateMark) {
       hops.push({ agent, model, skipped: true, reason: `${down.reason} until ${down.until}` });
       continue;
     }
@@ -1743,6 +1742,12 @@ async function runChain(a) {
       break;
     }
     markPool(cls);
+    // A retryable Nvidia failure never takes a fallback hop: the same session resumes until the task
+    // completes (terminal failures may still move down the chain). `--resume 0`/a finite cap only stops
+    // the resuming — it does not license a silent model switch, so stop the chain here too.
+    if (RETRYABLE_POOL_REASONS.has(cls.reason) && (isNvidiaAgent(r.agent ?? agent) || isNvidiaModel(r.model ?? model))) {
+      break;
+    }
     if (i === chain.length - 1) break; // nothing left to move to: this failure is the result
     hops.push({ agent, model, session: r.session, error: (r.errors[0] || "").slice(0, 200) });
     chainProgress(`fallback ${chain[i + 1]} (${maskSecrets(cls.reason || "pool error")})`);
@@ -1951,7 +1956,11 @@ export async function runWorker(a) {
   // Sleep inhibitor: while a run is active (slots held → attempt loop's end, resumes included) hold a
   // systemd inhibitor that blocks idle sleep and lid-switch sleep only. Skipped on Windows/macOS and with
   // ORCH_NO_INHIBIT=1; a missing `systemd-inhibit` (or any failed spawn) warns once on stderr and the run
-  // continues. Ends by itself after timeout + grace + 5 minutes even if oc-worker dies (D2).
+  // continues. Ends by itself after timeout + grace + 5 minutes even if oc-worker dies (D2). Nothing reaps
+  // an active run from this: the run registry is display-only (activeRuns is read by status/dashboard, it
+  // never kills), and the inhibitor is a sleep blocker with its own expiry — an unlimited recovery that
+  // outlives that window merely stops blocking sleep; the run itself keeps going and its per-attempt
+  // timeout window is unchanged.
   const releaseInhibitor = () => {
     if (inhibitorChild) {
       try { inhibitorChild.kill("SIGTERM"); } catch {}
@@ -2101,6 +2110,11 @@ export async function runWorker(a) {
   const events = fs.createWriteStream(out + ".events.jsonl"); // appended across attempts
   const idleMin = a.idleMin ?? 20;
   const resumeMax = a.resume ?? 1;
+  // Nvidia recovery runs are unlimited by default and each attempt restarts its own timeout window, so the
+  // dashboard must measure OVERDUE from the current attempt, not from the run's first start (a healthy
+  // unlimited run is long-lived by design). Registered here so the registry row says so explicitly.
+  const isNvidiaRun = !isCc && (isNvidiaModel(wanted) || isNvidiaAgent(a.agent));
+  if (resumeMax === Infinity && isNvidiaRun) run.touch({ unlimited: true, attemptStarted: Date.now() });
 
   // Read-only guard: prepare scratch dir and footer before first attempt
   let isReadOnly = READONLY_AGENT_RE.test(a.agent) && !process.env.ORCH_NO_READONLY_GUARD;
@@ -2235,7 +2249,7 @@ export async function runWorker(a) {
       let buf = "";
       // OpenCode retries a 429 itself (up to ~11 times) before an attempt fails, so a saturated key can throttle a run
       // for hours without one failed attempt. Feed those retries to the machine-wide Nvidia cap, throttled per run.
-      const nvRun = !isCc && (isNvidiaModel(wanted) || isNvidiaAgent(a.agent));
+      const nvRun = isNvidiaRun;
       const retryRecordMs = Number(process.env.ORCH_NVIDIA_RETRY_RECORD_MS ?? 60_000);
       let retryRecordedAt = -Infinity;
       child.stdout.on("data", (d) => {
@@ -2437,6 +2451,10 @@ export async function runWorker(a) {
       // Nvidia recovery, so the deadline is restarted on every resume.
       effectiveDeadline = Date.now() + a.timeoutMin * 60000;
       const t0 = Date.now();
+      // Every attempt restarts the per-attempt clock: the registry's OVERDUE check uses it instead of the
+      // run's first start, so an unlimited Nvidia recovery that is healthy between attempts is never
+      // OVERDUE (there is still no total retry/time budget).
+      run.touch({ attemptStarted: t0 });
       r = await attempt(cli);
       // Worktree fence: scan this attempt's events for exact escapes; check main for suspected dirt.
       try {
@@ -2476,8 +2494,9 @@ export async function runWorker(a) {
         resumeReason = null;
       }
       const interrupted = resumeReason != null;
+      const nvidiaRun = isNvidiaModel(wanted) || isNvidiaAgent(a.agent);
       // An Nvidia rate limit shrinks the machine-wide Nvidia cap for the next admissions (slots.mjs nvidiaCap).
-      if ((isNvidiaModel(wanted) || isNvidiaAgent(a.agent)) && (resumeReason === "quota" || resumeReason === "rate-limit")) {
+      if (nvidiaRun && (resumeReason === "quota" || resumeReason === "rate-limit")) {
         try { recordNvidia429(slotDir()); } catch {}
       }
       // Capped exponential backoff over the number of prior resumes, so the unlimited loop never
@@ -2493,21 +2512,23 @@ export async function runWorker(a) {
       // prior text output: the resume message carries the Mandate context (git status/diff). Stalled runs
       // (any agent) may also be resumed silently with a session. A pre-output non-Nvidia retryable failure
       // (e.g. quota) falls back through the chain instead of resuming.
-      const canResumeSilent = r.killReason === "stalled"
-        || ((isNvidiaModel(wanted) || isNvidiaAgent(a.agent)) && Boolean(sum.session));
-      // An Nvidia 429 before any output is a momentary rate limit (other runs hold the key's budget), not an outage:
-      // it recovers on its own. Wait it out and start the SAME agent fresh (the original prompt; a "Continue…" resume
-      // would carry no Mandate) instead of marking Nvidia down and hopping to a pool that may really be exhausted.
-      // No attempt counter may terminate this recovery: a 429 that persists is retried on the same session until it
-      // succeeds or the owner interrupts; it never falls through to the chain.
-      const freshRetry429 = !sig.name && resumeReason === "rate-limit" && (isNvidiaModel(wanted) || isNvidiaAgent(a.agent)) && !sum.all.trim()
-        && resumed.length < resumeMax;
-      if (freshRetry429) {
-        resumed.push({ session: sum.session || null, reason: "nvidia 429 before output — fresh retry", waitMs, seconds: Math.round((Date.now() - t0) / 1000) });
-        progressEmit(`retry ${a.agent} (nvidia 429, waiting ${Math.round(waitMs / 1000)} s)`);
+      const canResumeSilent = r.killReason === "stalled" || (nvidiaRun && Boolean(sum.session));
+      // A retryable Nvidia failure with NO session at all (a pre-output 429, drop, provider error or
+      // timeout) cannot resume in place: rerun the ORIGINAL prompt on the SAME agent, with the same
+      // capped backoff and the same unlimited default. It never hops to another pool. When a session id
+      // DOES exist it is preserved: the normal same-session resume path below runs instead, so a 429 that
+      // arrives before any output still continues that session rather than restarting it.
+      const freshRetry = !sig.name && nvidiaRun && Boolean(resumeReason) && !sum.session
+        && (resumeMax === Infinity || resumed.length < resumeMax);
+      if (freshRetry) {
+        const whyFresh = resumeReason === "rate-limit" || resumeReason === "quota"
+          ? "nvidia 429 before output — fresh retry"
+          : `nvidia ${resumeReason} before any session — fresh retry`;
+        resumed.push({ session: null, reason: whyFresh, waitMs, seconds: Math.round((Date.now() - t0) / 1000) });
+        progressEmit(`retry ${a.agent} (${maskSecrets(whyFresh)}, waiting ${Math.round(waitMs / 1000)} s)`);
         if (waitMs > 0) await new Promise((res) => { const t = setTimeout(res, waitMs); sig.wake = () => { clearTimeout(t); res(); }; });
         sig.wake = null;
-        cli = cliFor(a.session, base);
+        cli = cliFor(a.session, base); // the original prompt (a.session is only the caller's --session, if any)
         continue;
       }
       // No total retry/time budget: only owner interruption, a non-retryable failure, missing output/session,
@@ -2851,8 +2872,10 @@ function lastOutMs(run) {
 /**
  * One status row per registered run. States: RUNNING (producing), STARTING (no
  * output yet), QUIET (silent past its idle limit — the killer should fire on its
- * next poll), OVERDUE (alive past its timeout budget — the wrapper should have
- * exited), HEARTBEAT-STALE (wrapper alive but not ticking its 20s heartbeat),
+ * next poll), OVERDUE (alive past its current attempt's timeout budget — the
+ * wrapper should have exited; a resumed run's clock restarts each attempt, so an
+ * unlimited Nvidia recovery is only overdue when the attempt it is in overruns),
+ * HEARTBEAT-STALE (wrapper alive but not ticking its 20s heartbeat),
  * STALE (wrapper pid gone — a crash that skipped end()), QUEUED (registered, waiting for a slot:
  * never OVERDUE/QUIET, since its clock has not started). Read-only.
  */
@@ -2864,6 +2887,10 @@ export function activeRuns(now = Date.now()) {
     const outAge = outMs == null ? null : now - outMs;
     const idleMin = Number.isInteger(r.idleMin) ? r.idleMin : null;
     const timeoutMin = Number.isInteger(r.timeoutMin) ? r.timeoutMin : null;
+    // OVERDUE measures the CURRENT attempt: a resumed run (unlimited Nvidia recovery by default) restarts its
+    // timeout window and touches `attemptStarted` on every attempt, so total elapsed time never marks a healthy
+    // long-lived recovery overdue. Older registry rows without `attemptStarted` keep the start-based check.
+    const attemptStart = Number.isFinite(r.attemptStarted) ? r.attemptStarted : r.started;
     let state = "RUNNING";
     let detail = "";
     if (!pidAlive) {
@@ -2874,9 +2901,9 @@ export function activeRuns(now = Date.now()) {
       // so it is never OVERDUE/QUIET — the wait itself is the expected state.
       state = "QUEUED";
       detail = `waiting for a slot since ${fmtDur(now - (r.queuedSince || r.started || now))}`;
-    } else if (timeoutMin != null && timeoutMin > 0 && Number.isFinite(r.started) && now - r.started > timeoutMin * 60000) {
+    } else if (timeoutMin != null && timeoutMin > 0 && Number.isFinite(attemptStart) && now - attemptStart > timeoutMin * 60000) {
       state = "OVERDUE";
-      detail = `over timeout-min ${timeoutMin}m budget`;
+      detail = `over timeout-min ${timeoutMin}m budget${r.attemptStarted ? " (current attempt)" : ""}`;
     } else if (hbAge != null && hbAge > 120000) {
       state = "HEARTBEAT-STALE";
       detail = `no heartbeat for ${fmtDur(hbAge)} (ticks every 20s)`;
@@ -2906,7 +2933,7 @@ export function paceDecision(text) {
     if (!d || typeof d !== "object" || !d.cc_pace || typeof d.cc_pace !== "object") return null;
     const chain = Array.isArray(d.chain) && d.chain.every((x) => typeof x === "string") ? d.chain : null;
     const goPaceRec = d.go_pace && typeof d.go_pace === "object" ? goPaceRecord(d.go_pace) : goPaceRecord(null); // absent/junk => unknown record, still valid
-    return { cc_pace: ccPaceRecord(d.cc_pace, d.cc_pace.prepended === true, d.cc_pace.role), go_pace: goPaceRec, chain, ...(d.fable_over === true ? { fable_over: true } : {}) };
+    return { cc_pace: ccPaceRecord(d.cc_pace, d.cc_pace.prepended === true, d.cc_pace.role), go_pace: goPaceRec, chain };
   } catch {
     return null;
   }
@@ -2928,7 +2955,7 @@ export function detachRun(a, argv) {
   const errFd = fs.openSync(log, "w");
   const outFd = fs.openSync(stdoutFile, "w");
   // The pace decision travels to the child (ORCH_PACE_DECISION): one read, one chain, one receipt value.
-  const decision = a.ccPace ? { ORCH_PACE_DECISION: JSON.stringify({ cc_pace: a.ccPace, go_pace: a.goPace, chain: a.role ? [a.agent, ...(a.fallback || [])] : null, ...(a.fableOver ? { fable_over: true } : {}) }) } : {};
+  const decision = a.ccPace ? { ORCH_PACE_DECISION: JSON.stringify({ cc_pace: a.ccPace, go_pace: a.goPace, chain: a.role ? [a.agent, ...(a.fallback || [])] : null }) } : {};
   const child = spawn(process.execPath, [fileURLToPath(import.meta.url), ...argv], { detached: true, stdio: ["ignore", outFd, errFd], env: { ...process.env, ORCH_DETACHED_CHILD: "1", ...decision }, windowsHide: true });
   fs.closeSync(errFd);
   fs.closeSync(outFd);
@@ -3035,9 +3062,6 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   }
   a.ccPace = inherited ? inherited.cc_pace : ccPaceRecord(pace(), a.pacePrepended === true, a.role ?? null);
   a.goPace = inherited ? inherited.go_pace : goPaceRecord(goPace(), a.goRoute); // the launch's one Go pace read, on every receipt
-  // cc-senior runs Opus (Fable denied by default); fableOver is recorded for detached-child handoff via
-  // ORCH_PACE_DECISION but does not change the model cc-senior runs.
-  a.fableOver = inherited ? inherited.fable_over === true : pace()?.fable?.state === "over";
   // Resolve the fixed/dynamic slot decision once at startup; a usage error exits 2.
   let slotCfg;
   try {

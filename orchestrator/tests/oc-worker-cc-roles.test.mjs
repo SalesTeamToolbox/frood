@@ -103,10 +103,9 @@ test("cc agents: default cc.models keys; readers are cc-critic/cc-senior; slot k
   assert.deepEqual(["cc-worker", "cc-worker-strong", "cc-critic", "cc-senior"].map(isCcReader), [false, false, true, true]);
   assert.deepEqual(["cc-worker", "cc-worker-strong", "cc-critic", "cc-senior"].map(ccSlotKey), ["cc", "cc", "ccread", "ccread"]);
   assert.ok(!"ccread".startsWith("cc-"), "ccread is not under the provider-cc- prefix");
-  // Default cc senior review moves to Opus; fableOver no longer changes it (Fable denied by default).
+  // Default cc senior review moves to Opus; there is no Fable-over branch any more (Fable denied by default).
   assert.equal(ccModelFor("cc-senior"), "opus");
-  assert.equal(ccModelFor("cc-senior", { fableOver: true }), "opus");
-  assert.equal(ccModelFor("cc-critic", { fableOver: true }), "sonnet");
+  assert.equal(ccModelFor("cc-critic"), "sonnet");
   assert.deepEqual(ccToolArgs("cc-worker"), WRITER_TOOLS);
   assert.deepEqual(ccToolArgs("cc-worker-strong"), WRITER_TOOLS);
   assert.ok(isCcPool("cc-critic") && !isCcPool("ccread") && !isCcPool("opencode-go/x"));
@@ -138,11 +137,12 @@ test("cc.models from usage-limits.json merges over the default; capReader reads 
   }
 });
 
-test("paceDecision carries fable_over only when set (the round-trip without it is unchanged)", () => {
+test("paceDecision round-trips cc_pace/go_pace/chain and drops legacy fable_over", () => {
   const cc_pace = { state: "on", weekly: 1, projected: 2, at: "t", prepended: false, role: null, shadow: null };
   const go_pace = { state: "unknown", mode: null, line: null, at: null, reason: null, reordered: false, would_chain: null };
   assert.deepEqual(paceDecision(JSON.stringify({ cc_pace, chain: null })), { cc_pace, go_pace, chain: null });
-  assert.deepEqual(paceDecision(JSON.stringify({ cc_pace, chain: null, fable_over: true })), { cc_pace, go_pace, chain: null, fable_over: true });
+  // A detached child from an older launcher may still carry fable_over; it is ignored (not part of the decision).
+  assert.deepEqual(paceDecision(JSON.stringify({ cc_pace, chain: null, fable_over: true })), { cc_pace, go_pace, chain: null });
 });
 
 // ---- end to end through the fake claude ----
@@ -207,7 +207,7 @@ test("cc-senior: opus by default regardless of pace (Fable denied by default)", 
     fs.writeFileSync(p, `console.log(JSON.stringify({ state: "on", weekly: 1, projected: 2, at: "t", fable: { state: ${JSON.stringify(fable)} } }));\n`);
     return p;
   };
-  // pace fable over: cc-senior still opus (Fable denied by default; the fableOver fast-path is gone)
+  // pace fable over: cc-senior still opus (Fable denied by default; there is no Fable-over model branch)
   const over = runSync(home, "cc-senior", "so", [], { ORCH_NO_PACE: undefined, ORCH_PACE_BIN: pace("over") });
   assert.equal(over.status, 0, over.stderr);
   assert.equal(val(over.argv, "--model"), "opus");
