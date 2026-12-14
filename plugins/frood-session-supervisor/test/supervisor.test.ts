@@ -41,7 +41,7 @@ class FakeEventStream implements AsyncIterableIterator<V2Event> {
 }
 
 function nvidiaSession(id: string): SessionInfo {
-  return { id, agent: "worker-nvidia", model: { id: "nvidia/nemotron-3.5-super-vl-120b-a12b", providerID: "nvidia" }, outcome: "succeeded" };
+  return { id, agent: "worker-nvidia", model: { id: "nvidia/nemotron-3.5-super-vl-120b-a12b", providerID: "nvidia" } };
 }
 function nonNvidiaSession(id: string): SessionInfo {
   return { id, agent: "worker", model: { id: "opencode-go/mimo-v2.6-flash", providerID: "opencode-go" }, outcome: "succeeded" };
@@ -58,7 +58,16 @@ function makeScheduler() {
       clearTimeout: (h: { cancel?: () => void }) => { h.cancel?.(); },
     },
     timers,
-    runTimerByMs: (ms: number) => { for (const [i, t] of timers) { if (t.ms === ms) { timers.delete(i); t.fn(); return true; } } return false; },
+    runTimerByMs: async (ms: number) => {
+      for (const [i, t] of timers) {
+        if (t.ms === ms) {
+          timers.delete(i);
+          await t.fn();
+          return true;
+        }
+      }
+      return false;
+    },
     allMs: () => [...timers.values()].map((t) => t.ms),
     hasTimerMs: (ms: number) => [...timers.values()].some((t) => t.ms === ms),
     lastTimerId: () => (timers.size ? Math.max(...timers.keys()) : -1),
@@ -146,8 +155,8 @@ function makeCtx(opts: CtxOpts = {}): CtxLike & {
 async function push(stream: FakeEventStream, event: V2Event): Promise<void> {
   stream.push(event);
   // Flush enough microtasks for the async session.get + .then + event-loop processing to settle.
-  // A larger flush count tolerates concurrent test execution sharing the microtask queue.
-  for (let i = 0; i < 30; i++) await Promise.resolve();
+  // Tests run concurrently and share the microtask queue, so flush generously.
+  for (let i = 0; i < 50; i++) await Promise.resolve();
 }
 
 function errorOf(opts: { type?: string; status?: number | null; message?: string; retryAfterMs?: number } = {}): StructuredError {
@@ -177,11 +186,18 @@ async function build(opts: CtxOpts & { baseWaitMs?: number; maxWaitMs?: number; 
   };
   pendingTeardowns.add(teardown);
   // Flush enough microtasks for setup-time reconciliation and hook registrations to complete.
-  for (let i = 0; i < 100; i++) await h.flush();
+  for (let i = 0; i < 500; i++) await h.flush();
   return { ...h, teardown } as any;
 }
-
 const sleep = (ms: number) => new Promise<void>((res) => setTimeout(res, ms));
+
+// Run a timer and flush microtasks so async onFire (prompt, dedup, etc.) completes before assertions.
+async function runTimer(sched: ReturnType<typeof makeScheduler>, ms: number) {
+  await sched.runTimerByMs(ms);
+  // Flush many microtasks so async onFire (prompt, dedup, etc.) completes before assertions.
+  // Tests run concurrently and share the microtask queue, so flush generously.
+  for (let i = 0; i < 100; i++) await Promise.resolve();
+}
 
 // ---------------------------------------------------------------------------
 // unit predicates
@@ -327,7 +343,7 @@ test("supervisor: retry hook sets event.decision with growing delay and provider
 test("supervisor: 4 retryable Nvidia failures schedule 4 same-session resumes, backoff grows, success cancels", async () => {
   const sched = makeScheduler();
   const sid = "ses_nv";
-  const h = await build({ scheduler: sched.scheduler, baseWaitMs: 10, maxWaitMs: 1000, now: () => 1000, seedSessions: [nvidiaSession(sid)] });
+  const h = await build({ scheduler: sched.scheduler, baseWaitMs: 10, maxWaitMs: 1000, now: () => 1000, seedSessions: [{ ...nvidiaSession(sid), outcome: "failed" }] });
   await push(h.stream, { type: "session.execution.started", data: { sessionID: sid } });
   // session.get returns the seeded Nvidia session, populating sessionInfo for Nvidia scoping.
   await h.ctx.session.get({ sessionID: sid });
@@ -341,7 +357,7 @@ test("supervisor: 4 retryable Nvidia failures schedule 4 same-session resumes, b
   assert.ok(sched.hasTimerMs(10));
   expectWaitMs(10);
   // Run the recovery timer (10ms) -> resumed run prompts "resume" once on the same session.
-  assert.ok(sched.runTimerByMs(10));
+  await runTimer(sched, 10);
   assert.equal(h.prompts.length, 1);
   assert.equal(h.prompts[0].sessionID, sid);
   assert.equal(h.prompts[0].text, "resume");
@@ -351,7 +367,7 @@ test("supervisor: 4 retryable Nvidia failures schedule 4 same-session resumes, b
   assert.ok(sched.hasTimerMs(20));
   assert.ok(!sched.hasTimerMs(10), "old recovery timer cancelled by dedup");
   expectWaitMs(20);
-  assert.ok(sched.runTimerByMs(20));
+  await runTimer(sched, 20);
   assert.equal(h.prompts.length, 2);
 
   // Failure 3 (attempt 2): waitMs 40.
@@ -359,7 +375,7 @@ test("supervisor: 4 retryable Nvidia failures schedule 4 same-session resumes, b
   assert.ok(sched.hasTimerMs(40));
   assert.ok(!sched.hasTimerMs(20));
   expectWaitMs(40);
-  assert.ok(sched.runTimerByMs(40));
+  await runTimer(sched, 40);
   assert.equal(h.prompts.length, 3);
 
   // Failure 4 (attempt 3): waitMs 80. No fallback hop ever occurs (only sid prompts).
@@ -367,9 +383,7 @@ test("supervisor: 4 retryable Nvidia failures schedule 4 same-session resumes, b
   assert.ok(sched.hasTimerMs(80));
   assert.ok(!sched.hasTimerMs(40));
   expectWaitMs(80);
-  assert.ok(sched.runTimerByMs(80));
-  await Promise.resolve();
-  await Promise.resolve();
+  await runTimer(sched, 80);
   assert.equal(h.prompts.length, 4, ">=4 recoveries (4 here)");
   for (const p of h.prompts) {
     assert.equal(p.sessionID, sid, "every resume on the same session once established");
@@ -421,7 +435,7 @@ test("supervisor: watchdog interrupts a stalled Nvidia session then schedules sa
   const clock = mutableNow(1000);
   const sched = makeScheduler();
   const sid = "ses_stall";
-  const h = await build({ scheduler: sched.scheduler, now: clock.get, baseWaitMs: 10, maxWaitMs: 1000, idleMin: 6, seedSessions: [nvidiaSession(sid)] } as any);
+  const h = await build({ scheduler: sched.scheduler, now: clock.get, baseWaitMs: 10, maxWaitMs: 1000, idleMin: 6, seedSessions: [{ ...nvidiaSession(sid), outcome: "failed" }] } as any);
   await push(h.stream, { type: "session.execution.started", data: { sessionID: sid } });
   // session.get returns the seeded session, populating sessionInfo for Nvidia scoping.
   await h.ctx.session.get({ sessionID: sid });
@@ -431,17 +445,12 @@ test("supervisor: watchdog interrupts a stalled Nvidia session then schedules sa
   // Advance the clock past the 6-min idle threshold while the session stays silent.
   clock.set(1000 + 7 * 60_000);
   // Run the watchdog timer (5000ms): interrupts the stalled Nvidia session and schedules a resume.
-  assert.ok(sched.runTimerByMs(5000), "watchdog timer should exist");
-  // The watchdog tick is async (it awaits interrupt), so flush before asserting the scheduled resume.
-  await Promise.resolve();
-  await Promise.resolve();
+  await runTimer(sched, 5000);
   assert.equal(h.interrupts.length, 1, "watchdog interrupted the stalled Nvidia session");
   assert.equal(h.interrupts[0].sessionID, sid);
   assert.ok(sched.hasTimerMs(10), "watchdog scheduled a same-session recovery (10ms)");
   // Run the recovery timer -> resume prompt on the same session.
-  assert.ok(sched.runTimerByMs(10));
-  await Promise.resolve();
-  await Promise.resolve();
+  await runTimer(sched, 10);
   assert.equal(h.prompts.length, 1);
   assert.equal(h.prompts[0].sessionID, sid);
   assert.equal(h.prompts[0].text, "resume");
@@ -467,7 +476,7 @@ test("supervisor: reconcile schedules recovery for failed Nvidia sessions only",
   // Reconcile ran at setup; only the failed Nvidia session gets a recovery timer (watchdog is 5000ms).
   assert.ok(sched.hasTimerMs(10), "reconcile schedules the failed Nvidia session (10ms)");
   assert.ok(!sched.hasTimerMs(20) && !sched.hasTimerMs(40) && !sched.hasTimerMs(80), "no extra recovery timers");
-  assert.ok(sched.runTimerByMs(10));
+  await runTimer(sched, 10);
   assert.equal(h.prompts.length, 1);
   assert.equal(h.prompts[0].sessionID, "ses_old");
   assert.equal(h.prompts[0].text, "resume");
@@ -505,7 +514,7 @@ test("supervisor: reconcile fails safe — bare list, no evidence, terminal, bus
   } as any);
   assert.ok(sched.hasTimerMs(10), "only the provably retryable failed Nvidia session is scheduled");
   assert.ok(!sched.hasTimerMs(20) && !sched.hasTimerMs(40), "no other recovery timers");
-  assert.ok(sched.runTimerByMs(10));
+  await runTimer(sched, 10);
   assert.equal(h.prompts.length, 1);
   assert.equal(h.prompts[0].sessionID, "ses_ok", "just the one provable session is resumed");
   await h.teardown();
@@ -524,7 +533,7 @@ test("supervisor: a busy session is never prompted — recovery reschedules inst
   await h.ctx.session.get({ sessionID: sid });
   await push(h.stream, { type: "session.execution.failed", data: { sessionID: sid, error: errorOf({ status: 429 }), attempt: 0 } });
   assert.ok(sched.hasTimerMs(10), "recovery scheduled after the failure");
-  assert.ok(sched.runTimerByMs(10));
+  await runTimer(sched, 10);
   await sleep(0);
   assert.equal(h.prompts.length, 0, "a busy session is never prompted");
   assert.ok(sched.hasTimerMs(20), "recovery is rescheduled with the next growing backoff");
@@ -538,11 +547,11 @@ test("supervisor: a rejected prompt is rescheduled on the same session, never dr
   await push(h.stream, { type: "session.execution.started", data: { sessionID: sid } });
   await h.ctx.session.get({ sessionID: sid });
   await push(h.stream, { type: "session.execution.failed", data: { sessionID: sid, error: errorOf({ status: 429 }), attempt: 0 } });
-  assert.ok(sched.runTimerByMs(10));
+  await runTimer(sched, 10);
   await sleep(0);
   assert.equal(h.prompts.length, 0, "the rejected prompt did not land");
   assert.ok(sched.hasTimerMs(20), "recovery rescheduled with the next backoff");
-  assert.ok(sched.runTimerByMs(20));
+  await runTimer(sched, 20);
   await sleep(0);
   assert.equal(h.prompts.length, 1, "the retry prompted the same session");
   assert.equal(h.prompts[0].sessionID, sid);
@@ -554,7 +563,7 @@ test("supervisor: immediate started -> failed with a delayed get is not dropped 
   const sid = "ses_race";
   let release!: () => void;
   const gate = new Promise<void>((r) => { release = r; });
-  const h = await build({ scheduler: sched.scheduler, baseWaitMs: 10, now: () => 1000, getGate: gate, seedSessions: [nvidiaSession(sid)] });
+  const h = await build({ scheduler: sched.scheduler, baseWaitMs: 10, now: () => 1000, getGate: gate, seedSessions: [{ ...nvidiaSession(sid), outcome: "failed" }] });
   // started and failed land back-to-back while session.get is still pending (the old bug dropped recovery).
   h.stream.push({ type: "session.execution.started", data: { sessionID: sid } });
   h.stream.push({ type: "session.execution.failed", data: { sessionID: sid, error: errorOf({ status: 429 }), attempt: 0 } });
@@ -569,7 +578,7 @@ test("supervisor: immediate started -> failed with a delayed get is not dropped 
 
 test("supervisor: real global timers resume a failed Nvidia session and teardown clears them", async () => {
   const sid = "ses_real";
-  const h = await build({ baseWaitMs: 10, maxWaitMs: 40, seedSessions: [nvidiaSession(sid)] }); // no scheduler: real timers
+  const h = await build({ baseWaitMs: 10, maxWaitMs: 40, seedSessions: [{ ...nvidiaSession(sid), outcome: "failed" }] }); // no scheduler: real timers
   try {
     await push(h.stream, { type: "session.execution.started", data: { sessionID: sid } });
     await h.ctx.session.get({ sessionID: sid });
@@ -605,7 +614,7 @@ test("supervisor: hook and subscription registration failures are logged, never 
   assert.ok(h.logs.some((l: string) => /retry hook registration failed/.test(l)), "a failed retry registration is logged");
   // With no event stream and no retry hook, reconciliation still drives recovery.
   assert.ok(sched.hasTimerMs(10), "reconciliation still schedules the failed Nvidia session");
-  assert.ok(sched.runTimerByMs(10));
+  await runTimer(sched, 10);
   await sleep(0);
   assert.equal(h.prompts.length, 1, "recovery still prompts without the optional registrations");
   await h.teardown();
@@ -618,7 +627,7 @@ test("supervisor: hook and subscription registration failures are logged, never 
 test("supervisor: owner interrupt prevents resume", async () => {
   const sched = makeScheduler();
   const sid = "ses_nv";
-  const h = await build({ scheduler: sched.scheduler, baseWaitMs: 10, now: () => 1000, seedSessions: [nvidiaSession(sid)] } as any);
+  const h = await build({ scheduler: sched.scheduler, baseWaitMs: 10, now: () => 1000, seedSessions: [{ ...nvidiaSession(sid), outcome: "failed" }] } as any);
   await push(h.stream, { type: "session.execution.started", data: { sessionID: sid } });
   // session.get returns the seeded session, populating sessionInfo for Nvidia scoping.
   await h.ctx.session.get({ sessionID: sid });
@@ -638,29 +647,54 @@ test("supervisor: owner interrupt prevents resume", async () => {
 test("supervisor: two concurrent instances sharing a lock dir admit only one resume", async () => {
   const sched1 = makeScheduler();
   const sched2 = makeScheduler();
-  const sharedLockDir = fs.mkdtempSync("r4-lock-");
+  const sharedLockDir = fs.mkdtempSync("r5-lock-");
   const sid = "ses_shared";
   const now = () => 1000;
-  // Build two independent supervisors on the same session, same lock dir.
+  const contexts = new Map<string, Array<Record<string, unknown>>>([
+    [sid, [{ type: "idle", outcome: "failed", error: errorOf({ status: 429 }) }]],
+  ]);
+  // Seed with no outcome so reconcile (which runs at setup) skips it — we want onFailed, not reconcile,
+  // to drive the recovery schedule. Both instances share the same lock dir and context.
   const h1 = await build({
     scheduler: sched1.scheduler, baseWaitMs: 10, maxWaitMs: 1000, now,
-    lockDir: sharedLockDir, seedSessions: [nvidiaSession(sid)],
+    lockDir: sharedLockDir, contexts, seedSessions: [nvidiaSession(sid)],
   } as any);
   const h2 = await build({
-    scheduler: makeScheduler().scheduler, baseWaitMs: 10, maxWaitMs: 1000, now,
-    lockDir: sharedLockDir, seedSessions: [nvidiaSession(sid)],
+    scheduler: sched2.scheduler, baseWaitMs: 10, maxWaitMs: 1000, now,
+    lockDir: sharedLockDir, contexts, seedSessions: [nvidiaSession(sid)],
   } as any);
   await push(h1.stream, { type: "session.execution.started", data: { sessionID: sid } });
+  await push(h2.stream, { type: "session.execution.started", data: { sessionID: sid } });
   await h1.ctx.session.get({ sessionID: sid });
-  await push(h1.stream, { type: "session.execution.failed", data: { sessionID: sid, error: errorOf({ status: 429 }), attempt: 0 } });
-  // Both instances fire their recovery timers concurrently; only one may prompt.
-  assert.ok(sched1.hasTimerMs(10));
-  sched2.runTimerByMs(10);
-  sched1.runTimerByMs(10);
-  await sleep(0);
-  // Exactly one instance prompt the session (the other skipped due to lock contention).
+  await h2.ctx.session.get({ sessionID: sid });
+  // Both supervisors see the same failed event for the same session.
+  const h1OnFailed = h1.hookHandlers.get("session.execution.failed");
+  const h2OnFailed = h2.hookHandlers.get("session.execution.failed");
+  await h1OnFailed(sid, errorOf({ status: 429 }));
+  await h2OnFailed(sid, errorOf({ status: 429 }));
+  // Both instances have pending recovery timers.
+  assert.ok(sched1.hasTimerMs(10), "h1 has a pending recovery timer");
+  assert.ok(sched2.hasTimerMs(10), "h2 has a pending recovery timer");
+  // Fire both timers concurrently: both onFire functions start before either completes, so the lock
+  // held by the first blocks the second. Exactly one prompt.
+  const p1 = runTimer(sched1, 10);
+  const p2 = runTimer(sched2, 10);
+  await p1;
+  await p2;
   assert.equal(h1.prompts.length + h2.prompts.length, 1,
     `expected exactly one resume prompt, got ${h1.prompts.length + h2.prompts.length}`);
+  const winner = h1.prompts.length === 1 ? h1 : h2;
+  const loser = h1.prompts.length === 0 ? h1 : h2;
+  const winnerSched = h1.prompts.length === 1 ? sched1 : sched2;
+  const loserSched = h1.prompts.length === 0 ? sched1 : sched2;
+  // Winner's recovery timer was consumed (it prompted). Loser's timer was consumed by runTimer but
+  // onFire rescheduled (lock was held), so the loser has a pending timer with the next backoff.
+  assert.ok(!winnerSched.hasTimerMs(10), "winner has no remaining recovery timer");
+  assert.ok(loserSched.hasTimerMs(20), "loser rescheduled after lock contention");
+  // Loser recovers on the next timer fire (a later retryable failure). Lock is now free.
+  await runTimer(loserSched, 20);
+  assert.equal(h1.prompts.length + h2.prompts.length, 2,
+    `loser recovered on second attempt, got ${h1.prompts.length + h2.prompts.length} prompts total`);
   await h1.teardown();
   await h2.teardown();
   fs.rmSync(sharedLockDir, { recursive: true, force: true });
@@ -681,7 +715,7 @@ test("supervisor: latest user resume in context => zero new prompts", async () =
   // Reconciliation skips sessions without retryable error evidence; even if a timer
   // were scheduled, the dedup at fire-time would see the user "resume" and not prompt.
   assert.ok(!sched.hasTimerMs(10), "reconciliation skips session without retryable error evidence");
-  sched.runTimerByMs(10);
+  await runTimer(sched, 10);
   await sleep(0);
   assert.equal(h.prompts.length, 0, "existing user resume prevents a duplicate prompt");
   await h.teardown();
@@ -698,7 +732,7 @@ test("supervisor: busy session => reschedule, no prompt", async () => {
   await h.ctx.session.get({ sessionID: sid });
   await push(h.stream, { type: "session.execution.failed", data: { sessionID: sid, error: errorOf({ status: 429 }), attempt: 0 } });
   assert.ok(sched.hasTimerMs(10), "recovery scheduled after failure");
-  sched.runTimerByMs(10);
+  await runTimer(sched, 10);
   await sleep(0);
   assert.equal(h.prompts.length, 0, "busy session is never prompted");
   assert.ok(sched.hasTimerMs(20), "recovery rescheduled with next backoff");
@@ -710,17 +744,17 @@ test("supervisor: rejected prompt releases lock and reschedules so a later retry
   const sid = "ses_reject2";
   const h = await build({
     scheduler: sched.scheduler, baseWaitMs: 10, maxWaitMs: 1000, now: () => 1000,
-    promptRejections: 1, seedSessions: [nvidiaSession(sid)],
+    promptRejections: 1, seedSessions: [{ ...nvidiaSession(sid), outcome: "failed" }],
   } as any);
   await push(h.stream, { type: "session.execution.started", data: { sessionID: sid } });
   await h.ctx.session.get({ sessionID: sid });
   await push(h.stream, { type: "session.execution.failed", data: { sessionID: sid, error: errorOf({ status: 429 }), attempt: 0 } });
   assert.ok(sched.hasTimerMs(10), "recovery scheduled after failure");
-  assert.ok(sched.runTimerByMs(10));
+  await runTimer(sched, 10);
   await sleep(0);
   assert.equal(h.prompts.length, 0, "rejected prompt did not land");
   assert.ok(sched.hasTimerMs(20), "lock released, recovery rescheduled");
-  assert.ok(sched.runTimerByMs(20));
+  await runTimer(sched, 20);
   await sleep(0);
   assert.equal(h.prompts.length, 1, "later retry proceeds on same session");
   assert.equal(h.prompts[0].sessionID, sid);
@@ -730,12 +764,12 @@ test("supervisor: rejected prompt releases lock and reschedules so a later retry
 test("supervisor: success cancels pending recovery and clears timers", async () => {
   const sched = makeScheduler();
   const sid = "ses_success2";
-  const h = await build({ scheduler: sched.scheduler, baseWaitMs: 10, maxWaitMs: 40, now: () => 1000, seedSessions: [nvidiaSession(sid)] } as any);
+  const h = await build({ scheduler: sched.scheduler, baseWaitMs: 10, maxWaitMs: 40, now: () => 1000, seedSessions: [{ ...nvidiaSession(sid), outcome: "failed" }] } as any);
   await push(h.stream, { type: "session.execution.started", data: { sessionID: sid } });
   await h.ctx.session.get({ sessionID: sid });
   await push(h.stream, { type: "session.execution.failed", data: { sessionID: sid, error: errorOf({ status: 429 }), attempt: 0 } });
   assert.ok(sched.hasTimerMs(10), "recovery scheduled after failure");
-  assert.ok(sched.runTimerByMs(10));
+  await runTimer(sched, 10);
   await sleep(0);
   assert.equal(h.prompts.length, 1, "resume prompted");
   // Success cancels pending recovery and clears state.
@@ -762,14 +796,14 @@ test("supervisor: stale lock (older than TTL) is reclaimed by a new instance", a
   fs.utimesSync(lockPath, oldTime, oldTime);
   const h1 = await build({
     scheduler: sched1.scheduler, baseWaitMs: 10, maxWaitMs: 1000, now: () => Date.now(),
-    lockDir: sharedLockDir, seedSessions: [nvidiaSession(sid)],
+    lockDir: sharedLockDir, seedSessions: [{ ...nvidiaSession(sid), outcome: "failed" }],
   } as any);
   await push(h1.stream, { type: "session.execution.started", data: { sessionID: sid } });
   await h1.ctx.session.get({ sessionID: sid });
   await push(h1.stream, { type: "session.execution.failed", data: { sessionID: sid, error: errorOf({ status: 429 }), attempt: 0 } });
   // Stale lock is reclaimed; recovery proceeds.
   assert.ok(sched1.hasTimerMs(10), "stale lock reclaimed, recovery scheduled");
-  assert.ok(sched1.runTimerByMs(10));
+  await runTimer(sched1, 10);
   await sleep(0);
   assert.equal(h1.prompts.length, 1, "resume prompted after reclaiming stale lock");
   await h1.teardown();

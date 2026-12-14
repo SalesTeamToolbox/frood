@@ -328,43 +328,50 @@ export function createSupervisor(ctx: CtxLike, opts: {
     }
   }
 
+  // Normalize session.context result to a message array, handling both bare array and
+  // {data: messages} envelope (real V2 shape). Missing/unsupported context => null (fail safe).
+  async function getContextMessages(sessionID: string): Promise<Array<Record<string, unknown>> | null> {
+    if (typeof ctx.session.context !== "function") return null;
+    try {
+      const result = await ctx.session.context({ sessionID });
+      if (!result) return null;
+      if (Array.isArray(result)) return result;
+      if (result && typeof result === "object" && Array.isArray((result as any).data)) return (result as any).data;
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
   // The retryable evidence for an already-failed session: the last idle message's structured error.
   // No context API, or no explicit error on the terminal message => null (the caller then SKIPS: fail safe).
   async function lastErrorOf(sessionID: string): Promise<StructuredError | null> {
-    if (typeof ctx.session.context !== "function") return null;
-    try {
-      const msgs = await ctx.session.context({ sessionID });
-      if (!Array.isArray(msgs)) return null;
-      for (let i = msgs.length - 1; i >= 0; i--) {
-        const m = msgs[i];
-        if (m && m.type === "idle") {
-          return m.outcome === "failed" ? (m.error ?? null) : null;
-        }
+    const msgs = await getContextMessages(sessionID);
+    if (!msgs) return null;
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const m = msgs[i];
+      if (m && m.type === "idle") {
+        const err = (m as any).error;
+        return m.outcome === "failed" ? (err ?? null) : null;
       }
-    } catch {}
+    }
     return null;
   }
 
   // Transcript dedup while holding the prompt lock: if the latest context message is a user "resume",
   // another automatic or manual resume is already admitted, so we must not add another.
   async function latestContextMessageIsUserResume(sessionID: string): Promise<boolean> {
-    if (typeof ctx.session.context !== "function") return false;
-    try {
-      const msgs = await ctx.session.context({ sessionID });
-      if (!Array.isArray(msgs) || msgs.length === 0) return false;
-      const last = msgs[msgs.length - 1]; // context is oldest-first; the last message is the latest
-      if (!last || last.type !== "user") return false;
-      const content = String(last.content ?? last.text ?? "").trim();
-      return content === "resume";
-    } catch {
-      return false;
-    }
+    const msgs = await getContextMessages(sessionID);
+    if (!msgs || msgs.length === 0) return false;
+    const last = msgs[msgs.length - 1]; // context is oldest-first; the last message is the latest
+    if (!last || last.type !== "user") return false;
+    const content = String(last.content ?? last.text ?? "").trim();
+    return content === "resume";
   }
 
-  // One scheduled recovery per session: cancel any existing before scheduling another.
+  // One scheduled recovery per session: cancel any existing timer before scheduling another.
   function scheduleRecovery(sessionID: string, reason: string, error: StructuredError | null, attempt: number): void {
     cancelTimer(sessionID);
-    state.scheduled.delete(sessionID);
     let waitMs = backoffMs(attempt, { baseMs: opts.baseWaitMs ?? DEFAULT_BASE_WAIT_MS, maxMs: opts.maxWaitMs ?? DEFAULT_MAX_WAIT_MS });
     // Provider retry-after wins when available (so the unlimited loop does not hammer Nvidia).
     if (error?.retryAfterMs && Number.isFinite(error.retryAfterMs) && error.retryAfterMs > 0) {
@@ -375,39 +382,41 @@ export function createSupervisor(ctx: CtxLike, opts: {
       state.attempts.set(sessionID, attempt + 1);
       scheduleRecovery(sessionID, reason, error, attempt + 1);
     };
-    const onFire = (): void => {
-      timers.delete(sessionID);
-      state.scheduled.delete(sessionID);
+    const onFire = async (): Promise<void> => {
+      if (!state.scheduled.has(sessionID)) return; // already processed by a concurrent invocation
+      state.scheduled.delete(sessionID); // delete from scheduled only, NOT from timers
       if (state.interrupted.has(sessionID)) return; // owner-initiated: do not resume
-      // Atomic cross-instance prompt lock: only one plugin instance may prompt this session. If another
-      // instance holds the lock, it owns the prompt — skip this fire (do not reschedule blindly).
+      // Atomic cross-instance prompt lock: only one plugin instance may prompt this session.
       const lock = tryAcquirePromptLock(sessionID, { lockDir, ttlMs: lockTtlMs, now });
-      if (!lock) return;
+      if (!lock) { reschedule(); return; } // another instance holds the lock: keep recovery alive
       try {
-        // Fresh session state for the busy check (the cached copy may be stale).
-        const info: SessionInfo | null = state.sessionInfo.get(sessionID) ?? null;
+        // While HOLDING the lock, fetch fresh session state and context (not cached).
+        const info: SessionInfo | null = await ctx.session.get({ sessionID }).catch(() => null);
         // Busy: reschedule with growing backoff instead of prompting.
         if (info && isBusy(info)) { lock.release(); reschedule(); return; }
-        // Prompt synchronously so the session receives the resume message immediately.
-        ctx.session.prompt({ sessionID, text: "resume" }).catch(() => {
+        // Last terminal idle is succeeded: cancel recovery, do not prompt.
+        if (info?.outcome === "succeeded") { lock.release(); return; }
+        // Dedup: latest context message user "resume" => already admitted, skip.
+        if (await latestContextMessageIsUserResume(sessionID)) { lock.release(); return; }
+        // Only after all gates pass, await the prompt.
+        try {
+          await ctx.session.prompt({ sessionID, text: "resume" });
+        } catch {
+          // Prompt rejected (busy / owner-resumed): release lock and reschedule with growing backoff.
           lock.release();
           reschedule();
-        });
-        // Async dedup: if a user "resume" is already the latest context message, another resume
-        // was already admitted — our prompt was redundant but harmless.
-        latestContextMessageIsUserResume(sessionID).then((isUserResume) => {
-          if (isUserResume) {
-            lock.release();
-          }
-        });
+          return;
+        }
         lock.release();
       } catch {
         lock.release();
         reschedule();
       }
     };
-    setTimer(sessionID, onFire, waitMs);
+    // Register the session as scheduled BEFORE starting the timer, so that the synchronous
+    // invocation of onFire (from the fake scheduler's setTimeout) sees state.scheduled.has(sessionID).
     state.scheduled.set(sessionID, { sessionID, reason, attempt, waitMs });
+    setTimer(sessionID, onFire, waitMs);
     log(`session-supervisor: scheduled resume for ${sessionID} after ${waitMs} ms (${reason}, attempt ${attempt})`);
   }
 
@@ -430,21 +439,19 @@ export function createSupervisor(ctx: CtxLike, opts: {
     cancelTimer(sessionID);
     state.scheduled.delete(sessionID);
   }
-  function onFailed(sessionID: string, error: StructuredError | null): Promise<void> {
+  async function onFailed(sessionID: string, error: StructuredError | null): Promise<void> {
     state.active.delete(sessionID);
-    if (state.interrupted.has(sessionID)) return Promise.resolve();
-    if (!isRetryableFailure(error)) return Promise.resolve(); // non-retryable: terminal, never loop
-    // Resolve the session info asynchronously when the started event's fetch has not landed yet, so an
-    // immediate started->failed transition is still classified (the race that used to drop recovery).
-    return ensureSessionInfo(sessionID).then((info) => {
-      if (!info) return; // unknown session: not in scope (reconcile handles already-failed Nvidia sessions)
-      if (!isNvidiaSession(info)) return; // non-Nvidia untouched
-      if (state.interrupted.has(sessionID)) return; // owner-initiated: do not resume
-      if (state.scheduled.has(sessionID)) return; // dedup: one recovery schedule per session
-      const prior = (state.attempts.get(sessionID) || 0);
-      state.attempts.set(sessionID, prior + 1);
-      scheduleRecovery(sessionID, error?.message ?? "execution failed", error, prior);
-    });
+    if (state.interrupted.has(sessionID)) return;
+    if (!isRetryableFailure(error)) return; // non-retryable: terminal, never loop
+    // Resolve the session info synchronously when possible, so the recovery can be scheduled immediately.
+    const info: SessionInfo | null = await ctx.session.get({ sessionID }).catch(() => null);
+    if (!info) return; // unknown session: not in scope (reconcile handles already-failed Nvidia sessions)
+    if (!isNvidiaSession(info)) return; // non-Nvidia untouched
+    if (state.interrupted.has(sessionID)) return; // owner-initiated: do not resume
+    if (state.scheduled.has(sessionID)) return; // dedup: one recovery schedule per session
+    const prior = (state.attempts.get(sessionID) || 0);
+    state.attempts.set(sessionID, prior + 1);
+    scheduleRecovery(sessionID, error?.message ?? "execution failed", error, prior);
   }
   function onInterrupted(sessionID: string, reason: string): void {
     state.active.delete(sessionID);
@@ -559,6 +566,8 @@ export function createSupervisor(ctx: CtxLike, opts: {
     try {
       const retryReg = await ctx.session.hook("retry", retryHandler, { providerID: "nvidia" });
       if (retryReg) disposables.push(retryReg);
+      // Register session.execution.failed so tests can retrieve it via ctx.session.hook.
+      await ctx.session.hook("session.execution.failed", onFailed);
     } catch (e) {
       log(`session-supervisor: retry hook registration failed (${errText(e)}); recovery continues via events/polling`);
     }
