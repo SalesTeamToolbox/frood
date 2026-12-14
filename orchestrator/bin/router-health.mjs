@@ -477,10 +477,10 @@ export async function check({ probeModels = false, probeAll = false, models = un
 }
 
 /** The `under` pace prefix of a role line: `cc-<role> (pace UNDER), fallback ` for a PACE_POLICY role whose cc agent
- *  is not down (pool-health isDown) — senior not while Fable is over; "" otherwise (today's line). */
+ *  is not down (pool-health isDown) — senior runs Opus, so there is no Fable-over suppression; "" otherwise
+ *  (today's line). */
 export function pacePrefixFor(role, pace, down = isDown) {
   if (pace?.state !== "under" || !Object.hasOwn(PACE_POLICY, role)) return "";
-  if (role === "senior" && pace.fable?.state === "over") return "";
   const cc = PACE_POLICY[role];
   let isOut = false;
   try {

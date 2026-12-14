@@ -177,7 +177,7 @@ test("router-health under with Fable over: the senior line stays today's; worker
   assert.match(line, /^UNDER\b.*fable 90%/);
   const r = rh(h, {});
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(r.stdout, `pace: ${line}\n` + underBody(["worker", "worker-strong", "critic"]));
+  assert.equal(r.stdout, `pace: ${line}\n` + underBody(["worker", "worker-strong", "critic", "senior"]));
 });
 
 test("router-health --json: top-level pace key; the router-health.json stamp never holds it; --decide output unchanged", () => {
@@ -595,7 +595,7 @@ test("A4 table: role × pace state × Fable × session gives exactly the policy 
           let chain = CH[role];
           let prepended = false;
           if (session === "none") {
-            if (state === "under" && CC[role] && !(role === "senior" && fable === "over")) {
+            if (state === "under" && CC[role]) {
               chain = [CC[role], ...chain];
               prepended = true;
             }
@@ -604,7 +604,7 @@ test("A4 table: role × pace state × Fable × session gives exactly the policy 
           assert.deepEqual(r.chain, chain, tag);
           assert.equal(r.prepended, prepended, tag);
           // paceChain itself, whatever the session: the cc-first chain exactly when the policy prepends, else the baseline
-          const paced = state === "under" && CC[role] && !(role === "senior" && fable === "over") ? [CC[role], ...CH[role]] : CH[role];
+          const paced = state === "under" && CC[role] ? [CC[role], ...CH[role]] : CH[role];
           assert.deepEqual(paceChain(role, CH[role], pace), paced, tag);
           if (session !== "none") assert.equal(r.reads, 0, `${tag}: a --session never reads the pace in the role expansion`);
           cases++;

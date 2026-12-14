@@ -5,8 +5,9 @@
 //   ORCH_PACE_BIN overrides the cc-pace.mjs path (tests: a missing file or a counting wrapper).
 //   PACE_POLICY maps a role to its Claude Code agent: worker → cc-worker, worker-strong → cc-worker-strong,
 //   critic → cc-critic, senior → cc-senior (cc-pacing-v2 A4). paceChain(role, chain, pace) puts that agent first
-//   when the pace is "under" (never twice), except senior while Fable is over (pace.fable.state "over"); every
-//   other role (scout, orchestrator, …) and every other state returns the chain unchanged.
+//   when the pace is "under" (never twice); every other role (scout, orchestrator, …) and every other state
+//   returns the chain unchanged. cc-senior runs Opus (Fable denied by default), so there is no Fable-over
+//   suppression.
 //   ccPaceRecord(pace, prepended, role) is the receipt's `cc_pace` field.
 //   readGoPace({maxAgeMin, path}) reads go-pace-state.json (no spawn): ORCH_NO_GO_PACE=1 =>
 //   {state:"off"} without touching the file; missing/junk => {state:"unknown", reason:"go pace: no state"};
@@ -54,13 +55,13 @@ export function readPace({ timeoutMs = PACE_TIMEOUT_MS } = {}) {
 /** The role → Claude Code agent table for pace routing. scout and orchestrator are never paced. */
 export const PACE_POLICY = Object.freeze({ worker: "cc-worker", "worker-strong": "cc-worker-strong", critic: "cc-critic", senior: "cc-senior" });
 
-/** The role's cc agent first on an `under` pace (senior: not while Fable is over); otherwise the chain unchanged.
+/** The role's cc agent first on an `under` pace; otherwise the chain unchanged.
  *  Under the `opencode` profile cc agents are never prepended; under `claude` the chain is already cc-only so
- *  pace no longer reorders it. `auto` (and no profile) is today's behaviour. */
+ *  pace no longer reorders it. `auto` (and no profile) is today's behaviour. cc-senior runs Opus (Fable denied
+ *  by default), so there is no Fable-over suppression for senior. */
 export function paceChain(role, chain, pace, profile = "auto") {
   if (profile === "opencode" || profile === "claude") return chain;
   if (pace?.state !== "under" || !Object.hasOwn(PACE_POLICY, role)) return chain;
-  if (role === "senior" && pace.fable?.state === "over") return chain;
   const agent = PACE_POLICY[role];
   if (chain[0] === agent) return chain;
   return [agent, ...chain];

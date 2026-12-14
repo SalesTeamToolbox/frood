@@ -2810,10 +2810,9 @@ export function decideStep(stream, key, events, lines) {
         // The next out must be fresh (B4) — but a taken slot is the desk's problem, not the
         // owner's: direct dispatches consume worker-r<N> names outside the resume flow, so
         // advance to the next free slot instead of paging. Only truly out of rounds pages.
-        // Revision rounds stay on the same agent and the same session (--session);
-        // switch to the next stronger pool only after 2 rounds on one model. No
-        // hand-typed --fallback: oc-worker --role expands the chain from CHAINS and
-        // applies the Nvidia drop rule. Same session keeps the worker's context.
+        // Revision rounds stay on the same agent and the same session (--session); oc-worker --role
+        // expands the chain from CHAINS (retryable Nvidia failure never falls back here). No
+        // hand-typed --fallback. Same session keeps the worker's context.
         // (Free agents code round 1; a drop is resumed via --role worker above.)
         let agent = wdone.agent;
         let r = verdictRound;

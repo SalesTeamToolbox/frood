@@ -227,8 +227,9 @@ export function install({ dryRun = false, log = console.log } = {}) {
 
 // The session-supervisor plugin lives in the repo; opencode.json references it by absolute path.
 export const SESSION_SUPERVISOR_PLUGIN = "frood.session-supervisor";
-function pluginDir() { return path.join(REPO, "plugins", "frood-session-supervisor"); }
-function pluginEntry() { return path.join(pluginDir(), "index.ts"); }
+export function pluginDir() { return path.join(REPO, "..", "plugins", "frood-session-supervisor"); }
+// Register the plugin directory (OpenCode resolves its package.json), not index.ts directly.
+export function pluginEntry() { return pluginDir(); }
 function opencodeJsonPath() { return path.join(homeDir(), ".config", "opencode", "opencode.json"); }
 
 // Read opencode.json, return { plugins, raw }. Returns null when the file cannot be read at all

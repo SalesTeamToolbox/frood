@@ -124,10 +124,10 @@
 //   receipt (nothing ran).
 // - --agent cc-worker | cc-worker-strong | cc-critic | cc-senior (any key of `cc.models`): the backend is headless
 //   Claude Code, not OpenCode. The cc agents are the keys of `cc.models` in usage-limits.json merged over the default
-//   {"cc-worker":"sonnet","cc-worker-strong":"sonnet","cc-critic":"sonnet","cc-senior":"fable"} (only "cc-" keys count;
+//   {"cc-worker":"sonnet","cc-worker-strong":"sonnet","cc-critic":"sonnet","cc-senior":"opus"} (only "cc-" keys count;
 //   owner rule 2026-12-11: no subagent on Fable or Opus except the senior);
-//   the receipt model is cc.models[agent] (or --model on the first hop), never empty. cc-senior runs `opus` instead
-//   while the launch's one pace read says `fable.state: "over"` (a detached child inherits that bit). It runs `claude`
+//   the receipt model is cc.models[agent] (or --model on the first hop), never empty. cc-senior runs `opus`
+//   (Fable denied by default; an explicit --model fable remains an explicit owner choice). It runs `claude`
 //   (ORCH_CLAUDE_BIN, else `claude` on PATH) with cwd=<dir>. Writers (cc-worker, cc-worker-strong): `-p <prompt>
 //   --model <m> --settings {"disableAllHooks":true} --tools Read,Grep,Glob,Edit,Write,Bash --strict-mcp-config
 //   --permission-mode acceptEdits --allowedTools Bash --permission-prompts none --output-format stream-json --verbose`.
@@ -659,7 +659,7 @@ export const gateFree = (a) => !isCcAgent(a.agent) && (/-free$/.test(a.agent) ||
 // The machine-wide provider slot of a cc agent: writers share `cc`, readers share `ccread` (not `cc-read`:
 // providerHeld/providerHolders match the `provider-cc-` prefix, so `cc-read` dirs would count as writer slots).
 export const ccSlotKey = (agent) => (isCcReader(agent) ? "ccread" : "cc");
-// The model a cc agent runs: cc.models[agent]; cc-senior runs opus instead while the pace says fable is over.
+// The model a cc agent runs: cc.models[agent]; cc-senior runs Opus (Fable denied by default).
 export function ccModelFor(agent, { fableOver = false } = {}) {
   if (agent === "cc-senior" && fableOver) return "opus";
   return ccModels()[agent] || "sonnet";
@@ -1334,6 +1334,10 @@ export function resumableReason(errors, model = null) {
   // are narrowed to the Mandate's truncation forms so a bare "truncated" error still takes its
   // quota/rate-limit classification via `classify`.
   if (/output.?token.?limit|output.?exceeded|truncat.{0,40}continuation/i.test(text)) return "truncated";
+  // Deterministic config/auth/invalid-request/forbidden/model-not-found/not-in-plan failures are
+  // terminal: never resume and never fall back through them as retryable (R2 blocker: these must
+  // not loop forever on a bad model or a rejected request).
+  if (/provider\.invalid-request|provider\.authentication|not in (your )?plan|not-in-plan|model not found|unknown model|\b404\b|forbidden|unauthorized|permission denied|model\.invalid-request/i.test(text)) return null;
   // The model that was called: Nvidia's real 429 body names no model, so without it classify() reads the 429 as a
   // 1-hour "quota" instead of the short "rate-limit" it is.
   const r = classify(errors, model)?.reason;
@@ -1692,19 +1696,23 @@ async function runChain(a) {
       }
     }
     let down = isDown(poolKey);
-    // A short Nvidia rate-limit mark is another run's momentary 429 on the shared key: it clears on its own in
-    // minutes. Wait it out rather than skip Nvidia (and, with nothing else healthy, refuse the launch with exit 6).
-    // Bounded by ORCH_NVIDIA_MARK_WAIT_MAX_MS (default 30 min, the longest Nvidia rate-limit mark pool-health writes).
+    // A pre-existing Nvidia rate-limit mark is another run's momentary 429 on the shared key: it clears
+    // on its own in minutes. Wait it out rather than skip Nvidia or fall back — retryable Nvidia
+    // rate-limit never silently falls through to another pool. Proceed into the supervised runWorker
+    // whose own retry loop is signal-aware (finding: do not cap the wait at ORCH_NVIDIA_MARK_WAIT_MAX_MS
+    // and then skip).
+    let nvidiaMarkWaited = false;
     if (down && down.reason === "rate-limit" && (providerOf(model) === "nvidia" || isNvidiaAgent(agent))) {
       const waitMs = Date.parse(down.until) - Date.now();
-      if (waitMs > 0 && waitMs <= Number(process.env.ORCH_NVIDIA_MARK_WAIT_MAX_MS ?? 30 * 60_000)) {
+      if (waitMs > 0) {
         chainProgress(`${agent}: Nvidia rate-limit mark, waiting ${Math.ceil(waitMs / 1000)} s for it to clear`);
         await new Promise((res) => setTimeout(res, waitMs + 1000));
         notes.push(`waited ${Math.ceil(waitMs / 1000)} s for a Nvidia rate-limit mark to clear`);
-        down = isDown(poolKey);
       }
+      down = isDown(poolKey);
+      nvidiaMarkWaited = true;
     }
-    if (down) {
+    if (down && !nvidiaMarkWaited) {
       hops.push({ agent, model, skipped: true, reason: `${down.reason} until ${down.until}` });
       continue;
     }
@@ -1720,7 +1728,8 @@ async function runChain(a) {
       notes.push(e.message);
       continue;
     }
-    attempts += (r.attempts ?? 1) - 1; // cap 3 counts spawns: a resumed run used more than one
+    // `attempts` counts chain hops (agents tried), not respawns: a resumed Nvidia run uses more than
+    // one spawn but is still one chain hop, and retryable Nvidia failure never falls back here.
     if (r.exit === "killed") break; // the owner stopped this run: no fallback hop, no pool-health change
     const anyCls = classify(r.classifyErrors ?? r.errors, poolKey);
     // A pool that died mid-run (output already produced) is still down for the next run.
@@ -2457,8 +2466,12 @@ export async function runWorker(a) {
       let resumeReason;
       if (!clean && !r.killReason) {
         resumeReason = resumableReason(classifyErrors, wanted || (isNvidiaAgent(a.agent) ? `nvidia/${a.agent}` : null));
-      } else if (r.killReason === "stalled" || r.killReason === "timeout") {
-        resumeReason = r.killReason;
+      } else if (r.killReason === "stalled") {
+        resumeReason = "stalled";
+      } else if (r.killReason === "timeout" && (isNvidiaModel(wanted) || isNvidiaAgent(a.agent))) {
+        // Timeout/resume is resumable for Nvidia (same session, unlimited backoff). Non-Nvidia timeouts
+        // keep their original behavior: exit 4, no second spawn (non-Nvidia behavior unchanged).
+        resumeReason = "timeout";
       } else {
         resumeReason = null;
       }
@@ -2476,14 +2489,17 @@ export async function runWorker(a) {
         ? Number(process.env.ORCH_RATE_LIMIT_WAIT_MS ?? 60_000)
         : 0;
       const waitMs = Math.max(resumeBackoffMs(resumed.length, { baseMs: baseWaitMs }), rateLimitFloorMs);
-      // A stalled run may be nudged before it produced output (silent stall) only if it has a session id:
-      // resuming without one would start a fresh agent whose whole prompt is "Continue…" — it never saw the
-      // Mandate. A dropped run also needs output. No session id => no resume (the run fails as stalled).
-      const canResumeSilent = r.killReason === "stalled";
+      // If a session id exists, same-session recovery for a retryable Nvidia failure must not depend on
+      // prior text output: the resume message carries the Mandate context (git status/diff). Stalled runs
+      // (any agent) may also be resumed silently with a session. A pre-output non-Nvidia retryable failure
+      // (e.g. quota) falls back through the chain instead of resuming.
+      const canResumeSilent = r.killReason === "stalled"
+        || ((isNvidiaModel(wanted) || isNvidiaAgent(a.agent)) && Boolean(sum.session));
       // An Nvidia 429 before any output is a momentary rate limit (other runs hold the key's budget), not an outage:
       // it recovers on its own. Wait it out and start the SAME agent fresh (the original prompt; a "Continue…" resume
       // would carry no Mandate) instead of marking Nvidia down and hopping to a pool that may really be exhausted.
-      // Counts against --resume (unlimited for *-nvidia), so a 429 that persists still ends here and the chain decides.
+      // No attempt counter may terminate this recovery: a 429 that persists is retried on the same session until it
+      // succeeds or the owner interrupts; it never falls through to the chain.
       const freshRetry429 = !sig.name && resumeReason === "rate-limit" && (isNvidiaModel(wanted) || isNvidiaAgent(a.agent)) && !sum.all.trim()
         && resumed.length < resumeMax;
       if (freshRetry429) {
@@ -2579,7 +2595,7 @@ export async function runWorker(a) {
     const all = alls.join("\n\n");
     if (killReason && all.trim()) {
       // Partial work survives a timeout or stall; the status line makes it impossible to mistake for a finished run.
-      const why = killReason === "killed" ? `killed by ${sig.name}` : killReason === "stalled" ? `stalled — no output for ${idleMin} min` : `timeout after ${Math.round((effectiveDeadline - started) / 60000)} min`;
+      const why = killReason === "killed" ? `killed by ${sig.name}` : killReason === "stalled" ? `stalled — no output for ${idleMin} min` : `timeout after ${a.timeoutMin} min (current attempt window)`;
       fs.writeFileSync(out, `RESULT: BLOCKED: ${why} — partial output below\n\n${all}\n`);
       sum.final = "";
     } else if (sum.final) fs.writeFileSync(out, sum.final.endsWith("\n") ? sum.final : sum.final + "\n");
@@ -3019,7 +3035,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   }
   a.ccPace = inherited ? inherited.cc_pace : ccPaceRecord(pace(), a.pacePrepended === true, a.role ?? null);
   a.goPace = inherited ? inherited.go_pace : goPaceRecord(goPace(), a.goRoute); // the launch's one Go pace read, on every receipt
-  // cc-senior runs opus while fable is over pace: from the same single read (a detached child inherits it).
+  // cc-senior runs Opus (Fable denied by default); fableOver is recorded for detached-child handoff via
+  // ORCH_PACE_DECISION but does not change the model cc-senior runs.
   a.fableOver = inherited ? inherited.fable_over === true : pace()?.fable?.state === "over";
   // Resolve the fixed/dynamic slot decision once at startup; a usage error exits 2.
   let slotCfg;

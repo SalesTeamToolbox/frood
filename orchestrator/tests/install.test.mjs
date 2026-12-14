@@ -15,6 +15,7 @@ import {
   globalCollisions,
   registerOpencodePlugin,
   checkOpencodePlugin,
+  pluginEntry,
 } from "../bin/install.mjs";
 import { renderGlobal, globalPlan as globalPlanOps } from "../../ops/install.mjs";
 
@@ -727,6 +728,10 @@ test("checkOpencodePlugin passes when plugin is registered", () => {
   const prev = process.env.ORCH_HOME;
   process.env.ORCH_HOME = home;
   try {
+    // The entry is the plugin directory; it must exist on disk.
+    const entry = pluginEntry();
+    assert.ok(fs.existsSync(entry), `plugin entry must exist: ${entry}`);
+    assert.ok(fs.statSync(entry).isDirectory(), `plugin entry must be a directory: ${entry}`);
     ocJson(home, "{}");
     const r = registerOpencodePlugin({ dryRun: false, log: () => {} });
     assert.equal(r.registered, true, "registration must succeed");

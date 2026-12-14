@@ -134,7 +134,9 @@ export function classify(errors = [], model = null) {
   // Any other provider-side failure (e.g. CommandCode's Anthropic shim rejecting a message shape:
   // "provider.invalid-request ... messages.3.role", seen 2026-11-12): this pool is broken right now.
   // Short outage, then it is retried — unlike quota, nothing tells us when it recovers.
-  if (/"type"\s*:\s*"provider\.[a-z-]+"|provider\.(invalid-request|error|overloaded|unavailable|timeout)|\b5\d\d\b.*(error|unavailable)|overloaded/i.test(text)) {
+  // The 5xx is matched only in HTTP/status context so bare numbers like "exit 512" or "line 500"
+  // are not mistaken for an HTTP 5xx and loop forever (R2 finding 13).
+  if (/"type"\s*:\s*"provider\.[a-z-]+"|provider\.(invalid-request|error|overloaded|unavailable|timeout)|overloaded|(?<!\b(?:exit|line|code) )\b5\d\d\b.*\b(error|unavailable)\b/i.test(text)) {
     return { reason: "provider-error", ms: 15 * 60_000 };
   }
   // The connection dropped or the run went silent: this pool is flaky right now, retry it soon.
