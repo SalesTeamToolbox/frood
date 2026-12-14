@@ -291,7 +291,10 @@ test("oc-worker: under + --session → today's chain (no read); under + worker-s
 
 test("paceDecision: the detached child's decision round-trips; junk → null", () => {
   const d = paceDecision(JSON.stringify({ cc_pace: { state: "under", weekly: 10, projected: 30, at: "t", prepended: true }, chain: ["cc-worker", "worker"] }));
-  assert.deepEqual(d, { cc_pace: { state: "under", weekly: 10, projected: 30, at: "t", prepended: true, role: null, shadow: null }, go_pace: { state: "unknown", mode: null, line: null, at: null, reason: null, reordered: false, would_chain: null }, chain: ["cc-worker", "worker"] });
+  assert.deepEqual(d, { cc_pace: { state: "under", weekly: 10, projected: 30, at: "t", prepended: true, role: null, shadow: null }, go_pace: { state: "unknown", mode: null, line: null, at: null, reason: null, reordered: false, would_chain: null }, chain: ["cc-worker", "worker"], kaggle: null });
+  const kaggleRec = { slot: "qwen", routed: true, agent: "worker-kaggle", up: true };
+  const withKaggle = paceDecision(JSON.stringify({ cc_pace: { state: "on", at: "t" }, chain: ["worker-kaggle", "worker"], kaggle: kaggleRec }));
+  assert.deepEqual(withKaggle.kaggle, kaggleRec, "a launcher Kaggle decision round-trips to the detached child");
   const withRole = paceDecision(JSON.stringify({ cc_pace: { state: "under", prepended: true, role: "critic" }, chain: ["cc-critic", "critic"] }));
   assert.equal(withRole.cc_pace.role, "critic", "a detached child keeps the launcher's role");
   assert.equal(paceDecision("nope"), null);
