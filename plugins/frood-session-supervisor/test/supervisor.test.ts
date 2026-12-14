@@ -643,6 +643,45 @@ test("supervisor: owner interrupt prevents resume", async () => {
   await h.teardown();
 });
 
+test("supervisor: terminal failure cancels an earlier retryable recovery", async () => {
+  const sched = makeScheduler();
+  const sid = "ses_terminal_after_retryable";
+  const contexts = new Map<string, Array<Record<string, unknown>>>([
+    [sid, [{ type: "idle", outcome: "failed", error: errorOf({ status: 429 }) }]],
+  ]);
+  const h = await build({
+    scheduler: sched.scheduler, baseWaitMs: 10, maxWaitMs: 1000, now: () => 1000,
+    contexts, seedSessions: [{ ...nvidiaSession(sid), outcome: "failed" }],
+  } as any);
+  await push(h.stream, { type: "session.execution.started", data: { sessionID: sid } });
+  await push(h.stream, { type: "session.execution.failed", data: { sessionID: sid, error: errorOf({ status: 429 }) } });
+  const wait = [10, 20, 40].find((ms) => sched.hasTimerMs(ms));
+  assert.ok(wait, "retryable failure armed recovery");
+  const onFailed = h.hookHandlers.get("session.execution.failed");
+  await onFailed(sid, errorOf({ type: "provider.invalid-request", status: 400, message: "invalid request" }));
+  assert.ok(!sched.hasTimerMs(wait!), "terminal failure cancelled the pending timer");
+  await runTimer(sched, wait!);
+  assert.equal(h.prompts.length, 0, "terminal failure never prompts a resume");
+  await h.teardown();
+});
+
+test("supervisor: terminal evidence at fire time blocks a stale recovery", async () => {
+  const sched = makeScheduler();
+  const sid = "ses_terminal_before_fire";
+  const contexts = new Map<string, Array<Record<string, unknown>>>([
+    [sid, [{ type: "idle", outcome: "failed", error: errorOf({ status: 429 }) }]],
+  ]);
+  const h = await build({
+    scheduler: sched.scheduler, baseWaitMs: 10, maxWaitMs: 1000, now: () => 1000,
+    contexts, seedSessions: [{ ...nvidiaSession(sid), outcome: "failed" }],
+  } as any);
+  assert.ok(sched.hasTimerMs(10), "reconciliation armed retryable recovery");
+  contexts.set(sid, [{ type: "idle", outcome: "failed", error: errorOf({ type: "provider.invalid-request", status: 400, message: "invalid request" }) }]);
+  await runTimer(sched, 10);
+  assert.equal(h.prompts.length, 0, "latest terminal evidence blocks the stale timer");
+  await h.teardown();
+});
+
 // ---------------------------------------------------------------------------
 // supervisor: R4 — two-instance concurrent regression (duplicate-resume prevention)
 // ---------------------------------------------------------------------------

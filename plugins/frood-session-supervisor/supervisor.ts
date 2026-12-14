@@ -398,6 +398,11 @@ export function createSupervisor(ctx: CtxLike, opts: {
         if (state.active.has(sessionID) || isBusy(info)) { lock.release(); reschedule(); return; }
         // Last terminal idle is succeeded: cancel recovery, do not prompt.
         if (info.outcome === "succeeded") { lock.release(); return; }
+        // A newer deterministic failure may have landed after this recovery was scheduled.
+        if (info.outcome === "failed") {
+          const latestError = await lastErrorOf(sessionID);
+          if (latestError && !isRetryableFailure(latestError)) { lock.release(); return; }
+        }
         // Missing/unreadable context fails safe; latest user "resume" is a duplicate.
         const latestResume = await latestContextMessageIsUserResume(sessionID);
         if (latestResume === null) { lock.release(); reschedule(); return; }
@@ -446,7 +451,12 @@ export function createSupervisor(ctx: CtxLike, opts: {
   async function onFailed(sessionID: string, error: StructuredError | null): Promise<void> {
     state.active.delete(sessionID);
     if (state.interrupted.has(sessionID)) return;
-    if (!isRetryableFailure(error)) return; // non-retryable: terminal, never loop
+    if (!isRetryableFailure(error)) {
+      // A terminal failure revokes any recovery left by an earlier retryable failure.
+      cancelTimer(sessionID);
+      state.scheduled.delete(sessionID);
+      return;
+    }
     // Resolve the session info synchronously when possible, so the recovery can be scheduled immediately.
     const info: SessionInfo | null = await ctx.session.get({ sessionID }).catch(() => null);
     if (!info) return; // unknown session: not in scope (reconcile handles already-failed Nvidia sessions)
