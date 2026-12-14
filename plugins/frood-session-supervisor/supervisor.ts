@@ -360,9 +360,10 @@ export function createSupervisor(ctx: CtxLike, opts: {
 
   // Transcript dedup while holding the prompt lock: if the latest context message is a user "resume",
   // another automatic or manual resume is already admitted, so we must not add another.
-  async function latestContextMessageIsUserResume(sessionID: string): Promise<boolean> {
+  async function latestContextMessageIsUserResume(sessionID: string): Promise<boolean | null> {
     const msgs = await getContextMessages(sessionID);
-    if (!msgs || msgs.length === 0) return false;
+    if (!msgs) return null; // unavailable transcript: fail safe, never prompt blind
+    if (msgs.length === 0) return false;
     const last = msgs[msgs.length - 1]; // context is oldest-first; the last message is the latest
     if (!last || last.type !== "user") return false;
     const content = String(last.content ?? last.text ?? "").trim();
@@ -392,12 +393,15 @@ export function createSupervisor(ctx: CtxLike, opts: {
       try {
         // While HOLDING the lock, fetch fresh session state and context (not cached).
         const info: SessionInfo | null = await ctx.session.get({ sessionID }).catch(() => null);
-        // Busy: reschedule with growing backoff instead of prompting.
-        if (info && isBusy(info)) { lock.release(); reschedule(); return; }
+        if (!info) { lock.release(); return; } // unknown/deleted session: fail safe, never prompt blind
+        // Busy in this instance or according to fresh session state: reschedule with growing backoff.
+        if (state.active.has(sessionID) || isBusy(info)) { lock.release(); reschedule(); return; }
         // Last terminal idle is succeeded: cancel recovery, do not prompt.
-        if (info?.outcome === "succeeded") { lock.release(); return; }
-        // Dedup: latest context message user "resume" => already admitted, skip.
-        if (await latestContextMessageIsUserResume(sessionID)) { lock.release(); return; }
+        if (info.outcome === "succeeded") { lock.release(); return; }
+        // Missing/unreadable context fails safe; latest user "resume" is a duplicate.
+        const latestResume = await latestContextMessageIsUserResume(sessionID);
+        if (latestResume === null) { lock.release(); reschedule(); return; }
+        if (latestResume) { lock.release(); return; }
         // Only after all gates pass, await the prompt.
         try {
           await ctx.session.prompt({ sessionID, text: "resume" });

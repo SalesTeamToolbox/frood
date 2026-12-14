@@ -88,6 +88,9 @@ type CtxOpts = {
   toolHookRejects?: boolean;     // ctx.tool.hook("execute.before", ...) rejects
   subscribeThrows?: boolean;     // ctx.event.subscribe throws
   promptRejections?: number;     // the first N prompt calls reject (busy/owner-resumed)
+  lockDir?: string;
+  reconcileWindowMs?: number;
+  contextUnsupported?: boolean;  // session.context returns an unsupported value, never a transcript
 };
 
 function makeCtx(opts: CtxOpts = {}): CtxLike & {
@@ -133,7 +136,7 @@ function makeCtx(opts: CtxOpts = {}): CtxLike & {
         if (opts.getGate) await opts.getGate;
         return sessions.find((s) => s.id === sessionID) ?? null;
       },
-      context: async ({ sessionID }) => (contexts.get(sessionID) ?? []) as any,
+      context: async ({ sessionID }) => (opts.contextUnsupported ? null : (contexts.get(sessionID) ?? [])) as any,
       prompt: async (o) => {
         if (promptRejections > 0) { promptRejections--; throw new Error("session is busy"); }
         prompts.push({ sessionID: o.sessionID, text: o.text });
@@ -175,7 +178,7 @@ afterEach(async () => {
 async function build(opts: CtxOpts & { baseWaitMs?: number; maxWaitMs?: number; idleMin?: number; seedSessions?: SessionInfo[] } = {}) {
   const h = makeCtx(opts);
   if (opts.seedSessions) h.sessions.push(...opts.seedSessions);
-  const sup = createSupervisor(h.ctx, { now: opts.now, baseWaitMs: opts.baseWaitMs, maxWaitMs: opts.maxWaitMs, idleMin: opts.idleMin });
+  const sup = createSupervisor(h.ctx, { now: opts.now, baseWaitMs: opts.baseWaitMs, maxWaitMs: opts.maxWaitMs, idleMin: opts.idleMin, lockDir: opts.lockDir, reconcileWindowMs: opts.reconcileWindowMs });
   const rawTeardown = await sup.setup();
   let done = false;
   const teardown = async (): Promise<void> => {
@@ -687,14 +690,25 @@ test("supervisor: two concurrent instances sharing a lock dir admit only one res
   const loser = h1.prompts.length === 0 ? h1 : h2;
   const winnerSched = h1.prompts.length === 1 ? sched1 : sched2;
   const loserSched = h1.prompts.length === 0 ? sched1 : sched2;
-  // Winner's recovery timer was consumed (it prompted). Loser's timer was consumed by runTimer but
-  // onFire rescheduled (lock was held), so the loser has a pending timer with the next backoff.
+  // Winner's recovery timer was consumed (it prompted). Loser rescheduled after lock contention.
   assert.ok(!winnerSched.hasTimerMs(10), "winner has no remaining recovery timer");
   assert.ok(loserSched.hasTimerMs(20), "loser rescheduled after lock contention");
-  // Loser recovers on the next timer fire (a later retryable failure). Lock is now free.
+  // The admitted resume is now the latest transcript message. The loser's pending timer must NOT
+  // produce a second turn; only a genuinely new failure may start another recovery.
+  contexts.set(sid, [{ type: "user", text: "resume" }]);
   await runTimer(loserSched, 20);
-  assert.equal(h1.prompts.length + h2.prompts.length, 2,
-    `loser recovered on second attempt, got ${h1.prompts.length + h2.prompts.length} prompts total`);
+  assert.equal(h1.prompts.length + h2.prompts.length, 1, "transcript dedup blocks the losing timer");
+  contexts.set(sid, [
+    { type: "user", text: "resume" },
+    { type: "assistant", content: [] },
+    { type: "idle", outcome: "failed", error: errorOf({ status: 429 }) },
+  ]);
+  const retryOnFailed = loser.hookHandlers.get("session.execution.failed");
+  await retryOnFailed(sid, errorOf({ status: 429 }));
+  const retryTimer = [20, 40, 80].find((ms) => loserSched.hasTimerMs(ms));
+  assert.ok(retryTimer, "a genuinely new failure schedules a fresh recovery");
+  await runTimer(loserSched, retryTimer!);
+  assert.equal(h1.prompts.length + h2.prompts.length, 2, "new failure may resume once more");
   await h1.teardown();
   await h2.teardown();
   fs.rmSync(sharedLockDir, { recursive: true, force: true });
@@ -704,7 +718,7 @@ test("supervisor: latest user resume in context => zero new prompts", async () =
   const sched = makeScheduler();
   const sid = "ses_resumed";
   const contexts = new Map<string, Array<Record<string, unknown>>>([
-    [sid, [{ type: "idle", outcome: "failed" }, { type: "user", text: "resume" }]],
+    [sid, [{ type: "idle", outcome: "failed", error: errorOf({ status: 429 }) }, { type: "user", text: "resume" }]],
   ]);
   const h = await build({
     scheduler: sched.scheduler, baseWaitMs: 10, maxWaitMs: 1000, now: () => 1000,
@@ -712,12 +726,29 @@ test("supervisor: latest user resume in context => zero new prompts", async () =
   } as any);
   await push(h.stream, { type: "session.execution.started", data: { sessionID: sid } });
   await h.ctx.session.get({ sessionID: sid });
-  // Reconciliation skips sessions without retryable error evidence; even if a timer
-  // were scheduled, the dedup at fire-time would see the user "resume" and not prompt.
-  assert.ok(!sched.hasTimerMs(10), "reconciliation skips session without retryable error evidence");
-  await runTimer(sched, 10);
+  await push(h.stream, { type: "session.execution.failed", data: { sessionID: sid, error: errorOf({ status: 429 }) } });
+  // Reconciliation arms a timer on retryable evidence; the latest user resume must block it at fire time.
+  const wait = [10, 20, 40, 80].find((ms) => sched.hasTimerMs(ms));
+  assert.ok(wait, "retryable failure has a pending recovery timer");
+  await runTimer(sched, wait!);
   await sleep(0);
   assert.equal(h.prompts.length, 0, "existing user resume prevents a duplicate prompt");
+  await h.teardown();
+});
+
+test("supervisor: unavailable context reschedules without prompting blind", async () => {
+  const sched = makeScheduler();
+  const sid = "ses_no_context";
+  const h = await build({
+    scheduler: sched.scheduler, baseWaitMs: 10, maxWaitMs: 1000, now: () => 1000,
+    contextUnsupported: true, seedSessions: [{ ...nvidiaSession(sid), outcome: "failed" }],
+  } as any);
+  await push(h.stream, { type: "session.execution.started", data: { sessionID: sid } });
+  await push(h.stream, { type: "session.execution.failed", data: { sessionID: sid, error: errorOf({ status: 429 }) } });
+  assert.ok(sched.hasTimerMs(10), "retryable failure has a pending recovery timer");
+  await runTimer(sched, 10);
+  assert.equal(h.prompts.length, 0, "missing transcript never prompts blind");
+  assert.ok(sched.hasTimerMs(20), "unreadable context reschedules with backoff");
   await h.teardown();
 });
 
@@ -793,7 +824,7 @@ test("supervisor: stale lock (older than TTL) is reclaimed by a new instance", a
   fs.writeFileSync(path.join(sharedLockDir, `${sid}.lock`), "dead-pid");
   fs.utimesSync(sharedLockDir, oldTime, oldTime);
   const lockPath = path.join(sharedLockDir, `${sid}.lock`);
-  fs.utimesSync(lockPath, oldTime, oldTime);
+  fs.utimesSync(lockPath, oldTime / 1000, oldTime / 1000);
   const h1 = await build({
     scheduler: sched1.scheduler, baseWaitMs: 10, maxWaitMs: 1000, now: () => Date.now(),
     lockDir: sharedLockDir, seedSessions: [{ ...nvidiaSession(sid), outcome: "failed" }],
