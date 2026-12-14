@@ -177,6 +177,13 @@
       ]
     },
     {
+      "src": "hooks/cc-usage-reminder.js",
+      "kind": "hooks",
+      "harness": [
+        "cc"
+      ]
+    },
+    {
       "src": "agents/orchestrator.md",
       "kind": "agents",
       "harness": [

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test, { afterEach } from "node:test";
 import {
@@ -178,7 +179,10 @@ afterEach(async () => {
 async function build(opts: CtxOpts & { baseWaitMs?: number; maxWaitMs?: number; idleMin?: number; seedSessions?: SessionInfo[] } = {}) {
   const h = makeCtx(opts);
   if (opts.seedSessions) h.sessions.push(...opts.seedSessions);
-  const sup = createSupervisor(h.ctx, { now: opts.now, baseWaitMs: opts.baseWaitMs, maxWaitMs: opts.maxWaitMs, idleMin: opts.idleMin, lockDir: opts.lockDir, reconcileWindowMs: opts.reconcileWindowMs });
+  // Isolate prompt locks per build unless the test shares one explicitly: admission markers persist
+  // by design and would otherwise leak across tests reusing session ids via the real lock dir.
+  const ownLockDir = opts.lockDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "supervisor-lock-"));
+  const sup = createSupervisor(h.ctx, { now: opts.now, baseWaitMs: opts.baseWaitMs, maxWaitMs: opts.maxWaitMs, idleMin: opts.idleMin, lockDir: ownLockDir, reconcileWindowMs: opts.reconcileWindowMs });
   const rawTeardown = await sup.setup();
   let done = false;
   const teardown = async (): Promise<void> => {
@@ -186,6 +190,7 @@ async function build(opts: CtxOpts & { baseWaitMs?: number; maxWaitMs?: number; 
     done = true;
     pendingTeardowns.delete(teardown);
     await rawTeardown();
+    if (!opts.lockDir) { try { fs.rmSync(ownLockDir, { recursive: true, force: true }); } catch {} }
   };
   pendingTeardowns.add(teardown);
   // Flush enough microtasks for setup-time reconciliation and hook registrations to complete.
@@ -691,7 +696,8 @@ test("supervisor: two concurrent instances sharing a lock dir admit only one res
   const sched2 = makeScheduler();
   const sharedLockDir = fs.mkdtempSync("r5-lock-");
   const sid = "ses_shared";
-  const now = () => 1000;
+  const clock = mutableNow(1000);
+  const now = clock.get;
   const contexts = new Map<string, Array<Record<string, unknown>>>([
     [sid, [{ type: "idle", outcome: "failed", error: errorOf({ status: 429 }) }]],
   ]);
@@ -746,8 +752,51 @@ test("supervisor: two concurrent instances sharing a lock dir admit only one res
   await retryOnFailed(sid, errorOf({ status: 429 }));
   const retryTimer = [20, 40, 80].find((ms) => loserSched.hasTimerMs(ms));
   assert.ok(retryTimer, "a genuinely new failure schedules a fresh recovery");
+  clock.set(1000 + 11_000); // past the 10s admission-marker cooldown
   await runTimer(loserSched, retryTimer!);
   assert.equal(h1.prompts.length + h2.prompts.length, 2, "new failure may resume once more");
+  await h1.teardown();
+  await h2.teardown();
+  fs.rmSync(sharedLockDir, { recursive: true, force: true });
+});
+
+test("supervisor: sequential second instance is blocked by the admission marker (undelivered prompt)", async () => {
+  // Production incident 2026-12-14: four instances admitted `resume` within 2ms. The first prompt was
+  // not yet visible in session.context and the busy timestamp lagged, so transcript/busy dedup alone
+  // let sequential instances prompt again. The admission marker must block them.
+  const sched1 = makeScheduler();
+  const sched2 = makeScheduler();
+  const sharedLockDir = fs.mkdtempSync("r8-lock-");
+  const sid = "ses_sequential";
+  const clock = mutableNow(50_000);
+  const now = clock.get;
+  const contexts = new Map<string, Array<Record<string, unknown>>>([
+    [sid, [{ type: "idle", outcome: "failed", error: errorOf({ status: 429 }) }]],
+  ]);
+  const h1 = await build({
+    scheduler: sched1.scheduler, baseWaitMs: 10, maxWaitMs: 1000, now,
+    lockDir: sharedLockDir, contexts, seedSessions: [nvidiaSession(sid)],
+  } as any);
+  const h2 = await build({
+    scheduler: sched2.scheduler, baseWaitMs: 10, maxWaitMs: 1000, now,
+    lockDir: sharedLockDir, contexts, seedSessions: [nvidiaSession(sid)],
+  } as any);
+  await push(h1.stream, { type: "session.execution.started", data: { sessionID: sid } });
+  await push(h2.stream, { type: "session.execution.started", data: { sessionID: sid } });
+  await h1.hookHandlers.get("session.execution.failed")(sid, errorOf({ status: 429 }));
+  await h2.hookHandlers.get("session.execution.failed")(sid, errorOf({ status: 429 }));
+  // Sequential fires: h1 completes fully (prompt admitted, marker kept), then h2 fires. The context
+  // still does NOT show the admitted resume (undelivered), exactly like production.
+  await runTimer(sched1, 10);
+  assert.equal(h1.prompts.length, 1, "first instance admitted one resume");
+  await runTimer(sched2, 10);
+  assert.equal(h1.prompts.length + h2.prompts.length, 1, "admission marker blocks the sequential instance");
+  assert.ok(sched2.hasTimerMs(20), "blocked instance rescheduled with backoff");
+  // After cooldown, the delivered resume is visible: transcript dedup still blocks a duplicate.
+  clock.set(50_000 + 11_000);
+  contexts.set(sid, [{ type: "idle", outcome: "failed", error: errorOf({ status: 429 }) }, { type: "user", text: "resume" }]);
+  await runTimer(sched2, 20);
+  assert.equal(h1.prompts.length + h2.prompts.length, 1, "delivered resume dedups after cooldown");
   await h1.teardown();
   await h2.teardown();
   fs.rmSync(sharedLockDir, { recursive: true, force: true });

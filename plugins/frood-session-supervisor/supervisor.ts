@@ -96,6 +96,7 @@ export interface SupervisorState {
   readonly sessionInfo: Map<string, SessionInfo>; // model/agent per session, for Nvidia scoping
   readonly attempts: Map<string, number>;         // per-session recovery attempt counter (grows, never flat)
   readonly retryAttempts: Map<string, number>;    // per-session OpenCode retry-hook attempt counter
+  readonly admitted: Map<string, { at: number; attempt: number }>; // own last admitted resume (marker reclaim)
   readonly watchdogInterrupting: Set<string>;     // sessions the watchdog is interrupting right now
 }
 
@@ -108,8 +109,10 @@ export interface SupervisorState {
 export interface LockOpts {
   lockDir?: string; // default <ORCH_HOME>/.config/orchestrator/session-supervisor/locks (outside any repo)
   ttlMs?: number;   // stale-lock TTL, default 5 * 60_000 (>= 5 min as required)
+  cooldownMs?: number; // post-admission marker TTL, default 10s (see tryAcquirePromptLock)
   now?: () => number;
 }
+export const DEFAULT_LOCK_COOLDOWN_MS = 10_000;
 
 export function defaultLockDir(opts: { lockDir?: string } = {}): string {
   if (opts.lockDir) return opts.lockDir;
@@ -118,7 +121,17 @@ export function defaultLockDir(opts: { lockDir?: string } = {}): string {
 
 // Try to acquire the exclusive per-session prompt lock. Returns a release function, or null when another
 // instance already holds a live lock (that instance owns the prompt). Never throws.
-export function tryAcquirePromptLock(sessionID: string, { lockDir, ttlMs = 5 * 60_000, now = Date.now }: LockOpts = {}): { release: () => void } | null {
+//
+// Admission marker (R8, from the 2026-12-14 production incident: four instances admitted one `resume`
+// each within 2ms): releasing with {admitted:true} after a successful prompt keeps the file as a
+// short-lived marker instead of unlinking it. A just-admitted prompt is not yet visible in
+// session.context and the session's busy timestamp lags, so the transcript/busy dedup alone cannot stop
+// the next instance — the marker can, for DEFAULT_LOCK_COOLDOWN_MS. Legitimate recovery is unaffected:
+// the earliest next prompt is one backoff (>=30s by default) after a fresh failure, well past cooldown.
+export function tryAcquirePromptLock(
+  sessionID: string,
+  { lockDir, ttlMs = 5 * 60_000, cooldownMs = DEFAULT_LOCK_COOLDOWN_MS, now = Date.now }: LockOpts = {},
+): { release: (opts?: { admittedAt?: number }) => void } | null {
   const dir = lockDir ?? defaultLockDir({});
   fs.mkdirSync(dir, { recursive: true });
   const lockPath = path.join(dir, `${sessionID}.lock`);
@@ -127,30 +140,51 @@ export function tryAcquirePromptLock(sessionID: string, { lockDir, ttlMs = 5 * 6
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       fd = fs.openSync(lockPath, "wx"); // O_EXCL: atomic, fails if a lock file already exists
+      try { fs.writeSync(fd, `live ${sessionID}\n`); } catch {}
       break;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") return null; // not lock contention
-      // Stale lock left by a crashed process? Reclaim only when older than the TTL.
-      let stale = false;
+      // Live holder, fresh admission marker, or stale crash leftovers?
+      let blocked = false;
       try {
         const st = fs.statSync(lockPath);
-        if (now() - st.mtimeMs > ttlMs) stale = true;
+        const age = now() - st.mtimeMs;
+        let admitted = false;
+        try { admitted = fs.readFileSync(lockPath, "utf8").startsWith("admitted"); } catch {}
+        blocked = admitted ? age < cooldownMs : age <= ttlMs;
       } catch {
-        stale = true; // vanished between our check and the retry
+        blocked = false; // vanished between our check and the retry
       }
-      if (!stale) return null; // held by another live instance
+      if (blocked) return null;
       try { fs.unlinkSync(lockPath); } catch {} // retry the create once
     }
   }
   if (fd == null) return null;
   return {
-    release: () => {
+    release: (opts?: { admittedAt?: number }) => {
       if (released) return;
       released = true;
       if (fd != null) { try { fs.closeSync(fd); } catch {}; fd = null; }
+      if (opts?.admittedAt != null) {
+        // Keep the file as a cooldown marker instead of unlinking (see header comment).
+        try {
+          fs.writeFileSync(lockPath, `admitted ${opts.admittedAt}\n`);
+          const t = opts.admittedAt / 1000;
+          fs.utimesSync(lockPath, t, t);
+        } catch {}
+        return;
+      }
       try { fs.unlinkSync(lockPath); } catch {}
     },
   };
+}
+
+// The admittedAt timestamp of a session's cooldown marker, or null when there is none.
+export function readAdmissionMarker(lockDir: string, sessionID: string): number | null {
+  try {
+    const m = fs.readFileSync(path.join(lockDir, `${sessionID}.lock`), "utf8").match(/^admitted (\d+)/);
+    return m ? Number(m[1]) : null;
+  } catch { return null; }
 }
 
 export const DEFAULT_IDLE_MIN = 6;
@@ -273,6 +307,7 @@ export function createSupervisor(ctx: CtxLike, opts: {
     sessionInfo: new Map(),
     attempts: new Map(),
     retryAttempts: new Map(),
+    admitted: new Map(),
     watchdogInterrupting: new Set(),
   };
   const timers = new Map<string, { cancel: () => void; ms: number }>();
@@ -388,8 +423,18 @@ export function createSupervisor(ctx: CtxLike, opts: {
       state.scheduled.delete(sessionID); // delete from scheduled only, NOT from timers
       if (state.interrupted.has(sessionID)) return; // owner-initiated: do not resume
       // Atomic cross-instance prompt lock: only one plugin instance may prompt this session.
-      const lock = tryAcquirePromptLock(sessionID, { lockDir, ttlMs: lockTtlMs, now });
-      if (!lock) { reschedule(); return; } // another instance holds the lock: keep recovery alive
+      let lock = tryAcquirePromptLock(sessionID, { lockDir, ttlMs: lockTtlMs, now });
+      if (!lock) {
+        // Our own admission marker from a previous turn must not block recovery for a NEW failure
+        // (attempt advanced past the admitted one). Other instances' markers still block.
+        const markerAt = readAdmissionMarker(lockDir, sessionID);
+        const own = state.admitted.get(sessionID);
+        if (markerAt != null && own && own.at === markerAt && attempt > own.attempt) {
+          try { fs.unlinkSync(path.join(lockDir, `${sessionID}.lock`)); } catch {}
+          lock = tryAcquirePromptLock(sessionID, { lockDir, ttlMs: lockTtlMs, now });
+        }
+      }
+      if (!lock) { reschedule(); return; } // another instance holds the lock/marker: keep recovery alive
       try {
         // While HOLDING the lock, fetch fresh session state and context (not cached).
         const info: SessionInfo | null = await ctx.session.get({ sessionID }).catch(() => null);
@@ -416,7 +461,12 @@ export function createSupervisor(ctx: CtxLike, opts: {
           reschedule();
           return;
         }
-        lock.release();
+        // Prompt admitted: keep the lock file as a short cooldown marker. Other instances cannot yet
+        // see this prompt in session.context and the busy timestamp lags, so the marker is what stops
+        // sequential instances from admitting duplicates (2026-12-14 incident).
+        const admittedAt = now();
+        state.admitted.set(sessionID, { at: admittedAt, attempt });
+        lock.release({ admittedAt });
       } catch {
         lock.release();
         reschedule();
@@ -444,6 +494,7 @@ export function createSupervisor(ctx: CtxLike, opts: {
     state.active.delete(sessionID);
     recordSessionInfo(sessionID, null);
     state.attempts.delete(sessionID);
+    state.admitted.delete(sessionID);
     state.interrupted.delete(sessionID); // terminal verdict/owner state cleared: a new run is a fresh scope
     cancelTimer(sessionID);
     state.scheduled.delete(sessionID);
@@ -649,6 +700,7 @@ export function createSupervisor(ctx: CtxLike, opts: {
       state.sessionInfo.clear();
       state.attempts.clear();
       state.retryAttempts.clear();
+      state.admitted.clear();
       state.watchdogInterrupting.clear();
     };
   };
