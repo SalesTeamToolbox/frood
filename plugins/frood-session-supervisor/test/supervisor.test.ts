@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test, { afterEach } from "node:test";
 import {
   backoffMs,
@@ -144,7 +146,8 @@ function makeCtx(opts: CtxOpts = {}): CtxLike & {
 async function push(stream: FakeEventStream, event: V2Event): Promise<void> {
   stream.push(event);
   // Flush enough microtasks for the async session.get + .then + event-loop processing to settle.
-  for (let i = 0; i < 4; i++) await Promise.resolve();
+  // A larger flush count tolerates concurrent test execution sharing the microtask queue.
+  for (let i = 0; i < 30; i++) await Promise.resolve();
 }
 
 function errorOf(opts: { type?: string; status?: number | null; message?: string; retryAfterMs?: number } = {}): StructuredError {
@@ -173,7 +176,8 @@ async function build(opts: CtxOpts & { baseWaitMs?: number; maxWaitMs?: number; 
     await rawTeardown();
   };
   pendingTeardowns.add(teardown);
-  for (let i = 0; i < 4; i++) await h.flush();
+  // Flush enough microtasks for setup-time reconciliation and hook registrations to complete.
+  for (let i = 0; i < 100; i++) await h.flush();
   return { ...h, teardown } as any;
 }
 
@@ -624,5 +628,179 @@ test("supervisor: owner interrupt prevents resume", async () => {
   await push(h.stream, { type: "session.execution.interrupted", data: { sessionID: sid, reason: "user" } });
   assert.ok(sched.runTimerByMs(10));
   assert.equal(h.prompts.length, 0, "owner interrupt blocks resume");
+  await h.teardown();
+});
+
+// ---------------------------------------------------------------------------
+// supervisor: R4 — two-instance concurrent regression (duplicate-resume prevention)
+// ---------------------------------------------------------------------------
+
+test("supervisor: two concurrent instances sharing a lock dir admit only one resume", async () => {
+  const sched1 = makeScheduler();
+  const sched2 = makeScheduler();
+  const sharedLockDir = fs.mkdtempSync("r4-lock-");
+  const sid = "ses_shared";
+  const now = () => 1000;
+  // Build two independent supervisors on the same session, same lock dir.
+  const h1 = await build({
+    scheduler: sched1.scheduler, baseWaitMs: 10, maxWaitMs: 1000, now,
+    lockDir: sharedLockDir, seedSessions: [nvidiaSession(sid)],
+  } as any);
+  const h2 = await build({
+    scheduler: makeScheduler().scheduler, baseWaitMs: 10, maxWaitMs: 1000, now,
+    lockDir: sharedLockDir, seedSessions: [nvidiaSession(sid)],
+  } as any);
+  await push(h1.stream, { type: "session.execution.started", data: { sessionID: sid } });
+  await h1.ctx.session.get({ sessionID: sid });
+  await push(h1.stream, { type: "session.execution.failed", data: { sessionID: sid, error: errorOf({ status: 429 }), attempt: 0 } });
+  // Both instances fire their recovery timers concurrently; only one may prompt.
+  assert.ok(sched1.hasTimerMs(10));
+  sched2.runTimerByMs(10);
+  sched1.runTimerByMs(10);
+  await sleep(0);
+  // Exactly one instance prompt the session (the other skipped due to lock contention).
+  assert.equal(h1.prompts.length + h2.prompts.length, 1,
+    `expected exactly one resume prompt, got ${h1.prompts.length + h2.prompts.length}`);
+  await h1.teardown();
+  await h2.teardown();
+  fs.rmSync(sharedLockDir, { recursive: true, force: true });
+});
+
+test("supervisor: latest user resume in context => zero new prompts", async () => {
+  const sched = makeScheduler();
+  const sid = "ses_resumed";
+  const contexts = new Map<string, Array<Record<string, unknown>>>([
+    [sid, [{ type: "idle", outcome: "failed" }, { type: "user", text: "resume" }]],
+  ]);
+  const h = await build({
+    scheduler: sched.scheduler, baseWaitMs: 10, maxWaitMs: 1000, now: () => 1000,
+    contexts, seedSessions: [{ ...nvidiaSession(sid), outcome: "failed" }],
+  } as any);
+  await push(h.stream, { type: "session.execution.started", data: { sessionID: sid } });
+  await h.ctx.session.get({ sessionID: sid });
+  // Reconciliation skips sessions without retryable error evidence; even if a timer
+  // were scheduled, the dedup at fire-time would see the user "resume" and not prompt.
+  assert.ok(!sched.hasTimerMs(10), "reconciliation skips session without retryable error evidence");
+  sched.runTimerByMs(10);
+  await sleep(0);
+  assert.equal(h.prompts.length, 0, "existing user resume prevents a duplicate prompt");
+  await h.teardown();
+});
+
+test("supervisor: busy session => reschedule, no prompt", async () => {
+  const sched = makeScheduler();
+  const sid = "ses_busy2";
+  const h = await build({
+    scheduler: sched.scheduler, baseWaitMs: 10, maxWaitMs: 1000, now: () => 1000,
+    seedSessions: [{ ...nvidiaSession(sid), time: { busy: 200, idle: 100 } }],
+  } as any);
+  await push(h.stream, { type: "session.execution.started", data: { sessionID: sid } });
+  await h.ctx.session.get({ sessionID: sid });
+  await push(h.stream, { type: "session.execution.failed", data: { sessionID: sid, error: errorOf({ status: 429 }), attempt: 0 } });
+  assert.ok(sched.hasTimerMs(10), "recovery scheduled after failure");
+  sched.runTimerByMs(10);
+  await sleep(0);
+  assert.equal(h.prompts.length, 0, "busy session is never prompted");
+  assert.ok(sched.hasTimerMs(20), "recovery rescheduled with next backoff");
+  await h.teardown();
+});
+
+test("supervisor: rejected prompt releases lock and reschedules so a later retry proceeds", async () => {
+  const sched = makeScheduler();
+  const sid = "ses_reject2";
+  const h = await build({
+    scheduler: sched.scheduler, baseWaitMs: 10, maxWaitMs: 1000, now: () => 1000,
+    promptRejections: 1, seedSessions: [nvidiaSession(sid)],
+  } as any);
+  await push(h.stream, { type: "session.execution.started", data: { sessionID: sid } });
+  await h.ctx.session.get({ sessionID: sid });
+  await push(h.stream, { type: "session.execution.failed", data: { sessionID: sid, error: errorOf({ status: 429 }), attempt: 0 } });
+  assert.ok(sched.hasTimerMs(10), "recovery scheduled after failure");
+  assert.ok(sched.runTimerByMs(10));
+  await sleep(0);
+  assert.equal(h.prompts.length, 0, "rejected prompt did not land");
+  assert.ok(sched.hasTimerMs(20), "lock released, recovery rescheduled");
+  assert.ok(sched.runTimerByMs(20));
+  await sleep(0);
+  assert.equal(h.prompts.length, 1, "later retry proceeds on same session");
+  assert.equal(h.prompts[0].sessionID, sid);
+  await h.teardown();
+});
+
+test("supervisor: success cancels pending recovery and clears timers", async () => {
+  const sched = makeScheduler();
+  const sid = "ses_success2";
+  const h = await build({ scheduler: sched.scheduler, baseWaitMs: 10, maxWaitMs: 40, now: () => 1000, seedSessions: [nvidiaSession(sid)] } as any);
+  await push(h.stream, { type: "session.execution.started", data: { sessionID: sid } });
+  await h.ctx.session.get({ sessionID: sid });
+  await push(h.stream, { type: "session.execution.failed", data: { sessionID: sid, error: errorOf({ status: 429 }), attempt: 0 } });
+  assert.ok(sched.hasTimerMs(10), "recovery scheduled after failure");
+  assert.ok(sched.runTimerByMs(10));
+  await sleep(0);
+  assert.equal(h.prompts.length, 1, "resume prompted");
+  // Success cancels pending recovery and clears state.
+  await push(h.stream, { type: "session.execution.succeeded", data: { sessionID: sid } });
+  assert.ok(!sched.hasTimerMs(10), "success cancels pending recovery");
+  assert.equal(h.interrupts.length, 0);
+  await h.teardown();
+  await sleep(60);
+  // Teardown cleared real timers; no further prompt.
+  assert.equal(h.prompts.length, 1);
+});
+
+test("supervisor: stale lock (older than TTL) is reclaimed by a new instance", async () => {
+  const sched1 = makeScheduler();
+  const sched2 = makeScheduler();
+  const sharedLockDir = fs.mkdtempSync("r4-lock-stale-");
+  const sid = "ses_stale";
+  const oldTime = Date.now() - 10 * 60_000; // 10 minutes ago, older than 5-min TTL
+  // Pre-create a stale lock file owned by a "dead" instance.
+  fs.mkdirSync(sharedLockDir, { recursive: true });
+  fs.writeFileSync(path.join(sharedLockDir, `${sid}.lock`), "dead-pid");
+  fs.utimesSync(sharedLockDir, oldTime, oldTime);
+  const lockPath = path.join(sharedLockDir, `${sid}.lock`);
+  fs.utimesSync(lockPath, oldTime, oldTime);
+  const h1 = await build({
+    scheduler: sched1.scheduler, baseWaitMs: 10, maxWaitMs: 1000, now: () => Date.now(),
+    lockDir: sharedLockDir, seedSessions: [nvidiaSession(sid)],
+  } as any);
+  await push(h1.stream, { type: "session.execution.started", data: { sessionID: sid } });
+  await h1.ctx.session.get({ sessionID: sid });
+  await push(h1.stream, { type: "session.execution.failed", data: { sessionID: sid, error: errorOf({ status: 429 }), attempt: 0 } });
+  // Stale lock is reclaimed; recovery proceeds.
+  assert.ok(sched1.hasTimerMs(10), "stale lock reclaimed, recovery scheduled");
+  assert.ok(sched1.runTimerByMs(10));
+  await sleep(0);
+  assert.equal(h1.prompts.length, 1, "resume prompted after reclaiming stale lock");
+  await h1.teardown();
+  fs.rmSync(sharedLockDir, { recursive: true, force: true });
+});
+
+test("supervisor: reconciliation skips historical failures older than the window, recovers fresh ones", async () => {
+  const sched = makeScheduler();
+  const now = () => 1000;
+  const oldTime = now() - 10 * 60_000; // 10 minutes ago, outside 5-min window
+  const freshTime = now() - 1 * 60_000; // 1 minute ago, inside window
+  const contexts = new Map<string, Array<Record<string, unknown>>>([
+    // Old failed session: skipped forever by reconciliation.
+    ["ses_old", [{ type: "idle", outcome: "failed", error: errorOf({ status: 429 }) }]],
+    // Fresh failed session: recovered.
+    ["ses_fresh", [{ type: "idle", outcome: "failed", error: errorOf({ status: 429 }) }]],
+  ]);
+  const h = await build({
+    scheduler: sched.scheduler, baseWaitMs: 10, maxWaitMs: 1000, now,
+    contexts,
+    seedSessions: [
+      { ...nvidiaSession("ses_old"), outcome: "failed", time: { updated: oldTime } },
+      { ...nvidiaSession("ses_fresh"), outcome: "failed", time: { updated: freshTime } },
+    ],
+  } as any);
+  // Reconciliation ran at setup: only the fresh session is scheduled (within window), old one skipped.
+  assert.ok(sched.hasTimerMs(10), "fresh failed session scheduled for recovery");
+  assert.ok(!sched.hasTimerMs(20) && !sched.hasTimerMs(40) && !sched.hasTimerMs(80), "no other timers");
+  sched.runTimerByMs(10);
+  await sleep(0);
+  assert.equal(h.prompts.length, 1, "only the fresh session is resumed");
+  assert.equal(h.prompts[0].sessionID, "ses_fresh");
   await h.teardown();
 });

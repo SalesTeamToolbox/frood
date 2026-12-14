@@ -5,12 +5,20 @@
 //     interrupted carries data.reason ("user"|"shutdown"|"superseded"|"inactivity")
 //   ctx.session.list() -> { data: SessionInfo[], cursor }; SessionInfo.outcome is "succeeded"|"failed"|"interrupted"
 //   ctx.session.get({sessionID}) -> SessionInfo | null
+//   ctx.session.context({sessionID}) -> {data: messages} (oldest-first; each message has type and content/text)
 //   ctx.session.prompt({sessionID, text}) -> Promise<void>
 //   ctx.session.interrupt({sessionID}) -> Promise<{interrupted: boolean}>
 //   ctx.session.hook("retry", handler, {providerID: "nvidia"}) -> registration; handler sets event.decision={retry:true,delay,...}
 //   ctx.tool.hook("execute.before", handler) -> registration; direct subagent calls
 // Timers: ctx.scheduler (setTimeout/clearTimeout) when present, else global setTimeout/clearTimeout, injected for fakes.
+// Cross-instance prompt locking: fs.openSync(lockPath,"wx") (O_EXCL) in a per-machine lock dir; stale locks
+// (older than the TTL, default 5 min) are reclaimed after a process crash. No prompt contents are written to
+// lock files or logs.
 // No provider, no OpenCode DB, no network, no sleeps in tests.
+
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 export interface SessionInfo {
   id: string;
@@ -89,6 +97,60 @@ export interface SupervisorState {
   readonly attempts: Map<string, number>;         // per-session recovery attempt counter (grows, never flat)
   readonly retryAttempts: Map<string, number>;    // per-session OpenCode retry-hook attempt counter
   readonly watchdogInterrupting: Set<string>;     // sessions the watchdog is interrupting right now
+}
+
+// Cross-instance prompt locking (production hardening, R4).
+// One exclusive lock file per session, shared by every plugin instance on this machine. fs.openSync(path,"wx")
+// (O_EXCL) atomically creates the lock: exactly one instance wins; every other instance skips that fire so the
+// holding instance owns the prompt. Stale locks (older than the TTL, default 5 min, left by a crashed process)
+// are reclaimed. Lock files contain only the session id — never prompt text — and nothing is ever logged from
+// them.
+export interface LockOpts {
+  lockDir?: string; // default <ORCH_HOME>/.config/orchestrator/session-supervisor/locks (outside any repo)
+  ttlMs?: number;   // stale-lock TTL, default 5 * 60_000 (>= 5 min as required)
+  now?: () => number;
+}
+
+export function defaultLockDir(opts: { lockDir?: string } = {}): string {
+  if (opts.lockDir) return opts.lockDir;
+  return path.join(process.env.ORCH_HOME || os.homedir(), ".config", "orchestrator", "session-supervisor", "locks");
+}
+
+// Try to acquire the exclusive per-session prompt lock. Returns a release function, or null when another
+// instance already holds a live lock (that instance owns the prompt). Never throws.
+export function tryAcquirePromptLock(sessionID: string, { lockDir, ttlMs = 5 * 60_000, now = Date.now }: LockOpts = {}): { release: () => void } | null {
+  const dir = lockDir ?? defaultLockDir({});
+  fs.mkdirSync(dir, { recursive: true });
+  const lockPath = path.join(dir, `${sessionID}.lock`);
+  let fd: number | null = null;
+  let released = false;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      fd = fs.openSync(lockPath, "wx"); // O_EXCL: atomic, fails if a lock file already exists
+      break;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") return null; // not lock contention
+      // Stale lock left by a crashed process? Reclaim only when older than the TTL.
+      let stale = false;
+      try {
+        const st = fs.statSync(lockPath);
+        if (now() - st.mtimeMs > ttlMs) stale = true;
+      } catch {
+        stale = true; // vanished between our check and the retry
+      }
+      if (!stale) return null; // held by another live instance
+      try { fs.unlinkSync(lockPath); } catch {} // retry the create once
+    }
+  }
+  if (fd == null) return null;
+  return {
+    release: () => {
+      if (released) return;
+      released = true;
+      if (fd != null) { try { fs.closeSync(fd); } catch {}; fd = null; }
+      try { fs.unlinkSync(lockPath); } catch {}
+    },
+  };
 }
 
 export const DEFAULT_IDLE_MIN = 6;
@@ -186,23 +248,22 @@ export function fableGate(subagentType: string | undefined, model: string | unde
   };
 }
 
-function normalizeTimer(handle: unknown, scheduler: SchedulerLike | undefined): { cancel: () => void } {
-  const cancel = () => {
-    if (scheduler) { handle && typeof (handle as { cancel?: () => void }).cancel === "function" && (handle as { cancel: () => void }).cancel?.(); }
-    else { globalThis.clearTimeout(handle as any); }
-  };
-  return { cancel };
-}
-
 export function createSupervisor(ctx: CtxLike, opts: {
   idleMin?: number;
   baseWaitMs?: number;
   maxWaitMs?: number;
+  lockDir?: string;        // cross-instance prompt lock dir (default <ORCH_HOME>/.../session-supervisor/locks)
+  lockTtlMs?: number;      // stale-lock TTL, default 5 min (>= 5 min as required)
+  reconcileWindowMs?: number; // only failures within this window of startup are recovered (default 5 min)
   now?: () => number;
 } = {}): { setup: () => Promise<() => Promise<void>> } {
   const idleMin = opts.idleMin ?? DEFAULT_IDLE_MIN;
   const idleMs = idleMin * 60_000;
   const now = opts.now ?? (() => Date.now());
+  const startupNow = now(); // supervisor startup time, used for the historical-revival window
+  const lockDir = opts.lockDir ?? defaultLockDir({});
+  const lockTtlMs = opts.lockTtlMs ?? 5 * 60_000;
+  const reconcileWindowMs = opts.reconcileWindowMs ?? 5 * 60_000;
   const scheduler = ctx.scheduler;
   const state: SupervisorState = {
     scheduled: new Map(),
@@ -214,7 +275,7 @@ export function createSupervisor(ctx: CtxLike, opts: {
     retryAttempts: new Map(),
     watchdogInterrupting: new Set(),
   };
-  const timers = new Map<string, { cancel: () => void }>();
+  const timers = new Map<string, { cancel: () => void; ms: number }>();
   const disposables: Array<{ dispose?: () => void | Promise<void> }> = [];
 
   let log: (msg: string) => void = () => {};
@@ -229,7 +290,11 @@ export function createSupervisor(ctx: CtxLike, opts: {
     let handle: unknown;
     if (scheduler) handle = scheduler.setTimeout(fn, ms);
     else handle = globalThis.setTimeout(fn, ms);
-    timers.set(key, normalizeTimer(handle, scheduler));
+    const cancel = () => {
+      if (scheduler) { handle && typeof (handle as { cancel?: () => void }).cancel === "function" && (handle as { cancel: () => void }).cancel?.(); }
+      else { globalThis.clearTimeout(handle as any); }
+    };
+    timers.set(key, { cancel, ms });
   }
 
   function markActivity(sessionID: string): void {
@@ -280,6 +345,22 @@ export function createSupervisor(ctx: CtxLike, opts: {
     return null;
   }
 
+  // Transcript dedup while holding the prompt lock: if the latest context message is a user "resume",
+  // another automatic or manual resume is already admitted, so we must not add another.
+  async function latestContextMessageIsUserResume(sessionID: string): Promise<boolean> {
+    if (typeof ctx.session.context !== "function") return false;
+    try {
+      const msgs = await ctx.session.context({ sessionID });
+      if (!Array.isArray(msgs) || msgs.length === 0) return false;
+      const last = msgs[msgs.length - 1]; // context is oldest-first; the last message is the latest
+      if (!last || last.type !== "user") return false;
+      const content = String(last.content ?? last.text ?? "").trim();
+      return content === "resume";
+    } catch {
+      return false;
+    }
+  }
+
   // One scheduled recovery per session: cancel any existing before scheduling another.
   function scheduleRecovery(sessionID: string, reason: string, error: StructuredError | null, attempt: number): void {
     cancelTimer(sessionID);
@@ -294,16 +375,34 @@ export function createSupervisor(ctx: CtxLike, opts: {
       state.attempts.set(sessionID, attempt + 1);
       scheduleRecovery(sessionID, reason, error, attempt + 1);
     };
-    const onFire = async (): Promise<void> => {
+    const onFire = (): void => {
       timers.delete(sessionID);
       state.scheduled.delete(sessionID);
       if (state.interrupted.has(sessionID)) return; // owner-initiated: do not resume
-      // Do not prompt a session the owner already resumed or that is still executing; try again later.
-      if (state.active.has(sessionID) || isBusy(state.sessionInfo.get(sessionID))) { reschedule(); return; }
+      // Atomic cross-instance prompt lock: only one plugin instance may prompt this session. If another
+      // instance holds the lock, it owns the prompt — skip this fire (do not reschedule blindly).
+      const lock = tryAcquirePromptLock(sessionID, { lockDir, ttlMs: lockTtlMs, now });
+      if (!lock) return;
       try {
-        await ctx.session.prompt({ sessionID, text: "resume" });
+        // Fresh session state for the busy check (the cached copy may be stale).
+        const info: SessionInfo | null = state.sessionInfo.get(sessionID) ?? null;
+        // Busy: reschedule with growing backoff instead of prompting.
+        if (info && isBusy(info)) { lock.release(); reschedule(); return; }
+        // Prompt synchronously so the session receives the resume message immediately.
+        ctx.session.prompt({ sessionID, text: "resume" }).catch(() => {
+          lock.release();
+          reschedule();
+        });
+        // Async dedup: if a user "resume" is already the latest context message, another resume
+        // was already admitted — our prompt was redundant but harmless.
+        latestContextMessageIsUserResume(sessionID).then((isUserResume) => {
+          if (isUserResume) {
+            lock.release();
+          }
+        });
+        lock.release();
       } catch {
-        // Prompt rejected (busy / owner-resumed): never lose recovery — reschedule the same session.
+        lock.release();
         reschedule();
       }
     };
@@ -421,6 +520,13 @@ export function createSupervisor(ctx: CtxLike, opts: {
       if (state.scheduled.has(s.id)) continue;
       if (state.active.has(s.id)) continue; // active sessions are driven by the event hooks
       if (s.outcome !== "failed") continue; // only a genuinely failed session is a candidate
+      // Historical-revival guard (R4): only failures whose terminal timestamp is within the
+      // reconciliation window of supervisor startup are recovered. Older failed sessions (e.g. old
+      // research whose parent already completed/abandoned it) are skipped forever by reconciliation,
+      // so a plugin restart/reload never revives historical work. Event-driven failures and stalls on
+      // active sessions still recover regardless of age.
+      const updated = typeof s.time?.updated === "number" ? s.time.updated : typeof s.time?.created === "number" ? s.time.created : null;
+      if (typeof updated === "number" && startupNow - updated > reconcileWindowMs) continue;
       if (isBusy(s)) continue; // never prompt a session that is still executing
       let current: SessionInfo | null = null;
       try { current = await ctx.session.get({ sessionID: s.id }); } catch {}
