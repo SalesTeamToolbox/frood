@@ -1,5 +1,5 @@
 ---
-description: Opt-in code worker on the Kaggle Qwen box (kaggle/qwen4-35b-a3b, 2xT4 over the tailnet; free, slow, only while a Kaggle session runs). In no default chain — name it with --agent. oc-worker skips it with no attempt when the box does not answer. Counts as FREE (cannot sign off).
+description: Code worker on the Kaggle Qwen box (kaggle/qwen4-35b-a3b, 2xT4 over the tailnet; free, slow, only while a Kaggle session runs). In no static chain: oc-worker --role worker routes to it automatically whenever the box probes up (head of chain), and --kaggle wakes a cold box first; --agent names it directly. oc-worker skips it with no attempt when the box does not answer. Counts as FREE (cannot sign off).
 mode: subagent  # oc-only
 permission:  # oc-only
   question: deny  # oc-only

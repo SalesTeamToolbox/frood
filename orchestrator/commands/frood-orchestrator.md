@@ -30,6 +30,13 @@ quoted, deploy truth (verified sha or stated gap). Multi-repo task: one worktree
 one receipt per repo, landed separately. Modules run continuously — stop only on a
 question the owner must decide.
 
+**Kaggle option (`--kaggle` in this run's arguments):** dispatch this stream's worker/critic runs
+through `oc-worker --kaggle`, which wakes the Kaggle Qwen box if it is cold (`kq start`, then waits
+for health) and routes the launch to it once it answers — the orchestrator itself stays on its active
+LLM and only supervises. Without `--kaggle`, a cold box stays cold, but a box that is already up is
+routed dynamically for every `--role worker|critic` launch anyway (see the Kaggle section of
+`01-orchestrator-models.md`); add `--no-kaggle` to a single dispatch to opt that launch out.
+
 <!-- cc-only -->
 **Claude plan usage (Claude Code desktop only).** At session start, before each dispatch and at each module
 boundary, call the `get_usage` tool and write its JSON through

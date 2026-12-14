@@ -1,5 +1,5 @@
 ---
-description: Opt-in code critic on the Kaggle Qwen box (kaggle/qwen4-35b-a3b; free, slow, only while a Kaggle session runs). Same contract as critic; in no default chain. Counts as FREE (advisory only, cannot sign off: APPROVED needs bin/verdict-gate.mjs --free plus a paid/human sign-off before boarding). Keep the diff small.
+description: Code critic on the Kaggle Qwen box (kaggle/qwen4-35b-a3b; free, slow, only while a Kaggle session runs). Same contract as critic; in no static chain: oc-worker --role critic routes to it second (behind the sign-off-capable head) whenever the box probes up, and --kaggle wakes a cold box first; --agent names it directly. Counts as FREE (advisory only, cannot sign off: APPROVED needs bin/verdict-gate.mjs --free plus a paid/human sign-off before boarding). Keep the diff small.
 mode: subagent  # oc-only
 model: kaggle/qwen4-35b-a3b  # oc-only
 permission:  # oc-only

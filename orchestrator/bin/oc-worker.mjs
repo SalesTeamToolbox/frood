@@ -5,7 +5,8 @@
 //        [--out <final-message.md>] [--session <ses_id>] [--model <provider/model>]
 //        [--ticket <id> --owner <session>]
 //        [--stream <name>] [--title <text>] [--timeout-min 30] [--idle-min 20] [--grace-min 15] [--resume 1] [--slots N]
-//        [--role <name>] [--fallback <agent>[,<agent>]] [--report <path>] [--vision] [--detach | --no-detach]
+//        [--role <name>] [--fallback <agent>[,<agent>]] [--report <path>] [--vision] [--kaggle] [--no-kaggle]
+//        [--detach | --no-detach]
 //   node oc-worker.mjs --help   (or -h) prints this text and exits 0; nothing is launched
 //   node oc-worker.mjs active [--json]   list running headless runs with elapsed time, last-output
 //      age and watchdog limits (idle-min / timeout-min). STALE = wrapper pid gone; OVERDUE = past its
@@ -187,6 +188,13 @@
 //   Shadow only: never routes; mode `on` records reordered/would_chain from the Go tail step).
 //   A detached child takes the launcher's read and chain (env ORCH_PACE_DECISION) and never reads again.
 //   ORCH_PACE_BIN overrides the cc-pace.mjs path (tests).
+// - Kaggle box (bin/kaggle-probe.mjs + bin/kaggle-wake.mjs): the Kaggle agents are in no static CHAINS role.
+//   For a `--role worker|critic` launch (no --session, not the claude profile, not --vision), the launcher probes
+//   the box once; when it answers, worker-kaggle heads the worker chain and critic-kaggle sits second in the
+//   critic chain (behind the sign-off-capable head) — for every session, with no file edits. `--kaggle` first
+//   wakes a cold box (`kq start`, then polls health up to ORCH_KAGGLE_WAKE_TIMEOUT_MIN, default 240) and routes
+//   the same way once it answers; `--no-kaggle` / ORCH_NO_KAGGLE=1 opts out. The decision rides the detached
+//   child's ORCH_PACE_DECISION with the chain. Receipt `kaggle` records {up, routed, wake}.
 // Exit: 0 finished, 3 no final text, 4 timeout, 5 opencode error, 6 every pool in the chain known-down, 7 board
 // attach refused (--ticket), 8 model not allowed by provider policy (`ignored`; unreadable providers.json; model unresolvable while any provider is restricted; `free-only`
 // and not on the allowlist), 10 stale or dirty tree (fresh --stream worker refused before queued/spawn).
@@ -207,9 +215,10 @@ import { agentModel, classify, isDown, isPolicyFree, markDown, markGroupDown, ma
 import crypto from "node:crypto";
 import { appendEvent, atomicWrite, streamsDir, checkName } from "./handoff.mjs";
 import { workerOutcome } from "./outcome.mjs";
-import { CHAINS, chainFor, PROFILES, profileChain, POOL_PROFILES } from "./chains.mjs";
+import { CHAINS, chainFor, PROFILES, profileChain, POOL_PROFILES, KAGGLE_AGENTS, withKaggleAgent } from "./chains.mjs";
 import { readPace, readGoPace, paceChain, ccPaceRecord, goPaceRecord, pacedChain, PACE_POLICY } from "./pace-read.mjs";
 import { probeKaggle, isKaggleModel, isKaggleAgent, kaggleModelId, slotConfigOverride } from "./kaggle-probe.mjs";
+import { ensureKaggleUp } from "./kaggle-wake.mjs";
 import { readSample, slotConfig, allowedSlots, decisionLog, heldCount, readClearState, writeClearState, nvidiaCapNow, recordNvidia429 } from "./slots.mjs";
 import { allowedRoots, findMain, gitStatusZ, parseStatusZ, footer, mergeEditFence, foldEscapes, finalizeEscapes, hasCompletedWrite } from "./worktree-fence.mjs";
 
@@ -408,6 +417,8 @@ export function args(argv, opts = {}) {
     else if (k === "--model") a.model = v();
     else if (k === "--kaggle-model") a.model = kaggleModelId(v()); // router mode swaps the loaded model on this request
     else if (k === "--kaggle-slot") a.kaggleSlot = v(); // box host kaggle-<slot>
+    else if (k === "--kaggle") { a.kaggleWake = true; a.kaggleDisabled = false; } // wake a cold box, then route to it
+    else if (k === "--no-kaggle") { a.kaggleWake = false; a.kaggleDisabled = true; } // never route to (or wake) the box
     else if (k === "--ticket") a.ticket = v();
     else if (k === "--owner") a.owner = v();
     else if (k === "--stream") a.stream = v();
@@ -426,6 +437,8 @@ export function args(argv, opts = {}) {
     else if (k === "--no-detach") a.detach = false;
     else throw new Error(`unknown flag ${k}`);
   }
+  if (a.kaggleWake === undefined) a.kaggleWake = false;
+  if (a.kaggleDisabled === undefined) a.kaggleDisabled = process.env.ORCH_NO_KAGGLE === "1";
   // pool profile: ORCH_POOL_PROFILE wins, else the --stream pointer's pool_profile field, else `auto`
   // (a missing pointer reads as `auto` — backward compatible). When the pointer exists but cannot be
   // read or parsed, refuse to launch (exit 2) rather than silently falling back to auto and re-enabling
@@ -1718,8 +1731,15 @@ async function runChain(a) {
     attempts++;
     // a new pool means a new session; a resumed session belongs to the first pool only
     const hopStartedAt = Date.now(); // markUp keeps a cc group mark written after this
+    const hopA = first ? a : { ...a, agent, session: undefined, model: undefined };
+    if (!first && (isKaggleAgent(agent) || isKaggleModel(model))) {
+      // A dynamically inserted Kaggle hop behind another head keeps the head's stall defaults from
+      // args(); give it the patient Kaggle defaults instead (explicit --idle-min/--resume still win).
+      if (!a.idleMinSet) hopA.idleMin = 40;
+      if (!a.resumeSet) hopA.resume = 1;
+    }
     try {
-      r = await runWorker(first ? a : { ...a, agent, session: undefined, model: undefined });
+      r = await runWorker(hopA);
     } catch (e) {
       if (!(e instanceof CcSlotTimeout) && !(e instanceof CcNoContract)) throw e;
       attempts--; // nothing was spawned; r keeps the previous hop's result, if any
@@ -1779,6 +1799,7 @@ async function runChain(a) {
   if (notes.length) r.notes = notes;
   r.cc_pace = a.ccPace ?? ccPaceRecord(null, false, a.role ?? null); // the launch's one pace read (main block), on every receipt
   r.go_pace = a.goPace ?? goPaceRecord(null); // the launch's one Go pace read (shadow only, G4b)
+  if (a.kaggle) r.kaggle = a.kaggle; // the launch's one Kaggle probe/wake decision (main block)
   if (visionFallbackWarning) r.vision_fallback = "no vision-capable agent available, using first healthy agent";
   // Record auto-vision detection info
   if (a.autoVision) {
@@ -2736,6 +2757,7 @@ export async function runWorker(a) {
       go_pace: a.goPace ?? goPaceRecord(null),
       // The stream's pool profile (auto | claude | opencode): which pool harness this run was pinned to.
       pool_profile: a.poolProfile,
+      ...(a.kaggle ? { kaggle: a.kaggle } : {}),
       // Critics: the mechanical decision, not the critic's own claim (free critics find, then approve).
       gate: gateResult,
       // Vision metadata
@@ -2933,10 +2955,45 @@ export function paceDecision(text) {
     if (!d || typeof d !== "object" || !d.cc_pace || typeof d.cc_pace !== "object") return null;
     const chain = Array.isArray(d.chain) && d.chain.every((x) => typeof x === "string") ? d.chain : null;
     const goPaceRec = d.go_pace && typeof d.go_pace === "object" ? goPaceRecord(d.go_pace) : goPaceRecord(null); // absent/junk => unknown record, still valid
-    return { cc_pace: ccPaceRecord(d.cc_pace, d.cc_pace.prepended === true, d.cc_pace.role), go_pace: goPaceRec, chain };
+    const kaggle = d.kaggle && typeof d.kaggle === "object" ? d.kaggle : null; // the launcher's Kaggle decision, if it made one
+    return { cc_pace: ccPaceRecord(d.cc_pace, d.cc_pace.prepended === true, d.cc_pace.role), go_pace: goPaceRec, chain, kaggle };
   } catch {
     return null;
   }
+}
+
+// Kaggle routing decision for one launch (main block, before detach): `--kaggle` wakes a cold box first
+// (bin/kaggle-wake.mjs), then a `--role worker|critic` launch probes the box and, when it answers, gets the
+// Kaggle agent inserted (withKaggleAgent in chains.mjs). Never throws and never blocks a launch on a down
+// box: a failed wake or a refused probe leaves today's chain untouched and is recorded on a.kaggle.
+export async function prepareKaggleRouting(a) {
+  const slot = a.kaggleSlot || process.env.KAGGLE_SLOT || "qwen";
+  const eligible = Boolean(
+    a.role && KAGGLE_AGENTS[a.role] && !a.session && a.poolProfile !== "claude" && !a.vision && !a.kaggleDisabled
+    && [a.agent, ...(a.fallback || [])].filter(Boolean).length,
+  );
+  if (!a.kaggleWake && !eligible) return null;
+  const record = { slot, routed: false };
+  if (a.kaggleWake && !a.kaggleDisabled) {
+    console.error(`oc-worker: --kaggle: waking kaggle box (slot ${slot}); waiting for it to answer…`);
+    const wake = await ensureKaggleUp({ slot: a.kaggleSlot, model: a.model });
+    record.wake = { up: wake.up, started: wake.started, waited_ms: wake.waitedMs, reason: wake.reason || null };
+    record.up = wake.up; record.why = wake.why; record.base = wake.base;
+    if (!wake.up) { a.kaggle = record; return record; }
+  }
+  if (!eligible) { a.kaggle = record; return record; }
+  const k = await probeKaggle({ slot: a.kaggleSlot });
+  record.up = k.up; record.why = k.why; record.base = k.base;
+  if (!k.up) { a.kaggle = record; return record; }
+  const chain = withKaggleAgent(a.role, [a.agent, ...(a.fallback || [])], true);
+  record.routed = true; record.agent = KAGGLE_AGENTS[a.role]; record.chain = chain;
+  a.agent = chain[0]; a.fallback = chain.slice(1);
+  if (chain[0] === record.agent) {
+    if (!a.idleMinSet) a.idleMin = 40; // the box swaps models in on the first request (minutes of silence)
+    if (!a.resumeSet) a.resume = 1;
+  }
+  a.kaggle = record;
+  return record;
 }
 
 // Survive the launcher: re-spawn this script in its own session (setsid) and wait for it, relaying its output and exit
@@ -2955,7 +3012,7 @@ export function detachRun(a, argv) {
   const errFd = fs.openSync(log, "w");
   const outFd = fs.openSync(stdoutFile, "w");
   // The pace decision travels to the child (ORCH_PACE_DECISION): one read, one chain, one receipt value.
-  const decision = a.ccPace ? { ORCH_PACE_DECISION: JSON.stringify({ cc_pace: a.ccPace, go_pace: a.goPace, chain: a.role ? [a.agent, ...(a.fallback || [])] : null }) } : {};
+  const decision = a.ccPace ? { ORCH_PACE_DECISION: JSON.stringify({ cc_pace: a.ccPace, go_pace: a.goPace, kaggle: a.kaggle || null, chain: a.role ? [a.agent, ...(a.fallback || [])] : null }) } : {};
   const child = spawn(process.execPath, [fileURLToPath(import.meta.url), ...argv], { detached: true, stdio: ["ignore", outFd, errFd], env: { ...process.env, ORCH_DETACHED_CHILD: "1", ...decision }, windowsHide: true });
   fs.closeSync(errFd);
   fs.closeSync(outFd);
@@ -3071,6 +3128,15 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     process.exit(2);
   }
   a.slotCfg = slotCfg;
+  // Kaggle (wake + dynamic routing): decided once here, before detach, and carried to a detached child
+  // in ORCH_PACE_DECISION with the chain. A failure here never blocks the launch on another pool.
+  if (inherited?.kaggle) a.kaggle = inherited.kaggle;
+  else if (!inherited) {
+    try { await prepareKaggleRouting(a); } catch (e) {
+      a.kaggle = { slot: a.kaggleSlot || "qwen", up: false, routed: false, reason: `kaggle routing failed: ${String(e?.message || e).slice(0, 200)}` };
+      console.error(`oc-worker: kaggle routing skipped (${e.message})`);
+    }
+  }
   if (!detachRun(a, argv)) runWithFallback(a)
     .then((r) => {
       const { status, ...rest } = r;

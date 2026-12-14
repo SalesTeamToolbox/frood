@@ -8,6 +8,8 @@ import net from "node:net";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { probeKaggle, clearKaggleCache, kaggleBase, kaggleModelId, isKaggleModel, isKaggleAgent, slotConfigOverride } from "../bin/kaggle-probe.mjs";
+import { ensureKaggleUp } from "../bin/kaggle-wake.mjs";
+import { KAGGLE_AGENTS, withKaggleAgent } from "../bin/chains.mjs";
 import { args, gateFree } from "../bin/oc-worker.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -104,12 +106,83 @@ test("oc-worker flags: --kaggle-model / --kaggle-slot, patient idle default, fre
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test("oc-worker flags: --kaggle wakes, --no-kaggle disables, ORCH_NO_KAGGLE defaults off", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kaggle-args2-"));
+  const prompt = path.join(dir, "m.md");
+  fs.writeFileSync(prompt, "x");
+  const base = ["--role", "worker", "--dir", dir, "--prompt", prompt];
+  const saved = process.env.ORCH_NO_KAGGLE;
+  try {
+    delete process.env.ORCH_NO_KAGGLE;
+    const wake = args([...base, "--kaggle"]);
+    assert.equal(wake.kaggleWake, true);
+    assert.equal(wake.kaggleDisabled, false);
+    const no = args([...base, "--no-kaggle"]);
+    assert.equal(no.kaggleWake, false);
+    assert.equal(no.kaggleDisabled, true);
+    assert.equal(args([...base, "--kaggle", "--no-kaggle"]).kaggleDisabled, true, "last flag wins");
+    assert.equal(args(base).kaggleDisabled, false);
+    process.env.ORCH_NO_KAGGLE = "1";
+    assert.equal(args(base).kaggleDisabled, true, "env opts out by default");
+    assert.equal(args([...base, "--kaggle"]).kaggleDisabled, false, "an explicit --kaggle beats the env");
+  } finally {
+    if (saved === undefined) delete process.env.ORCH_NO_KAGGLE; else process.env.ORCH_NO_KAGGLE = saved;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("withKaggleAgent: worker head, critic second, down/other roles untouched", () => {
+  assert.deepEqual(withKaggleAgent("worker", ["worker-nvidia", "worker"], true), ["worker-kaggle", "worker-nvidia", "worker"]);
+  assert.deepEqual(withKaggleAgent("worker", ["worker-nvidia"], false), ["worker-nvidia"]);
+  assert.deepEqual(withKaggleAgent("critic", ["critic", "critic-go"], true), ["critic", "critic-kaggle", "critic-go"]);
+  assert.deepEqual(withKaggleAgent("critic", [], true), ["critic-kaggle"]);
+  assert.deepEqual(withKaggleAgent("worker-strong", ["worker-strong"], true), ["worker-strong"], "no Kaggle agent for worker-strong");
+  assert.deepEqual(withKaggleAgent("senior", ["senior"], true), ["senior"]);
+  assert.equal(KAGGLE_AGENTS.worker, "worker-kaggle");
+  assert.equal(KAGGLE_AGENTS.critic, "critic-kaggle");
+});
+
+test("ensureKaggleUp: queued version is waited on, not re-pushed", async () => {
+  const calls = [];
+  let probes = 0;
+  const r = await ensureKaggleUp({
+    slot: "qwen", pollMs: 1, timeoutMs: 5000,
+    probeImpl: async () => (++probes >= 3 ? { up: true, why: "health ok", base: "http://kaggle-qwen:8080" } : { up: false, why: "down", base: "http://kaggle-qwen:8080" }),
+    execImpl: async (cmd, a) => { calls.push(a); return { code: 0, out: 'kaggle-qwen has status "KernelWorkerStatus.QUEUED"' }; },
+  });
+  assert.equal(r.up, true);
+  assert.equal(r.started, false);
+  assert.deepEqual(calls, [["status", "qwen"]], "no kq start while queued");
+});
+
+test("ensureKaggleUp: terminal status pushes kq start <slot> <model>, then waits for health", async () => {
+  const calls = [];
+  let probes = 0;
+  const r = await ensureKaggleUp({
+    slot: undefined, model: "kaggle/qwen3.8-27b", pollMs: 1, timeoutMs: 5000, env: {},
+    probeImpl: async () => (++probes >= 2 ? { up: true, why: "health ok", base: "http://kaggle-qwen:8080" } : { up: false, why: "down", base: "http://kaggle-qwen:8080" }),
+    execImpl: async (cmd, a) => { calls.push(a); return { code: 0, out: a[0] === "status" ? 'KernelWorkerStatus.COMPLETE' : "Pushed" }; },
+  });
+  assert.equal(r.up, true);
+  assert.equal(r.started, true);
+  assert.deepEqual(calls, [["status", "qwen"], ["start", "qwen", "qwen3.8-27b"]], "default slot qwen, provider stripped from the model");
+});
+
+test("ensureKaggleUp: missing kq is a down result, never a throw", async () => {
+  const r = await ensureKaggleUp({ kqPath: "/nonexistent/kq-xyz", timeoutMs: 1000, pollMs: 1, probeImpl: async () => ({ up: false, why: "down", base: "b" }) });
+  assert.equal(r.up, false);
+  assert.match(r.reason, /kq not found/);
+});
+
 function fixtureHome() {
   const h = fs.mkdtempSync(path.join(os.tmpdir(), "kaggle-chain-"));
   const agents = path.join(h, ".config", "opencode", "agents");
   fs.mkdirSync(agents, { recursive: true });
   fs.writeFileSync(path.join(agents, "worker-kaggle.md"), "---\ndescription: x\nmode: subagent\nmodel: kaggle/qwen4-35b-a3b\n---\nbody\n");
   fs.writeFileSync(path.join(agents, "a2.md"), "---\ndescription: x\nmode: subagent\nmodel: p2/m\n---\nbody\n");
+  for (const a of ["worker-nvidia", "worker", "worker-free"]) {
+    fs.writeFileSync(path.join(agents, `${a}.md`), `---\ndescription: x\nmode: subagent\nmodel: p/${a}\n---\nbody\n`);
+  }
   fs.writeFileSync(path.join(h, "mandate.md"), "Say hi.");
   return h;
 }
@@ -164,7 +237,53 @@ test("oc-worker: box up -> the kaggle agent runs with the named model", async ()
   } finally { srv.close(); fs.rmSync(h, { recursive: true, force: true }); }
 });
 
-test("kaggle agents are in no default chain", async () => {
+test("oc-worker: --role worker routes to kaggle first when the box probes up", async () => {
+  const h = fixtureHome();
+  const { srv, url } = await serve((q, r) => { r.statusCode = 200; r.end("{}"); });
+  try {
+    const r = await runWorker(h, ["--role", "worker"], { ORCH_KAGGLE_URL: url });
+    assert.equal(r.status, 0, r.out + r.err);
+    assert.equal(r.receipt.agent, "worker-kaggle");
+    assert.equal(r.receipt.kaggle.up, true);
+    assert.equal(r.receipt.kaggle.routed, true);
+    assert.equal(r.receipt.kaggle.agent, "worker-kaggle");
+  } finally { srv.close(); fs.rmSync(h, { recursive: true, force: true }); }
+});
+
+test("oc-worker: --role worker with the box down keeps today's chain", async () => {
+  const h = fixtureHome();
+  const port = await closedPort();
+  try {
+    const r = await runWorker(h, ["--role", "worker"], { ORCH_KAGGLE_URL: `http://127.0.0.1:${port}` });
+    assert.equal(r.status, 0, r.out + r.err);
+    assert.notEqual(r.receipt.agent, "worker-kaggle");
+    assert.equal(r.receipt.kaggle.up, false);
+    assert.equal(r.receipt.kaggle.routed, false);
+  } finally { fs.rmSync(h, { recursive: true, force: true }); }
+});
+
+test("oc-worker: --kaggle wakes a cold box (kq start) then routes to it", async () => {
+  const h = fixtureHome();
+  const marker = path.join(h, "kq-calls.txt");
+  const fakeKq = path.join(h, "kq");
+  fs.writeFileSync(fakeKq, `#!/usr/bin/env bash\necho "$@" >> ${marker}\nif [ "$1" = status ]; then echo 'KernelWorkerStatus.COMPLETE'; else echo Pushed; fi\n`);
+  fs.chmodSync(fakeKq, 0o755);
+  let hits = 0;
+  const { srv, url } = await serve((q, r) => { hits++; r.statusCode = hits <= 2 ? 503 : 200; r.end("{}"); });
+  try {
+    const r = await runWorker(h, ["--role", "worker", "--kaggle"], {
+      ORCH_KAGGLE_URL: url, ORCH_KAGGLE_KQ: fakeKq, ORCH_KAGGLE_WAKE_POLL_MS: "10", ORCH_KAGGLE_WAKE_TIMEOUT_MIN: "1",
+    });
+    assert.equal(r.status, 0, r.out + r.err);
+    assert.equal(r.receipt.agent, "worker-kaggle");
+    assert.equal(r.receipt.kaggle.wake.up, true);
+    assert.equal(r.receipt.kaggle.wake.started, true);
+    assert.match(fs.readFileSync(marker, "utf8"), /^status qwen$/m);
+    assert.match(fs.readFileSync(marker, "utf8"), /^start qwen qwen4-35b-a3b$/m);
+  } finally { srv.close(); fs.rmSync(h, { recursive: true, force: true }); }
+});
+
+test("kaggle agents are in no static CHAINS role (inserted dynamically when up)", async () => {
   const { CHAINS } = await import("../bin/chains.mjs");
   assert.ok(!Object.values(CHAINS).flat().some(isKaggleAgent));
   for (const a of ["worker-kaggle", "critic-kaggle"]) {
@@ -185,7 +304,42 @@ test("router-health: lists the kaggle box as down (note + json), roles untouched
     });
     const rep = JSON.parse(r.stdout.slice(r.stdout.indexOf("{")));
     assert.equal(rep.kaggle.up, false);
+    assert.deepEqual(rep.kaggle.routed, {});
     assert.ok(rep.notes.some((n) => /kaggle box: down/.test(n)));
-    assert.ok(!Object.values(rep.roles).some((ro) => ro.chain.some((c) => /kaggle/.test(c.agent))), "kaggle agents are in no role chain");
+    assert.ok(!Object.values(rep.roles).some((ro) => ro.chain.some((c) => /kaggle/.test(c.agent))), "a down box inserts nothing");
   } finally { fs.rmSync(h, { recursive: true, force: true }); }
+});
+
+test("router-health: box up -> worker heads kaggle, critic gets kaggle second, routed reported", async () => {
+  const h = fs.mkdtempSync(path.join(os.tmpdir(), "kaggle-rh-up-"));
+  const { srv, url } = await serve((q, r) => { r.statusCode = 200; r.end("{}"); });
+  try {
+    const agents = path.join(h, ".config", "opencode", "agents");
+    fs.mkdirSync(agents, { recursive: true });
+    for (const a of ["worker-kaggle", "critic-kaggle"]) {
+      fs.writeFileSync(path.join(agents, `${a}.md`), "---\ndescription: x\nmode: subagent\nmodel: kaggle/qwen4-35b-a3b\n---\nbody\n");
+    }
+    const mf = path.join(h, "models.txt");
+    fs.writeFileSync(mf, "kaggle/qwen4-35b-a3b\nkaggle/qwen3.8-27b\n");
+    const af = path.join(h, "auth.txt");
+    fs.writeFileSync(af, "");
+    const out = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [path.join(HERE, "..", "bin", "router-health.mjs"), "--models-file", mf, "--auth-file", af, "--json"], {
+        env: { ...process.env, ORCH_HOME: h, OPENCODE_DB: path.join(h, "oc.db"), ORCH_KAGGLE_URL: url, ORCH_KAGGLE_PROBE_MS: "1000" }, stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdout = "", stderr = "";
+      child.stdout.on("data", (d) => (stdout += d)); child.stderr.on("data", (d) => (stderr += d));
+      const t = setTimeout(() => child.kill("SIGKILL"), 60000);
+      child.on("error", (e) => { clearTimeout(t); reject(e); });
+      child.on("close", () => { clearTimeout(t); resolve(stdout); });
+    });
+    const rep = JSON.parse(out.slice(out.indexOf("{")));
+    assert.equal(rep.kaggle.up, true);
+    assert.equal(rep.kaggle.routed.worker, "worker-kaggle");
+    assert.equal(rep.kaggle.routed.critic, "critic-kaggle");
+    assert.equal(rep.roles.worker.chain[0].agent, "worker-kaggle");
+    assert.equal(rep.roles.worker.use, "worker-kaggle");
+    assert.equal(rep.roles.critic.chain[1].agent, "critic-kaggle");
+    assert.ok(rep.notes.some((n) => /kaggle box: up/.test(n) && /routed dynamically/.test(n)));
+  } finally { srv.close(); fs.rmSync(h, { recursive: true, force: true }); }
 });

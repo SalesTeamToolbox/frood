@@ -29,7 +29,7 @@
 // --probe-free: probes every unused, allowed free model (max 12, serial), writes free-inventory.json, never marks down/up
 // Exit: 0 every role has a healthy agent, 1 some role has none, 2 usage error.
 import "./no-window.mjs"; // hide console windows of every child process (Windows)
-import { probeKaggle, isKaggleModel } from "./kaggle-probe.mjs";
+import { probeKaggle, isKaggleModel, isKaggleAgent } from "./kaggle-probe.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -38,7 +38,7 @@ import { fileURLToPath } from "node:url";
 import { agentModel, providerOf, readProviders, SEED_PROVIDERS, classify, isDown, markDown, markUp, readHealth, providerPolicy, modelAllowed, policyReason } from "./pool-health.mjs";
 import { collectUsage, poolHeadroom, loadLimits, LOW_HEADROOM_PCT_DEFAULT } from "./usage.mjs";
 import { opencodeBin } from "./oc-worker.mjs";
-import { CHAINS } from "./chains.mjs";
+import { CHAINS, KAGGLE_AGENTS, withKaggleAgent } from "./chains.mjs";
 import { readPace, readGoPace, PACE_POLICY, pacedChain } from "./pace-read.mjs";
 import { statusLine as paceStatusLine } from "./cc-pace.mjs";
 import { collectSessions, buildReport, lineText, projectsDir as ccBurnProjectsDir } from "./cc-burn.mjs";
@@ -261,6 +261,10 @@ export async function check({ probeModels = false, probeAll = false, models = un
   const report = { checked_at: new Date().toISOString(), live_models: live ? live.size : null, roles: {}, notes: [], new_providers: newProviders, free_inventory: null };
   // Read catalog once for vision detection and zero-cost detection
   const catalog = readCatalog();
+  // Kaggle box: probe once (health only, never a model run, never a pool-health mark). When it answers,
+  // worker/critic get their Kaggle agent inserted below (withKaggleAgent) — the same effective chain
+  // oc-worker builds — so this report routes to the box for every session while it runs.
+  const kaggleProbe = live && [...live].some((m) => isKaggleModel(m)) ? await probeKaggle() : null;
   if (!live) {
     report.notes.push("`opencode models` unavailable — existence check skipped");
     // Still include free_inventory with unavailable message
@@ -273,6 +277,12 @@ export async function check({ probeModels = false, probeAll = false, models = un
     const chainModels = new Set();
     for (const chain of Object.values(CHAINS)) {
       for (const a of chain) {
+        const m = agentModel(a);
+        if (m) chainModels.add(m);
+      }
+    }
+    if (kaggleProbe?.up) {
+      for (const a of Object.values(KAGGLE_AGENTS)) {
         const m = agentModel(a);
         if (m) chainModels.add(m);
       }
@@ -332,6 +342,9 @@ export async function check({ probeModels = false, probeAll = false, models = un
           for (const a of chain) {
             if (agentModel(a) === m) agents.push(a);
           }
+        }
+        if (kaggleProbe?.up) {
+          for (const a of Object.values(KAGGLE_AGENTS)) if (agentModel(a) === m) agents.push(a);
         }
         counts.in_chains++;
       } else if (down) {
@@ -411,10 +424,17 @@ export async function check({ probeModels = false, probeAll = false, models = un
   // days away (a monthly cap), and a renewed or topped-up plan never tells us. One re-test per mark key per run, so a
   // provider-wide mark that is still real costs one call, not one per model on that provider.
   const retested = new Set();
-  for (const [role, chain] of Object.entries(CHAINS)) {
+  for (const [role, staticChain] of Object.entries(CHAINS)) {
+    const chain = withKaggleAgent(role, staticChain, Boolean(kaggleProbe?.up));
     const rows = [];
     for (const agent of chain) {
       const model = agentModel(agent);
+      if (isKaggleAgent(agent)) {
+        // Inserted only when the probe answered, so the row is healthy by construction; never
+        // model-probed and never pool-health marked (the box going away is a probe result, not a quota).
+        rows.push(model ? { agent, model, state: "healthy", detail: `kaggle box up (${kaggleProbe.base})` } : { agent, model: null, state: "not-installed" });
+        continue;
+      }
       if (!model) {
         rows.push({ agent, model: null, state: "not-installed" });
         continue;
@@ -463,12 +483,14 @@ export async function check({ probeModels = false, probeAll = false, models = un
     const use = rows.find((r) => r.state === "healthy");
     report.roles[role] = { use: use ? use.agent : null, chain: rows };
   }
-  // The Kaggle box is opt-in (worker-kaggle / critic-kaggle, in no chain): report whether it answers, never probe it
-  // with a model run, and never let it mark a pool down. oc-worker asks the same probe before every kaggle hop.
-  if (live && [...live].some((m) => isKaggleModel(m))) {
-    const k = await probeKaggle();
-    report.kaggle = { up: k.up, why: k.why, base: k.base };
-    report.notes.push(k.up ? `kaggle box: up (${k.base})` : `kaggle box: down (${k.why}); worker-kaggle/critic-kaggle are skipped until it answers`);
+  // The Kaggle box (worker-kaggle / critic-kaggle, in no static chain): when it answers, the role rows
+  // above already carry the dynamically inserted agents (withKaggleAgent), mirroring oc-worker. Never
+  // probe it with a model run, and never let it mark a pool down.
+  if (kaggleProbe) {
+    report.kaggle = { up: kaggleProbe.up, why: kaggleProbe.why, base: kaggleProbe.base, routed: kaggleProbe.up ? { ...KAGGLE_AGENTS } : {} };
+    report.notes.push(kaggleProbe.up
+      ? `kaggle box: up (${kaggleProbe.base}); routed dynamically — worker-kaggle heads worker, critic-kaggle second in critic (add --kaggle on a dispatch to wake a cold box)`
+      : `kaggle box: down (${kaggleProbe.why}); chains unchanged until it answers`);
   }
   report.usage = usage.pools ? { floor_pct: Math.round(floor * 100), ...usage } : usage;
   fs.mkdirSync(path.dirname(stampPath()), { recursive: true });
@@ -591,7 +613,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       const visionInfo = rUse ? (r.chain.find((c) => c.agent === rUse)?.vision ? " 👁" : "") : "";
       let line = `${role.padEnd(14)} use ${pacePrefix}${rUse || "NONE — no healthy agent in chain"}${visionInfo}${paceSuffix}${why.length ? `   [skipped ${why.join("; ")}]` : ""}`;
       if (role === "worker" || role === "worker-strong") {
-        const route = pacedChain(role, CHAINS[role], { cc: pace, go: goPace });
+        const route = pacedChain(role, report.kaggle?.up ? withKaggleAgent(role, CHAINS[role], true) : CHAINS[role], { cc: pace, go: goPace });
         const healthy = new Set(r.chain.filter((c) => c.state === "healthy").map((c) => c.agent));
         const resolvedHead = route.chain.find((a) => healthy.has(a));
         const isCcHead = typeof route.chain[0] === "string" && route.chain[0].startsWith("cc-");

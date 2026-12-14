@@ -53,4 +53,22 @@ export function profileChain(profile, role) {
   return chain ? chain.slice() : [];
 }
 
+// Dynamic Kaggle routing (owner decision 2026-12-14): the Kaggle agents stay OUT of the static
+// CHAINS above. When the box probes up, oc-worker and router-health insert them into the effective
+// chain for that launch/report via withKaggleAgent, so every session routes to the box while it runs
+// and today's chains are untouched while it is down. worker -> head of chain (free GPU first);
+// critic -> second, behind the sign-off-capable head (critic-kaggle counts as free and cannot sign
+// off, so it must not steal the head from a paid critic). Roles with no Kaggle agent (worker-strong,
+// scout, senior, orchestrator) are never given one.
+export const KAGGLE_AGENTS = Object.freeze({ worker: "worker-kaggle", critic: "critic-kaggle" });
+
+export function withKaggleAgent(role, chain, up) {
+  const base = Array.isArray(chain) ? chain.slice() : [];
+  const agent = KAGGLE_AGENTS[role];
+  if (!up || !agent) return base;
+  const rest = base.filter((a) => a !== agent);
+  if (role === "worker") return [agent, ...rest];
+  return rest.length ? [rest[0], agent, ...rest.slice(1)] : [agent];
+}
+
 export default CHAINS;
