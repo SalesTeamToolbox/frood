@@ -1,5 +1,5 @@
-// Outcome words for an oc-worker receipt. workerStatusLine/workerOutcome are copied from board.mjs (which is not
-// changed), plus two rules for the desk: model-not-allowed/unresolvable receipts and non-question BLOCKED lines.
+// Outcome words for an oc-worker receipt. board.mjs imports these from here (the copy is collapsed), plus two
+// rules for the desk: model-not-allowed/unresolvable receipts and non-question BLOCKED lines.
 
 // oc-worker receipts have no `status` field (design B1): the outcome is these rules, in this order.
 export function workerStatusLine(r) {
@@ -19,5 +19,12 @@ export function workerOutcome(r) {
   if (r.exit === 0 && line.startsWith("RESULT: DONE")) return "done";
   if (line.startsWith("RESULT: BLOCKED: question")) return "blocked_question";
   if (line.startsWith("RESULT: BLOCKED:")) return "blocked";
+  // Critic receipts carry `VERDICT: APPROVED | CHANGES_REQUESTED` as verdict and/or first_line
+  // (workerStatusLine passes first_line through when the verdict is not a RESULT: line). Map them
+  // to done / changes_requested instead of falling through to "error". Worker mappings (RESULT: ...)
+  // are unchanged above.
+  const criticLine = String(r?.verdict ?? "").trim() || String(r?.first_line ?? "").trim();
+  if (criticLine.startsWith("VERDICT: APPROVED")) return "done";
+  if (criticLine.startsWith("VERDICT: CHANGES_REQUESTED")) return "changes_requested";
   return "error";
 }
