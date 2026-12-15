@@ -177,18 +177,23 @@ function streamStates() {
 // field). Each candidate is passed through isExcluded before any fs call on it,
 // so nothing under ~/Vault or ~/.vault is ever probed (hard constraint).
 function boardRepos({ includeScratch = false, metaExclusions = [] } = {}) {
-  const repos = [];
+  // A Set so two streams naming the same repo yield it once; skip empty and
+  // non-directory values so a dead stream pointer never enters the sweep.
+  const repos = new Set();
   try {
     const sdir = streamsDir();
     for (const f of fs.readdirSync(sdir).filter((f) => f.endsWith(".json"))) {
       let s;
       try { s = JSON.parse(fs.readFileSync(path.join(sdir, f), "utf8")); } catch { continue; }
-      if (!s || typeof s.repo !== "string") continue;
+      if (!s || typeof s.repo !== "string" || !s.repo) continue;
       if (isExcluded({ file: s.repo }, { includeScratch, metaExclusions })) continue;
-      repos.push(s.repo);
+      let stat;
+      try { stat = fs.statSync(s.repo); } catch { continue; }
+      if (!stat.isDirectory()) continue;
+      repos.add(s.repo);
     }
   } catch {}
-  return repos;
+  return [...repos];
 }
 
 export function runSweep({
