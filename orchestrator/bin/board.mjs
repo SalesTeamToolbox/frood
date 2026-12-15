@@ -81,6 +81,7 @@
 // BOARD_LOCK_TIMEOUT_MS overrides the global-lock wait (default 10000); when it elapses the command exits 3.
 // Exit: 0 ok, 1 refused by a rule (no write), 2 usage/schema/missing file, 3 lock contention or epoch conflict.
 import "./no-window.mjs"; // hide console windows of every child process (Windows)
+import { workerOutcome, workerStatusLine } from "./outcome.mjs"; // shared outcome words (critic VERDICT: mapped here)
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -408,23 +409,6 @@ function readReceipt(p, what) {
   const v = readJson(p);
   if (!v || typeof v !== "object" || isArr(v)) throw new Usage(`${what} is not a JSON object: ${p}`);
   return v;
-}
-// oc-worker receipts have no `status` field (design B1): the outcome is these rules, in this order.
-function workerStatusLine(r) {
-  const v = String(r?.verdict ?? "").trim();
-  if (/^RESULT:/.test(v)) return v; // the verdict wins when it is the status line
-  return String(r?.first_line ?? "").trim();
-}
-function workerOutcome(r) {
-  if (r.exit === "timeout" || r.exit === "stalled") return r.landed ? "done" : "timeout";
-  // A lone cc reader that gave up waiting for its ccread slot ran nothing either: same outcome as no healthy pool.
-  if (r.exit === "no-healthy-pool" || r.exit === "cc-slot-timeout") return "no_pool";
-  // A missing `out` is as good as a null one: no final message was saved.
-  if (r.exit === 0 && (r.out === null || r.out === undefined)) return "no_output";
-  const line = workerStatusLine(r);
-  if (r.exit === 0 && line.startsWith("RESULT: DONE")) return "done";
-  if (line.startsWith("RESULT: BLOCKED: question")) return "blocked_question";
-  return "error";
 }
 // Free-ness (design B5): the agent name first, then the resolved model. Nothing resolvable => free, because a
 // signoff that cannot be proved paid must never be the one that ships. The agent name comes from a receipt, so it
