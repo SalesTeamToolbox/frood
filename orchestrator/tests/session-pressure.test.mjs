@@ -6,7 +6,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-import { measure, level, shouldNotify, reportText, notifyParts, summaryLine } from "../bin/session-pressure.mjs";
+import { measure, level, shouldNotify, reportText, notifyParts, summaryLine, resolveHome, writeState } from "../bin/session-pressure.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BIN = path.join(HERE, "..", "bin", "session-pressure.mjs");
@@ -14,6 +14,15 @@ const CLEAN = [];
 const REAL_HOME = os.homedir();
 after(() => {
   for (const d of CLEAN) fs.rmSync(d, { recursive: true, force: true, maxRetries: 10 });
+});
+// End-of-suite regression check: a run must never leave an orchestrator/undefined
+// directory behind (the leak fixed by the resolveHome guard in session-pressure.mjs).
+after(() => {
+  const leakDir = path.join(HERE, "..", "undefined");
+  assert.ok(
+    !fs.existsSync(leakDir),
+    `orchestrator/undefined/ must not be left behind by a test run (found ${leakDir})`,
+  );
 });
 
 function home() {
@@ -418,4 +427,53 @@ test("CLI: runs and exits 0 with ORCH_NO_NOTIFY=1 (state written to temp ORCH_HO
   const r = spawnSync(process.execPath, [BIN], { env, encoding: "utf8", timeout: 30_000 });
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /\d+ sessions/);
+});
+
+// resolveHome: an undefined / empty / relative home is refused and falls back to
+// os.homedir(); an absolute ORCH_HOME and the default home are unchanged.
+test("resolveHome: refuses undefined, empty and relative homes; keeps absolute ones", () => {
+  const saved = process.env.ORCH_HOME;
+  try {
+    // assigning undefined to a process.env key stores the string "undefined"
+    process.env.ORCH_HOME = undefined;
+    assert.equal(resolveHome(undefined), os.homedir(), '"undefined" ORCH_HOME falls back');
+
+    process.env.ORCH_HOME = "";
+    assert.equal(resolveHome(undefined), os.homedir(), 'empty ORCH_HOME falls back');
+
+    process.env.ORCH_HOME = "relative/path";
+    assert.equal(resolveHome(undefined), os.homedir(), 'relative ORCH_HOME falls back');
+
+    // an explicit homeDir is validated the same way
+    assert.equal(resolveHome(""), os.homedir(), 'empty homeDir falls back');
+    assert.equal(resolveHome("relative"), os.homedir(), 'relative homeDir falls back');
+
+    // absolute homes are unchanged
+    assert.equal(resolveHome("/abs/home"), "/abs/home", 'absolute homeDir unchanged');
+    process.env.ORCH_HOME = "/abs/orch";
+    assert.equal(resolveHome(undefined), "/abs/orch", 'absolute ORCH_HOME unchanged');
+    // default (ORCH_HOME unset) is the real home
+    delete process.env.ORCH_HOME;
+    assert.equal(resolveHome(undefined), os.homedir(), 'default home is os.homedir()');
+  } finally {
+    if (saved === undefined) delete process.env.ORCH_HOME;
+    else process.env.ORCH_HOME = saved;
+  }
+});
+
+// Regression: writeState() and measure() must not create orchestrator/undefined/
+// when ORCH_HOME resolves to the string "undefined".
+test("writeState + measure: no orchestrator/undefined when ORCH_HOME is \"undefined\"", () => {
+  const saved = process.env.ORCH_HOME;
+  const leakDir = path.join(HERE, "..", "undefined"); // <worktree>/orchestrator/undefined
+  try {
+    process.env.ORCH_HOME = undefined; // stores "undefined"
+    writeState({ lastLevel: "warn" });
+    measure("/proc", () => Date.now());
+    assert.ok(!fs.existsSync(leakDir), "no orchestrator/undefined created by writeState/measure");
+  } finally {
+    fs.rmSync(leakDir, { recursive: true, force: true }); // defensive: never leave it behind
+    if (saved === undefined) delete process.env.ORCH_HOME;
+    else process.env.ORCH_HOME = saved;
+  }
 });
