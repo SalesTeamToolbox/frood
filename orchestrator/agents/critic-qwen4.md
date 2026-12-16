@@ -1,5 +1,5 @@
 ---
-description: Nvidia-hosted code critic on Qwen4 35B A3B (nvidia/qwen/qwen4-35b-a3b; same contract as critic) — unmeasured against the critic bake-off, so it sits behind critic-free and ahead of critic-nvidia. Counts as FREE (advisory only, cannot sign off: APPROVED needs bin/verdict-gate.mjs --free plus a paid/human sign-off before boarding). Vision-capable, $0; rate-limited per minute, no monthly quota.
+description: Nvidia-hosted code critic on Qwen4 35B A3B; sits behind critic-free and ahead of critic-nvidia, no bake-off yet. $0, vision, advisory only (cannot sign off).
 mode: subagent  # oc-only
 model: nvidia/qwen/qwen4-35b-a3b  # oc-only
 vision: true  # oc-only

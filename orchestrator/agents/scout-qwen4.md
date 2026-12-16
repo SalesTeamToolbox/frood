@@ -1,5 +1,5 @@
 ---
-description: Read-only scout on Nvidia Qwen4 35B A3B (nvidia/qwen/qwen4-35b-a3b; same contract as scout) — second hop in CHAINS.scout, right behind the Zen free scout. Vision-capable, $0; Nvidia has no monthly quota (per-minute 429s resume on the same session). Probe-parity 2026-12-16: real file:line hits.
+description: Read-only scout on Nvidia Qwen4 35B A3B; second hop in the scout chain, behind the Zen free scout. $0, vision, never edits.
 mode: subagent  # oc-only
 model: nvidia/qwen/qwen4-35b-a3b  # oc-only
 vision: true  # oc-only

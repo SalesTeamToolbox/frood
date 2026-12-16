@@ -1,5 +1,5 @@
 ---
-description: Free-tier code worker on Nvidia Qwen4 35B A3B (nvidia/qwen/qwen4-35b-a3b; same contract as worker) — second hop in CHAINS.worker, right behind worker-nvidia; counts as FREE (cannot sign off). Vision-capable, $0; Nvidia has no monthly quota (per-minute 429s resume on the same session). Probe-parity 2026-12-16: real file:line hits.
+description: Free-tier code worker on Nvidia Qwen4 35B A3B; second hop in the worker chain, behind worker-nvidia. $0, vision, counts as FREE (cannot sign off).
 mode: subagent  # oc-only
 permission:  # oc-only
   question: deny  # oc-only
