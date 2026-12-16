@@ -131,7 +131,7 @@ const evD = (run, out, over = {}) => ({ key: `run:${run}:done`, kind: "run-done"
 
 // ---------------------------------------------------------------- pass bar 1: timeout resume
 
-test("timeout resume: first timeout gives ACTION resume-worker with --session and --timeout-min 60", () => {
+test("timeout resume: first timeout resumes on the same session without --timeout-min 60", () => {
   const h = home();
   const stream = "s1";
   mkStream(h, stream);
@@ -148,11 +148,14 @@ test("timeout resume: first timeout gives ACTION resume-worker with --session an
   const { action, ticket: t } = decideStep(stream, `run:${slug}/worker-r1:done`, events, lines);
   assert.equal(t, slug);
   assert.match(action, /^ACTION resume-worker node .* --role worker --dir /);
-  assert.match(action, new RegExp(`--session ses_1 --stream ${stream} --timeout-min 60$`));
   assert.match(action, /--out .*worker-r2\.md/);
+  // desk.mjs (post-2026-11-21): resumes on the same session with the default --timeout-min;
+  // no --timeout-min 60 is appended, and there is no total recovery budget.
+  assert.match(action, new RegExp(`--session ses_1 --stream ${stream}$`));
+  assert.ok(!action.includes("--timeout-min"), "no --timeout-min 60 appended to resume-worker");
 });
 
-test("timeout resume: second timed-out receipt escalates worker-timeout", () => {
+test("timeout resume: second timed-out receipt resumes worker-r3 instead of escalating", () => {
   const h = home();
   const stream = "s1";
   mkStream(h, stream);
@@ -171,7 +174,12 @@ test("timeout resume: second timed-out receipt escalates worker-timeout", () => 
   events.set(evD(`${slug}/worker-r2`, out2, { exit: "timeout", outcome: "timeout" }).key, evD(`${slug}/worker-r2`, out2, { exit: "timeout", outcome: "timeout" }));
   const lines = [];
   const { action } = decideStep(stream, `run:${slug}/worker-r2:done`, events, lines);
-  assert.equal(action, `ESCALATE worker-timeout ${out2}`);
+  // desk.mjs (post-2026-11-21): retryable Nvidia timeouts never escalate on a second timeout;
+  // they keep resuming on the same session until slots run out (worker-r3 here).
+  assert.match(action, /^ACTION resume-worker node .* --role worker --dir /);
+  assert.match(action, /--out .*worker-r3\.md/);
+  assert.match(action, new RegExp(`--session ses_1 --stream ${stream}$`));
+  assert.ok(!action.includes("--timeout-min"), "second timeout still resumes, no --timeout-min 60");
 });
 
 test("timeout resume: stalled exit also counts as a timeout", () => {
@@ -189,8 +197,11 @@ test("timeout resume: stalled exit also counts as a timeout", () => {
   events.set(evD(`${slug}/worker-r1`, out, { exit: "stalled", outcome: "timeout" }).key, evD(`${slug}/worker-r1`, out, { exit: "stalled", outcome: "timeout" }));
   const lines = [];
   const { action } = decideStep(stream, `run:${slug}/worker-r1:done`, events, lines);
-  assert.match(action, /^ACTION resume-worker /);
-  assert.match(action, /--timeout-min 60$/);
+  // desk.mjs (post-2026-11-21): a stalled exit counts as a timeout and resumes on the same
+  // session; no --timeout-min 60 is appended.
+  assert.match(action, /^ACTION resume-worker node .* --role worker --dir /);
+  assert.match(action, new RegExp(`--session ses_1 --stream ${stream}$`));
+  assert.ok(!action.includes("--timeout-min"), "stalled exit resumes without --timeout-min 60");
 });
 
 test("non-timeout worker error keeps today's escalation line", () => {
