@@ -1154,7 +1154,7 @@ test("phase 2 case 7: a free critic cannot reach ready until a human signs the s
 
   const refused = board(c, "ready", "p2-free", "--owner", "s1");
   assert.equal(refused.status, 1, refused.stderr);
-  assert.match(refused.stderr, /free/);
+  assert.match(refused.stderr, /bake-off evidence/);
 
   const hu = board(c, "signoff", "p2-free", "--by", "human");
   assert.equal(hu.status, 0, hu.stderr);
@@ -2172,7 +2172,7 @@ test("finding 2: a free senior is refused, and cannot satisfy senior.required in
   assert.equal(JSON.parse(bytes(ticketFile(c, "p2-free-senior"))).signoffs.length, 1, "the refused senior signoff wrote nothing");
 
   // (b) A ticket that already holds a free senior signoff (from before the guard) still cannot reach ready.
-  // Order A: the free senior is the newest signoff -> the free rule refuses it.
+  // Order A: the free senior is the newest signoff -> the senior rule refuses it (senior must be paid).
   const cA = mk();
   workingTicket(cA, "p2-order-a");
   const shaA = landBlastFile(cA);
@@ -2182,7 +2182,7 @@ test("finding 2: a free senior is refused, and cannot satisfy senior.required in
   gatesOk(cA, "p2-order-a");
   const a = board(cA, "ready", "p2-order-a", "--owner", "s1");
   assert.equal(a.status, 1, a.stderr);
-  assert.match(a.stderr, /is free/);
+  assert.match(a.stderr, /senior review is required/);
 
   // Order B: the paid critic is newest, so the free rule passes — the senior rule must still refuse. This is the
   // order that used to reach ready without a paid senior.
@@ -3247,4 +3247,107 @@ test("base_sha: a base_sha that is not an ancestor of HEAD is replaced from adap
   const adapterBase = git(c.repo, "rev-parse", "main");
   assert.equal(claimed.ticket.base_sha, adapterBase, "bogus base_sha replaced from adapter.base");
   assert.notEqual(claimed.ticket.base_sha, "0000000000000000000000000000000000000000");
+});
+
+// ---------------------------------------------------------------- capability-keyed sign-off (owner decision 2026-12-16)
+// Sign-off eligibility keys on bake-off evidence, not on agent name (*-free), model prefix
+// (opencode/*-free) or isPolicyFree. These tests exercise the two evidence bars:
+//   (a) a bake-off-PASSING critic model's APPROVED satisfies the paid-signature rule
+//   (b) a FAILING/absent-evidence model cannot sign off alone, whatever its name or price
+
+test("capability: a passing-evidence critic model satisfies the paid-signature rule (ready, no human backer)", () => {
+  // commandcode/claude-haiku-5-5 has passing critic entries (2026-11-12, 2026-11-18, 2026-12-11).
+  const c = mk();
+  workingTicket(c, "p2-cap-pass");
+  const sha = landBlastFile(c);
+  assert.equal(round(c, "p2-cap-pass", { reviewed: sha }).status, 0);
+  signedCritic(c, "p2-cap-pass"); // critic-paid.json: agent=critic, model=commandcode/claude-haiku-5-5
+  gatesOk(c, "p2-cap-pass");
+  const rd = board(c, "ready", "p2-cap-pass", "--owner", "s1");
+  assert.equal(rd.status, 0, rd.stderr);
+  assert.equal(rd.ticket.stage, "ready");
+});
+
+test("capability: a passing-evidence model on a *-free agent name still signs off alone", () => {
+  // opencode/deepseek-v4.1-flash-free has a passing entry (2026-12-11 pst-d1-switch).
+  // Agent name critic-free would normally mean "free", but bake-off evidence overrides it.
+  const c = mk();
+  workingTicket(c, "p2-cap-free-agent");
+  const sha = landBlastFile(c);
+  const deepseekFreePaidModel = fixtureJson(c, "critic-free-deepseek-model", "receipts/critic-free.json", {
+    model: "opencode/deepseek-v4.1-flash-free",
+  });
+  assert.equal(round(c, "p2-cap-free-agent", { critic: deepseekFreePaidModel, reviewed: sha }).status, 0);
+  const cr = board(c, "signoff", "p2-cap-free-agent", "--by", "critic", "--owner", "s1");
+  assert.equal(cr.status, 0, cr.stderr);
+  gatesOk(c, "p2-cap-free-agent");
+  const rd = board(c, "ready", "p2-cap-free-agent", "--owner", "s1");
+  assert.equal(rd.status, 0, rd.stderr);
+  assert.equal(rd.ticket.stage, "ready");
+});
+
+test("capability: critic-nvidia (no passing evidence, latest=2/13 on 2026-12-11) cannot sign off alone", () => {
+  // critic-nvidia's latest bake-off entry (2026-12-11) is failing: 2/13, advisory only.
+  const c = mk();
+  workingTicket(c, "p2-cap-nvidia");
+  const sha = landBlastFile(c);
+  const nvidiaReceipt = fixtureJson(c, "critic-nvidia-receipt", "receipts/critic-paid.json", {
+    agent: "critic-nvidia",
+    model: "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b",
+  });
+  assert.equal(round(c, "p2-cap-nvidia", { critic: nvidiaReceipt, reviewed: sha }).status, 0);
+  signedCritic(c, "p2-cap-nvidia");
+  gatesOk(c, "p2-cap-nvidia");
+  // No human backer -> ready must refuse: no bake-off evidence for the nvidia model.
+  const refused = board(c, "ready", "p2-cap-nvidia", "--owner", "s1");
+  assert.equal(refused.status, 1, refused.stderr);
+  assert.match(refused.stderr, /no bake-off evidence/);
+  assert.match(refused.stderr, /nemotron-3\.5-super-vl-120b-a12b/);
+  assert.equal(JSON.parse(bytes(ticketFile(c, "p2-cap-nvidia"))).stage, "working", "nothing was written");
+  // With a human backer on the same sha, ready proceeds.
+  const hu = board(c, "signoff", "p2-cap-nvidia", "--by", "human");
+  assert.equal(hu.status, 0, hu.stderr);
+  const ok = board(c, "ready", "p2-cap-nvidia", "--owner", "s1");
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(ok.ticket.stage, "ready");
+});
+
+test("capability: a *-qwen4-free agent with no bake-off evidence cannot sign off alone", () => {
+  // No bake-off entry exists for nvidia/qwen/qwen4-35b-a3b (or critic-qwen4-free agent).
+  const c = mk();
+  workingTicket(c, "p2-cap-qwen4");
+  const sha = landBlastFile(c);
+  const qwen4Receipt = fixtureJson(c, "critic-qwen4-receipt", "receipts/critic-free.json", {
+    agent: "critic-qwen4-free",
+    model: "nvidia/qwen/qwen4-35b-a3b",
+  });
+  assert.equal(round(c, "p2-cap-qwen4", { critic: qwen4Receipt, reviewed: sha }).status, 0);
+  signedCritic(c, "p2-cap-qwen4");
+  gatesOk(c, "p2-cap-qwen4");
+  const refused = board(c, "ready", "p2-cap-qwen4", "--owner", "s1");
+  assert.equal(refused.status, 1, refused.stderr);
+  assert.match(refused.stderr, /no bake-off evidence/);
+  assert.equal(JSON.parse(bytes(ticketFile(c, "p2-cap-qwen4"))).stage, "working", "nothing was written");
+  const hu = board(c, "signoff", "p2-cap-qwen4", "--by", "human");
+  assert.equal(hu.status, 0, hu.stderr);
+  const ok = board(c, "ready", "p2-cap-qwen4", "--owner", "s1");
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(ok.ticket.stage, "ready");
+});
+
+test("capability: a paid-model critic with absent evidence cannot sign off alone", () => {
+  // A model that resolves to a paid-looking value but has no bake-off entry at all.
+  const c = mk();
+  workingTicket(c, "p2-cap-absent");
+  const sha = landBlastFile(c);
+  const absentReceipt = fixtureJson(c, "critic-absent-model", "receipts/critic-unknown.json", {
+    model: "opencode-go/some-unknown-model",
+  });
+  assert.equal(round(c, "p2-cap-absent", { critic: absentReceipt, reviewed: sha }).status, 0);
+  signedCritic(c, "p2-cap-absent");
+  gatesOk(c, "p2-cap-absent");
+  const refused = board(c, "ready", "p2-cap-absent", "--owner", "s1");
+  assert.equal(refused.status, 1, refused.stderr);
+  assert.match(refused.stderr, /no bake-off evidence/);
+  assert.equal(JSON.parse(bytes(ticketFile(c, "p2-cap-absent"))).stage, "working", "nothing was written");
 });

@@ -434,6 +434,49 @@ function criticFree(agent, rawModel) {
   const free = (model.startsWith("opencode/") && model.endsWith("-free")) || isPolicyFree(model); // owner-allowlisted free-only provider model
   return { free, model, free_source: `model:${model}` };
 }
+// Sign-off eligibility by demonstrated capability, not price/name (owner decision 2026-12-16).
+// A critic receipt satisfies the paid-signature rule iff its model has a PASSING critic-bake-off
+// entry in orchestrator/bakeoffs.json. Agent name (*-free), model prefix (opencode/*-free) and
+// isPolicyFree grant no sign-off power on their own — they remain cost/policy tracking only.
+// Malformed or missing file fails closed: no model has evidence, so no model signs off alone.
+const BAKEOFFS_PATH = process.env.BAKEOFFS_PATH || path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "bakeoffs.json");
+let bakeoffCache = null;
+let bakeoffCachePath = null;
+function readBakeoffs() {
+  if (bakeoffCache !== null && bakeoffCachePath === BAKEOFFS_PATH) return bakeoffCache;
+  try {
+    const raw = fs.readFileSync(BAKEOFFS_PATH, "utf8");
+    const data = JSON.parse(raw);
+    if (!isArr(data)) throw new Error("bakeoffs.json is not an array");
+    bakeoffCache = data;
+    bakeoffCachePath = BAKEOFFS_PATH;
+    return data;
+  } catch {
+    // Malformed or missing → fail closed: no evidence for any model.
+    bakeoffCache = [];
+    bakeoffCachePath = BAKEOFFS_PATH;
+    return [];
+  }
+}
+// Latest critic-bake-off entry for a model wins; only pass === true counts as evidence.
+function hasCriticEvidence(model) {
+  if (!model) return false;
+  const entries = readBakeoffs();
+  let latest = null;
+  for (const e of entries) {
+    if (e.role === "critic" && e.model === model) latest = e;
+  }
+  return Boolean(latest && latest.pass === true);
+}
+// A signoff satisfies the paid-signature rule iff it is a non-free senior/human, or a critic whose
+// model has passing bake-off evidence. Free-ness stays a cost/policy label only.
+function signoffSatisfiesPaidRule(s) {
+  if (!s || !s.by) return false;
+  if (s.by === "human") return true;
+  if (s.by === "senior") return !s.free; // a senior signoff must itself be paid (enforced at signoff)
+  if (s.by === "critic") return hasCriticEvidence(s.model);
+  return false;
+}
 function blockTicket(t, reason, note) {
   t.stage = "blocked";
   t.blocked = { reason, note: note ? String(note).trim().slice(0, 200) : null, at: now() };
@@ -1646,8 +1689,13 @@ function cmdReady(ctx, id) {
       }
     }
     const humanSameSha = live.some((s) => s.by === "human" && s.reviewed_sha === sig.reviewed_sha);
-    if (sig.free && !humanSameSha) {
-      throw new Refuse(`the signoff is free (${sig.free_source ?? "free"}) — a paid critic, senior or human must sign this sha`);
+    // A critic signoff satisfies the paid-signature rule iff its model has passing bake-off evidence.
+    // Without evidence it cannot sign off alone — ready demands a human (or paid senior) on the same sha,
+    // exactly as today's free path does. Agent name / price / policy no longer grant or withhold power.
+    if (sig.by === "critic" && !hasCriticEvidence(sig.model) && !humanSameSha) {
+      throw new Refuse(
+        `the signoff has no bake-off evidence for ${sig.model ?? "(unknown)"} — a paid critic, senior or human must sign this sha`,
+      );
     }
     // A senior signoff must itself be a paid review (a human is non-free by definition), so the answer cannot
     // depend on the order the two signoffs arrived in: a free senior never satisfies the requirement.
