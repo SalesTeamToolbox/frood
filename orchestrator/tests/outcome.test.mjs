@@ -34,3 +34,15 @@ test("workerOutcome: existing outcomes unchanged", () => {
 test("workerOutcome: a lone cc reader's cc-slot-timeout is no_pool, like no-healthy-pool (cc-pacing-v2-a3b)", () => {
   assert.equal(workerOutcome({ exit: "cc-slot-timeout" }), "no_pool");
 });
+
+test("workerOutcome: critic verdicts map to done / changes_requested instead of error", () => {
+  assert.equal(workerOutcome({ exit: 0, verdict: "VERDICT: APPROVED", first_line: "VERDICT: APPROVED", out: "/x" }), "done");
+  assert.equal(workerOutcome({ exit: 0, verdict: "", first_line: "VERDICT: APPROVED", out: "/x" }), "done");
+  assert.equal(workerOutcome({ exit: 0, verdict: "VERDICT: APPROVED", first_line: "", out: "/x" }), "done");
+  assert.equal(workerOutcome({ exit: 0, verdict: "VERDICT: CHANGES_REQUESTED", first_line: "VERDICT: CHANGES_REQUESTED", out: "/x" }), "changes_requested");
+  assert.equal(workerOutcome({ exit: 0, verdict: "VERDICT: CHANGES_REQUESTED", first_line: "", out: "/x" }), "changes_requested");
+  assert.equal(workerOutcome({ exit: 0, verdict: "", first_line: "VERDICT: CHANGES_REQUESTED", out: "/x" }), "changes_requested");
+  // A non-VERDICT critic-style receipt still falls through to error.
+  assert.equal(workerOutcome({ exit: 0, verdict: "APPROVED", out: "/x" }), "error");
+  assert.equal(workerOutcome({ exit: 0, first_line: "RESULT: BLOCKED: timeout after 3 min", out: "/x" }), "blocked");
+});

@@ -76,6 +76,9 @@ export function streamBoardIntegrityFindings(streamName, deniedBoardSessions) {
 export function* events({ repos = [], since = null, until = null, skip = () => false } = {}) {
   const sinceMs = msBound(since);
   const untilMs = msBound(until);
+  // Dedupe by (file, history index) so two streams naming the same repo yield
+  // each board step once, even if the repo is listed twice.
+  const seen = new Set();
   for (const repo of repos) {
     const ticketsDir = path.join(repo, ".opencode", "board", "tickets");
     let files;
@@ -88,6 +91,9 @@ export function* events({ repos = [], since = null, until = null, skip = () => f
       try { board = JSON.parse(fs.readFileSync(p, "utf8")); } catch { continue; }
       if (!board || typeof board !== "object" || !Array.isArray(board.history)) continue;
       for (let i = 0; i < board.history.length; i += 1) {
+        const key = `${p}\0${i}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
         const h = board.history[i];
         if (!h || typeof h !== "object") continue;
         const atMs = isoToMs(h.at);

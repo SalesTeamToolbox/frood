@@ -343,3 +343,62 @@ test("router-health: box up -> worker heads kaggle, critic gets kaggle second, r
     assert.ok(rep.notes.some((n) => /kaggle box: up/.test(n) && /routed dynamically/.test(n)));
   } finally { srv.close(); fs.rmSync(h, { recursive: true, force: true }); }
 });
+
+// ---------------------------------------------------------------- kq-serve tests
+
+const SERVE = path.join(HERE, "..", "bin", "kq-serve.mjs");
+
+test("kq-serve: --help exits 0", () => {
+  const r = spawnSync(process.execPath, [SERVE, "--help"], { encoding: "utf8" });
+  assert.equal(r.status, 0);
+  assert.ok(r.stdout.includes("kq-serve"));
+});
+
+test("kq-serve: --persistent needs --queue or --stream", () => {
+  const r = spawnSync(process.execPath, [path.join(HERE, "..", "bin", "oc-worker.mjs"), "--persistent"], { encoding: "utf8" });
+  assert.equal(r.status, 2);
+  assert.ok(r.stderr.includes("--queue or --stream"));
+});
+
+test("kq-serve: invalid --max-idle-min exits 2", () => {
+  const r = spawnSync(process.execPath, [SERVE, "--queue", "/tmp/nonexistent.jsonl", "--slot", "qwen", "--max-idle-min", "-5"], { encoding: "utf8" });
+  assert.equal(r.status, 2);
+});
+
+test("kq-serve: empty queue returns empty", () => {
+  const h = fs.mkdtempSync(path.join(os.tmpdir(), "kq-serve-empty-"));
+  try {
+    const q = path.join(h, "queue.jsonl");
+    fs.writeFileSync(q, "");
+    const r = spawnSync(process.execPath, [SERVE, "--queue", q, "--slot", "qwen"], { encoding: "utf8", timeout: 30000 });
+    assert.equal(r.status, 0, r.stderr);
+    const out = JSON.parse(r.stdout.trim());
+    assert.equal(out.status, "empty");
+    assert.equal(out.items, 0);
+  } finally { fs.rmSync(h, { recursive: true, force: true }); }
+});
+
+test("kq-serve: box down -> item failed, queue drained, idle shutdown", () => {
+  const h = fs.mkdtempSync(path.join(os.tmpdir(), "kq-serve-down-"));
+  try {
+    const q = path.join(h, "queue.jsonl");
+    fs.writeFileSync(q, JSON.stringify({
+      ticket: "test-ticket", owner: "ses_test", stream: "test-stream",
+      mandate_path: "/tmp/nonexistent-mandate.md", worktree: "/tmp/nonexistent-wt",
+      model: "qwen4-35b-a3b", slot: "qwen", critic: true,
+    }) + "\n");
+    const r = spawnSync(process.execPath, [SERVE, "--queue", q, "--slot", "qwen", "--max-idle-min", "0"], {
+      encoding: "utf8", timeout: 60000,
+      env: { ...process.env, ORCH_KAGGLE_WAKE_TIMEOUT_MIN: "0" },
+    });
+    assert.equal(r.status, 0, r.stderr);
+    const out = JSON.parse(r.stdout.trim());
+    assert.equal(out.status, "done-with-failures");
+    assert.equal(out.items, 1);
+    const updated = fs.readFileSync(q, "utf8");
+    const item = JSON.parse(updated.trim().split(/\r?\n/)[0]);
+    assert.equal(item.status, "failed");
+    assert.ok(item.error, "item should have an error");
+    assert.ok(item.error.includes("wake"), "error should mention wake");
+  } finally { fs.rmSync(h, { recursive: true, force: true }); }
+});

@@ -363,6 +363,26 @@ test("runSweep: metaExclusions basename match excludes a transcript", () => {
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
+// runSweep dedupes board steps: two streams naming the same repo yield each
+// board step once (boardRepos dedupe + events() (file, history index) dedupe).
+test("runSweep: two streams naming the same repo yield each board step once", () => {
+  const { home, repo } = makeSweepHome();
+  try {
+    const streams = path.join(home, ".config", "orchestrator", "streams");
+    fs.writeFileSync(path.join(streams, "fy.json"), JSON.stringify({ name: "fy", held_session: "ses_b", repo }), "utf8");
+    writeJsonl(streams, "fy.events.jsonl", [
+      JSON.stringify({ key: "claim:fy:ses_b", event: "claim", session: "ses_b", by: "cc", at: "2026-01-01T00:06:00Z" }),
+    ]);
+    const out = withEnv("HOME", home, () => runSweep({
+      since: "2026-01-01T00:00:00Z", until: "2026-01-02T00:00:00Z",
+    }));
+    const boardRows = out.timeline.filter((r) => r.source === "board");
+    // One ticket, one history entry -> yielded once despite two streams naming the repo.
+    assert.equal(boardRows.length, 1, `expected 1 board step, got ${boardRows.length}: ${JSON.stringify(boardRows)}`);
+    assert.equal(boardRows[0].data.id, "h1");
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
 // coverage() unit behavior
 test("coverage: missing source without crash", () => {
   const got = coverage([{ source: "nope", events: null, path: path.join(homedir(), ".does-not-exist-xyz") }], { since: null, until: null });

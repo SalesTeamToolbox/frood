@@ -560,7 +560,7 @@ handler: orchestrator/bin/oc-worker.mjs (--stream ticket.json preflight, caller-
 decides: refused at dispatch/create time rather than late: --stream without dirname(--out)/ticket.json exits 2 before spawning; relative --report resolves against caller cwd; board create refuses a non-"unchanged" blast-radius bullet with no test: path; board create refuses a Mandate with no answered `Token surface:` line; an `origin/-…` base is refused with exit 10 before any git call
 
 ### oc-worker: timed-out worker whose work landed counts done
-handler: orchestrator/bin/oc-worker.mjs (HEAD captured at run start; `landed` receipt field on timeout/stalled when HEAD moved + clean tree + DONE report); orchestrator/bin/outcome.mjs workerOutcome; orchestrator/bin/board.mjs workerOutcome copy (identical behaviour)
+handler: orchestrator/bin/oc-worker.mjs (HEAD captured at run start; `landed` receipt field on timeout/stalled when HEAD moved + clean tree + DONE report); orchestrator/bin/outcome.mjs workerOutcome; orchestrator/bin/board.mjs imports it from outcome.mjs (copy collapsed, identical behaviour)
 decides: a timeout/stalled receipt whose HEAD moved, tree is clean, and --report says DONE is treated as done, so the desk dispatches the critic instead of resume-worker and board round accepts findings
 
 ### oc-worker done-no-commit: writer worker clean DONE with HEAD unchanged and clean tree

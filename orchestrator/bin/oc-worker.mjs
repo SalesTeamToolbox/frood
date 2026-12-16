@@ -6,6 +6,7 @@
 //        [--ticket <id> --owner <session>]
 //        [--stream <name>] [--title <text>] [--timeout-min 30] [--idle-min 20] [--grace-min 15] [--resume 1] [--slots N]
 //        [--role <name>] [--fallback <agent>[,<agent>]] [--report <path>] [--vision] [--kaggle] [--no-kaggle]
+//        [--persistent --queue <queue.jsonl> | --stream <stream> --slot <slot> [--max-idle-min <n>] [--model <model>]]
 //        [--detach | --no-detach]
 //   node oc-worker.mjs --help   (or -h) prints this text and exits 0; nothing is launched
 //   node oc-worker.mjs active [--json]   list running headless runs with elapsed time, last-output
@@ -421,6 +422,7 @@ export function args(argv, opts = {}) {
     else if (k === "--kaggle-slot") a.kaggleSlot = v(); // box host kaggle-<slot>
     else if (k === "--kaggle") { a.kaggleWake = true; a.kaggleDisabled = false; } // wake a cold box, then route to it
     else if (k === "--no-kaggle") { a.kaggleWake = false; a.kaggleDisabled = true; } // never route to (or wake) the box
+    else if (k === "--persistent") { a.persistent = true; } // drain a Kaggle queue via kq-serve.mjs instead of a single run
     else if (k === "--ticket") a.ticket = v();
     else if (k === "--owner") a.owner = v();
     else if (k === "--stream") a.stream = v();
@@ -429,6 +431,7 @@ export function args(argv, opts = {}) {
     else if (k === "--timeout-min") a.timeoutMin = Number(v());
     else if (k === "--idle-min") { a.idleMin = Number(v()); a.idleMinSet = true; }
     else if (k === "--grace-min") a.graceMin = Number(v());
+    else if (k === "--max-idle-min") { a.maxIdleMin = Number(v()); }
     else if (k === "--resume") { a.resume = Number(v()); a.resumeSet = true; }
     else if (k === "--slots") a.slots = v();
     else if (k === "--fallback") a.fallback = v().split(",").map((x) => x.trim()).filter(Boolean).slice(0, 8);
@@ -441,6 +444,8 @@ export function args(argv, opts = {}) {
   }
   if (a.kaggleWake === undefined) a.kaggleWake = false;
   if (a.kaggleDisabled === undefined) a.kaggleDisabled = process.env.ORCH_NO_KAGGLE === "1";
+  if (a.persistent === undefined) a.persistent = false;
+  if (a.persistent && !a.queue && !a.stream) throw new Error("--persistent needs --queue or --stream");
   // pool profile: ORCH_POOL_PROFILE wins, else the --stream pointer's pool_profile field, else `auto`
   // (a missing pointer reads as `auto` — backward compatible). When the pointer exists but cannot be
   // read or parsed, refuse to launch (exit 2) rather than silently falling back to auto and re-enabling
@@ -543,8 +548,10 @@ export function args(argv, opts = {}) {
     if (!a.resumeSet) a.resume = 1;
   }
 
-  for (const req of ["dir", "prompt"]) if (!a[req]) throw new Error(`--${req} is required`);
-  if (!a.agent && !a.emptyChain) throw new Error("--agent is required");
+  if (!a.persistent) {
+    for (const req of ["dir", "prompt"]) if (!a[req]) throw new Error(`--${req} is required`);
+    if (!a.agent && !a.emptyChain) throw new Error("--agent is required");
+  }
   if (a.ticket && !a.owner) throw new Error("--ticket needs --owner");
 
   a.out ||= path.join(path.dirname(path.resolve(a.prompt)), `${a.agent}-out.md`);
@@ -3131,6 +3138,19 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     process.exit(2);
   }
   a.slotCfg = slotCfg;
+  // Persistent mode: drain a Kaggle queue via kq-serve.mjs instead of running a single worker.
+  // kq-serve handles wake + per-item routing itself; this just forwards the queue/slot/model.
+  if (a.persistent) {
+    const serveArgs = [];
+    if (a.queue) serveArgs.push("--queue", a.queue);
+    if (a.stream) serveArgs.push("--stream", a.stream);
+    serveArgs.push("--slot", a.kaggleSlot || "qwen");
+    if (a.model) serveArgs.push("--model", a.model);
+    if (Number.isFinite(a.maxIdleMin) && a.maxIdleMin > 0) serveArgs.push("--max-idle-min", String(a.maxIdleMin));
+    const serve = path.join(path.dirname(fileURLToPath(import.meta.url)), "kq-serve.mjs");
+    const r = spawnSync(process.execPath, [serve, ...serveArgs], { encoding: "utf8", stdio: "inherit" });
+    process.exit(r.status);
+  }
   // Kaggle (wake + dynamic routing): decided once here, before detach, and carried to a detached child
   // in ORCH_PACE_DECISION with the chain. A failure here never blocks the launch on another pool.
   if (inherited?.kaggle) a.kaggle = inherited.kaggle;

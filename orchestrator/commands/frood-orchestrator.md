@@ -37,6 +37,14 @@ LLM and only supervises. Without `--kaggle`, a cold box stays cold, but a box th
 routed dynamically for every `--role worker|critic` launch anyway (see the Kaggle section of
 `01-orchestrator-models.md`); add `--no-kaggle` to a single dispatch to opt that launch out.
 
+**Persistent Kaggle mode (`--persistent`):** drain a whole queue of Mandates on a Kaggle box with no
+further user input. `oc-worker --persistent --queue <queue.jsonl> --slot <slot>` (or `--stream <stream>`)
+runs `bin/kq-serve.mjs`, which wakes the box before each item, runs `oc-worker --role worker|critic
+--kaggle ...` for every queue item (worker → critic pairs when `critic: true`), marks each item
+done/failed in the queue file, re-wakes if the box goes down mid-queue, and shuts the box down on idle
+(`--max-idle-min`, default 20) once the queue drains. New items appended to the queue are picked up
+automatically. The supervisor stays on the active LLM; only the worker/critic dispatches go to Kaggle.
+
 <!-- cc-only -->
 **Claude plan usage (Claude Code desktop only).** At session start, before each dispatch and at each module
 boundary, call the `get_usage` tool and write its JSON through
