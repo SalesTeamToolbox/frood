@@ -43,6 +43,8 @@ Roughly 10-20 tokens/s, 64k context, FREE (cannot sign off: a `critic-kaggle` AP
 
 All three are booked FREE for sign-off **by agent name**: `board.mjs` `criticFree` treats any `*-free` agent name as free, so a `critic-qwen4-free` APPROVED still needs `bin/verdict-gate.mjs --free` plus a paid/human sign-off before boarding. That booking is the name rule, not the provider policy: `isPolicyFree("nvidia/*")` is false because Nvidia is `routed` (2026-12-09), so the pre-existing Nvidia siblings `worker-nvidia` / `critic-nvidia` / `senior-nvidia` are currently booked **PAID** despite costing $0 — a pre-existing gap tracked as a separate follow-up, not fixed by this ticket. Their rate-limit profile is Nvidia's: per-minute 429s, no monthly quota — the Nvidia 429 rule below applies unchanged (`oc-worker` keys the tight stall/resume profile on the model via `isNvidiaModel`, so these agents recover on the same session indefinitely and never hop to the next chain member).
 
+**Vision gap (follow-up).** The model is vision-capable and all three agent files set `vision: true`, but `nvidia/qwen/qwen4-35b-a3b` is not yet in the static `VISION_CAPABLE_MODELS` lists (`bin/oc-worker.mjs`, `bin/router-health.mjs`). The dispatch contract needs both, so today a `--vision` run skips these agents and router-health prints no vision marker for them; one line in each list closes it. Not fixed here (`router-health.mjs` was outside this ticket's scope).
+
 ## Claude subscription budget rules (owner, 2026-12-11)
 
 The 2026-12-11 Max-plan limit audit (weighted tokens) found Opus main sessions ~68% of use (Mandates implemented in
