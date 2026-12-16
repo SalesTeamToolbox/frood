@@ -1,5 +1,5 @@
 ---
-description: Read-only scout on Nvidia Qwen4 35B A3B; second hop in the scout chain, behind the Zen free scout. $0, vision, never edits.
+description: Read-only scout on Nvidia Qwen4 35B A3B; second hop in the scout chain, behind the Zen free scout. $0, vision; booked FREE by agent name, never edits.
 mode: subagent  # oc-only
 model: nvidia/qwen/qwen4-35b-a3b  # oc-only
 vision: true  # oc-only

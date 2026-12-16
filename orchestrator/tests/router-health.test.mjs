@@ -22,7 +22,7 @@ function home(agents) {
 const ALL = {
   worker: "opencode-go/mimo-v2.6-flash", "worker-free": "opencode/deepseek-v4.1-flash-free", "worker-strong": "opencode-go/muse-spark-1.3-contributor",
   "worker-nvidia": "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b",
-  "worker-qwen4": "nvidia/qwen/qwen4-35b-a3b", "critic-qwen4": "nvidia/qwen/qwen4-35b-a3b", "scout-qwen4": "nvidia/qwen/qwen4-35b-a3b",
+  "worker-qwen4-free": "nvidia/qwen/qwen4-35b-a3b", "critic-qwen4-free": "nvidia/qwen/qwen4-35b-a3b", "scout-qwen4-free": "nvidia/qwen/qwen4-35b-a3b",
   "senior-nvidia": "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b", "senior-free": "opencode/deepseek-v4.1-flash-free",
   "orchestrator-nvidia": "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b", "orchestrator-free": "opencode/deepseek-v4.1-flash-free",
   critic: "opencode-go/deepseek-v4.1-flash", "critic-go": "opencode-go/glm-5.3-flash", "critic-nvidia": "nvidia/minimaxai/minimax-m3.1-flash", "critic-free": "opencode/minimax-m3.1-flash-free",

@@ -380,7 +380,7 @@ test("--role worker expands to worker-nvidia first (one chain source)", () => {
   assert.equal(receiptOf(r).agent, "worker-nvidia");
   // --role reads CHAINS directly, so this literal pin is what guards the expanded order (the fake
   // opencode harness does not record the --fallback tail).
-  assert.deepEqual(CHAINS.worker, ["worker-nvidia", "worker-qwen4", "worker", "worker-free"]);
+  assert.deepEqual(CHAINS.worker, ["worker-nvidia", "worker-qwen4-free", "worker", "worker-free"]);
 });
 
 test("--role worker-strong expands to worker-strong first (unchanged chain)", () => {
@@ -665,6 +665,26 @@ test("nvidia agent defaults: idle-min 6, resume unlimited (explicit flags still 
   const plain = args(["--agent", "critic", "--dir", dir, "--prompt", prompt]);
   assert.equal(plain.idleMin, 20, "non-nvidia idle-min default stays 20");
   assert.equal(plain.resume, 1, "non-nvidia resume default stays 1");
+  // The profile is keyed on the MODEL: a qwen4 worker carries no `-nvidia` suffix but runs an nvidia/* model.
+  const q4 = args(["--agent", "worker-qwen4-free", "--model", "nvidia/qwen/qwen4-35b-a3b", "--dir", dir, "--prompt", prompt]);
+  assert.equal(q4.idleMin, 6, "worker-qwen4-free (--model nvidia/*) idle-min default is 6");
+  assert.equal(q4.resume, Infinity, "worker-qwen4-free (--model nvidia/*) resume default is unlimited");
+  // A real `--role` launch passes no --model: the pinned frontmatter supplies it.
+  const home = tmp();
+  CLEAN.push(home);
+  const agentsDir = path.join(home, ".config", "opencode", "agents");
+  fs.mkdirSync(agentsDir, { recursive: true });
+  fs.writeFileSync(path.join(agentsDir, "worker-qwen4-free.md"), "---\nmode: subagent\nmodel: nvidia/qwen/qwen4-35b-a3b\n---\nx\n");
+  const savedHome = process.env.ORCH_HOME;
+  process.env.ORCH_HOME = home;
+  try {
+    const q4f = args(["--agent", "worker-qwen4-free", "--dir", dir, "--prompt", prompt]);
+    assert.equal(q4f.idleMin, 6, "worker-qwen4-free frontmatter nvidia model -> idle-min 6");
+    assert.equal(q4f.resume, Infinity, "worker-qwen4-free frontmatter nvidia model -> resume unlimited");
+  } finally {
+    if (savedHome === undefined) delete process.env.ORCH_HOME;
+    else process.env.ORCH_HOME = savedHome;
+  }
   // explicit flags win over nvidia defaults
   const expl = args(["--agent", "worker-nvidia", "--dir", dir, "--prompt", prompt, "--idle-min", "9", "--resume", "7"]);
   assert.equal(expl.idleMin, 9);
@@ -2131,10 +2151,10 @@ test("done-no-commit (guard): --role scout launch answered by worker-nvidia -> n
   const home = tmp(); CLEAN.push(home);
   const agents = path.join(home, ".config", "opencode", "agents");
   fs.mkdirSync(agents, { recursive: true });
-  // scout's and scout-qwen4's models are absent from the listing, so both hops are skipped and the
-  // chain (scout -> scout-qwen4 -> worker-nvidia -> critic-nvidia) falls to worker-nvidia.
+  // scout's and scout-qwen4-free's models are absent from the listing, so both hops are skipped and the
+  // chain (scout -> scout-qwen4-free -> worker-nvidia -> critic-nvidia) falls to worker-nvidia.
   fs.writeFileSync(path.join(agents, "scout.md"), "---\nmodel: opencode/scout-model\n---\n");
-  fs.writeFileSync(path.join(agents, "scout-qwen4.md"), "---\nmodel: nvidia/qwen/qwen4-35b-a3b\n---\n");
+  fs.writeFileSync(path.join(agents, "scout-qwen4-free.md"), "---\nmodel: nvidia/qwen/qwen4-35b-a3b\n---\n");
   fs.writeFileSync(path.join(agents, "worker-nvidia.md"), "---\nmodel: opencode-go/mimo-v2.6-flash\n---\n");
   const models = path.join(home, ".config", "orchestrator", "opencode-models.json");
   fs.mkdirSync(path.dirname(models), { recursive: true });

@@ -707,7 +707,7 @@ test("doCritic and the critic retry spawn oc-worker with --stream <stream>", { s
     const alt = all[1];
     assert.ok(alt, "the critic retry was spawned");
     assert.equal(alt[alt.indexOf("--agent") + 1], "critic-go");
-    assert.equal(alt[alt.indexOf("--fallback") + 1], "critic-free,critic-qwen4,critic-nvidia");
+    assert.equal(alt[alt.indexOf("--fallback") + 1], "critic-free,critic-qwen4-free,critic-nvidia");
     assert.equal(alt[alt.indexOf("--out") + 1], path.join(runDir, "findings-r1-alt.md"));
     assert.equal(alt[alt.indexOf("--stream") + 1], "m6a", JSON.stringify(alt));
     // The retry spawn also never queued: a second critic-spawn-failed row lands in this scratch home.
@@ -722,7 +722,7 @@ test("doCritic and the critic retry spawn oc-worker with --stream <stream>", { s
 });
 
 // A failed `critic-nvidia` run retries with CHAINS.critic minus critic-nvidia: critic first, then
-// critic-go,critic-free,critic-qwen4 (critic-free now runs ahead of the Nvidia agents in the chain itself).
+// critic-go,critic-free,critic-qwen4-free (critic-free now runs ahead of the Nvidia agents in the chain itself).
 test("critic retry after a failed critic-nvidia run spawns critic first", { skip: process.platform === "win32" ? "POSIX stub" : false }, async () => {
   const h = home();
   mkStream(h);
@@ -757,7 +757,7 @@ test("critic retry after a failed critic-nvidia run spawns critic first", { skip
     const [retry] = await waitArgv(1);
     assert.ok(retry, "the critic retry was spawned");
     assert.equal(retry[retry.indexOf("--agent") + 1], "critic");
-    assert.equal(retry[retry.indexOf("--fallback") + 1], "critic-go,critic-free,critic-qwen4");
+    assert.equal(retry[retry.indexOf("--fallback") + 1], "critic-go,critic-free,critic-qwen4-free");
     assert.equal(retry[retry.indexOf("--out") + 1], path.join(runDir, "findings-r1-alt.md"));
     assert.equal(retry[retry.indexOf("--stream") + 1], "m6a", JSON.stringify(retry));
     // The retry spawn never queued: exactly one critic-spawn-failed row lands in this scratch home.
@@ -847,6 +847,29 @@ test("step: an -alt critic's CHANGES_REQUESTED verdict resumes the reviewed work
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /^ACTION resume-worker .*--session ses_W1/m, r.stdout);
   assert.doesNotMatch(r.stdout, /review-unlinked/);
+});
+
+// Round r3 (finding r2#3): the timeout auto-resume list must cover the qwen4 worker hop. The decision is
+// provider-keyed (agentModel -> nvidia/*), so a future Nvidia worker sibling needs no edit here; install the
+// agent in the scratch home so its pinned model resolves, and resume on the same session.
+test("step: a timed-out worker-qwen4-free run resumes on the same session (Nvidia worker hop)", () => {
+  const h = home();
+  mkStream(h);
+  mkTicket(h);
+  const agentsDir = path.join(h, ".config", "opencode", "agents");
+  fs.mkdirSync(agentsDir, { recursive: true });
+  fs.writeFileSync(path.join(agentsDir, "worker-qwen4-free.md"), "---\nmode: subagent\nmodel: nvidia/qwen/qwen4-35b-a3b\n---\nx\n");
+  const runDir = path.join(h, "reports", "t1");
+  const tp = path.join(runDir, "ticket.json");
+  const out = path.join(runDir, "worker-r1.md");
+  fs.writeFileSync(out, "done\n");
+  inHome(h, () => {
+    appendEvent("m6a", evQ("t1/worker-r1", out, tp, "worker-qwen4-free"));
+    appendEvent("m6a", evDone("t1/worker-r1", out, "worker-qwen4-free", { exit: "timeout", outcome: "timeout", session: "ses_9" }));
+  });
+  const r = cli(h, ["step", "m6a", "run:t1/worker-r1:done", "--by", "cc"], { ORCH_NO_NOTIFY: "1" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^ACTION resume-worker .*--role worker .*--session ses_9/m, r.stdout);
 });
 
 test("driveOnce (dry or stubbed): a critic whose run already has a verdict pages critic-slot-taken", async () => {

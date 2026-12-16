@@ -291,6 +291,27 @@
       ]
     },
     {
+      "src": "agents/worker-qwen4-free.md",
+      "kind": "agents",
+      "harness": [
+        "oc"
+      ]
+    },
+    {
+      "src": "agents/critic-qwen4-free.md",
+      "kind": "agents",
+      "harness": [
+        "oc"
+      ]
+    },
+    {
+      "src": "agents/scout-qwen4-free.md",
+      "kind": "agents",
+      "harness": [
+        "oc"
+      ]
+    },
+    {
       "src": "commands/frood-desk.md",
       "kind": "commands",
       "harness": [

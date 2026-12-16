@@ -507,6 +507,19 @@ test("workstation --dry-run never writes files or calls systemctl", () => {
   assert.ok(!fs.existsSync(callsLog) || fs.readFileSync(callsLog, "utf8").trim() === "", "fake systemctl must never be called in dry run");
 });
 
+test("every agents/*.md has a manifest entry, so plan() installs it (no silently uninstalled agent)", () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(REPO, "manifest.json"), "utf8"));
+  const listed = new Set(manifest.entries.filter((e) => e.kind === "agents" && (e.harness ?? []).includes("oc")).map((e) => e.src));
+  const files = fs.readdirSync(path.join(REPO, "agents")).filter((f) => f.endsWith(".md")).map((f) => `agents/${f}`);
+  const missing = files.filter((f) => !listed.has(f));
+  assert.deepEqual(missing, [], `agent files with no oc manifest entry (never reach ORCH_HOME/.config/opencode/agents): ${missing.join(", ")}`);
+  // The plan() the installer runs is the same list: a manifest entry must appear in it for the oc target.
+  const planSrc = plan().map((p) => p.src);
+  for (const f of ["agents/worker-qwen4-free.md", "agents/critic-qwen4-free.md", "agents/scout-qwen4-free.md"]) {
+    assert.ok(planSrc.includes(f), `${f} is in the install plan`);
+  }
+});
+
 test("no worker prompt carries the mail-server or worktree-finish blocks; installed renders keep frontmatter", () => {
   const agentsDir = path.join(REPO, "agents");
   for (const name of ["worker.md", "worker-free.md", "worker-nvidia.md", "worker-strong.md"]) {

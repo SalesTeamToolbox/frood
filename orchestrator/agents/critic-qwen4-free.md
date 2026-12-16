@@ -1,5 +1,5 @@
 ---
-description: Nvidia-hosted code critic on Qwen4 35B A3B; sits behind critic-free and ahead of critic-nvidia, no bake-off yet. $0, vision, advisory only (cannot sign off).
+description: Code critic on Nvidia Qwen4 35B A3B; fourth in the critic chain, behind the bake-off-proven critics and ahead of critic-nvidia, no bake-off yet. $0, vision; booked FREE by agent name (cannot sign off).
 mode: subagent  # oc-only
 model: nvidia/qwen/qwen4-35b-a3b  # oc-only
 vision: true  # oc-only

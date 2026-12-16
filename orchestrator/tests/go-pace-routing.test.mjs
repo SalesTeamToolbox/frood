@@ -26,7 +26,8 @@ const GOLD = path.join(HERE, "fixtures", "router-health-golden");
 const FULL = fs.readFileSync(path.join(GOLD, "full.txt"), "utf8");
 const GO_SHADOW = fs.readFileSync(path.join(GOLD, "go-shadow.txt"), "utf8");
 const GO_ON = fs.readFileSync(path.join(GOLD, "go-on.txt"), "utf8");
-const TODAY = ["worker-nvidia", "worker", "worker-free"];
+// The real routine worker chain (CHAINS.worker): two Nvidia hops, then the metered Go worker, then Zen free.
+const TODAY = ["worker-nvidia", "worker-qwen4-free", "worker", "worker-free"];
 const WS_TODAY = ["worker-strong", "worker-nvidia", "worker-free"];
 
 const CLEAN = [];
@@ -74,19 +75,19 @@ test("pacedChain: shadow keeps chain, records would_chain; on reorders worker/wo
   // worker, Go under, shadow: chain === paceChain's (cc-worker first), would_chain = goTail's (Go agents front)
   const cShadow = pacedChain("worker", TODAY, { cc: { state: "under" }, go: goRec("under"), session: false, agentModel: am });
   assert.deepEqual(cShadow.chain, ["cc-worker", ...TODAY], "shadow chain unchanged by goTail");
-  assert.deepEqual(cShadow.would_chain, ["cc-worker", "worker", "worker-nvidia", "worker-free"], "shadow would_chain = Go first in tail");
+  assert.deepEqual(cShadow.would_chain, ["cc-worker", "worker", "worker-nvidia", "worker-qwen4-free", "worker-free"], "shadow would_chain = Go first in tail");
   assert.equal(cShadow.prepended, true);
   assert.equal(cShadow.reordered, false);
 
   // worker, Go under, on: reordered
   const cOn = pacedChain("worker", TODAY, { cc: { state: "under" }, go: goRec("under", "on"), session: false, agentModel: am });
-  assert.deepEqual(cOn.chain, ["cc-worker", "worker", "worker-nvidia", "worker-free"], "on: Go agents first in tail");
+  assert.deepEqual(cOn.chain, ["cc-worker", "worker", "worker-nvidia", "worker-qwen4-free", "worker-free"], "on: Go agents first in tail");
   assert.equal(cOn.reordered, true);
   assert.equal(cOn.would_chain, null);
 
-  // worker, Go over, on: Go last
+  // worker, Go over, on: the Go worker moves behind the Zen free agent (only opencode-go/* is class "go")
   const cOver = pacedChain("worker", TODAY, { cc: { state: "on" }, go: goRec("over", "on"), session: false, agentModel: am });
-  assert.deepEqual(cOver.chain, ["worker-nvidia", "worker-free", "worker"], "on over: Go last");
+  assert.deepEqual(cOver.chain, ["worker-nvidia", "worker-qwen4-free", "worker-free", "worker"], "on over: Go last");
   assert.equal(cOver.reordered, true);
 
   // worker-strong, Go over, on
@@ -198,7 +199,7 @@ test("oc-worker: shadow, state over => chain unchanged, go_pace.would_chain = on
   assert.equal(r.receipt.agent, "worker-nvidia", "shadow: chain unchanged (worker-nvidia first)");
   assert.equal(r.receipt.go_pace.state, "over");
   assert.equal(r.receipt.go_pace.reordered, false, "shadow: not reordered");
-  assert.deepEqual(r.receipt.go_pace.would_chain, ["worker-nvidia", "worker-qwen4", "worker-free", "worker"], "shadow: would_chain = on chain (Go last)");
+  assert.deepEqual(r.receipt.go_pace.would_chain, ["worker-nvidia", "worker-qwen4-free", "worker-free", "worker"], "shadow: would_chain = on chain (Go last)");
   assert.deepEqual(r.fileReceipt.go_pace, r.receipt.go_pace, "file receipt matches");
 });
 
@@ -239,7 +240,7 @@ test("oc-worker: detached child receipt carries same go_pace as launcher, chain 
 const ALL = {
   worker: "opencode-go/mimo-v2.6-flash", "worker-free": "opencode/deepseek-v4.1-flash-free",
   "worker-strong": "opencode-go/muse-spark-1.3-contributor", "worker-nvidia": "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b",
-  "worker-qwen4": "nvidia/qwen/qwen4-35b-a3b", "critic-qwen4": "nvidia/qwen/qwen4-35b-a3b", "scout-qwen4": "nvidia/qwen/qwen4-35b-a3b",
+  "worker-qwen4-free": "nvidia/qwen/qwen4-35b-a3b", "critic-qwen4-free": "nvidia/qwen/qwen4-35b-a3b", "scout-qwen4-free": "nvidia/qwen/qwen4-35b-a3b",
   "senior-nvidia": "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b", "senior-free": "opencode/deepseek-v4.1-flash-free",
   "orchestrator-nvidia": "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b", "orchestrator-free": "opencode/deepseek-v4.1-flash-free",
   critic: "opencode-go/deepseek-v4.1-flash", "critic-go": "opencode-go/deepseek-v4.1-flash",
