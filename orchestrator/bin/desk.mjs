@@ -2747,8 +2747,11 @@ export function decideStep(stream, key, events, lines) {
     const workerRound = m ? Number(m[1]) : round;
     const wagent = ev.agent;
     const wsession = done?.session ?? null;
+    // An Nvidia worker hop (worker-nvidia, worker-qwen4-free — anything pinned to an `nvidia/*` model,
+    // read from the installed agent so a new Nvidia sibling needs no edit here) and worker-free resume.
+    const wmodel = agentModel(wagent) || "";
     let canResume = false;
-    if ((wagent === "worker-nvidia" || wagent === "worker-free") && wsession) canResume = true;
+    if ((wagent === "worker-nvidia" || wagent === "worker-free" || wmodel.startsWith("nvidia/")) && wsession) canResume = true;
     const isTimeout = ev.exit === "timeout" || ev.exit === "stalled" || ev.outcome === "timeout";
     if (canResume && isTimeout) {
       // Resume on the next free slot, same session, same agent role. No second-timeout

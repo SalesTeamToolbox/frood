@@ -362,13 +362,15 @@ export function usage() {
   return out.join("\n");
 }
 
-// Agents whose name ends `-nvidia` (worker-nvidia, critic-nvidia) run on Nvidia models whose steps take
-// 2-50 s with silences up to ~5 min, so their stall defaults are tighter: idle-min 6 (the worst healthy
-// silence is ~80 s, so 6 min catches real stalls fast) and resume unlimited — the same session (or the
-// original prompt when no session exists yet) is retried until the task completes, with capped exponential
-// backoff, and never falls through to another pool. Explicit --idle-min / --resume flags always win;
-// non-Nvidia agents keep idle 20 / resume 1. `isNvidiaAgent` is also applied after `--role` expansion (the
-// agent is only known then).
+// Agents on Nvidia models (`worker-nvidia`, `worker-qwen4-free`, `critic-nvidia`, ...) get tighter stall
+// defaults: idle-min 6 and unlimited resume. The profile is keyed on the MODEL (`nvidia/*`, from --model or
+// the agent's pinned frontmatter) so a new Nvidia agent inherits it without a rename; the `-nvidia` name
+// stays as a fallback for an agent whose frontmatter is not installed yet. Nvidia steps take 2-50 s with
+// silences up to ~5 min, so idle-min 6 (the worst healthy silence is ~80 s) catches real stalls fast, and
+// the same session (or the original prompt when no session exists yet) is retried until the task completes,
+// with capped exponential backoff, never falling through to another pool. Explicit --idle-min / --resume
+// flags always win; non-Nvidia agents keep idle 20 / resume 1. The check runs after `--role` expansion too
+// (the agent is only known then).
 function isNvidiaAgent(agent) {
   return typeof agent === "string" && /-nvidia$/.test(agent);
 }
@@ -526,8 +528,9 @@ export function args(argv, opts = {}) {
     }
   }
 
-  // Nvidia agents (`*-nvidia`) get tighter stall defaults: idle-min 6 and unlimited resume. Explicit flags win.
-  if (isNvidiaAgent(a.agent)) {
+  // Nvidia runs (any agent pinned to an `nvidia/*` model, or a `*-nvidia` agent) get tighter stall defaults:
+  // idle-min 6 and unlimited resume. Explicit flags win.
+  if (isNvidiaAgent(a.agent) || isNvidiaModel(a.model || agentModel(a.agent))) {
     if (!a.idleMinSet) a.idleMin = 6;
     // Unlimited same-session Nvidia recovery: no attempt counter may terminate it. --resume 0 still disables.
     if (!a.resumeSet) a.resume = Infinity;
