@@ -198,7 +198,7 @@ test("oc-worker: shadow, state over => chain unchanged, go_pace.would_chain = on
   assert.equal(r.receipt.agent, "worker-nvidia", "shadow: chain unchanged (worker-nvidia first)");
   assert.equal(r.receipt.go_pace.state, "over");
   assert.equal(r.receipt.go_pace.reordered, false, "shadow: not reordered");
-  assert.deepEqual(r.receipt.go_pace.would_chain, ["worker-nvidia", "worker-free", "worker"], "shadow: would_chain = on chain (Go last)");
+  assert.deepEqual(r.receipt.go_pace.would_chain, ["worker-nvidia", "worker-qwen4", "worker-free", "worker"], "shadow: would_chain = on chain (Go last)");
   assert.deepEqual(r.fileReceipt.go_pace, r.receipt.go_pace, "file receipt matches");
 });
 
@@ -239,6 +239,7 @@ test("oc-worker: detached child receipt carries same go_pace as launcher, chain 
 const ALL = {
   worker: "opencode-go/mimo-v2.6-flash", "worker-free": "opencode/deepseek-v4.1-flash-free",
   "worker-strong": "opencode-go/muse-spark-1.3-contributor", "worker-nvidia": "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "worker-qwen4": "nvidia/qwen/qwen4-35b-a3b", "critic-qwen4": "nvidia/qwen/qwen4-35b-a3b", "scout-qwen4": "nvidia/qwen/qwen4-35b-a3b",
   "senior-nvidia": "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b", "senior-free": "opencode/deepseek-v4.1-flash-free",
   "orchestrator-nvidia": "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b", "orchestrator-free": "opencode/deepseek-v4.1-flash-free",
   critic: "opencode-go/deepseek-v4.1-flash", "critic-go": "opencode-go/deepseek-v4.1-flash",

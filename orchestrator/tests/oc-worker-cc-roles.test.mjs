@@ -140,9 +140,9 @@ test("cc.models from usage-limits.json merges over the default; capReader reads 
 test("paceDecision round-trips cc_pace/go_pace/chain and drops legacy fable_over", () => {
   const cc_pace = { state: "on", weekly: 1, projected: 2, at: "t", prepended: false, role: null, shadow: null };
   const go_pace = { state: "unknown", mode: null, line: null, at: null, reason: null, reordered: false, would_chain: null };
-  assert.deepEqual(paceDecision(JSON.stringify({ cc_pace, chain: null })), { cc_pace, go_pace, chain: null });
+  assert.deepEqual(paceDecision(JSON.stringify({ cc_pace, chain: null })), { cc_pace, go_pace, chain: null, kaggle: null });
   // A detached child from an older launcher may still carry fable_over; it is ignored (not part of the decision).
-  assert.deepEqual(paceDecision(JSON.stringify({ cc_pace, chain: null, fable_over: true })), { cc_pace, go_pace, chain: null });
+  assert.deepEqual(paceDecision(JSON.stringify({ cc_pace, chain: null, fable_over: true })), { cc_pace, go_pace, chain: null, kaggle: null });
 });
 
 // ---- end to end through the fake claude ----
@@ -358,7 +358,7 @@ test("A4 --session: --role critic --session <Claude id> → cc-critic first in e
   const prompt = path.join(home, "m.md");
   fs.writeFileSync(prompt, "Review.");
   const CLAUDE = "7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f";
-  const CRITIC = ["critic", "critic-go", "critic-free", "critic-nvidia"];
+  const CRITIC = ["critic", "critic-go", "critic-free", "critic-qwen4", "critic-nvidia"];
   const dry = (role, session, pace) => {
     let reads = 0;
     const a = parseArgs(["--role", role, "--session", session, "--dir", home, "--prompt", prompt, "--out", path.join(home, "o.md")], { pace: () => (reads++, pace) });
@@ -374,7 +374,7 @@ test("A4 --session: --role critic --session <Claude id> → cc-critic first in e
       assert.deepEqual(dry("critic", "ses_x", pace).chain, CRITIC, `${state}/${fable} ses_`);
       assert.deepEqual(dry("senior", CLAUDE, pace).chain, ["cc-senior", "senior", "senior-nvidia", "senior-free"], "a Claude session resumes on cc-senior even with Fable over");
       assert.deepEqual(dry("worker-strong", CLAUDE, pace).chain, ["cc-worker-strong", "worker-strong", "worker-nvidia", "worker-free"]);
-      assert.deepEqual(dry("scout", CLAUDE, pace).chain, ["scout", "worker-nvidia", "critic-nvidia"], "scout is never paced");
+      assert.deepEqual(dry("scout", CLAUDE, pace).chain, ["scout", "scout-qwen4", "worker-nvidia", "critic-nvidia"], "scout is never paced");
     }
   }
 });

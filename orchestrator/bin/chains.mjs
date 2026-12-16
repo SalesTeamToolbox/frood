@@ -6,18 +6,26 @@
 // See orchestrator/rules/01-orchestrator-models.md and bin/check-routing.mjs for how
 // hand-typed dispatch chains are linted against this file.
 export const CHAINS = {
-  // Cross-provider diversity at positions 1-2 prevents single-provider quota from killing the chain
+  // Cross-provider diversity at positions 1-2 prevents single-provider quota from killing the chain.
   // Routine tickets: Nvidia first (no monthly quota — only per-minute 429s, which oc-worker
-  // resumes rather than skips). Never hand-type this chain; use `--role worker`.
-  worker: ["worker-nvidia", "worker", "worker-free"],
+  // resumes rather than skips). worker-qwen4 (Nvidia Qwen4 35B A3B, $0) is the second hop: the same
+  // provider with its own per-minute budget, so a Nemotron mark does not take it down, and it runs
+  // before the metered Go worker instead of being buried behind it (owner decision 2026-12-16:
+  // slot by capability — probe-parity hits, vision, $0/FREE, no monthly quota).
+  // Never hand-type this chain; use `--role worker`.
+  worker: ["worker-nvidia", "worker-qwen4", "worker", "worker-free"],
   // worker-strong: Nvidia + Zen free fallbacks (was all-paid, dead when Go caps)
   "worker-strong": ["worker-strong", "worker-nvidia", "worker-free"],
   // critic: Claude Code Sonnet first, then Go DeepSeek (cross-family), then Zen free DeepSeek, then Nvidia Nemotron last
   // (bake-off 2026-12-11: DeepSeek free found 10/13 production bugs vs Nemotron Super's 2/13, so critic-free
   //  runs ahead of critic-nvidia; Nemotron stays last and advisory only)
-  critic: ["critic", "critic-go", "critic-free", "critic-nvidia"],
-  // scout: Zen free first; Nvidia fallbacks (was Zen-only, dead when Zen caps)
-  scout: ["scout", "worker-nvidia", "critic-nvidia"],
+  // critic-qwen4 (Nvidia Qwen4 35B A3B, $0) has probe-parity evidence but no critic bake-off yet, so it sits
+  //  behind the bake-off-proven critic-free and ahead of critic-nvidia (measured 2/13). Owner decision
+  //  2026-12-16: capability slot, refined by a bake-off later.
+  critic: ["critic", "critic-go", "critic-free", "critic-qwen4", "critic-nvidia"],
+  // scout: Zen free first; Qwen4 (Nvidia, $0, vision) second; Nvidia Nemotron fallbacks last
+  // (was Zen-only, dead when Zen caps)
+  scout: ["scout", "scout-qwen4", "worker-nvidia", "critic-nvidia"],
   senior: ["senior", "senior-nvidia", "senior-free"],
   // orchestrator: Go first; Nvidia, then Zen free
   orchestrator: ["orchestrator", "orchestrator-nvidia", "orchestrator-free"],

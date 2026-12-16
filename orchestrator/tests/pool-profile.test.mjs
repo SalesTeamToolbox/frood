@@ -19,7 +19,7 @@ const OCW = path.join(BIN, "oc-worker.mjs");
 const FAKE_CC = path.join(HERE, "fixtures", "fake-claude.mjs");
 const FAKE_OC = path.join(HERE, "fixtures", "fake-opencode.mjs");
 
-const TODAY = ["worker-nvidia", "worker", "worker-free"];
+const TODAY = ["worker-nvidia", "worker-qwen4", "worker", "worker-free"];
 
 const CLEAN = [];
 after(() => {
@@ -128,7 +128,7 @@ test("profileChain: copies (not live references), empty for a missing role, thro
 
 test("chainFor unchanged", () => {
   assert.deepEqual(chainFor("worker"), TODAY);
-  assert.deepEqual(chainFor("critic"), ["critic", "critic-go", "critic-free", "critic-nvidia"]);
+  assert.deepEqual(chainFor("critic"), ["critic", "critic-go", "critic-free", "critic-qwen4", "critic-nvidia"]);
 });
 
 test("paceChain: profile claude/opencode never prepends cc; auto still does under an under pace", () => {

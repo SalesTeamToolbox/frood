@@ -36,7 +36,7 @@ function underBody(roles = ["worker", "worker-strong", "critic", "senior"]) {
   if (roles.includes("senior")) b = b.replace(/^(senior +use .*)$/m, "$1 (not for guarded paths)");
   return b;
 }
-const TODAY = ["worker-nvidia", "worker", "worker-free"];
+const TODAY = ["worker-nvidia", "worker-qwen4", "worker", "worker-free"];
 
 const CLEAN = [];
 after(() => {
@@ -91,6 +91,7 @@ function expectedLine(h, extra) {
 const ALL = {
   worker: "opencode-go/mimo-v2.6-flash", "worker-free": "opencode/deepseek-v4.1-flash-free", "worker-strong": "opencode-go/muse-spark-1.3-contributor",
   "worker-nvidia": "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "worker-qwen4": "nvidia/qwen/qwen4-35b-a3b", "critic-qwen4": "nvidia/qwen/qwen4-35b-a3b", "scout-qwen4": "nvidia/qwen/qwen4-35b-a3b",
   "senior-nvidia": "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b", "senior-free": "opencode/deepseek-v4.1-flash-free",
   "orchestrator-nvidia": "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b", "orchestrator-free": "opencode/deepseek-v4.1-flash-free",
   critic: "opencode-go/deepseek-v4.1-flash", "critic-go": "opencode-go/deepseek-v4.1-flash", "critic-nvidia": "nvidia/minimaxai/minimax-m3.1-flash", "critic-free": "opencode/minimax-m3.1-flash-free",
@@ -263,7 +264,7 @@ function dryRun(argvExtra, pace, { drops = 0 } = {}) {
 
 test("oc-worker --role worker: under → cc-worker first; off/unknown/on/over → today's chain", () => {
   const u = dryRun(["--role", "worker"], { state: "under" });
-  assert.deepEqual(u.chain, ["cc-worker", "worker-nvidia", "worker", "worker-free"]);
+  assert.deepEqual(u.chain, ["cc-worker", "worker-nvidia", "worker-qwen4", "worker", "worker-free"]);
   assert.equal(u.prepended, true);
   assert.equal(u.reads, 1);
   for (const s of ["off", "unknown", "on", "over"]) {
@@ -273,14 +274,14 @@ test("oc-worker --role worker: under → cc-worker first; off/unknown/on/over �
   }
 });
 
-test("oc-worker: under + --session → today's chain (no read); under + worker-strong → cc-worker-strong first; under + 2 Nvidia drops → [cc-worker, worker, worker-free]", () => {
+test("oc-worker: under + --session → today's chain (no read); under + worker-strong → cc-worker-strong first; under + 2 Nvidia drops → [cc-worker, worker-nvidia, worker-qwen4, worker, worker-free]", () => {
   const s = dryRun(["--role", "worker", "--session", "ses_abc"], { state: "under" });
   assert.deepEqual(s.chain, TODAY);
   assert.equal(s.reads, 0, "--session pins the backend: the role expansion does not consult the pace");
   assert.deepEqual(dryRun(["--role", "worker-strong"], { state: "under" }).chain, ["cc-worker-strong", "worker-strong", "worker-nvidia", "worker-free"]);
   // two Nvidia drop receipts no longer remove worker-nvidia from the chain (unlimited same-session resume)
-  assert.deepEqual(dryRun(["--role", "worker"], { state: "under" }, { drops: 2 }).chain, ["cc-worker", "worker-nvidia", "worker", "worker-free"]);
-  assert.deepEqual(dryRun(["--role", "worker"], { state: "on" }, { drops: 2 }).chain, ["worker-nvidia", "worker", "worker-free"]);
+  assert.deepEqual(dryRun(["--role", "worker"], { state: "under" }, { drops: 2 }).chain, ["cc-worker", "worker-nvidia", "worker-qwen4", "worker", "worker-free"]);
+  assert.deepEqual(dryRun(["--role", "worker"], { state: "on" }, { drops: 2 }).chain, ["worker-nvidia", "worker-qwen4", "worker", "worker-free"]);
   // --agent launches and a launch without opts are today's behaviour
   assert.deepEqual(dryRun(["--agent", "worker", "--fallback", "worker-free"], { state: "under" }).chain, ["worker", "worker-free"]);
   const h = tmp();
@@ -537,7 +538,7 @@ test("dry: --role worker --session <non-ses_ id> → [cc-worker, today's chain] 
     assert.equal(r.prepended, false);
     assert.equal(r.reads, 0);
   }
-  assert.deepEqual(dryRun(["--role", "worker", "--session", CLAUDE_SES], { state: "over" }, { drops: 2 }).chain, ["cc-worker", "worker-nvidia", "worker", "worker-free"]);
+  assert.deepEqual(dryRun(["--role", "worker", "--session", CLAUDE_SES], { state: "over" }, { drops: 2 }).chain, ["cc-worker", "worker-nvidia", "worker-qwen4", "worker", "worker-free"]);
   assert.deepEqual(dryRun(["--role", "worker", "--session", "ses_x"], { state: "under" }).chain, TODAY);
   assert.deepEqual(dryRun(["--role", "worker-strong", "--session", CLAUDE_SES], { state: "under" }).chain, ["cc-worker-strong", "worker-strong", "worker-nvidia", "worker-free"]);
 });
@@ -598,7 +599,7 @@ test("ccPaceRecord.shadow: a stale-derived ledger (unknown state, weekly null) s
 
 // ---- cc-pacing-v2 A4: the pace policy table, role × state × Fable × session ----
 test("A4 table: role × pace state × Fable × session gives exactly the policy (chain, prepended, reads)", () => {
-  const CH = { worker: TODAY, "worker-strong": ["worker-strong", "worker-nvidia", "worker-free"], critic: ["critic", "critic-go", "critic-free", "critic-nvidia"], senior: ["senior", "senior-nvidia", "senior-free"], scout: ["scout", "worker-nvidia", "critic-nvidia"], orchestrator: ["orchestrator", "orchestrator-nvidia", "orchestrator-free"] };
+  const CH = { worker: TODAY, "worker-strong": ["worker-strong", "worker-nvidia", "worker-free"], critic: ["critic", "critic-go", "critic-free", "critic-qwen4", "critic-nvidia"], senior: ["senior", "senior-nvidia", "senior-free"], scout: ["scout", "scout-qwen4", "worker-nvidia", "critic-nvidia"], orchestrator: ["orchestrator", "orchestrator-nvidia", "orchestrator-free"] };
   const CC = { worker: "cc-worker", "worker-strong": "cc-worker-strong", critic: "cc-critic", senior: "cc-senior" };
   let cases = 0;
   for (const role of Object.keys(CH)) {
