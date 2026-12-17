@@ -44,16 +44,17 @@ Review each of the following, citing the key artifact where relevant:
 | # | Focus area | What to check | Key artifact |
 |---|---|---|---|
 | 1 | CLI `--propose` | Template quality; affected-file detection accuracy; suggested-fix relevance; test-plan completeness; checklist comprehensiveness | `bin/frood-learn.mjs` (`--propose`) |
-| 2 | `POST /api/community/pr` | GitHub App auth only (no PATs); rate-limiting effectiveness; input validation/sanitization; audit-log completeness | `dashboard/server.py` (`/api/community/pr`, `/webhooks/github`) |
-| 3 | `POST /webhooks/github` | Signature-verification correctness; auto-labeling accuracy; CI-dispatch reliability; audit-log completeness | `scripts/github_app.py` (`/webhooks/github`) |
-| 4 | CI workflow | Trigger conditions; job coverage (lint/test/security/build); permissions; artifact handling | `.github/workflows/community-pr.yml` |
+| 2 | Submission | Check how an unavailable community service is handled. Review any server integration only if present in the target repository. | `bin/frood-learn.mjs` |
+| 3 | Manual contribution | Check the documented pull request path against the repository | `CONTRIBUTING.md` |
+| 4 | CI workflows | Trigger conditions, coverage, permissions and artifact handling | `.github/workflows/` |
+
 | 5 | Community credit | PR-template credit attribution; changelog format; contributor recognition | PR template, changelog convention |
 | 6 | End-to-end flow | Friction points; documentation gaps; onboarding friction for external contributors | All of the above |
 
 ## MCP skill invocation (when available)
 
-If `frood_available` is true, attempt to invoke the `frood_community_funnel` MCP skill
-(frood_skill MCP call) passing the `stream` context. Merge any returned findings into your
+If the host lists a custom `frood_community_funnel` prompt and MCP use is enabled,
+request it with the stream as context. Merge any returned findings into your
 output, tagging each with `"source": "mcp:frood_community_funnel"`.
 
 If MCP is unavailable, errors, or `--no-mcp` was set, fall back to **built-in prompts** and

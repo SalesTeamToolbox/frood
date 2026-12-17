@@ -37,14 +37,15 @@ shows the informational Go pace state (`go_state`).
 /frood-cc handover [--mode go|zen|nvidia] [--dry-run] [--yes] [--force]
 ```
 
-This runs `python3 frood-cc-launcher.py $ARGUMENTS` from the Frood repo root, which:
+This runs `python3 frood-cc-launcher.py $ARGUMENTS` from the Frood repo root. In gateway modes the launcher follows these steps.
 
 1. Reads `FROOD_GATEWAY_TOKEN` from the repo `.env`, generating it there if missing.
    A newly generated token restarts Frood so the gateway picks it up.
 2. Starts Frood when the health check fails (`frood.service`, or a `frood-adhoc`
    unit when the service is missing) and waits up to 60 s, instead of exiting at
    once (unless `--no-check` is passed).
-3. Checks that `/gw/v1/models` lists the mode's tier ids (unless `--no-check`).
+3. Checks health and authenticates to `/gw/v1/models` even with `--no-check`.
+   In `all` mode the list must contain a model. For a single provider, `--no-check` skips tier validation.
 4. Builds a clean environment: the desktop app's `CLAUDE_CODE_*` host-auth and
    `ANTHROPIC_BASE_URL` are dropped, the gateway token is passed only through the
    child process environment (never in argv, never printed), and `claude` is launched
@@ -89,7 +90,7 @@ stream, and not `busy`; the picker row shows the stream name (or `--`), the
 `nested` / `busy` / `idle <age>` state, and the transcript size. `--dry-run` prints
 the plan and moves nothing; `--yes` takes the default ticks; `--force` also allows
 rows whose stream is held by another session. A row whose session-file `status` is
-`busy` stays unticked unless ticked by hand. `--check` (`go`/`zen`/`nvidia`) runs the
+`busy` stays unticked unless ticked by hand. `--check` (`all`/`go`/`zen`/`nvidia`) runs the
 gateway check and exits 0 when healthy.
 
 The previous provider-switching modes are retired; use `go`, `zen`, `nvidia`, `cc`,

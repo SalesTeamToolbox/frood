@@ -24,7 +24,7 @@ Peer-mail MCP: send/inbox/read/ack/sessions, cross-harness wake-ups.
 
 ## Key artifacts
 - `process/peer-mail/` — peer_mail_server.py, README.md
-- `scripts/peer_mail.py` — peer-mail helper (read-only inspection)
+- `tests/test_peer_mail.py` — message lifecycle tests
 
 ## Meta-review exclusion (REQUIRED, enforced)
 The learning hooks below are OUT OF SCOPE for this lens — external audit:
@@ -33,8 +33,8 @@ The learning hooks below are OUT OF SCOPE for this lens — external audit:
 - `knowledge-learn-worker.py`
 
 ## MCP skill invocation
-- Preferred: invoke `frood_knowledge` via `frood_skill` MCP calls when the Frood
-  MCP host exposes it.
+- When the harness permits MCP access, use only tools and prompts listed by the connected server.
+  Treat skill names as prompts and preserve their spelling, including hyphens.
 - When MCP is unavailable (or `--no-mcp`): fall back to the built-in deterministic
   prompt below.
 
@@ -47,7 +47,7 @@ Review peer-mail read-only:
    `PEER_MAIL_DB` override); local-only, no external service, no private data.
 2. `process/peer-mail/README.md` — status (optional, setup-required), what it does
    / does not proxy, wiring into `.mcp.json`.
-3. `scripts/peer_mail.py` — purpose, whether it calls external services.
+3. `tests/test_peer_mail.py` — coverage of send, read and acknowledgement.
 4. Cross-harness: wake-ups and links between sessions on one machine; never dumps.
 
 For each artifact report: present (yes/no), one-line responsibility, and any risk.
