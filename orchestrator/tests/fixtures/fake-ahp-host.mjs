@@ -18,7 +18,7 @@
  *   resolveSessionConfig — returns the config schema keys (permissions,
  *                  autoApprove, mode, sandboxEnabled, isolation).
  *   createSession/createChat/session/activeClientSet/disposeChat/disposeSession
- *                  — recorded in stats, always succeed.
+ *                  — recorded in stats, succeed by default.
  *   dispatchAction — client-driven actions (chat/turnStarted starts a scripted
  *                    turn; chat/toolCallConfirmed answers a pending
  *                    confirmation; chat/turnCancelled cancels it).
@@ -109,6 +109,13 @@ export class FakeAhpHost {
     this._activeTurn = null;     // {chatUri, turnId, scriptIndex}
     this._actionHistory = [];    // {channel, action, serverSeq} — for reconnect replay
     this.confirmCancel = opts.confirmCancel !== false; // when false, turnCancelled is not confirmed back
+    this.missingCapability = opts.missingCapability;
+    this.resolvedValues = opts.resolvedValues;
+    this.failRequests = new Set(opts.failRequests);
+    this.malformedDisposal = opts.malformedDisposal;
+    this.beforeChatReply = opts.beforeChatReply;
+    this.echoConfirmation = opts.echoConfirmation;
+    this.onTurn = opts.onTurn; // In-process only. Script JSON cannot request filesystem operations.
     this.stopped = false;
   }
 
@@ -269,6 +276,9 @@ export class FakeAhpHost {
     }
     try {
       const result = await this._handleRequest(ws, method, params);
+      // Fail after applying the request to simulate an uncertain acknowledgement.
+      if (this.failRequests.has(method)) throw new Error('synthetic failure');
+      if (method === 'createChat' && this.beforeChatReply) await this.beforeChatReply();
       this._reply(ws, id, result);
     } catch (err) {
       const code = err && typeof err.code === 'number' ? err.code : -32603;
@@ -364,7 +374,7 @@ export class FakeAhpHost {
   }
 
   _handleResolveSessionConfig(params) {
-    return {
+    const config = {
       schema: {
         type: 'object',
         properties: {
@@ -375,8 +385,13 @@ export class FakeAhpHost {
           isolation: { type: 'string', enum: ['folder', 'worktree'] },
         },
       },
-      values: {},
+      // Echo requested values with optional host overrides, independently of the schema.
+      values: { ...params.config, ...this.resolvedValues },
     };
+    const props = config.schema.properties;
+    if (this.missingCapability === 'worktree') props.isolation.enum = ['folder'];
+    if (this.missingCapability === 'permissions') delete props.permissions;
+    return config;
   }
 
   // ── session/chat lifecycle ─────────────────────────────────────────
@@ -385,7 +400,7 @@ export class FakeAhpHost {
     const sessionUri = params.channel;
     const activeClient = params.activeClient;
     const toolsMissing = !Array.isArray(activeClient && activeClient.tools);
-    this._sessions.set(sessionUri, { activeClient, toolsMissing, config: params.config });
+    this._sessions.set(sessionUri, { activeClient, toolsMissing, config: params.config, directories: params.workingDirectories });
     this.stats.sessionsCreated++;
     return { session: sessionUri };
   }
@@ -407,12 +422,12 @@ export class FakeAhpHost {
 
   _handleDisposeChat(params) {
     this._chats.delete(params.channel);
-    return {};
+    return this.malformedDisposal === 'disposeChat' ? {} : null;
   }
 
   _handleDisposeSession(params) {
     this._sessions.delete(params.channel);
-    return {};
+    return this.malformedDisposal === 'disposeSession' ? {} : null;
   }
 
   // ── reconnect ──────────────────────────────────────────────────────
@@ -459,6 +474,14 @@ export class FakeAhpHost {
       this._activeTurn = null;
       return; // turn never completes — silent drop
     }
+    if (this.onTurn) {
+      try { stats.observation = this.onTurn(session?.directories); }
+      catch (err) {
+        stats.observationError = err.stack;
+        this._emitTo(channel, { type: 'chat/error', message: 'fixture observation failed' });
+        return;
+      }
+    }
     // Find the matching script for this turn.
     // Run the whole script for this turn (each test scripts one turn with
     // multiple steps: responsePart, deltas, confirmations, turnComplete).
@@ -470,6 +493,7 @@ export class FakeAhpHost {
 
   _onToolCallConfirmed(channel, turnId, action) {
     this.stats.confirmationsAnswered++;
+    if (this.echoConfirmation) this._emitTo(channel, action);
     if (this._pendingConfirm && this._pendingConfirm.chatUri === channel && this._pendingConfirm.turnId === turnId) {
       this._pendingConfirm.resolve();
       this._pendingConfirm = null;

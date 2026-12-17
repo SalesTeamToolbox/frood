@@ -19,6 +19,7 @@
  * Importable without side effects: the CLI dispatch runs only under IS_MAIN.
  */
 
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -98,8 +99,8 @@ function isAbsolute(p) {
 
 // ── Role policy (sent at createSession; shared with live smoke + tests) ──
 //
-// All roles: isolation:"folder", mode:"interactive", autoApprove:"default".
-// critic:    deny Edit/WebFetch/Mcp, ask Shell.
+// Worker: isolation:"folder", mode:"interactive", autoApprove:"default".
+// critic:    isolation:"worktree", deny Edit/Write/WebFetch/Mcp, ask Shell.
 // worker:    deny WebFetch/Mcp, ask Edit/Shell.
 //
 // Critic's allow-local-commit is forced false everywhere else.
@@ -109,7 +110,8 @@ export function rolePolicy(role) {
   if (role === 'critic') {
     return {
       ...base,
-      permissions: { allow: [], deny: ['Edit', 'WebFetch', 'Mcp'], ask: ['Shell'] },
+      isolation: 'worktree',
+      permissions: { allow: [], deny: ['Edit', 'Write', 'WebFetch', 'Mcp'], ask: ['Shell'] },
     };
   }
   return {
@@ -118,13 +120,33 @@ export function rolePolicy(role) {
   };
 }
 
+// Hosts can omit values that the client supplied. Explicit resolved
+// values must agree with the critic policy, independent of rule order.
+function matchesCriticPolicy(values, policy) {
+  if (!values || typeof values !== 'object' || Array.isArray(values)) return false;
+  for (const key of ['isolation', 'mode', 'autoApprove']) {
+    if (Object.hasOwn(values, key) && values[key] !== policy[key]) return false;
+  }
+  if (!Object.hasOwn(values, 'permissions')) return true;
+  const permissions = values.permissions;
+  if (!permissions || typeof permissions !== 'object' || Array.isArray(permissions)) return false;
+  return Object.entries(policy.permissions).every(([key, rules]) => {
+    const actual = permissions[key];
+    return Array.isArray(actual) && actual.length === rules.length &&
+      rules.every(rule => actual.includes(rule));
+  });
+}
+
 // ── Prompt file parsing (§2 Allowed commands / Git mutation) ────────────
 
 const TIMEOUT_CMD_RE = /^timeout ([1-9]\d*) (.*)$/s;
 
-function readPrompt(promptPath) {
+function readPrompt(promptPath, role) {
   try { return fs.readFileSync(promptPath, 'utf8'); } catch (err) {
-    throw new AhpError(`cannot read prompt file ${promptPath}: ${redact(err.message)}`, DEFAULT_CLASS);
+    const message = role === 'worker'
+      ? `cannot read prompt file ${promptPath}: ${redact(err.message)}`
+      : 'cannot read prompt file';
+    throw new AhpError(message, DEFAULT_CLASS);
   }
 }
 
@@ -191,6 +213,8 @@ const EDIT_TOOLS = new Set([
   'apply_patch', 'create', 'str_replace_editor', 'edit', 'str_replace', 'insert', 'patch',
 ]);
 const READ_ONLY_TOOLS = new Set(['view', 'list_bash']);
+const CRITIC_EDITS = new Set([...EDIT_TOOLS, 'write', 'multiedit', 'Edit', 'Write']);
+const TOOL_LABELS = new Set([...CRITIC_EDITS, ...READ_ONLY_TOOLS, 'bash', 'task']);
 
 function patchPaths(text) {
   const paths = [];
@@ -200,7 +224,19 @@ function patchPaths(text) {
   return paths;
 }
 
+// AHP sends inline arguments as text. Keep raw patches intact and never
+// follow a ContentRef to obtain authorization data from the host.
+function inlineArguments(input) {
+  if (typeof input !== 'string') return input;
+  try {
+    const parsed = JSON.parse(input);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+  } catch {}
+  return input;
+}
+
 function editPaths(toolName, toolInput) {
+  toolInput = inlineArguments(toolInput);
   if (typeof toolInput === 'string') return patchPaths(toolInput);
   if (!toolInput || typeof toolInput !== 'object') return [];
   const paths = [];
@@ -290,8 +326,15 @@ export function evaluateToolCall({ toolName, toolInput, toolCallId }, { worktree
 
   // --- read-only tools: inside worktree ---
   if (READ_ONLY_TOOLS.has(toolName)) {
-    const p = editPaths(toolName, toolInput)[0];
-    if (p != null && resolveInsideDir(worktreeDir, p) == null) return denial('outside-worktree');
+    const input = inlineArguments(toolInput);
+    const paths = editPaths(toolName, input);
+    if (role === 'critic') {
+      if (!input || typeof input !== 'object' || Array.isArray(input) || 'uri' in input) {
+        return denial('unobservable-path');
+      }
+      if (toolName === 'view' && paths.length === 0) return denial('unobservable-path');
+    }
+    if (paths.some(p => resolveInsideDir(worktreeDir, p) == null)) return denial('outside-worktree');
     return { allow: true, denial: null, reason: 'read-only' };
   }
 
@@ -326,22 +369,110 @@ function readStateFile(token) {
   } catch { return null; }
 }
 
+// Use local transport only. Neither the caller's Git environment nor its
+// user configuration should redirect discovery, fetch or checkout.
+function snapshotGit(cwd, ...args) {
+  return execFileSync('git', [
+    '--no-optional-locks', '-c', 'core.hooksPath=/dev/null',
+    '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false',
+    ...args,
+  ], {
+    cwd, encoding: 'utf8', timeout: 30000, killSignal: 'SIGKILL',
+    stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 1024 * 1024,
+    env: {
+      PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_ALLOW_PROTOCOL: 'file', GIT_TERMINAL_PROMPT: '0',
+      GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1',
+    },
+  }).replace(/\n$/, '');
+}
+
+function cleanHead(root) {
+  if (snapshotGit(root, 'rev-parse', '--show-toplevel') !== root ||
+      snapshotGit(root, 'status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none')) {
+    throw new Error('invalid or dirty ticket');
+  }
+  const sha = snapshotGit(root, 'rev-parse', '--verify', 'HEAD^{commit}');
+  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha)) throw new Error('invalid HEAD');
+  return sha;
+}
+
+function prepareSnapshot(ticket, resources) {
+  try {
+    const root = fs.realpathSync(ticket);
+    const reviewedSha = cleanHead(root);
+    const parent = fs.mkdtempSync(path.join(fs.realpathSync(ensureStateDir()), 'critic-'));
+    resources.snapshot = { parent, reviewedSha };
+    fs.chmodSync(parent, 0o700);
+    const copy = path.join(parent, 'review');
+    const format = reviewedSha.length === 64 ? 'sha256' : 'sha1';
+    snapshotGit(parent, 'init', '--template=', '--object-format=' + format, copy);
+    // Fetch directly by object ID without a named remote, FETCH_HEAD,
+    // local clone hardlinks, alternates, or a link to the ticket's refs.
+    snapshotGit(copy, 'fetch', '--depth=1', '--no-tags', '--no-write-fetch-head',
+      '--no-recurse-submodules', '--no-auto-maintenance', '--', root, reviewedSha);
+    snapshotGit(copy, 'checkout', '--detach', reviewedSha);
+    if (cleanHead(copy) !== reviewedSha || cleanHead(root) !== reviewedSha) {
+      throw new Error('snapshot mismatch');
+    }
+    return copy;
+  } catch {
+    throw new AhpError('critic requires a clean Git ticket root and independent snapshot', ERROR_CLASS.POLICY_UNAVAILABLE);
+  }
+}
+
+// Register each locally chosen URI before its create request. Even a failed
+// request can have created the resource if the response was lost.
+async function releaseResources(resources, detached) {
+  if (resources.released) return resources.released;
+  let safe = !detached;
+  if (!detached) {
+    for (const [method, channel] of resources.disposals) {
+      try {
+        const ack = await resources.client.request(method, { channel });
+        // AHP disposeChat and disposeSession both have result: null.
+        if (ack !== null) safe = false;
+      } catch { safe = false; }
+    }
+  }
+  const receipt = {};
+  if (resources.snapshot) {
+    const { parent, reviewedSha } = resources.snapshot;
+    if (safe) {
+      try { fs.rmSync(parent, { recursive: true }); } catch { safe = false; }
+    }
+    receipt.isolation = { mode: 'worktree', reviewedSha, cleanup: safe ? 'removed' : 'retained' };
+    if (!safe) receipt.isolation.retainedPath = parent;
+  }
+  resources.released = receipt;
+  return receipt;
+}
+
 // ── Event emission & output writers ─────────────────────────────────────
 
 /** Writes one NDJSON event to stdout and (when configured) the events file. */
-let eventsStream = null;
+let eventsFd = null;
 let outPath = null;
 
 function openEventsStream() {
-  if (!outPath || eventsStream) return;
-  eventsStream = fs.createWriteStream(outPath + '.events.jsonl', { flags: 'w' });
-  try { fs.chmodSync(outPath + '.events.jsonl', 0o600); } catch {}
+  if (!outPath || eventsFd !== null) return;
+  // Open synchronously so a missing parent cannot escape setup cleanup
+  // via an asynchronous stream error after the host has allocated a chat.
+  eventsFd = fs.openSync(outPath + '.events.jsonl', 'w', 0o600);
+  try { fs.fchmodSync(eventsFd, 0o600); } catch {}
 }
 
 function emit(event) {
   const line = JSON.stringify(event);
   process.stdout.write(line + '\n');
-  if (eventsStream) eventsStream.write(line + '\n');
+  if (eventsFd !== null) {
+    try { fs.writeFileSync(eventsFd, line + '\n'); }
+    catch (err) {
+      fs.closeSync(eventsFd);
+      eventsFd = null;
+      throw err;
+    }
+  }
 }
 
 function writeFinalText(text) {
@@ -431,23 +562,25 @@ function labelForExit(code) { return EXIT_TO_LABEL[code] || 'error'; }
 
 async function runTurn(opts) {
   const {
-    client, transport, entry, clientId, chatUri, sessionUri, turnId, prompt,
+    client, entry, clientId, chatUri, sessionUri, turnId, prompt,
     resolvedModel, role, worktreeDir, allowedCommands, allowLocalCommit,
     allowedModels, instanceId, hostType, token, outPath, timeoutMs, idleMs,
   } = opts;
 
-  const turnDeadlineAt = Date.now() + timeoutMs;
+  const resources = opts.resources ?? {
+    client, disposals: [['disposeChat', chatUri], ['disposeSession', sessionUri]],
+  };
   const turn = {
     terminal: null, finalizing: false,
     finalText: '', parts: new Map(), partOrder: [],
     usage: null, actualModel: null,
     lastSeq: 0, runningTool: false,
-    answeredIds: new Set(), toolNames: new Map(),
+    answers: new Map(), denied: new Set(), toolNames: new Map(), aliases: new Map(),
     bypassed: false, bypassReason: null,
     cancelling: false, cancelReason: null, cancelSignal: null,
     processedSeqs: new Set(),
     // toolCallId → { decision, toolName } for calls seen only via an
-    // informational toolCallReady (confirmed:"not-needed"). A confirmation
+    // informational toolCallReady (confirmed reason present). A confirmation
     // ready for the same id removes it (consent path, not a bypass). At
     // toolCallComplete an entry still present whose policy decision was deny
     // means the host ran it without asking → policy-bypassed.
@@ -456,8 +589,11 @@ async function runTurn(opts) {
     startTime: Date.now(),
     timers: { progress: null, idle: null, deadline: null, cancelConfirm: null },
   };
-  let resolveTurn;
-  const turnReady = new Promise((res) => { resolveTurn = res; });
+  let resolveTurn, rejectTurn;
+  const turnReady = new Promise((resolve, reject) => {
+    resolveTurn = resolve;
+    rejectTurn = reject;
+  });
 
   openEventsStream();
   emit({ type: 'session', session: token, role, actualModel: null, host: { type: hostType, instanceId } });
@@ -509,7 +645,7 @@ async function runTurn(opts) {
     clearTimeout(turn.timers.cancelConfirm);
     turn.timers.cancelConfirm = setTimeout(() => {
       if (turn.terminal) return;
-      finalize({ status: 'detached-unknown', exitCode: 5, exitLabel: 'detached-unknown', errorClass: DEFAULT_CLASS, reason: 'cancellation not confirmed' });
+      terminalize({ status: 'detached-unknown', exitCode: 5, exitLabel: 'detached-unknown', errorClass: DEFAULT_CLASS, reason: 'cancellation not confirmed' });
     }, ms(CANCEL_CONFIRM_MS));
   };
 
@@ -517,7 +653,7 @@ async function runTurn(opts) {
     if (turn.cancelling) return;
     turn.cancelling = true; turn.cancelReason = reason; turn.cancelSignal = signal;
     clearTimeout(turn.timers.idle);
-    try { await client.dispatch(chatUri, { type: 'chat/turnCancelled', turnId: opts.turnId, duration: 0 }); } catch {}
+    try { await resources.client.dispatch(chatUri, { type: 'chat/turnCancelled', turnId: opts.turnId, duration: 0 }); } catch {}
     scheduleCancelConfirm();
   };
 
@@ -526,14 +662,10 @@ async function runTurn(opts) {
     turn.finalizing = true;
     turn.terminal = t;
     clearTimers();
+    const cleanup = await releaseResources(resources, t.status === 'detached-unknown');
     removeSignalHandlers();
-    // Dispose chat + session on every exit path except detached-unknown.
-    if (t.status !== 'detached-unknown') {
-      try { await client.request('disposeChat', { channel: chatUri }); } catch {}
-      try { await client.request('disposeSession', { channel: sessionUri }); } catch {}
-    }
     const cancellation = turn.cancelling
-      ? { requested: true, confirmed: t.status === 'timeout' || t.exitCode === 143 || t.exitCode === 130 || t.exitCode === 129, reason: turn.cancelReason || null, at: new Date().toISOString() }
+      ? { requested: true, confirmed: t.cancelConfirmed === true, reason: turn.cancelReason || null, at: new Date().toISOString() }
       : { requested: false, confirmed: false, reason: null, at: null };
     const fence = t.status === 'detached-unknown'
       ? { reason: t.reason, session: token, at: new Date().toISOString() } : null;
@@ -544,6 +676,7 @@ async function runTurn(opts) {
     });
     writeFinalText(turn.finalText);
     writeReceipt({
+      ...cleanup,
       schemaVersion: 1, command: 'run', status: t.status,
       exitLabel: t.exitLabel, exitCode: t.exitCode, session: token, role,
       requestedModel: opts.requestedModel, resolvedModel: resolvedModel, actualModel: turn.actualModel,
@@ -560,18 +693,27 @@ async function runTurn(opts) {
     resolveTurn({ exitCode: t.exitCode, status: t.status });
   };
 
-  const terminalize = (t) => finalize(t);
+  const terminalize = (t, completed = false) => {
+    // Preserve observed bypasses even on host errors or requested cancellation.
+    // Detachment still owns the fence and must retain the snapshot.
+    const pendingDeny = (completed || t.exitCode === 0) &&
+      [...turn.pendingInfo.values()].some(({ decision }) => !decision.allow);
+    if (turn.bypassed || pendingDeny) {
+      t.errorClass = ERROR_CLASS.POLICY_BYPASSED;
+      t.message = 'host bypassed tool policy';
+      if (t.status !== 'detached-unknown') {
+        t.status = 'error';
+        t.exitCode = 5;
+        t.exitLabel = 'error';
+      }
+    }
+    return finalize(t).catch(rejectTurn);
+  };
 
   const onSignal = (signal) => { dispatchCancel('signal', signal); };
   signalHandlers.SIGTERM = () => onSignal('SIGTERM');
   signalHandlers.SIGINT = () => onSignal('SIGINT');
   signalHandlers.SIGHUP = () => onSignal('SIGHUP');
-  for (const sig of Object.keys(signalHandlers)) process.on(sig, signalHandlers[sig]);
-
-  scheduleProgress();
-  scheduleIdle();
-  scheduleDeadline();
-
   const processAction = async (env) => {
     const seq = env.serverSeq != null ? Number(env.serverSeq) : turn.lastSeq;
     if (seq > turn.lastSeq) turn.lastSeq = seq;
@@ -582,38 +724,38 @@ async function runTurn(opts) {
     // action fields directly into `params`. Accept both shapes.
     const action = env.action != null ? env.action : (env.type ? env : null);
     if (!action) return;
-    await handleAction(action);
+    if (action.type === 'chat/toolCallConfirmed' && env.rejectionReason != null) return;
+    await handleAction(action, env.origin);
   };
 
-  const handleAction = async (action) => {
+  // Never serialize a host-provided ID, arbitrary label, payload or result.
+  const lifecycle = (action, phase, fields = {}) => {
+    const id = action.toolCallId;
+    if (!turn.aliases.has(id)) turn.aliases.set(id, turn.aliases.size + 1);
+    const name = turn.toolNames.get(id) ?? action.toolName;
+    emit({
+      type: 'tool_lifecycle', call: turn.aliases.get(id),
+      tool: TOOL_LABELS.has(name) ? name : 'unknown', phase, ...fields,
+    });
+  };
+
+  const handleAction = async (action, origin) => {
     if (turn.terminal) return;
     const { type } = action;
     switch (type) {
       case 'chat/turnComplete': {
-        // Any informational-only call that never got a confirmation request
-        // and that our policy would deny is host-bypassed (covers calls with
-        // no chat/toolCallComplete event).
-        for (const pending of turn.pendingInfo.values()) {
-          if (!pending.decision.allow) {
-            turn.bypassed = true;
-            turn.bypassReason = pending.decision.denial;
-            break;
-          }
-        }
         // Post-turn model check (§2b): the host chooses the concrete model per turn
         // and advertises it in chat/usage (autoModeResolved.chosenModel / modelCall.model).
         // If the actual model is present and not on the owner allowlist, end the run
         // not-allowed/8 with error class model-not-allowlisted. The text is still
         // written to <out>; the receipt says why.
         const allowed = Array.isArray(allowedModels) ? new Set(allowedModels.map(String)) : new Set();
-        if (turn.bypassed) {
-          terminalize({ status: 'error', exitCode: 5, exitLabel: 'error', errorClass: ERROR_CLASS.POLICY_BYPASSED, reason: 'policy-bypassed', message: 'host auto-approved a call the policy would deny' });
-        } else if (turn.actualModel != null && !allowed.has(String(turn.actualModel))) {
-          terminalize({ status: 'not-allowed', exitCode: 8, exitLabel: 'not-allowed', errorClass: ERROR_CLASS.MODEL_NOT_ALLOWLISTED, reason: 'model-not-allowlisted', message: `actual model ${String(turn.actualModel)} is not allowlisted` });
+        if (turn.actualModel != null && !allowed.has(String(turn.actualModel))) {
+          terminalize({ status: 'not-allowed', exitCode: 8, exitLabel: 'not-allowed', errorClass: ERROR_CLASS.MODEL_NOT_ALLOWLISTED, reason: 'model-not-allowlisted', message: `actual model ${String(turn.actualModel)} is not allowlisted` }, true);
         } else if (turn.finalText && turn.finalText.length > 0) {
-          terminalize({ status: 'done', exitCode: 0, exitLabel: 'done' });
+          terminalize({ status: 'done', exitCode: 0, exitLabel: 'done' }, true);
         } else {
-          terminalize({ status: 'no-final-message', exitCode: 3, exitLabel: 'no-final-message' });
+          terminalize({ status: 'no-final-message', exitCode: 3, exitLabel: 'no-final-message' }, true);
         }
         break;
       }
@@ -622,18 +764,22 @@ async function runTurn(opts) {
           clearTimeout(turn.timers.cancelConfirm);
           if (turn.cancelReason === 'signal') {
             const code = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 }[turn.cancelSignal] || 143;
-            terminalize({ status: 'cancelled', exitCode: code, exitLabel: 'cancelled', reason: 'signal' });
+            terminalize({ status: 'cancelled', exitCode: code, exitLabel: 'cancelled', reason: 'signal', cancelConfirmed: true });
           } else {
-            terminalize({ status: 'timeout', exitCode: 4, exitLabel: 'timeout', reason: turn.cancelReason || 'deadline' });
+            terminalize({ status: 'timeout', exitCode: 4, exitLabel: 'timeout', reason: turn.cancelReason || 'deadline', cancelConfirmed: true });
           }
         } else {
           terminalize({ status: 'cancelled', exitCode: 0, exitLabel: 'cancelled' });
         }
         break;
       case 'chat/error': {
-        const errClass = (action && action.errorClass) || DEFAULT_CLASS;
+        const errClass = Object.hasOwn(ERROR_TO_EXIT, action.errorClass) ? action.errorClass : DEFAULT_CLASS;
         const [label, code] = ERROR_TO_EXIT[errClass] || DEFAULT_EXIT;
-        terminalize({ status: label, exitCode: code, exitLabel: label, errorClass: errClass, reason: errClass, message: redact(String(action && (action.message || action))) });
+        const detail = action.part?.error?.message ?? action.message;
+        const message = role === 'worker' && detail
+          ? redact(String(detail.markdown ?? detail))
+          : 'host reported a chat error';
+        terminalize({ status: label, exitCode: code, exitLabel: label, errorClass: errClass, reason: errClass, message });
         break;
       }
       case 'chat/responsePart': {
@@ -661,13 +807,16 @@ async function runTurn(opts) {
       }
       case 'chat/toolCallStart':
         if (action.toolCallId != null && action.toolName) turn.toolNames.set(action.toolCallId, action.toolName);
+        lifecycle(action, 'start');
         turn.runningTool = true;
         clearTimeout(turn.timers.idle);
         break;
       case 'chat/toolCallReady': {
         const { toolCallId, confirmed, toolInput, turnId } = action;
         const toolName = (toolCallId != null && turn.toolNames.has(toolCallId)) ? turn.toolNames.get(toolCallId) : '';
-        if (confirmed === 'not-needed') {
+        if (typeof confirmed === 'string' && confirmed.length > 0) {
+          lifecycle(action, 'info');
+          if (turn.answers.has(toolCallId)) break;
           // Informational: never answered. Do not mark bypassed yet — a
           // confirmation ready for the same id means the host asked for
           // consent (normal mediation). Record the policy decision; a deny
@@ -681,24 +830,51 @@ async function runTurn(opts) {
         // Real confirmation request: consent path — not a bypass. Clear any
         // informational pending entry for this id, then answer exactly once.
         if (toolCallId != null) turn.pendingInfo.delete(toolCallId);
-        if (toolCallId != null && turn.answeredIds.has(toolCallId)) break;
-        if (toolCallId != null) turn.answeredIds.add(toolCallId);
+        if (turn.answers.has(toolCallId)) break;
         turn.runningTool = true;
         clearTimeout(turn.timers.idle);
         const decision = evaluateToolCall({ toolName, toolInput, toolCallId }, { worktreeDir, role, allowLocalCommit, allowedCommands });
         const approved = decision.allow;
+        turn.answers.set(toolCallId, approved);
+        if (!approved) turn.denied.add(toolCallId);
+        lifecycle(action, 'decision', { outcome: approved ? 'allow' : 'deny' });
         const eventTool = EDIT_TOOLS.has(toolName) ? normalizeEditTool(toolName, toolInput) : toolName;
         emit({ type: 'tool_use', part: { tool: eventTool, state: { status: 'completed', input: toolEventInput(toolName, toolInput), denial: decision.denial } } });
         try {
-          await client.dispatch(chatUri, {
+          await resources.client.dispatch(chatUri, {
             type: 'chat/toolCallConfirmed', turnId: opts.turnId, toolCallId,
-            approved, confirmed: approved ? 'user-consent' : 'denied-by-policy',
+            approved, ...(approved ? { confirmed: 'setting' } : { reason: 'denied' }),
             reasonMessage: approved ? undefined : `denied: ${decision.denial}`,
           });
         } catch {}
         break;
       }
-      case 'chat/toolCallComplete':
+      case 'chat/toolCallConfirmed': {
+        const { approved, reason, toolCallId } = action;
+        let outcome = 'unknown';
+        if (approved === true) outcome = 'approved';
+        if (approved === false && (reason === 'denied' || reason === 'skipped')) outcome = reason;
+        // Any client origin (including another client) is distinct from
+        // host policy. Some hosts also echo our response without origin.
+        const fromClient = origin != null ||
+          (turn.answers.has(toolCallId) && turn.answers.get(toolCallId) === approved);
+        lifecycle(action, 'confirmed', { outcome, source: fromClient ? 'client' : 'host' });
+        if (outcome === 'denied') {
+          turn.denied.add(toolCallId);
+          turn.pendingInfo.delete(toolCallId);
+        }
+        break;
+      }
+      case 'chat/toolCallComplete': {
+        const success = action.result?.success;
+        lifecycle(action, 'complete', {
+          outcome: success === true ? 'success' : success === false ? 'failure' : 'unknown',
+        });
+        const forbiddenEdit = role === 'critic' &&
+          (CRITIC_EDITS.has(turn.toolNames.get(action.toolCallId)) || CRITIC_EDITS.has(action.toolName));
+        if (success === true && (forbiddenEdit || turn.denied.has(action.toolCallId))) {
+          turn.bypassed = true;
+        }
         turn.runningTool = false;
         scheduleIdle();
         // A call seen only via an informational ready whose policy decision
@@ -712,6 +888,7 @@ async function runTurn(opts) {
           turn.pendingInfo.delete(action.toolCallId);
         }
         break;
+      }
       default:
         break;
     }
@@ -719,15 +896,15 @@ async function runTurn(opts) {
 
   const drainLoop = async (subscription) => {
     while (turn.terminal === null) {
-      const remaining = Math.max(1, turnDeadlineAt - Date.now());
       let event;
       try {
-        const nextPromise = subscription.next();
-        const timer = new Promise((_, rej) => setTimeout(() => rej(new Error('turn-deadline')), remaining));
-        const result = await Promise.race([nextPromise, timer]);
+        // Cancellation can time out without another host event. Wake the
+        // reader on finalization instead of reconnecting a detached turn.
+        const result = await Promise.race([subscription.next(), turnReady]);
+        if (turn.terminal) return 'terminal';
         event = result.done ? undefined : result.value;
       } catch {
-        return 'socket-loss';
+        return turn.terminal ? 'terminal' : 'socket-loss';
       }
       if (!event) return 'socket-loss';
       const env = event.params || {};
@@ -743,10 +920,21 @@ async function runTurn(opts) {
   // Subscribe BEFORE dispatching turnStarted so no host-emitted action is lost
   // (the fake host runs its script immediately on turnStarted).
   let cl = client;
-  let tp = transport;
   let subscription = await subscribeChat(cl);
   let reconnectAttempts = 0;
   const backoff = [250, 1000, 3000];
+
+  if (resources.setup) {
+    await new Promise(resolve => setImmediate(resolve));
+    resources.setup.check();
+    resources.setup.close();
+    resources.setup = null;
+  }
+  for (const sig of Object.keys(signalHandlers)) process.on(sig, signalHandlers[sig]);
+
+  scheduleProgress();
+  scheduleIdle();
+  scheduleDeadline();
 
   // Dispatch the single turn (user message). One turn per run/resume; no retry loop.
   await client.dispatch(chatUri, {
@@ -764,7 +952,7 @@ async function runTurn(opts) {
         reconnectAttempts++;
         try {
           const fresh = await reconnectFresh(entry, clientId, turn.lastSeq, [chatUri]);
-          cl = fresh.client; tp = fresh.transport;
+          cl = resources.client = fresh.client;
           for (const env of (fresh.result.actions || [])) await processAction(env);
           if (turn.terminal) break;
           subscription = await subscribeChat(cl);
@@ -780,7 +968,7 @@ async function runTurn(opts) {
         const found = selectRecordedHost(entries, { type: hostType, instanceId });
         if (found && found.endpoint.path !== entry.endpoint.path) {
           const fresh = await reconnectFresh(found, clientId, turn.lastSeq, [chatUri]);
-          cl = fresh.client; tp = fresh.transport;
+          cl = resources.client = fresh.client;
           for (const env of (fresh.result.actions || [])) await processAction(env);
           if (turn.terminal) break;
           subscription = await subscribeChat(cl);
@@ -873,9 +1061,12 @@ async function cmdAgents(args) {
 
 // ── Command: run ────────────────────────────────────────────────────────
 
-function failRun(outPath, err, token) {
+function failRun(outPath, err, token, cleanup = {}, role = 'worker') {
   const [label, code] = exitFor(err);
-  if (outPath) { openEventsStream(); fs.writeFileSync(outPath, '', 'utf8'); }
+  if (outPath) {
+    try { openEventsStream(); } catch {}
+    try { fs.writeFileSync(outPath, '', 'utf8'); } catch {}
+  }
   const receipt = {
     schemaVersion: 1, command: 'run', status: label,
     exitLabel: label, exitCode: code, session: token || null, role: null,
@@ -886,11 +1077,33 @@ function failRun(outPath, err, token) {
     instanceDrift: null,
     sessionConfig: null,
     errorClass: err instanceof AhpError ? err.errorClass : DEFAULT_CLASS,
-    errorMessage: err instanceof AhpError ? err.message : redact(String(err)),
+    errorMessage: err instanceof AhpError ? err.message :
+      role === 'worker' ? redact(String(err)) : 'session setup failed',
+    ...cleanup,
   };
-  if (outPath) writeReceipt(receipt);
+  if (outPath) {
+    try { writeReceipt(receipt); } catch { process.stderr.write('ahp-runner: cannot write receipt\n'); }
+  }
   emit({ type: 'result', status: label, session: token || null, actualModel: null, finalText: '', out: outPath || null, cancellation: receipt.cancellation, fence: null });
   process.exit(code);
+}
+
+// Keep signal handlers installed until the subscription is ready or
+// partial setup has been disposed. No turn exists to cancel during setup.
+function guardCriticSetup() {
+  const signals = ['SIGTERM', 'SIGINT', 'SIGHUP'];
+  let interrupted = false;
+  const interrupt = () => { interrupted = true; };
+  for (const signal of signals) process.on(signal, interrupt);
+  return {
+    check() {
+      if (interrupted) throw new AhpError('critic setup interrupted', DEFAULT_CLASS);
+    },
+    close() {
+      for (const signal of signals) process.removeListener(signal, interrupt);
+      return interrupted;
+    },
+  };
 }
 
 async function cmdRun(args) {
@@ -902,98 +1115,87 @@ async function cmdRun(args) {
   outPath = args.out;
   const token = makeSessionToken();
   const turnId = `turn-${crypto.randomBytes(4).toString('hex')}`;
-  let terminalStatus = null;
-
-  // Admission: owner config.
-  let config;
-  try { config = await loadOwnerConfig(configPath()); } catch (err) { failRun(outPath, err, token); return; }
-  // Admission: host selection.
-  const entries = await readRegistry(registryDir());
-  let selection;
-  try { selection = await selectHost(entries, config); } catch (err) { failRun(outPath, err, token); return; }
-  if (selection.instanceDrift) {
-    process.stderr.write(`ahp-runner: instanceDrift recorded=${selection.instanceDrift.recorded} live=${selection.instanceDrift.live}\n`);
-  }
-  // Connect + negotiate (initialize).
-  let connection;
-  try { connection = await connectFresh(selection.entry, `frood-run-${crypto.randomBytes(6).toString('hex')}`); } catch (err) { failRun(outPath, err, token); return; }
-  // Model resolution: requested + pre-turn resolved. Zero sessions on failure.
-  let resolved;
-  try { resolved = resolveModel(Array.isArray(connection.rootState.agents) ? (connection.rootState.agents[0] && connection.rootState.agents[0].models || []) : [], args.model, config.allowedModels); } catch (err) { failRun(outPath, err, token); return; }
-  // Session config (root channel, zero-turn): require permissions + isolation folder.
-  let sessionConfig;
+  const resources = { disposals: [] };
   try {
-    sessionConfig = await connection.client.request('resolveSessionConfig', {
-      provider: 'copilotcli', workingDirectory: dirUri(args.dir), config: {},
+    const prompt = readPrompt(args.prompt, args.role);
+    if (args.role === 'critic') openEventsStream();
+    if (args.role === 'critic') resources.setup = guardCriticSetup();
+    const config = await loadOwnerConfig(configPath());
+    const selection = await selectHost(await readRegistry(registryDir()), config);
+    if (selection.instanceDrift) {
+      process.stderr.write(`ahp-runner: instanceDrift recorded=${selection.instanceDrift.recorded} live=${selection.instanceDrift.live}\n`);
+    }
+    const connection = await connectFresh(selection.entry, `frood-run-${crypto.randomBytes(6).toString('hex')}`);
+    const { client, clientId, rootState } = connection;
+    resources.client = client;
+    const models = Array.isArray(rootState.agents) ? rootState.agents[0]?.models || [] : [];
+    const resolved = resolveModel(models, args.model, config.allowedModels);
+    const ticket = path.resolve(args.dir);
+    resources.setup?.check();
+    const worktreeDir = args.role === 'critic' ? prepareSnapshot(ticket, resources) : ticket;
+    if (resources.setup) {
+      // Let signals queued during synchronous Git operations run.
+      await new Promise(resolve => setImmediate(resolve));
+      resources.setup.check();
+    }
+    const workingDirectory = dirUri(worktreeDir);
+    const policy = rolePolicy(args.role);
+    const sessionConfig = await client.request('resolveSessionConfig', {
+      channel: 'ahp-root://', provider: 'copilotcli', workingDirectory,
+      config: args.role === 'critic' ? policy : {},
     });
-  } catch (err) { failRun(outPath, err, token); return; }
-  const schema = sessionConfig && sessionConfig.schema ? sessionConfig.schema : {};
-  const props = schema && schema.properties ? schema.properties : {};
-  if (!props.permissions) {
-    failRun(outPath, new AhpError('session config schema lacks permissions', ERROR_CLASS.POLICY_UNAVAILABLE), token); return;
-  }
-  const isolationProp = props.isolation;
-  const isolationOk = isolationProp && Array.isArray(isolationProp.enum) && isolationProp.enum.includes('folder');
-  if (!isolationOk) {
-    failRun(outPath, new AhpError('session config schema lacks isolation:folder', ERROR_CLASS.POLICY_UNAVAILABLE), token); return;
-  }
+    resources.setup?.check();
+    const props = sessionConfig?.schema?.properties;
+    if (!props?.permissions || !Array.isArray(props.isolation?.enum) ||
+        !props.isolation.enum.includes(policy.isolation) ||
+        (args.role === 'critic' && !matchesCriticPolicy(sessionConfig.values, policy))) {
+      throw new AhpError('required permissions or isolation unavailable', ERROR_CLASS.POLICY_UNAVAILABLE);
+    }
 
-  // Create session + chat.
-  ensureStateDir();
-  const worktreeDir = path.resolve(args.dir);
-  const activeClient = { clientId: connection.clientId, tools: [] };
-  const sessionConfigValue = { ...rolePolicy(args.role), permissions: { ...rolePolicy(args.role).permissions } };
-  let sessionUri, chatUri;
-  try {
-    await connection.client.request('createSession', {
-      channel: `ahp-session:/${token}`, provider: 'copilotcli',
-      workingDirectories: [dirUri(args.dir)],
-      activeClient,
-      config: sessionConfigValue,
+    const sessionUri = `ahp-session:/${token}`;
+    const chatUri = `ahp-chat:/${token}`;
+    resources.disposals.unshift(['disposeSession', sessionUri]);
+    await client.request('createSession', {
+      channel: sessionUri, provider: 'copilotcli', workingDirectories: [workingDirectory],
+      activeClient: { clientId, tools: [] }, config: policy,
     });
-    await connection.client.request('createChat', { channel: `ahp-session:/${token}`, chat: `ahp-chat:/${token}` });
-    sessionUri = `ahp-session:/${token}`;
-    chatUri = `ahp-chat:/${token}`;
-  } catch (err) { failRun(outPath, err, token); return; }
+    resources.setup?.check();
+    resources.disposals.unshift(['disposeChat', chatUri]);
+    await client.request('createChat', { channel: sessionUri, chat: chatUri });
 
-  // State file: token, session/chat URIs, host identity, role, resolved model, worktree.
-  const state = {
-    schemaVersion: 1, token, sessionUri, chatUri,
-    host: { type: selection.entry.type, instanceId: selection.entry.instanceId },
-    role: args.role, requestedModel: resolved.requested, resolvedModel: resolved.resolved,
-    allowedModels: config.allowedModels.map((m) => String(m && m.id)),
-    worktree: worktreeDir, worktreeUri: dirUri(args.dir),
-    createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
-    lastTurn: null,
-  };
-  writeStateFile(token, state);
+    resources.setup?.check();
+    const host = { type: selection.entry.type, instanceId: selection.entry.instanceId };
+    const allowedModels = config.allowedModels.map((m) => String(m && m.id));
+    const state = {
+      schemaVersion: 1, token, sessionUri, chatUri, host,
+      role: args.role, requestedModel: resolved.requested, resolvedModel: resolved.resolved,
+      allowedModels, worktree: ticket, worktreeUri: dirUri(ticket),
+      reviewedSha: resources.snapshot?.reviewedSha,
+      createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+      lastTurn: null,
+    };
+    writeStateFile(token, state);
 
-  // Prompt text from file.
-  let prompt;
-  try { prompt = readPrompt(args.prompt); } catch (err) { failRun(outPath, err, token); return; }
-
-  openEventsStream();
-
-  const result = await runTurn({
-    client: connection.client, transport: connection.transport, entry: selection.entry,
-    clientId: connection.clientId, chatUri, sessionUri,
-    turnId, prompt, resolvedModel: resolved.resolved,
-    role: args.role, worktreeDir, allowedCommands: parseAllowedCommands(prompt),
-    allowLocalCommit: parseAllowLocalCommit(prompt, args.role),
-    instanceId: selection.entry.instanceId, hostType: selection.entry.type, token, outPath,
-    timeoutMs: (Number.isFinite(args.timeoutS) && args.timeoutS > 0 ? args.timeoutS : DEFAULT_TIMEOUT_S) * 1000,
-    idleMs: (Number.isFinite(args.idleS) && args.idleS > 0 ? args.idleS : DEFAULT_IDLE_S) * 1000,
-    requestedModel: resolved.requested,
-    allowedModels: config.allowedModels.map((m) => String(m && m.id)),
-    sessionConfig: sessionConfigValue,
-    instanceDrift: selection.instanceDrift || null,
-  });
-  terminalStatus = result.status;
-
-  // Update state file with last turn state.
-  const s2 = readStateFile(token);
-  if (s2) { s2.updatedAt = new Date().toISOString(); s2.lastTurn = { turnId, status: terminalStatus }; writeStateFile(token, s2); }
-  process.exit(result.exitCode);
+    const result = await runTurn({
+      client, transport: connection.transport, entry: selection.entry, resources,
+      clientId, chatUri, sessionUri, turnId, prompt, resolvedModel: resolved.resolved,
+      role: args.role, worktreeDir, allowedCommands: parseAllowedCommands(prompt),
+      allowLocalCommit: parseAllowLocalCommit(prompt, args.role),
+      instanceId: host.instanceId, hostType: host.type, token, outPath,
+      timeoutMs: (Number.isFinite(args.timeoutS) && args.timeoutS > 0 ? args.timeoutS : DEFAULT_TIMEOUT_S) * 1000,
+      idleMs: (Number.isFinite(args.idleS) && args.idleS > 0 ? args.idleS : DEFAULT_IDLE_S) * 1000,
+      requestedModel: resolved.requested, allowedModels, sessionConfig: policy,
+      instanceDrift: selection.instanceDrift || null,
+    });
+    state.updatedAt = new Date().toISOString();
+    state.lastTurn = { turnId, status: result.status };
+    writeStateFile(token, state);
+    return result.exitCode;
+  } catch (err) {
+    const cleanup = await releaseResources(resources, false);
+    if (resources.setup?.close()) err = new AhpError('critic setup interrupted', DEFAULT_CLASS);
+    return failRun(outPath, err, token, cleanup, args.role);
+  }
 }
 
 // ── Command: resume ─────────────────────────────────────────────────────
@@ -1010,12 +1212,15 @@ async function cmdResume(args) {
 
   const state = readStateFile(token);
   if (!state) return failRun(outPath, new AhpError(`session ${token} not found`, ERROR_CLASS.SESSION_UNKNOWN), token);
+  if (state.role !== 'worker') {
+    return failRun(outPath, new AhpError('only worker sessions can resume', ERROR_CLASS.SESSION_MISMATCH), token);
+  }
   // --role/--dir are optional on resume; when given they must match the stored session.
   if (args.role && state.role !== args.role) return failRun(outPath, new AhpError(`resume role ${args.role} does not match session role ${state.role}`, ERROR_CLASS.SESSION_MISMATCH), token);
   if (args.dir && state.worktree !== path.resolve(args.dir)) return failRun(outPath, new AhpError(`resume worktree ${args.dir} does not match session worktree ${state.worktree}`, ERROR_CLASS.SESSION_MISMATCH), token);
 
   let prompt;
-  try { prompt = readPrompt(args.prompt); } catch (err) { failRun(outPath, err, token); return; }
+  try { prompt = readPrompt(args.prompt, state.role); } catch (err) { failRun(outPath, err, token); return; }
 
   // Re-select the recorded host; it must be live (never fall back to another editor).
   const entries = await readRegistry(registryDir());
@@ -1124,12 +1329,14 @@ async function cmdCancel(args) {
 // ── Main dispatch ───────────────────────────────────────────────────────
 
 if (IS_MAIN) {
+  let worker = false;
   (async () => {
     const argv = process.argv.slice(2);
     if (argv.length === 0) return usageError('no command given');
     let args;
     try { args = parseArgs(argv); } catch (err) { return usageError(err.message); }
     const cmd = args._;
+    worker = cmd === 'resume' || (cmd === 'run' && args.role === 'worker');
     let code;
     if (cmd === 'agents') code = await cmdAgents(args);
     else if (cmd === 'run') code = await cmdRun(args);
@@ -1138,7 +1345,8 @@ if (IS_MAIN) {
     else return usageError(`unknown command: ${cmd}`);
     process.exit(code);
   })().catch((err) => {
-    process.stderr.write(`ahp-runner: ${err && err.stack ? err.stack : err}\n`);
+    const message = worker ? redact(String(err)) : 'command failed';
+    process.stderr.write(`ahp-runner: ${message}\n`);
     process.exit(1);
   });
 }
