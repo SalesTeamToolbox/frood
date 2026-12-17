@@ -362,7 +362,8 @@ test("desk: mails matching and legacy holders, not a holder in another repo; nes
     assert.equal(notifyHeldSession("s5", "run:worker-r5:done", "question u"), true, "matching holder with nested parent mails both holder and parent");
   } finally {
     console.error = origError;
-    process.env.ORCH_HOME = savedHome;
+    if (savedHome === undefined) delete process.env.ORCH_HOME;
+    else process.env.ORCH_HOME = savedHome;
   }
 
   assert.equal(messages("ses-holder").length, 3, "matching + legacy + s5 holder each got one mail");
