@@ -46,3 +46,12 @@ test("workerOutcome: critic verdicts map to done / changes_requested instead of 
   assert.equal(workerOutcome({ exit: 0, verdict: "APPROVED", out: "/x" }), "error");
   assert.equal(workerOutcome({ exit: 0, first_line: "RESULT: BLOCKED: timeout after 3 min", out: "/x" }), "blocked");
 });
+
+test("workerOutcome: a VERDICT line never maps to done/changes_requested on a non-zero exit (escape fence)", () => {
+  // The worktree fence rejects an escaped run with a non-zero exit even when the captured
+  // output carries a VERDICT line: the exit === 0 gate must hold, like the RESULT: DONE rule.
+  assert.equal(workerOutcome({ exit: 5, verdict: "VERDICT: APPROVED", first_line: "VERDICT: APPROVED", out: "/x" }), "error");
+  assert.equal(workerOutcome({ exit: 5, first_line: "VERDICT: APPROVED", out: "/x" }), "error");
+  assert.equal(workerOutcome({ exit: 5, verdict: "VERDICT: CHANGES_REQUESTED", out: "/x" }), "error");
+  assert.equal(workerOutcome({ exit: "timeout", first_line: "VERDICT: APPROVED", out: "/x" }), "timeout");
+});
