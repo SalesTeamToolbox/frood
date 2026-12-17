@@ -63,7 +63,7 @@ snapshots available to the deterministic desk tick — it does not create data w
   `board.mjs signoff --by senior` (APPROVED or CHANGES_REQUESTED); a second one is refused without
   `--override "<reason>"` (owner's call), and `board ready` carries the pass once a paid critic signs the fixed sha.
 <!-- cc-only -->
-  Claude Code: `Agent(subagent_type: "senior")` (Fable, effort medium), once.
+  Claude Code: `Agent(subagent_type: "senior")` (Opus, effort medium), once.
 - **EGM reviewers on Haiku.** The in-gauntlet review loop (`/egm:egm-review-loop <changed files>`) and any other EGM
   dispatch passes `model: "haiku"` explicitly to every reviewer: the plugin's agents are `model: inherit` and would
   run on Opus.

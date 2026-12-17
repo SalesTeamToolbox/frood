@@ -54,6 +54,20 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+// Signing an old critic round again cannot verify a senior's requested changes.
+// Board and desk must agree even after a reopen or a change to the guarded paths.
+export function qualifyingSeniorPass(ticket, sha, guardedReasons) {
+  const pass = ticket?.senior_passes?.at(-1);
+  if (!pass || !["APPROVED", "CHANGES_REQUESTED"].includes(pass.verdict) || !Array.isArray(pass.reasons)) return null;
+  const sig = ticket.signoffs?.findLast((s) => s.invalidated_by == null);
+  const round = ticket.rounds?.findLast((r) => r.counted);
+  if (sig?.by !== "critic" || sig.free !== false || sig.reviewed_sha !== sha || !(sig.at > pass.at)) return null;
+  if (round?.reviewed_sha !== sha || !(round.at > pass.at) || round.at > sig.at ||
+      round.critic?.free !== false || round.critic.effective !== "APPROVED") return null;
+  if (pass.verdict === "CHANGES_REQUESTED" && pass.reviewed_sha === sha) return null;
+  return guardedReasons.every((reason) => pass.reasons.includes(reason)) ? pass : null;
+}
+
 export function gate(text, { free = false } = {}) {
   const t = String(text || "").replace(/\r\n/g, "\n");
   const v = t.match(/^\s*VERDICT:\s*(APPROVED|CHANGES_REQUESTED)\b/m);

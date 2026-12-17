@@ -1,8 +1,8 @@
 ---
 description: Orchestrator — runs one ticket end to end with the worker -> critic -> (senior) loop. Plans, delegates, judges; does not write product code itself. Use for headless OpenCode-only runs.
 mode: primary
-model: opencode-go/muse-spark-1.3-contributor
-vision: true
+model: opencode-go/muse-ember-1.1
+vision: false
 permission:
   question: deny
 ---
@@ -29,8 +29,9 @@ constraints (e.g. "Go is capped").
 3. Delegate review to the `critic` subagent (`oc-worker --role critic` falls through critic-go, critic-nvidia, critic-free if critic's pool fails). Give it the Mandate, the
    worktree, base ref, the worker report and round N. Save its reply verbatim to `<reports>/findings-r<N>.md`.
 4. `CHANGES_REQUESTED` → round N+1 with those findings (max 3 rounds; then stop, BLOCKED, quoting all
-   findings). `APPROVED` → if the critic says `SENIOR_REVIEW: needed`, or the diff touches a guarded
-   path, or it took > 2 rounds, delegate one pass to `senior` and save `<reports>/senior.md`.
+   findings). `APPROVED` → only for guarded paths or money/tenancy triggers, delegate at most one
+   `senior` pass per ticket and save `<reports>/senior.md`. Check the board for prior passes first.
+   The critic verifies fixes. Merge only the reviewed sha.
 5. Re-run the Mandate's test command yourself and quote the summary (never a full suite of your own).
 
 An escalation you handled is closed with `desk.mjs resolve <stream> <key> --note …` — `peer_ack` on the desk mail alone does not close it.

@@ -60,7 +60,7 @@ snapshots available to the deterministic desk tick — it does not create data w
 - Ticket scope >3 files OR expected runtime >15 min
 - EGM review required (new module, data model, public interface, >3 modules, security/tenancy/money)
 - Guarded paths touched (auth, billing, wallet, migrations, ops/)
-- Senior trigger: critic requests it, >2 critic rounds, or money/tenancy movement
+- Senior trigger: guarded paths or money/tenancy movement
 - Unclear pass bars — need critic to verify behavior
 - Cross-module blast radius — caller behavior must be verified
 
@@ -182,7 +182,7 @@ snapshots available to the deterministic desk tick — it does not create data w
       plan file's `## Handoff` and `handoff.mjs write … --release`. For (a), also the follow-on plan file and its
       stream (`/frood-ticket` when nothing exists yet).
    2. Start the successor with `start_session`: `initiation: "user_asked"`, `context: "fresh"`, a `title`, a `name`
-      (the default model: it orchestrates; a successor that only implements a Mandate gets `model: "sonnet"`),
+      (`model: "sonnet"` for every Mandate or `/frood-next` successor, default only for planning),
       `prompt` beginning `/frood-next <stream>` (or `/frood-orchestrator <plan>` for a plan not yet discussed), and
       a complete `background` (≥80 chars: goal, plan path, handoff, what landed). Do NOT add the "report to the
       parent session" line: the successor talks to the owner directly. Add this line instead: "You are a fresh
@@ -280,7 +280,7 @@ To start a queued ticket in one step: `node {{ORCH_REPO}}/bin/ticket-start.mjs <
 
 <!-- cc-only -->
 One desktop session per ticket of the first group, each running `/frood-next <stream>` for that ticket's stream.
-Start the session from THIS one with `start_session` (`initiation: "user_asked"`, `context: "fresh"`,
+Start the session from THIS one with `start_session` (`initiation: "user_asked"`, `context: "fresh"`, `model: "sonnet"`,
 `title: "<Ticket>: <plain outcome>"` under 60 chars, `name` the stream or ticket slug (≤24 chars, [a-z0-9-]),
 `prompt` `/frood-next <stream>` plus a short brief, `background` ≥80 chars: goal/plan/what landed) — never by hand and never
 via a `claude://` link, so every ticket session nests under the dispatcher. For every session, in this order:
@@ -360,14 +360,14 @@ this session drives itself (its own critic and merge) gets `"driver": "session"`
    subscription), as a background job — one chain source: `oc-worker.mjs --role worker|worker-strong`.
    `node {{ORCH_REPO}}/bin/oc-worker.mjs --role worker --dir <worktree> --prompt <mandate.md> --report <run dir>/report.md --out <run dir>/worker-r1.md --stream <name>`
    Run that command alone with the Bash tool's `run_in_background: true` — no `| tail`, no pipe after it: progress lines (`[12m] …`) stream on stderr while the run is live, and the receipt JSON is the last stdout line.
-   (`--role worker-strong` for hard tickets; add `--session <id from the last receipt>` on revision rounds so the worker keeps its context — switch to the next stronger pool only after 2 rounds on one model). Quota/rate-limit errors re-pool automatically; Nvidia 429s are resumed on the same session, never skipped ahead (per-ticket: after 2 worker-nvidia drops in this run dir, worker-nvidia is left out). Headless Claude Code agents are never a fallback; preferred first only when pace is UNDER. The pace role table: `worker` → `cc-worker`, `worker-strong` → `cc-worker-strong`, `critic` → `cc-critic`, `senior` → `cc-senior` (not while Fable is over); `scout` and `orchestrator` are never paced. A guarded-path senior review stays the in-session Fable `senior`; `cc-senior` via `--role senior` is for non-guarded reviews only. On UNDER, `oc-worker --role <role>` puts that cc agent first by itself. A `--session` never pace-prepends: `--role <role> --session <id>` with an id that does not start with `ses_` resumes on the role's cc agent in any pace state, and a `ses_` id keeps today's chain. A revision round after a cc receipt is `--agent <cc agent> --session <id>`. The desk's critic retry uses the unpaced chain, on purpose. Otherwise use the in-session Claude Code `worker` agent only when every OpenCode pool, including Nvidia after its retry, is out, and the receipt states that reason. The router-health `go pace:` line shows the Go subscription state; in shadow mode `go pace (shadow): would use <agent> for <role>` lines show what Go-on reordering would do without changing any chain.
+   (`--role worker-strong` for hard tickets; add `--session <id from the last receipt>` on revision rounds so the worker keeps its context — switch to the next stronger pool only after 2 rounds on one model). Quota/rate-limit errors re-pool automatically; Nvidia 429s are resumed on the same session, never skipped ahead (per-ticket: after 2 worker-nvidia drops in this run dir, worker-nvidia is left out). Headless Claude Code agents are never a fallback; preferred first only when pace is UNDER. The pace role table: `worker` → `cc-worker`, `worker-strong` → `cc-worker-strong`, `critic` → `cc-critic`, `senior` → `cc-senior`; `scout` and `orchestrator` are never paced. Use one senior route per eligible ticket. Only money/tenancy triggers qualify outside guarded paths. On UNDER, `oc-worker --role <role>` puts that cc agent first by itself. A `--session` never pace-prepends: `--role <role> --session <id>` with an id that does not start with `ses_` resumes on the role's cc agent in any pace state, and a `ses_` id keeps today's chain. A revision round after a cc receipt is `--agent <cc agent> --session <id>`. The desk's critic retry uses the unpaced chain, on purpose. Otherwise use the in-session Claude Code `worker` agent only when every OpenCode pool, including Nvidia after its retry, is out, and the receipt states that reason. The router-health `go pace:` line shows the Go subscription state; in shadow mode `go pace (shadow): would use <agent> for <role>` lines show what Go-on reordering would do without changing any chain.
    `--stream` requires `dirname(--out)/ticket.json` to exist: oc-worker refuses with exit 2 before spawning when it is missing, and refuses a relative `--report` (exit 2, pass an absolute run-dir path). The agent is told the absolute report path (`Write your report to <abs> (absolute path; not the worktree)`) so the report lands in the run dir, not the worktree.
    <!-- /cc-only -->
    <!-- oc-only -->
    From OpenCode, launch the same headless run in the background — the identical command Claude Code runs, so a desk
    in either harness follows it and a Claude Code `/frood-desk` can pick up work started here.
    `node {{ORCH_REPO}}/bin/oc-worker.mjs --role worker --dir <worktree> --prompt <mandate.md> --report <run dir>/report.md --out <run dir>/worker-r1.md --stream <name>`
-   (`--role worker-strong` for hard tickets; add `--session <id from the last receipt>` on revision rounds so the worker keeps its context — switch to the next stronger pool only after 2 rounds on one model). Quota/rate-limit errors re-pool automatically; Nvidia 429s are resumed on the same session, never skipped ahead (per-ticket: after 2 worker-nvidia drops in this run dir, worker-nvidia is left out). Headless Claude Code agents are never a fallback; preferred first only when pace is UNDER. The pace role table: `worker` → `cc-worker`, `worker-strong` → `cc-worker-strong`, `critic` → `cc-critic`, `senior` → `cc-senior` (not while Fable is over); `scout` and `orchestrator` are never paced. A guarded-path senior review stays the in-session Fable `senior`; `cc-senior` via `--role senior` is for non-guarded reviews only. On UNDER, `oc-worker --role <role>` puts that cc agent first by itself. A `--session` never pace-prepends: `--role <role> --session <id>` with an id that does not start with `ses_` resumes on the role's cc agent in any pace state, and a `ses_` id keeps today's chain. A revision round after a cc receipt is `--agent <cc agent> --session <id>`. The desk's critic retry uses the unpaced chain, on purpose. Otherwise the in-session Claude Code `worker` agent is used only when every OpenCode pool is out, and the receipt states that reason. The machine-wide worker slot cap is fixed `WORKER_SLOTS=N` or dynamic `WORKER_SLOTS_MIN`..`WORKER_SLOTS_MAX` (2..10) from 5-minute load; a launch beyond the cap waits, never fails. Runs on an `nvidia/` model also take a machine-wide Nvidia provider slot first: adaptive cap `NVIDIA_SLOTS_MAX` (default 10), halved (never below 1) after an Nvidia 429 and stepping back up one per quiet `NVIDIA_COOLDOWN_MS` (5 min); `NVIDIA_SLOTS=N` is a fixed override. The router-health `go pace:` line shows the Go subscription state; in shadow mode `go pace (shadow): would use <agent> for <role>` lines show what Go-on reordering would do without changing any chain.
+   (`--role worker-strong` for hard tickets; add `--session <id from the last receipt>` on revision rounds so the worker keeps its context — switch to the next stronger pool only after 2 rounds on one model). Quota/rate-limit errors re-pool automatically; Nvidia 429s are resumed on the same session, never skipped ahead (per-ticket: after 2 worker-nvidia drops in this run dir, worker-nvidia is left out). Headless Claude Code agents are never a fallback; preferred first only when pace is UNDER. The pace role table: `worker` → `cc-worker`, `worker-strong` → `cc-worker-strong`, `critic` → `cc-critic`, `senior` → `cc-senior`; `scout` and `orchestrator` are never paced. Use one senior route per eligible ticket. Only money/tenancy triggers qualify outside guarded paths. On UNDER, `oc-worker --role <role>` puts that cc agent first by itself. A `--session` never pace-prepends: `--role <role> --session <id>` with an id that does not start with `ses_` resumes on the role's cc agent in any pace state, and a `ses_` id keeps today's chain. A revision round after a cc receipt is `--agent <cc agent> --session <id>`. The desk's critic retry uses the unpaced chain, on purpose. Otherwise the in-session Claude Code `worker` agent is used only when every OpenCode pool is out, and the receipt states that reason. The machine-wide worker slot cap is fixed `WORKER_SLOTS=N` or dynamic `WORKER_SLOTS_MIN`..`WORKER_SLOTS_MAX` (2..10) from 5-minute load; a launch beyond the cap waits, never fails. Runs on an `nvidia/` model also take a machine-wide Nvidia provider slot first: adaptive cap `NVIDIA_SLOTS_MAX` (default 10), halved (never below 1) after an Nvidia 429 and stepping back up one per quiet `NVIDIA_COOLDOWN_MS` (5 min); `NVIDIA_SLOTS=N` is a fixed override. The router-health `go pace:` line shows the Go subscription state; in shadow mode `go pace (shadow): would use <agent> for <role>` lines show what Go-on reordering would do without changing any chain.
    `--stream` requires `dirname(--out)/ticket.json` to exist: oc-worker refuses with exit 2 before spawning when it is missing, and refuses a relative `--report` (exit 2, pass an absolute run-dir path). The agent is told the absolute report path (`Write your report to <abs> (absolute path; not the worktree)`) so the report lands in the run dir, not the worktree.
    In-session `subagent({ agent: "worker" })` is the escape hatch for a quick ticket the owner does not want a desk
    to follow: no stream, no desk events.
@@ -407,20 +407,19 @@ this session drives itself (its own critic and merge) gets `"driver": "session"`
    <!-- /oc-only -->
 4. `CHANGES_REQUESTED` → send the same worker the findings file (round N+1). Max 3
    rounds; then stop for a person with all findings quoted. Never loop silently.
-5. `APPROVED` → **senior** review only if the critic says `SENIOR_REVIEW: needed`, the
-   diff touches a guarded path, or it took >2 rounds. **One senior pass per ticket** (Standing rule): never again
+5. `APPROVED` → **senior** review only for guarded paths or money/tenancy triggers.
+   Check prior senior passes and signoffs before dispatch. **One senior pass per ticket** (Standing rule): never again
    after fix rounds — if the senior finds blockers, the worker fixes them, the critic verifies, and you merge the
    reviewed sha. Record the pass with `board signoff --by senior` (APPROVED or CHANGES_REQUESTED); the board refuses
    a second pass without `--override "<reason>"`, which is the owner's call.
    <!-- cc-only -->
-   Senior = `Agent(subagent_type: "senior")` (Fable, effort medium), once, only for a guarded path
-   (`guarded_paths`/`egm_paths`) or a money/tenancy trigger; for any other reason (critic's advisory line, >2
-   rounds) you do the one pass yourself, blockers only.
+   Senior = `Agent(subagent_type: "senior")` (Opus, effort medium), once, only for a guarded path
+   (`guarded_paths`/`egm_paths`) or a money/tenancy trigger.
    <!-- /cc-only -->
    <!-- oc-only -->
    Senior = `subagent({ agent: "senior" })` (Go DeepSeek v4 Pro, one pass, blockers only).
    <!-- /oc-only -->
-   When the only senior reason is the critic's advisory `SENIOR_REVIEW: needed` line, `board ready --senior-skip "<reason>"` (reason ≥20 chars) records the orchestrator's explicit override as `senior.skipped` instead of requiring a paid signoff; a guarded-path or counted-rounds reason still requires a paid senior or a human.
+   When the only senior reason is the critic's advisory `SENIOR_REVIEW: needed` line, `board ready --senior-skip "<reason>"` (reason ≥20 chars) records the orchestrator's explicit override as `senior.skipped` instead of requiring a paid signoff; for a counted-rounds requirement alone or a newly guarded path after a pass, ask a human. Never dispatch a senior for round count alone.
 6. Board `ready` → the repo's train ships it: board the branch, start the
    departure detached (`depart-bg` — it survives this session and the
    conductor restarts a dead one), then IMMEDIATELY continue to the next
@@ -463,8 +462,7 @@ inspection via `show --all-repos` is allowed; `list`/`list --json` keep the glob
   is refused without `--override`, and `board ready` carries the pass after a paid critic signs the fixed sha.
 <!-- cc-only -->
 - **Mandate sessions run on Sonnet.** Every `start_session` for a ticket, a module or a `/frood-next` brief passes
-  `model: "sonnet"`; never let it inherit Opus. Only a fresh successor orchestrator (detached, top-level) keeps the
-  default model.
+  `model: "sonnet"`; never let it inherit Opus. Only a planning session without a Mandate may keep the default model.
 - **No subagent on Fable or Opus except `senior`.** Spawn `scout`/`worker`/`critic`; give any built-in type
   (`Explore`, `general-purpose`, `Plan`, `claude`, EGM reviewers) `model: "haiku"` or `model: "sonnet"`, never
   `opus` or `fable` and never unpinned.
@@ -560,7 +558,7 @@ inspection via `show --all-repos` is allowed; `list`/`list --json` keep the glob
   While a run is live it stays open until the report arrives, then checks again; on NEEDS YOU or BLOCKED it asks
   the owner as before. When it applies:
 <!-- cc-only -->
-  it archives each finished child, writes the handoff, starts a fresh successor (`start_session`, `context: "fresh"`, prompt
+  it archives each finished child, writes the handoff, starts a fresh successor (`start_session`, `context: "fresh"`, `model: "sonnet"`, prompt
   `/frood-next <stream>`), calls `detach_session` on it at once so it is top-level, then self-archives when
   `archive_finished_sessions` is `true` and every exit check holds — write the final message first (what shipped,
   the successor link), then `archive_session` with `session_id: "self"` as the last tool call. When the setting is

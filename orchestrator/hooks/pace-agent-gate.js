@@ -10,10 +10,11 @@
  * Reads the pace once: node {{ORCH_REPO}}/bin/cc-pace.mjs status --json (spawnSync, 4000 ms timeout;
  * ORCH_PACE_BIN overrides the path for tests; PACE_GATE_TIMEOUT_MS overrides the timeout).
  *
- * Denies only when state === "over" AND one of:
+ * Always require a model pin for built-ins, Haiku for EGM and senior for Opus/Fable.
+ * The additional pace checks deny when state === "over" AND one of:
  *   a. subagent_type in {worker, worker-strong, critic, senior}
  *   b. subagent_type in {general-purpose, Explore, Plan, claude} (or absent) with any model other than exactly `haiku`
- * Everything else is allowed (scout, haiku-pinned calls, learn-*, claude-code-guide, any state but over).
+ * Named agents with cheap pins (scout, learn-*) pass the pace check.
  *
  * Deny = prints {"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny",
  * "permissionDecisionReason":"<reason>"}} and exits 0. The reason names the pace line (.line) and the replacement:
@@ -27,10 +28,10 @@
  * Hard Fable policy (checked before the off switch and the pace read, so pace-gate.off never bypasses it):
  * Fable is denied by default on every Claude Code top-level flow. Allowed only via:
  *   a. subagent_type === "senior" + a prompt line `PACE_GATE: guarded <non-empty reason>`, or
- *   b. any role + a prompt line `FABLE: user-requested <non-empty reason>` (the only non-senior exception).
+ *   b. senior + a prompt line `FABLE: user-requested <non-empty reason>`.
  * The exception is logged (without the prompt); everything else using model `fable` is denied.
  *
- * Off switch: <ORCH_HOME or ~>/.config/orchestrator/pace-gate.off exists → allow everything except Fable.
+ * Off switch: <ORCH_HOME or ~>/.config/orchestrator/pace-gate.off exists → allow pace exceptions within the model policy.
  *
  * Fails open: any error, timeout, unparsable output, missing cc-pace, state not over, non-Agent tool →
  * exit 0 with no output. It never throws, never blocks a call because the pace could not be read.
@@ -140,7 +141,7 @@ function overrideAllowed(prompt) {
 }
 
 // Fable user-requested exception: a nonempty prompt line `FABLE: user-requested <reason>`.
-// This is the only Fable exception available to non-senior roles; it is checked before the
+// This senior-only exception is checked before the
 // pace-gate.off switch so the off switch can never enable Fable.
 function fableUserRequested(prompt) {
   if (typeof prompt !== "string" || !prompt) return false;
@@ -201,14 +202,21 @@ async function main() {
     // --- Hard Fable policy (before the off switch and the pace read) ---
     // Fable is denied by default on every Claude Code top-level flow. Allowed only via:
     //   (a) subagent_type === "senior" + a "PACE_GATE: guarded <reason>" prompt line, or
-    //   (b) any role + a "FABLE: user-requested <reason>" prompt line (the only non-senior exception).
+    //   (b) senior + a "FABLE: user-requested <reason>" prompt line.
     // Logs the exception without logging the prompt. pace-gate.off never bypasses this.
     if (toolName === "Agent" || toolName === "Task") {
       const input = payload.tool_input && typeof payload.tool_input === "object" ? payload.tool_input : {};
       const subagentType = input.subagent_type;
       const model = input.model;
       const prompt = typeof input.prompt === "string" ? input.prompt : "";
-      if (model === "fable") {
+      if (/^egm(?:[:-]|$)/i.test(subagentType) && model !== "haiku") {
+        return deny('EGM reviewers require model: "haiku".', sessionId, subagentType, model);
+      }
+      const builtin = !subagentType || BUILTIN_ROLES.has(subagentType);
+      if (subagentType !== "senior" && (/(opus|fable)/i.test(model) || model === "inherit" || (builtin && !model))) {
+        return deny('Only senior may run Opus or Fable. Pin sonnet for code, pass model: "haiku", or use scout.', sessionId, subagentType, model);
+      }
+      if (/fable/i.test(model)) {
         const seniorGuarded = subagentType === "senior" && overrideAllowed(prompt);
         const userRequested = fableUserRequested(prompt);
         if (seniorGuarded || userRequested) {
@@ -219,7 +227,7 @@ async function main() {
       }
     }
 
-    // Off switch allows everything except Fable (handled above) and is not a decision we log.
+    // Off switch allows pace exceptions within the model policy (handled above) and is not a decision we log.
     if (fs.existsSync(offSwitchPath())) return allow();
 
     if (toolName !== "Agent" && toolName !== "Task") return allow();

@@ -665,13 +665,16 @@ const ccLimit = (key) => {
 // The headless Claude Code agents and their models. `cc.models` in usage-limits.json is merged over the default;
 // only keys starting "cc-" and non-empty string values count (the pool group and the read-only rule key on "cc-").
 // Owner rule 2026-12-11: no subagent runs on Fable or Opus except the senior (cc-senior), so the strong worker and the
-// headless critic default to Sonnet; a usage-limits.json override still wins.
+// headless critic default to Sonnet; config and CLI overrides must obey the same restriction.
 export const CC_MODELS_DEFAULT = Object.freeze({ "cc-worker": "sonnet", "cc-worker-strong": "sonnet", "cc-critic": "sonnet", "cc-senior": "opus" });
+function budgetModel(agent, model) {
+  return agent !== "cc-senior" && /opus|fable|inherit/i.test(model) ? "sonnet" : model;
+}
 export function ccModels() {
   const merged = { ...CC_MODELS_DEFAULT };
   const m = ccLimit("models");
   if (m && typeof m === "object" && !Array.isArray(m)) {
-    for (const [k, v] of Object.entries(m)) if (isCcPool(k) && typeof v === "string" && v.trim()) merged[k] = v.trim();
+    for (const [k, v] of Object.entries(m)) if (isCcPool(k) && typeof v === "string" && v.trim()) merged[k] = budgetModel(k, v.trim());
   }
   return merged;
 }
@@ -687,8 +690,8 @@ export const gateFree = (a) => !isCcAgent(a.agent) && (/-free$/.test(a.agent) ||
 export const ccSlotKey = (agent) => (isCcReader(agent) ? "ccread" : "cc");
 // The model a cc agent runs: cc.models[agent]; cc-senior runs Opus (Fable denied by default, so no Fable-over
 // exception is needed or honoured here).
-export function ccModelFor(agent) {
-  return ccModels()[agent] || "sonnet";
+export function ccModelFor(agent, { model } = {}) {
+  return budgetModel(agent, model || ccModels()[agent] || "sonnet");
 }
 // --tools and permission flags: writers keep cc-worker's argv; readers get no Edit/Write and no acceptEdits.
 export function ccToolArgs(agent) {
@@ -1700,7 +1703,7 @@ async function runChain(a) {
     // filter dropped a.agent, chain[0] is another agent and runs fresh, with its own pinned model.
     const first = i === 0 && agent === a.agent;
     const cc = isCcAgent(agent);
-    const model = cc ? ((first && a.model) || ccModelFor(agent, a)) : (first && a.model) || agentModel(agent);
+    const model = cc ? ccModelFor(agent, first ? a : {}) : (first && a.model) || agentModel(agent);
     const poolKey = cc ? agent : model; // pool-health key: a cc agent is keyed by its name whatever --model says
     if (model && !modelAllowed(model)) {
       hops.push({ agent, model, skipped: true, reason: policyReason(model) });
@@ -1790,7 +1793,7 @@ async function runChain(a) {
       // No agent was ever eligible: an empty profile chain (scout/orchestrator under `claude`) or a chain
       // whose every hop was skipped before a single attempt. Fail fast with no-healthy-pool instead of
       // hopping to another harness.
-      const m = isCcAgent(a.agent) ? a.model || ccModelFor(a.agent, a) : a.model || agentModel(a.agent);
+      const m = isCcAgent(a.agent) ? ccModelFor(a.agent, a) : a.model || agentModel(a.agent);
       let noPoolReason = `no agent in the ${a.poolProfile} chain for role ${a.role}`;
       if (a.claudePaceOver) noPoolReason = `claude pace is over: no cc agent available for role ${a.role}`;
       r = { agent: a.agent === undefined ? null : a.agent, model: m || "(agent default)", session: null, exit: "no-healthy-pool", seconds: 0, tokens: null, cost: 0, first_line: "", verdict: null, out: null, partial: false, attempts: 0, pool_profile: a.poolProfile, errors: [noPoolReason], status: 6 };
@@ -1801,7 +1804,7 @@ async function runChain(a) {
       // every pool in the chain is known-down: fail fast, no calls made. When every hop was a cc reader that gave up
       // waiting for its ccread slot (a lone cc-critic with the slot held), the exit names that instead.
       const slotTimeout = hops.length > 0 && hops.every((h) => /^cc-slot-timeout/.test(h.reason || ""));
-      const m = isCcAgent(a.agent) ? a.model || ccModelFor(a.agent, a) : a.model || agentModel(a.agent);
+      const m = isCcAgent(a.agent) ? ccModelFor(a.agent, a) : a.model || agentModel(a.agent);
       r = { agent: a.agent, model: m || "(agent default)", session: null, exit: slotTimeout ? "cc-slot-timeout" : "no-healthy-pool", seconds: 0, tokens: null, cost: 0, first_line: "", verdict: null, out: null, partial: false, attempts: 0, pool_profile: a.poolProfile, errors: noPoolErrors(hops), status: 6 };
     }
   }
@@ -1942,7 +1945,7 @@ export async function runWorker(a) {
   if (!fs.existsSync(dir)) throw new Error(`--dir does not exist: ${dir}`);
   // The model the receipt records is the one that actually runs: --model, else the agent's pinned model. The
   // board reads this to decide whether a review was paid (a receipt no longer says "(agent default)").
-  const wanted = isCcAgent(a.agent) ? (a.model || ccModelFor(a.agent, a)) : a.model || agentModel(a.agent);
+  const wanted = isCcAgent(a.agent) ? ccModelFor(a.agent, a) : a.model || agentModel(a.agent);
   if (!wanted && hasRestrictivePolicy()) return unresolvableReceipt(a); // policy cannot be checked without a model
   if (wanted && !modelAllowed(wanted)) return notAllowedReceipt(a, wanted); // before a slot is taken or opencode started
   const isCc = isCcAgent(a.agent);

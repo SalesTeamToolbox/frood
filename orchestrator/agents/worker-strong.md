@@ -12,7 +12,7 @@ permission:  # oc-only
     "*clean -f*": deny  # oc-only
     "git worktree remove*": deny  # oc-only
     "git checkout main*": deny  # oc-only
-model: opencode-go/muse-spark-1.3-contributor  # oc-only
+model: opencode-go/muse-ember-1.1  # oc-only
 vision: true  # oc-only
 ---
 

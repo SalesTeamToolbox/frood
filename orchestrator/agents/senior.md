@@ -5,7 +5,7 @@ model: opus  # cc-only
 effort: medium  # cc-only
 vision: true  # cc-only
 tools: Read, Grep, Glob, Bash  # cc-only
-description: Senior final review (Go DeepSeek v4 Pro) — one pass, blockers only, on an already critic-approved diff. Use only when the critic or ticket says SENIOR_REVIEW needed. Never bulk.  # oc-only
+description: Senior final review (Go DeepSeek v4 Pro) — one pass, blockers only, on an already critic-approved diff. Only for guarded paths or money/tenancy triggers. Never bulk.  # oc-only
 mode: subagent  # oc-only
 model: opencode-go/deepseek-v4-pro  # oc-only
 vision: true  # oc-only

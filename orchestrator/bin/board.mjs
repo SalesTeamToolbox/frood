@@ -87,7 +87,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { gate } from "./verdict-gate.mjs";
+import { gate, qualifyingSeniorPass } from "./verdict-gate.mjs";
 import { suiteLockState } from "./suite-lock-state.mjs";
 import { agentModel, isPolicyFree } from "./pool-health.mjs";
 import { matchAny, DENY, checkScope, diffFrom } from "./scope-check.mjs";
@@ -1381,6 +1381,7 @@ function seniorSignoff(o) {
     proof = { model: f.model, free: f.free, free_source: f.free_source };
   }
   const g = gate(fs.readFileSync(findingsPath, "utf8"), { free: false });
+  if (g.effective === "INVALID") throw new Refuse(`invalid senior findings: ${g.reasons.join("; ")}`);
   const approved = String(g.effective).startsWith("APPROVED");
   const why = g.reasons.length ? ` (${g.reasons.join("; ")})` : "";
   return { ...proof, approved, verdict: approved ? "APPROVED" : String(g.effective || "CHANGES_REQUESTED"), why };
@@ -1659,13 +1660,9 @@ function cmdReady(ctx, id) {
     // guarded path the diff touches now was already a reason when the senior looked.
     let carried = null;
     if (t.senior.required && !seniorSameSha) {
-      const passes = seniorPasses(t);
-      const pass = passes[passes.length - 1];
-      if (pass && sig.by === "critic" && !sig.free && String(sig.at) > String(pass.at)) {
-        const covered = new Set(isArr(pass.reasons) ? pass.reasons : []);
-        const uncovered = t.senior.reasons.filter((r) => r.startsWith("guarded path:") && !covered.has(r));
-        if (!uncovered.length && isArr(pass.reasons)) carried = { pass_at: pass.at, verdict: pass.verdict, sha: sig.reviewed_sha, at: now() };
-      }
+      const guarded = t.senior.reasons.filter((r) => r.startsWith("guarded path:"));
+      const pass = qualifyingSeniorPass(t, sig.reviewed_sha, guarded);
+      if (pass) carried = { pass_at: pass.at, verdict: pass.verdict, sha: sig.reviewed_sha, at: now() };
     }
     if (carried) {
       t.senior.carried = carried; // a --senior-skip given as well is not needed and is ignored

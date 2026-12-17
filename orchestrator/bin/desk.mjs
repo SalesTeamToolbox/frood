@@ -108,7 +108,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { appendAck, appendEvent, atomicWrite, listStreams, migrate, noteStream, orchRoot, readAckLines, readEvents, readStream, streamsDir, unhandled } from "./handoff.mjs";
-import { gate } from "./verdict-gate.mjs";
+import { gate, qualifyingSeniorPass } from "./verdict-gate.mjs";
 import { checkScope, diffFrom, matchAny } from "./scope-check.mjs";
 import { workerOutcome } from "./outcome.mjs";
 import { holderSession, openEscalations, orphanLedgerKey, parentSession, resolvePeerSession, streamOrphaned, ticketResolved } from "./orphan.mjs";
@@ -2275,25 +2275,10 @@ function boardTicketFor(ticket) {
   }
 }
 
-// One senior pass per ticket (owner rule 2026-12-11), the desk's mirror of board.mjs `ready`: the ticket's senior
-// pass carries to a later sha when `ready` already recorded it there (`senior.carried.sha`), or when the newest
-// live signoff at that sha is a paid critic signed after the pass and every guarded path in the diff was a
-// `guarded path:` reason of the pass. Then a fix round never escalates for a second senior.
+// Recheck the actual guarded paths even if ready previously recorded a carry.
 export function seniorPassCarries(boardTicket, sha, paths, patterns) {
-  try {
-    if (!boardTicket || !sha) return false;
-    if (boardTicket.senior && boardTicket.senior.carried && boardTicket.senior.carried.sha === sha) return true;
-    const passes = Array.isArray(boardTicket.senior_passes) ? boardTicket.senior_passes : [];
-    const pass = passes[passes.length - 1];
-    if (!pass || !Array.isArray(pass.reasons)) return false;
-    const live = (Array.isArray(boardTicket.signoffs) ? boardTicket.signoffs : []).filter((s) => s && s.invalidated_by == null);
-    const sig = live[live.length - 1];
-    if (!sig || sig.by !== "critic" || sig.free || sig.reviewed_sha !== sha || !(String(sig.at) > String(pass.at))) return false;
-    const covered = new Set(pass.reasons);
-    return paths.filter((p) => matchAny(p, patterns)).every((p) => covered.has(`guarded path: ${p}`));
-  } catch {
-    return false;
-  }
+  const guarded = paths.filter((p) => matchAny(p, patterns)).map((p) => `guarded path: ${p}`);
+  return Boolean(sha && qualifyingSeniorPass(boardTicket, sha, guarded));
 }
 
 // The guarded-diff check for an APPROVED verdict: does the reviewed sha touch the adapter's guarded_paths

@@ -16,11 +16,11 @@ Every role is a named agent with its model pinned in its definition, so a spawn 
 |---|---|---|---|
 | Scout — grep/read/ls, file:line answers, no edits | `scout` (`haiku`) | `scout` (`opencode/mimo-v2.6-flash-free`, $0) → `scout-qwen4-free` (`nvidia/qwen/qwen4-35b-a3b`, $0) → `worker-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`) → `critic-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`) | scout-qwen4-free ✓, worker-nvidia ✓, critic-nvidia ✓ |
 | Worker — routine code from a Mandate | `worker` (`sonnet`) | `worker-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`) → `worker-qwen4-free` (`nvidia/qwen/qwen4-35b-a3b`, $0) → `worker` (`opencode-go/mimo-v2.6-flash`) → `worker-free` (`opencode/deepseek-v4.1-flash-free`) | worker-nvidia ✓, worker-qwen4-free ✓ |
-| Worker strong — high-allowance strength for harder tickets | — | `worker-strong` (`opencode-go/muse-spark-1.3-contributor`) → `worker-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`) → `worker-free` (`opencode/deepseek-v4.1-flash-free`) | worker-nvidia ✓ |
+| Worker strong — high-allowance strength for harder tickets | — | `worker-strong` (`opencode-go/muse-ember-1.1`) → `worker-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`) → `worker-free` (`opencode/deepseek-v4.1-flash-free`) | worker-nvidia ✓ |
 | Critic — 1 review pass: verdict + findings, no edits | `critic` (`sonnet`) | `critic` (`opencode-go/deepseek-v4.1-flash`) → `critic-go` (`opencode-go/deepseek-v4.1-flash`) → `critic-free` (`opencode/deepseek-v4.1-flash-free`) → `critic-qwen4-free` (`nvidia/qwen/qwen4-35b-a3b`, $0) → `critic-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`) | critic ✓, critic-qwen4-free ✓, critic-nvidia ✓ |
 | Critic go — second Go critic, cross-family (verdicts count) | — | `critic-go` (see its agent file) | no |
-| Senior — final sign-off only, when triggered; ONE pass per ticket | `senior` (`opus`, effort medium) for guarded paths / money / tenancy, once per ticket; otherwise the orchestrator itself | `senior` (`opencode-go/deepseek-v4-pro`) → `senior-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`) → `senior-free` (`opencode/deepseek-v4.1-flash-free`) | senior ✓, senior-nvidia ✓ |
-| Orchestrator (OpenCode) | — | `orchestrator` (`opencode-go/muse-spark-1.3-contributor`) → `orchestrator-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`) → `orchestrator-free` (`opencode/deepseek-v4.1-flash-free`) | orchestrator ✓, orchestrator-nvidia ✓ |
+| Senior — final sign-off only, when triggered; ONE pass per ticket | `senior` (`opus`, effort medium) for guarded paths / money / tenancy, once per ticket | `senior` (`opencode-go/deepseek-v4-pro`) → `senior-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`) → `senior-free` (`opencode/deepseek-v4.1-flash-free`) | senior ✓, senior-nvidia ✓ |
+| Orchestrator (OpenCode) | — | `orchestrator` (`opencode-go/muse-ember-1.1`) → `orchestrator-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`) → `orchestrator-free` (`opencode/deepseek-v4.1-flash-free`) | orchestrator-nvidia ✓ |
 | Free tier (last resort) | — | `worker-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`), `worker-qwen4-free` (`nvidia/qwen/qwen4-35b-a3b`, $0, probe-parity 2026-12-16), `worker-free` (`opencode/deepseek-v4.1-flash-free`), `critic-free` (`opencode/deepseek-v4.1-flash-free`, bake-off 2026-11-18 pass), `critic-qwen4-free` (`nvidia/qwen/qwen4-35b-a3b`, $0, probe-parity 2026-12-16; no critic bake-off yet, advisory only), `critic-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`, bake-off 2026-11-18 pass, advisory only) | worker-nvidia ✓, worker-qwen4-free ✓, critic-qwen4-free ✓, critic-nvidia ✓ |
 
 Claude Code `Agent`/`Task` takes `subagent_type: "<agent>"`. If a raw `model` is ever passed it must be an alias — `haiku`, `sonnet`, `opus`, `fable` — never a full ID like `claude-sonnet-4-5` (invalid there). OpenCode `subagent({ agent: "<agent>" })` uses the pinned model; pass `model:` only to override deliberately (and say why in the receipt).
@@ -57,15 +57,14 @@ sessions with re-reviews and re-signs; general-purpose subagents on Fable) and E
    second one without `--override "<reason>"` (an owner decision); `board ready` carries the pass once a paid critic
    signs the fixed sha, as long as no new guarded path appeared.
 2. **A Claude Code session started for a Mandate runs on Sonnet.** Every `start_session` for a ticket, a module or
-   `/frood-next` passes `model: "sonnet"` — never inherit Opus. Only a fresh successor *orchestrator* (top-level,
-   detached, `/frood-orchestrator`) keeps the default model. A `/frood-next` session that finds itself on Opus or
-   Fable while it implements a Mandate switches itself to Sonnet (`set_session_model`) or says so in one line.
+   `/frood-next` passes `model: "sonnet"` — never inherit Opus. Only planning sessions without a Mandate keep the default model. A `/frood-next` session that finds itself on Opus or
+   Fable while it implements a Mandate switches itself to Sonnet (`set_session_model`) or stops and requests a fresh Sonnet session.
 3. **Fable is denied by default** on Claude Code top-level and OpenCode/headless flows. It is used only for a
    deterministic guarded-senior exception (`subagent_type === "senior"` with a `PACE_GATE: guarded <reason>`
-   prompt line) or an explicit user/owner request (`FABLE: user-requested <reason>` prompt line). The
+   prompt line) or a senior with an explicit user/owner request (`FABLE: user-requested <reason>` prompt line). The
    pace-agent-gate hook enforces this before the pace-gate.off switch; `cc-senior` now resolves to Opus by agent
    definition (`CC_MODELS_DEFAULT` in `bin/oc-worker.mjs`), and an explicit `--model fable` or `cc.models` override
-   remains an explicit owner choice. No subagent on Fable or Opus except `senior`.
+   is allowed only for the senior. No subagent on Fable or Opus except `senior`.
 4. **EGM reviewers on Haiku.** Every EGM dispatch (`/egm:egm-review`, `-review-loop`, `-drift-report`, `-brainstorm`)
    passes `model: "haiku"` explicitly: the plugin's agents are `model: inherit`.
 5. **Context guard.** An orchestrator checks `node bin/context-size.mjs` at each module boundary and before each
@@ -78,7 +77,7 @@ The Claude models (Opus 5.5 as orchestrator, Sonnet, Haiku, Fable) read images n
 
 When `oc-worker --vision` is set, the worker chain is filtered to agents where **BOTH** conditions hold:
 1. Agent's frontmatter has `vision: true` (or inherits default `false` if missing)
-2. Agent's pinned model is in the router-health vision-capable list (static list: Nemotron 3.5 VL, Muse)
+2. Agent's pinned model is in the router-health vision-capable list (static list: Nemotron 3.5 VL and legacy Muse Spark, excluding Muse Ember)
 
 If no agent in the chain satisfies both, `oc-worker` falls back to the first healthy agent in the chain (non-vision) and emits a warning in the receipt: `VISION_FALLBACK: no vision-capable agent available, using <agent>`.
 
@@ -88,9 +87,9 @@ Nemotron 3.5 VL rate limiting: pool-health retry-after cooldown (not hard-block)
 
 ## Default loop (either harness orchestrates)
 
-Orchestrator writes the ticket + Mandate → **worker** codes in the ticket worktree → **critic** reviews diff + tests → `CHANGES_REQUESTED` goes back to the same worker with the findings (max 3 rounds) → `APPROVED` → **senior** only if triggered (guarded path, risky diff, or >2 rounds) → board `ready` → train.
+Orchestrator writes the ticket + Mandate → **worker** codes in the ticket worktree → **critic** reviews diff + tests → `CHANGES_REQUESTED` goes back to the same worker with the findings (max 3 rounds) → `APPROVED` → **senior** only if triggered (guarded path or money/tenancy trigger) → board `ready` → train.
 
-- **Claude Code available (cost play):** orchestrator Opus 5.5 in Claude Code; workers are **OpenCode** agents (`worker`/`worker-strong`), launched headless by `bin/oc-worker` — none of the code-writing touches the Claude subscription; critic = Claude Code `critic` (Sonnet); senior = Claude Code `senior` (Fable, effort medium) when the diff touches the repo adapter's `guarded_paths`/`egm_paths` or a money/tenancy trigger — rare, ONE pass per ticket — else the orchestrator.
+- **Claude Code available (cost play):** orchestrator Opus 5.5 in Claude Code; workers are **OpenCode** agents (`worker`/`worker-strong`), launched headless by `bin/oc-worker` — none of the code-writing touches the Claude subscription; critic = Claude Code `critic` (Sonnet); senior = Claude Code `senior` (Opus, effort medium) when the diff touches the repo adapter's `guarded_paths`/`egm_paths` or a money/tenancy trigger — rare, ONE pass per ticket.
 - **No Claude Code (fallback):** orchestrator = first healthy of `orchestrator` → `orchestrator-nvidia` → `orchestrator-free`; workers the same; critic = OpenCode `critic` (Go DeepSeek v4.1 Flash); senior = OpenCode `senior` (Go DeepSeek v4 Pro, 1 pass).
 - **Free-only run** (every paid pool out): ends `READY — HUMAN/SENIOR REVIEW REQUIRED`; never boarded until a bake-off-passing critic, a senior, or the owner signs off (price is not the qualifier — a free critic that passes the fixture counts). Critics' verdicts always pass `bin/verdict-gate.mjs` (free: `--free`).
 - Prefer cross-family between worker and critic (MiMo/DeepSeek worker → Anthropic critic) so the critic pushes back.
@@ -144,7 +143,7 @@ Orchestrator writes the ticket + Mandate → **worker** codes in the ticket work
      The pace role table (`PACE_POLICY`, `bin/pace-read.mjs`): `worker` → `cc-worker`, `worker-strong` →
      `cc-worker-strong`, `critic` → `cc-critic`, `senior` → `cc-senior`. cc-senior runs Opus (Fable denied
      by default), so there is no Fable-over suppression. `scout` and `orchestrator` are never paced.
-     `cc-senior` via `--role senior` handles non-guarded reviews; a guarded-path senior review uses the
+     `cc-senior` via `--role senior` handles only money/tenancy reviews outside guarded paths; a guarded-path senior review uses the
      in-session Claude Code `senior` agent (Opus by default, Fable only via explicit `model: fable` plus
      `PACE_GATE: guarded`). When the `pace:` line reads UNDER, `oc-worker --role <role>` puts that cc agent
      first by itself. Any other pace state keeps today's chain.
@@ -154,7 +153,7 @@ Orchestrator writes the ticket + Mandate → **worker** codes in the ticket work
      and unpinned Claude built-ins (general-purpose/Explore/Plan/claude with no model, or opus/sonnet/fable); a
      `PACE_GATE: guarded <reason>` prompt line releases critic/senior only (never worker/worker-strong), and
      ~/.config/orchestrator/pace-gate.off disables the pace gate — but never the hard Fable default: model `fable`
-     is denied unless `subagent_type === "senior"` with `PACE_GATE: guarded <reason>`, or any role with
+     is denied unless `subagent_type === "senior"` with `PACE_GATE: guarded <reason>`, or a senior with
      `FABLE: user-requested <reason>`. The gate fails open and is not registered until the owner
      adds it to ~/.claude/settings.json.
      A revision round after a cc receipt is `--agent <cc agent> --session <id>`.
@@ -175,7 +174,7 @@ Orchestrator writes the ticket + Mandate → **worker** codes in the ticket work
 
   **Nvidia rate-limit handling (2026-11-21):** Nvidia models (`nvidia/*`) have no monthly quota — they enforce per-minute rate limits (HTTP 429). When a 429 is hit, `pool-health.mjs` classifies it as `rate-limit` (not `quota`) with a short retry window (1–30 min from `retryAfterMs`, default 5 min). The model is marked down briefly, `oc-worker` treats it as resumable (`resumableReason` includes `rate-limit`), and the same agent session can be nudged after the cooldown. Router-health probes Nvidia models before skipping them. This prevents false "quota exhausted" marks that would permanently skip a healthy free model.
 
-- **Orchestrator (OpenCode):** `opencode-go/muse-spark-1.3-contributor` — $0.10/$0.20/$0.002 per 1M, $60/mo cap → ~45,300 req/5hr. Fallback `opencode-go/muse-spark-1.2-contributor` if region-limited. Its bucket is separate from the workers'; don't run bulk workers on Muse unless the ticket needs `worker-strong`.
+- **Orchestrator (OpenCode):** `opencode-go/muse-ember-1.1` replaces retired Muse Spark. Pricing and allowance have not been verified. Use the named fallback chain above.
 - **Scout (free):** `opencode/mimo-v2.6-flash-free`; alternates `opencode/nemotron-3.5-lightning-free`, `opencode/deepseek-v4.1-flash-free`. Avoid `opencode/iceman-free` for proprietary code (trains on data). `opencode-go/longcat-2.5` (paid; the free variant is gone as of 2026-11-24) is region-limited. The former Zen GLM Flash and Beam free variants are retired and no longer listed. Go's limited-time contributor/free inventory changes; verify current IDs with `opencode models` before routing.
 - **Worker pool prices:** `opencode-go/mimo-v2.6-flash` ($0.14/$0.28, $60 → ~30,100 req/5hr). Alternates on Go: `opencode-go/deepseek-v4.1-flash` ($100 → ~43,330 req/5hr off-peak; peak 01–04 and 06–10 UTC Mon–Fri costs 2×) or `opencode-go/glm-5.3-flash` ($60 → ~6,320). Not Muse.
 - **Qwen-only tasks:** `opencode-go/qwen3.8-flash` ($30 → ~5,400 req/5hr).
@@ -192,7 +191,7 @@ Orchestrator writes the ticket + Mandate → **worker** codes in the ticket work
 
 | Role | Go | Note |
 |---|---|---|
-| Orchestrator | `opencode-go/muse-spark-1.3-contributor` → 45,300 | |
+| Orchestrator | `opencode-go/muse-ember-1.1` → unverified | |
 | Worker | `opencode-go/mimo-v2.6-flash` → 30,100 | |
 | Worker, Go DeepSeek | `opencode-go/deepseek-v4.1-flash` → 43,330 (off-peak) | |
 | Worker, Go GLM | `opencode-go/glm-5.3-flash` → 6,320 | |

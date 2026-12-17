@@ -13,7 +13,7 @@ a tab the owner opened by hand — that fresh context IS the clear.
 **Model (owner rule 2026-12-11):** a session that implements a Mandate runs on Sonnet; whoever starts it passes
 `model: "sonnet"` to `start_session`. If `get_session self` shows this session on Opus or Fable and the stream is
 a ticket/module (not a fresh successor orchestrator), switch it with `set_session_model` to `sonnet` before step 1;
-where that tool is absent, say so in one line and go on. Spawn no subagent on Fable or Opus except `senior`, and
+if Sonnet cannot be confirmed, stop and request a fresh Sonnet session. Spawn no subagent on Fable or Opus except `senior`, and
 run the senior at most once per ticket (`/frood-orchestrator` Standing rules).
 <!-- /cc-only -->
 <!-- oc-only -->

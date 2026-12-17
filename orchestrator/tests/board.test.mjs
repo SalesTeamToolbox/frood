@@ -1797,10 +1797,20 @@ test("one senior pass per ticket: a second is refused without --override; the cr
   const sha1 = commitFile(c, "ops/release.sh", "#!/bin/sh\nexit 0\n");
   assert.equal(round(c, "p2-once", { reviewed: sha1, findingsMarker: "r1" }).status, 0);
   signedCritic(c, "p2-once");
+  const invalid = fixtureText(c, "invalid-senior.md", "VERDICT: APPROVED\n");
+  const malformed = board(c, "signoff", "p2-once", "--by", "senior", "--owner", "s1", "--findings", invalid, "--native", "opus");
+  assert.equal(malformed.status, 1);
+  assert.match(malformed.stderr, /invalid senior findings/);
   const cr = board(c, "signoff", "p2-once", "--by", "senior", "--owner", "s1", "--findings", fixture(c, "findings/changes.md"), "--native", "fable");
   assert.equal(cr.status, 0, cr.stderr);
   assert.deepEqual(cr.ticket.senior_passes.map((p) => [p.verdict, p.reviewed_sha]), [["CHANGES_REQUESTED", sha1]]);
   assert.ok(cr.ticket.senior_passes[0].reasons.includes("guarded path: ops/release.sh"));
+
+  signedCritic(c, "p2-once");
+  gatesOk(c, "p2-once");
+  const stale = board(c, "ready", "p2-once", "--owner", "s1");
+  assert.equal(stale.status, 1);
+  assert.match(stale.stderr, /senior review is required/);
 
   const again = board(c, "signoff", "p2-once", "--by", "senior", "--owner", "s1", "--findings", fixture(c, "findings/senior.md"), "--native", "fable");
   assert.equal(again.status, 1, again.stderr);

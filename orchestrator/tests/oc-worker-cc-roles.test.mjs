@@ -123,7 +123,7 @@ test("cc.models from usage-limits.json merges over the default; capReader reads 
   const prev = process.env.ORCH_HOME;
   process.env.ORCH_HOME = home;
   try {
-    limits(home, { models: { "cc-critic": "sonnet", "cc-scout": "haiku", plain: "x", "cc-empty": "" }, max_readers: 2, max_workers: 0 });
+    limits(home, { models: { "cc-critic": "fable", "cc-scout": "haiku", plain: "x", "cc-empty": "" }, max_readers: 2, max_workers: 0 });
     const m = ccModels();
     assert.equal(m["cc-critic"], "sonnet");
     assert.equal(m["cc-scout"], "haiku");

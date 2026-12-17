@@ -229,7 +229,24 @@ export function install({ dryRun = false, log = console.log } = {}) {
 export const SESSION_SUPERVISOR_PLUGIN = "frood.session-supervisor";
 export function pluginDir() { return path.join(REPO, "..", "plugins", "frood-session-supervisor"); }
 // Register the plugin directory (OpenCode resolves its package.json), not index.ts directly.
-export function pluginEntry() { return pluginDir(); }
+// A linked worktree can share the permanent checkout's installed plugin dependencies.
+// Avoid registering a second supervisor for identical source.
+export function pluginEntry() {
+  const local = pluginDir();
+  if (!fs.statSync(path.join(REPO, "..", ".git"), { throwIfNoEntry: false })?.isFile()) return local;
+  try {
+    const common = execFileSync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
+      cwd: REPO, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    const stable = path.join(path.dirname(common), "plugins", "frood-session-supervisor");
+    const identical = ["package.json", "package-lock.json", "index.ts", "supervisor.ts"].every((file) =>
+      fs.readFileSync(path.join(local, file)).equals(fs.readFileSync(path.join(stable, file))));
+    if (identical) return stable;
+  } catch {
+    // Standalone copies and older checkouts may have no shared plugin.
+  }
+  return local;
+}
 function opencodeJsonPath() { return path.join(homeDir(), ".config", "opencode", "opencode.json"); }
 
 // Read opencode.json, return { plugins, raw }. Returns null when the file cannot be read at all
@@ -269,12 +286,14 @@ export function registerOpencodePlugin({ dryRun = false, log = console.log } = {
   }
   const plugins = Array.isArray(current.parsed.plugins) ? [...current.parsed.plugins] : [];
   const entry = pluginEntry();
-  if (plugins.includes(entry)) return { registered: true, unchanged: true };
+  const first = plugins.indexOf(entry);
+  if (first >= 0 && first === plugins.lastIndexOf(entry)) return { registered: true, unchanged: true };
   if (dryRun) {
-    log(`would add plugin ${entry} to ${opencodeJsonPath()}`);
+    log(`would ${first < 0 ? "add" : "deduplicate"} plugin ${entry} in ${opencodeJsonPath()}`);
     return { registered: false, dryRun: true };
   }
-  const next = { ...current.parsed, plugins: [...plugins, entry] };
+  const next = { ...current.parsed, plugins: first < 0 ? [...plugins, entry]
+    : plugins.filter((plugin, i) => plugin !== entry || i === first) };
   fs.mkdirSync(path.dirname(opencodeJsonPath()), { recursive: true });
   const tmp = opencodeJsonPath() + ".orch-tmp";
   fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + "\n");
@@ -289,7 +308,8 @@ export function checkOpencodePlugin() {
   if (!current) return { ok: false, reason: `missing ${opencodeJsonPath()}` };
   if (current.unparseable) return { ok: false, reason: `unparseable ${opencodeJsonPath()}` };
   const plugins = Array.isArray(current.parsed.plugins) ? current.parsed.plugins : [];
-  return { ok: plugins.includes(pluginEntry()) };
+  const entry = pluginEntry();
+  return { ok: plugins.filter((plugin) => plugin === entry).length === 1 };
 }
 
 // Pure intersection of the orchestrator install targets and the global /frood-* command targets.
@@ -329,7 +349,7 @@ export function check({ log = console.log } = {}) {
   const mcp = process.env.ORCH_SKIP_MCP ? null : peerMailDrift(homeDir());
   if (mcp) log(`WARN MCP peer-mail ${mcp.registered ? "differs from" : "not registered in"} Claude Code user scope (OpenCode runs: ${[mcp.wanted.command, ...mcp.wanted.args].join(" ")}) — run install`);
   const pluginOk = checkOpencodePlugin();
-  if (!pluginOk.ok) log(`DRIFT missing: opencode.json plugin registration for ${pluginEntry()} (${pluginOk.reason || ""})`);
+  if (!pluginOk.ok) log(`DRIFT missing or duplicate: opencode.json plugin registration for ${pluginEntry()} (${pluginOk.reason || ""})`);
   const ok = !changes.length && !orphans.length && routingOk && pluginOk.ok;
   log(ok ? "check: OK — installed files match the repo" : "check: FAILED — run install (or fix routing) and re-check");
   return ok;

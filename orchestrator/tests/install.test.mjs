@@ -681,6 +681,13 @@ test("registerOpencodePlugin is idempotent: second call reports unchanged", () =
     assert.equal(r2.unchanged, true);
     const written = JSON.parse(fs.readFileSync(path.join(home, ".config", "opencode", "opencode.json"), "utf8"));
     assert.equal(written.plugins.length, 1, "plugin not duplicated");
+    const entry = pluginEntry();
+    ocJson(home, JSON.stringify({ plugins: ["other", entry, "other", entry, entry] }));
+    assert.equal(checkOpencodePlugin().ok, false);
+    registerOpencodePlugin({ log: () => {} });
+    const repaired = JSON.parse(fs.readFileSync(path.join(home, ".config", "opencode", "opencode.json"), "utf8"));
+    assert.deepEqual(repaired.plugins, ["other", entry, "other"]);
+    assert.equal(checkOpencodePlugin().ok, true);
   } finally {
     if (prev === undefined) delete process.env.ORCH_HOME;
     else process.env.ORCH_HOME = prev;

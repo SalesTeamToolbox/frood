@@ -138,11 +138,11 @@ test("over + worker-strong with PACE_GATE: guarded -> still deny", () => {
   assertDeny(r, "worker-strong override ignored", ["--role worker-strong", OVER_LINE]);
 });
 
-test("over + general-purpose model full claude-opus id with PACE_GATE: guarded -> allow + override log line", () => {
+test("over + general-purpose model full claude-opus id with PACE_GATE: guarded -> deny", () => {
   const { home, pace } = makeHome();
   const r = runHook(home, pace, agentInput({ subagent_type: "general-purpose", model: "claude-opus-4-6-20260514", prompt: "PACE_GATE: guarded review this file" }));
-  assertAllow(r, "general-purpose full id override");
-  logContains(home, `${SESSION} general-purpose claude-opus-4-6-20260514 override`);
+  assertDeny(r, "general-purpose full id override", ["Only senior"]);
+  logContains(home, `${SESSION} general-purpose claude-opus-4-6-20260514 deny`);
 });
 
 // ---------------------------------------------------------------- built-in / unpinned cases
@@ -150,20 +150,20 @@ test("over + general-purpose model full claude-opus id with PACE_GATE: guarded -
 test("over + general-purpose no model -> deny", () => {
   const { home, pace } = makeHome();
   const r = runHook(home, pace, agentInput({ subagent_type: "general-purpose" }));
-  assertDeny(r, "general-purpose no model", [OVER_LINE, `pass model: "haiku", or use scout`]);
+  assertDeny(r, "general-purpose no model", ["Only senior", `pass model: "haiku", or use scout`]);
   logContains(home, `${SESSION} general-purpose - deny`);
 });
 
 test("over + absent subagent_type no model -> deny", () => {
   const { home, pace } = makeHome();
   const r = runHook(home, pace, agentInput({}));
-  assertDeny(r, "absent subagent_type no model", [OVER_LINE, `pass model: "haiku", or use scout`]);
+  assertDeny(r, "absent subagent_type no model", ["Only senior", `pass model: "haiku", or use scout`]);
 });
 
 test("over + Explore model opus -> deny", () => {
   const { home, pace } = makeHome();
   const r = runHook(home, pace, agentInput({ subagent_type: "Explore", model: "opus" }));
-  assertDeny(r, "Explore opus", [OVER_LINE]);
+  assertDeny(r, "Explore opus", ["Only senior"]);
   logContains(home, `${SESSION} Explore opus deny`);
 });
 
@@ -182,27 +182,27 @@ test("over + Plan model sonnet -> deny", () => {
 test("over + claude tool no model -> deny", () => {
   const { home, pace } = makeHome();
   const r = runHook(home, pace, { tool_name: "Task", session_id: SESSION, tool_input: { prompt: "x" } });
-  assertDeny(r, "Task no model", [OVER_LINE, `pass model: "haiku", or use scout`]);
+  assertDeny(r, "Task no model", ["Only senior", `pass model: "haiku", or use scout`]);
 });
 
 test("over + Explore unset model -> deny", () => {
   const { home, pace } = makeHome();
   const r = runHook(home, pace, agentInput({ subagent_type: "Explore" }));
-  assertDeny(r, "Explore unset model", [OVER_LINE, `pass model: "haiku", or use scout`]);
+  assertDeny(r, "Explore unset model", ["Only senior", `pass model: "haiku", or use scout`]);
   logContains(home, `${SESSION} Explore - deny`);
 });
 
 test("over + general-purpose model inherit -> deny", () => {
   const { home, pace } = makeHome();
   const r = runHook(home, pace, agentInput({ subagent_type: "general-purpose", model: "inherit" }));
-  assertDeny(r, "general-purpose inherit", [OVER_LINE, `pass model: "haiku", or use scout`]);
+  assertDeny(r, "general-purpose inherit", ["Only senior", `pass model: "haiku", or use scout`]);
   logContains(home, `${SESSION} general-purpose inherit deny`);
 });
 
 test("over + Explore model full claude-opus id -> deny", () => {
   const { home, pace } = makeHome();
   const r = runHook(home, pace, agentInput({ subagent_type: "Explore", model: "claude-opus-4-6-20260514" }));
-  assertDeny(r, "Explore full model id", [OVER_LINE]);
+  assertDeny(r, "Explore full model id", ["Only senior"]);
   logContains(home, `${SESSION} Explore claude-opus-4-6-20260514 deny`);
 });
 
@@ -355,7 +355,7 @@ test("opencode stream + over + general-purpose opus -> deny (falls through to pa
   const { home, pace } = makeHome();
   streamHome(home, "opencode");
   const r = runHook(home, pace, agentInput({ subagent_type: "general-purpose", model: "opus" }));
-  assertDeny(r, "opencode built-in opus over", [OVER_LINE, `pass model: "haiku", or use scout`]);
+  assertDeny(r, "opencode built-in opus over", ["Only senior", `pass model: "haiku", or use scout`]);
 });
 
 test("opencode stream + over + general-purpose haiku -> allow (falls through to pace gate)", () => {
@@ -488,7 +488,7 @@ test("deny and override are logged, plain allows are not", () => {
 test("over + general-purpose model fable -> deny (Fable denied by default)", () => {
   const { home, pace } = makeHome();
   const r = runHook(home, pace, agentInput({ subagent_type: "general-purpose", model: "fable" }));
-  assertDeny(r, "general-purpose fable", ["Fable is denied by default"]);
+  assertDeny(r, "general-purpose fable", ["Only senior"]);
   logContains(home, `${SESSION} general-purpose fable deny`);
 });
 
@@ -505,17 +505,17 @@ test("over + senior model fable + PACE_GATE: guarded -> allow + override log", (
   logContains(home, `${SESSION} senior fable override`);
 });
 
-test("over + worker model fable + FABLE: user-requested -> allow + override log", () => {
+test("over + worker model fable + FABLE: user-requested -> deny for non-senior", () => {
   const { home, pace } = makeHome();
   const r = runHook(home, pace, agentInput({ subagent_type: "worker", model: "fable", prompt: "FABLE: user-requested deep dive on billing.py" }));
-  assertAllow(r, "worker fable user-requested");
-  logContains(home, `${SESSION} worker fable override`);
+  assertDeny(r, "worker fable user-requested", ["Only senior"]);
+  logContains(home, `${SESSION} worker fable deny`);
 });
 
-test("over + critic model fable + FABLE: user-requested -> allow", () => {
+test("over + critic model fable + FABLE: user-requested -> deny for non-senior", () => {
   const { home, pace } = makeHome();
   const r = runHook(home, pace, agentInput({ subagent_type: "critic", model: "fable", prompt: "FABLE: user-requested review" }));
-  assertAllow(r, "critic fable user-requested");
+  assertDeny(r, "critic fable user-requested", ["Only senior"]);
 });
 
 test("over + senior model fable + PACE_GATE: guarded logs without the prompt", () => {
@@ -534,10 +534,10 @@ test("pace-gate.off does not bypass Fable deny", () => {
   logContains(home, `${SESSION} senior fable deny`);
 });
 
-test("pace-gate.off + FABLE: user-requested -> allow", () => {
+test("pace-gate.off + FABLE: user-requested -> deny for non-senior", () => {
   const { home, pace } = makeHome();
   const r = runHook(home, pace, agentInput({ subagent_type: "worker", model: "fable", prompt: "FABLE: user-requested explicit" }), { offSwitch: true });
-  assertAllow(r, "off switch fable user-requested");
+  assertDeny(r, "off switch fable user-requested", ["Only senior"]);
 });
 
 test("unknown pace state + fable -> deny (Fable check precedes pace read)", () => {
@@ -545,4 +545,12 @@ test("unknown pace state + fable -> deny (Fable check precedes pace read)", () =
   fs.writeFileSync(path.join(home, "fake-pace.mjs"), `console.log(JSON.stringify(${JSON.stringify({ state: "unknown", reason: "no snapshots" })}));\nprocess.exit(0);\n`);
   const r = runHook(home, path.join(home, "fake-pace.mjs"), agentInput({ subagent_type: "senior", model: "fable" }));
   assertDeny(r, "unknown pace fable", ["Fable is denied by default"]);
+});
+
+test("budget checks still apply with the pace gate off", () => {
+  const { home, pace } = makeHome();
+  for (const [subagent_type, model] of [["general-purpose", "opus"], ["Explore", undefined], ["egm:design_critic", "sonnet"]]) {
+    assertDeny(runHook(home, pace, agentInput({ subagent_type, model }), { offSwitch: true }), subagent_type, ["haiku"]);
+  }
+  assertAllow(runHook(home, pace, agentInput({ subagent_type: "egm:design_critic", model: "haiku" }), { offSwitch: true }), "pinned EGM");
 });

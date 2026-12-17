@@ -121,12 +121,12 @@ test("--session maps to --resume", () => {
   assert.equal(r.receipt.session, "cc-ses-round1");
 });
 
-test("--model overrides the model flag and the receipt", () => {
+test("--model cannot put a worker on Opus", () => {
   const home = tmp();
   const r = runSync(home, ["--model", "opus"]);
   const { argv } = JSON.parse(fs.readFileSync(r.argsFile, "utf8"));
-  assert.equal(argv[argv.indexOf("--model") + 1], "opus");
-  assert.equal(r.receipt.model, "opus");
+  assert.equal(argv[argv.indexOf("--model") + 1], "sonnet");
+  assert.equal(r.receipt.model, "sonnet");
 });
 
 test("usage limit: classified quota, cc-worker marked down until the reset, run re-pools to the next --fallback", () => {
