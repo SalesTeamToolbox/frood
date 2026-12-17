@@ -483,6 +483,9 @@ function hasCriticEvidence(t, sig) {
       round.reviewed_sha !== sig.reviewed_sha || review.model !== sig.model || review.provider !== sig.provider ||
       review.free !== sig.free || review.critic_verdict !== "APPROVED" ||
       review.effective !== (sig.free ? "APPROVED_FREE" : "APPROVED")) return false;
+  // A receipt proves one review. Even a scope-fenced round consumed its receipt.
+  // Idempotent re-recording leaves only one counted round.
+  if (t.rounds.some(r => r !== round && r.counted && r.critic?.receipt_sha256 === review.receipt_sha256)) return false;
   if (!sig.provider || exactProvider(sig.model) !== sig.provider) return false;
   try {
     const records = JSON.parse(fs.readFileSync(new URL("../bakeoffs.json", import.meta.url), "utf8"));
@@ -1743,7 +1746,11 @@ function cmdReady(ctx, id) {
     if (t.senior.required && !seniorSameSha) {
       const passes = seniorPasses(t);
       const pass = passes[passes.length - 1];
-      if (pass && sig.by === "critic" && sig.free === false && String(sig.at) > String(pass.at)) {
+      // Re-signing an old round does not verify a senior's requested fixes.
+      const review = t.rounds.findLast(r => r.counted === true);
+      const fixesReviewed = pass?.verdict !== "CHANGES_REQUESTED" ||
+        (review && pass.reviewed_sha && review.reviewed_sha !== pass.reviewed_sha && Date.parse(review.at) > Date.parse(pass.at));
+      if (pass && fixesReviewed && sig.by === "critic" && sig.free === false && String(sig.at) > String(pass.at)) {
         const covered = new Set(isArr(pass.reasons) ? pass.reasons : []);
         const uncovered = t.senior.reasons.filter((r) => r.startsWith("guarded path:") && !covered.has(r));
         if (!uncovered.length && isArr(pass.reasons)) carried = { pass_at: pass.at, verdict: pass.verdict, sha: sig.reviewed_sha, at: now() };

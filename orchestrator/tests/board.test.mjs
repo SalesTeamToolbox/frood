@@ -1041,8 +1041,12 @@ function round(c, id, opts = {}) {
   const findings = opts.findings === undefined
     ? (opts.findingsMarker ? roundFindings(c, `findings-${id}-${opts.findingsMarker}.md`, opts.findingsMarker) : "findings/approved.md")
     : opts.findings;
-  const critic = opts.critic === undefined ? "receipts/critic-paid.json" : opts.critic;
+  // Distinct review jobs have distinct receipts. Pass an explicit fixture to exercise replay.
   const reviewed = opts.reviewed === undefined ? head(c) : opts.reviewed;
+  const job = `${id}-${reviewed}-${opts.findingsMarker ?? "default"}`;
+  const critic = opts.critic === undefined
+    ? fixtureJson(c, job, "receipts/critic-paid.json", { session: `ses_${job}` })
+    : opts.critic;
   const args = ["round", id, "--owner", "s1", "--worker-receipt", input(c, worker)];
   if (findings) args.push("--findings", input(c, findings));
   if (critic) args.push("--critic-receipt", input(c, critic));
@@ -3489,5 +3493,52 @@ test("capability: neither a paid advisory critic nor a qualified free critic car
     const ready = board(c, "ready", id, "--owner", "s1");
     assert.equal(ready.status, 1, ready.stderr);
     assert.match(ready.stderr, free ? /senior review is required/ : /no bake-off evidence/);
+  }
+});
+
+test("capability: one receipt cannot authorize multiple counted reviews, even after a scope fence", () => {
+  for (const prior of ["same-head", "new-head", "scope"]) {
+    const c = mk(), id = "cap-replay";
+    workingTicket(c, id);
+    landBlastFile(c);
+    if (prior === "scope") commitFile(c, "outside.txt", "outside scope\n");
+    const critic = "receipts/critic-paid.json";
+    const first = round(c, id, { critic, findingsMarker: "first" });
+    assert.equal(first.status, 0, first.stderr);
+    assert.equal(first.ticket.rounds[0].critic.source, prior === "scope" ? "scope" : "receipt");
+    if (prior === "scope") git(c.wt, "revert", "--no-edit", "HEAD");
+    if (prior === "new-head") commitFile(c, "bin/fix.mjs", "// fix\n");
+    const second = round(c, id, { critic, findingsMarker: "second" });
+    assert.equal(second.status, 0, second.stderr);
+    assert.equal(second.ticket.rounds.length, 2);
+    signedCritic(c, id);
+    gatesOk(c, id);
+    const refused = board(c, "ready", id, "--owner", "s1");
+    assert.equal(refused.status, 1);
+    assert.match(refused.stderr, /no bake-off evidence/);
+    assert.equal(board(c, "signoff", id, "--by", "human").status, 0);
+    assert.equal(board(c, "ready", id, "--owner", "s1").status, 0);
+  }
+});
+
+test("capability: carrying senior changes requires a later counted approval on a different head", () => {
+  for (const scenario of ["re-sign", "old-head", "same-head"]) {
+    const c = mk(), id = "cap-fixes";
+    guardedWorkingTicket(c, id);
+    landBlastFile(c);
+    const original = commitFile(c, "ops/release.sh", "exit 1\n");
+    assert.equal(round(c, id, { findingsMarker: "initial" }).status, 0);
+    signedCritic(c, id);
+    if (scenario === "old-head") commitFile(c, "ops/release.sh", "exit 2\n");
+    const senior = board(c, "signoff", id, "--by", "senior", "--owner", "s1",
+      "--findings", fixture(c, "findings/changes.md"), "--native", "fable");
+    assert.equal(senior.status, 0, senior.stderr);
+    if (scenario === "old-head") git(c.wt, "checkout", "--detach", original);
+    if (scenario === "same-head") assert.equal(round(c, id, { findingsMarker: "later" }).status, 0);
+    signedCritic(c, id);
+    gatesOk(c, id);
+    const refused = board(c, "ready", id, "--owner", "s1");
+    assert.equal(refused.status, 1, refused.stderr);
+    assert.match(refused.stderr, /senior review is required/);
   }
 });

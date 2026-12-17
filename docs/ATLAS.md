@@ -514,7 +514,7 @@ env: the gate command runs ops/gate-check.sh, whose scrub_provider_env removes e
 ### board: critic sign-off evidence
 
 handler: orchestrator/bin/board.mjs receiptProvider(), hasCriticEvidence()
-decides: ready checks the completed receipt against the latest measurement for its explicit provider and full model ID in orchestrator/bakeoffs.json. Missing or malformed evidence, aliases, resolved defaults and native Codex reviews need a separate qualifying sign-off. Cost classification and the additional senior requirement stay independent.
+decides: ready checks the completed receipt against the latest measurement for its explicit provider and full model ID in orchestrator/bakeoffs.json. Missing or malformed evidence, receipts shared by multiple counted reviews (including scope failures), aliases, resolved defaults and native Codex reviews need a separate qualifying sign-off. Carrying a senior change request requires a paid qualifying review recorded after the request on a different commit. Cost classification and the additional senior requirement stay independent.
 
 ### board: sweep liveness and the ready senior rule
 handler: orchestrator/bin/board.mjs liveWorker() (ps start vs assignment.worker.started via sameStart, 3 s tolerance) and orchestrator/bin/board.mjs cmdReady() (senior rule: a paid senior or human signoff, or --senior-skip "<reason>" when every live senior reason starts with critic:)
