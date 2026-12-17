@@ -71,8 +71,18 @@ Safety properties it does have: prompts are read from a file and never from argv
 accepted on a command line and are redacted from logs, the model must be on an owner allowlist
 (`~/.config/orchestrator/vscode-copilot.json`), role permissions are sent at session creation (critic: no edits;
 worker: edits ask), and a tool call the host approves but the role forbids ends the run with `policy-bypassed`.
-Exit codes: `5` error, `6` no host, `7` attach refused, `8` not allowed. It needs VS Code running with Copilot signed
-in.
+Workers use folder isolation and can resume. Critics require a clean Git checkout and worktree support.
+The runner gives VS Code a private, shallow copy of the reviewed commit. Include the base diff in the
+review prompt if needed. Ignored files and earlier history are absent. A critic session ends after one turn.
+Attempting to resume it returns `attach-refused` (7).
+
+Check `isolation.reviewedSha` in the receipt before accepting a review. On detach or uncertain disposal,
+the runner keeps the copy at `isolation.retainedPath`. Confirm the host has stopped using it before manual
+cleanup. This protects the ticket from ordinary in-tree writes. Absolute paths and symlinks can still
+reach outside the copy, so treat the host as trusted.
+
+The `tool_lifecycle` events use a per-turn number to connect tool starts, permission decisions and results.
+A failed edit alone does not prove that the host denied it. A successful forbidden edit fails the run (5).
 
 ## Install
 

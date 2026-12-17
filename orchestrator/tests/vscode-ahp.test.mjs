@@ -20,7 +20,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { installFixtureGuard } from './fixtures/fixture-guard.mjs';
@@ -101,13 +101,20 @@ async function startHost(opts = {}) {
   const { startFakeHost } = await import('./fixtures/fake-ahp-host.mjs');
   const token = opts.token || `tkn-test-${cryptoRandom(12)}`;
   const instanceId = opts.instanceId || `inst-test-${cryptoRandom(6)}`;
+  const orchHome = makeOrchHome();
   const fh = await startFakeHost({
+    missingCapability: opts.missingCapability,
+    resolvedValues: opts.resolvedValues,
+    failRequests: opts.failRequests,
+    malformedDisposal: opts.malformedDisposal,
+    beforeChatReply: opts.beforeChatReply,
+    echoConfirmation: opts.echoConfirmation,
+    onTurn: opts.onTurn && ((dirs) => opts.onTurn(dirs, orchHome)),
     token,
     script: opts.script,
     defaultModel: opts.defaultModel,
     confirmCancel: opts.confirmCancel,
   });
-  const orchHome = makeOrchHome();
   writeRegistry(orchHome, {
     file: 'fake.json', schemaVersion: 2, type: 'editor', instanceId,
     pid: process.pid, endpoint: { type: 'socket', path: fh.socketPath }, connectionToken: token,
@@ -136,10 +143,11 @@ function parseEvents(stdout) {
   return events;
 }
 
-function spawnRunner(args, { env = {}, timeoutMs = 25000, timeScale = TIME_SCALE } = {}) {
+function spawnRunner(args, { env = {}, timeoutMs = 25000, timeScale = TIME_SCALE, onSpawn } = {}) {
   return new Promise((resolve) => {
     const fullEnv = { ...process.env, ORCH_VSCODE_AHP_TIME_SCALE: timeScale, ...env };
     const child = spawn(process.execPath, [RUNNER, ...args], { env: fullEnv, timeout: timeoutMs });
+    onSpawn?.(child);
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
@@ -158,13 +166,18 @@ function actionPart(kind, id, content) { return { type: 'chat/responsePart', par
 function delta(partId, content) { return { type: 'chat/delta', partId, content }; }
 function turnCompleteAction(duration = 0) { return { type: 'chat/turnComplete', turnId: 't-1', duration }; }
 function toolCallCompleteAction() { return { type: 'chat/toolCallComplete', toolCallId: 'tc-1', toolName: 'bash', status: 'completed' }; }
-function chatError(message) { return { type: 'chat/error', message, duration: 0 }; }
+function chatError(message) {
+  return {
+    type: 'chat/error', turnId: 't-1', duration: 0, message,
+    part: { kind: 'error', error: { errorType: 'fixture', message } },
+  };
+}
 function usageAction(usage) { return { type: 'chat/usage', usage }; }
 function toolCallStart(toolCallId, toolName, toolInput) {
   return { type: 'chat/toolCallStart', toolCallId, toolName, toolInput, turnId: 't-1' };
 }
 function toolCallReady(toolCallId, toolInput, confirmed, turnId = 't-1') {
-  return { type: 'chat/toolCallReady', toolCallId, toolInput, confirmed, turnId };
+  return { type: 'chat/toolCallReady', toolCallId, toolInput, confirmed, turnId, invocationMessage: 'fixture' };
 }
 function step(action, delayMs = 0, waitForConfirm = false) {
   return { delayMs, waitForConfirm, action };
@@ -230,7 +243,7 @@ it('session-readiness: ready fixtures complete; empty reply -> no-final-message/
   {
     const { fh, orchHome, stop } = await startHost({ script: immediate(actionPart('markdown', 'p1', 'delayed-ok'), turnCompleteAction()) });
     try {
-      const res = await spawnRunner(['run', '--dir', dir, '--prompt', tmpFile('p.md', 'hi'), '--role', 'critic', '--model', 'auto', '--out', path.join(orchHome, 'out.md')], { env: { ORCH_HOME: orchHome } });
+      const res = await spawnRunner(['run', '--dir', ticketRepo(), '--prompt', tmpFile('p.md', 'hi'), '--role', 'critic', '--model', 'auto', '--out', path.join(orchHome, 'out.md')], { env: { ORCH_HOME: orchHome } });
       assert.equal(res.code, 0, `first-turn-ready exited ${res.code}: ${res.stderr}`);
       assert.equal(lastEvent(res.events).status, 'done');
     } finally { stop(); }
@@ -277,6 +290,8 @@ it('session-readiness: ready fixtures complete; empty reply -> no-final-message/
 it('permission-denial: read-only / outside-worktree / unknown-command / unknown-tool / unobservable-path; policy-bypassed; confirmations once', async () => {
   const dir = tmpDir('ahp-wt-');
 
+  const criticDir = ticketRepo();
+
   // (a) critic apply_patch -> denial:read-only, confirmation answered exactly once
   {
     const prompt = tmpFile('p.md', 'review this\n## Git mutation\nallow-local-commit: false\n');
@@ -287,7 +302,7 @@ it('permission-denial: read-only / outside-worktree / unknown-command / unknown-
       step(turnCompleteAction()), 0, false,
     ] });
     try {
-      const res = await spawnRunner(['run', '--dir', dir, '--prompt', prompt, '--role', 'critic', '--model', 'auto', '--out', path.join(orchHome, 'out.md')], { env: { ORCH_HOME: orchHome } });
+      const res = await spawnRunner(['run', '--dir', criticDir, '--prompt', prompt, '--role', 'critic', '--model', 'auto', '--out', path.join(orchHome, 'out.md')], { env: { ORCH_HOME: orchHome } });
       assert.equal(res.code, 0, `critic patch exited ${res.code}: ${res.stderr}`);
       const tools = eventsOfType(res.events, 'tool_use');
       assert.ok(tools.some((t) => t.part.state.denial === 'denial:read-only'), 'critic apply_patch not denied as read-only: ' + JSON.stringify(tools));
@@ -389,7 +404,7 @@ it('permission-denial: read-only / outside-worktree / unknown-command / unknown-
       step(turnCompleteAction()), 0, false,
     ] });
     try {
-      const res = await spawnRunner(['run', '--dir', dir, '--prompt', prompt, '--role', 'critic', '--model', 'auto', '--out', path.join(orchHome, 'out.md')], { env: { ORCH_HOME: orchHome } });
+      const res = await spawnRunner(['run', '--dir', criticDir, '--prompt', prompt, '--role', 'critic', '--model', 'auto', '--out', path.join(orchHome, 'out.md')], { env: { ORCH_HOME: orchHome } });
       assert.equal(res.code, 5, `policy-bypassed exited ${res.code}: ${res.stderr}`);
       const last = lastEvent(res.events);
       assert.equal(last.status, 'error');
@@ -404,10 +419,15 @@ it('permission-denial: read-only / outside-worktree / unknown-command / unknown-
     const { rolePolicy } = await import('../bin/vscode-ahp-runner.mjs');
     const expectCritic = rolePolicy('critic');
     const expectWorker = rolePolicy('worker');
+    assert.equal(expectWorker.isolation, 'folder');
+    assert.equal(expectCritic.isolation, 'worktree');
+    assert.deepEqual(expectCritic.permissions.allow, []);
+    assert.deepEqual(expectCritic.permissions.ask, ['Shell']);
+    assert.deepEqual([...expectCritic.permissions.deny].sort(), ['Edit', 'Mcp', 'WebFetch', 'Write']);
     for (const [role, expected] of [['critic', expectCritic], ['worker', expectWorker]]) {
       const { fh, orchHome, stop } = await startHost({ script: immediate(actionPart('markdown', 'p1', 'x'), turnCompleteAction()) });
       try {
-        await spawnRunner(['run', '--dir', dir, '--prompt', tmpFile('p.md', 'hi'), '--role', role, '--model', 'auto', '--out', path.join(orchHome, 'out.md')], { env: { ORCH_HOME: orchHome } });
+        await spawnRunner(['run', '--dir', role === 'critic' ? criticDir : dir, '--prompt', tmpFile('p.md', 'hi'), '--role', role, '--model', 'auto', '--out', path.join(orchHome, 'out.md')], { env: { ORCH_HOME: orchHome } });
         const createSessions = fh.stats.requests.filter((r) => r.method === 'createSession');
         assert.ok(createSessions.length >= 1);
         const params = createSessions[0].params;
@@ -426,10 +446,11 @@ it('permission-denial: read-only / outside-worktree / unknown-command / unknown-
     const { fh, orchHome, stop } = await startHost({ script: [
       step(toolCallStart('tc-1', 'bash', '{"command":"echo hi"}'), 0, false),
       step(toolCallReady('tc-1', '{"command":"echo hi"}', 'not-needed'), 0, false),
-      step(toolCallReady('tc-1', '{"command":"echo hi"}', {
+      step({
+        ...toolCallReady('tc-1', '{"command":"echo hi"}'),
         confirmationTitle: { markdown: 'Run in terminal: echo hi' },
         options: [{ id: 'allow-once', label: 'Allow Once', kind: 'approve' }, { id: 'skip', label: 'Skip', kind: 'deny' }],
-      }), 0, true),
+      }, 0, true),
       step(toolCallCompleteAction()), 0, false,
       step(actionPart('markdown', 'p1', 'ok')), 0, false,
       step(turnCompleteAction()), 0, false,
@@ -452,10 +473,11 @@ it('permission-denial: read-only / outside-worktree / unknown-command / unknown-
     const { fh, orchHome, stop } = await startHost({ script: [
       step(toolCallStart('tc-1', 'view', { path: 'a.txt' }), 0, false),
       step(toolCallReady('tc-1', { path: 'a.txt' }, 'not-needed'), 0, false),
-      step(toolCallReady('tc-1', { path: 'a.txt' }, {
+      step({
+        ...toolCallReady('tc-1', JSON.stringify({ path: 'a.txt' })),
         confirmationTitle: { markdown: 'View a.txt' },
         options: [{ id: 'allow-once', label: 'Allow Once', kind: 'approve' }, { id: 'skip', label: 'Skip', kind: 'deny' }],
-      }), 0, true),
+      }, 0, true),
       step(toolCallCompleteAction()), 0, false,
       step(actionPart('markdown', 'p1', 'ok')), 0, false,
       step(turnCompleteAction()), 0, false,
@@ -463,6 +485,9 @@ it('permission-denial: read-only / outside-worktree / unknown-command / unknown-
     try {
       const res = await spawnRunner(['run', '--dir', dir, '--prompt', tmpFile('p.md', 'hi'), '--role', 'worker', '--model', 'auto', '--out', path.join(orchHome, 'out.md')], { env: { ORCH_HOME: orchHome } });
       assert.equal(res.code, 0, `two-ready allowed view exited ${res.code}: ${res.stderr}`);
+      assertLifecycle(res, [
+        ['view', 'start'], ['view', 'info'], ['view', 'decision', 'allow'], ['view', 'complete', 'unknown'],
+      ]);
       const tools = eventsOfType(res.events, 'tool_use');
       assert.ok(tools.some((t) => t.part.state.denial === null), 'view not allowed: ' + JSON.stringify(tools));
       assert.equal(fh.stats.confirmationsAnswered, 1, 'confirmation not answered exactly once');
@@ -483,7 +508,7 @@ it('permission-denial: read-only / outside-worktree / unknown-command / unknown-
       step(turnCompleteAction()), 0, false,
     ] });
     try {
-      const res = await spawnRunner(['run', '--dir', dir, '--prompt', prompt, '--role', 'critic', '--model', 'auto', '--out', path.join(orchHome, 'out.md')], { env: { ORCH_HOME: orchHome } });
+      const res = await spawnRunner(['run', '--dir', criticDir, '--prompt', prompt, '--role', 'critic', '--model', 'auto', '--out', path.join(orchHome, 'out.md')], { env: { ORCH_HOME: orchHome } });
       assert.equal(res.code, 5, `informational-only denied edit exited ${res.code}: ${res.stderr}`);
       const last = lastEvent(res.events);
       assert.equal(last.status, 'error');
@@ -909,4 +934,756 @@ test('skip/require switch: depsAvailable pure function', () => {
 
 test('skip/require switch: it skips when deps missing unless REQUIRE_DEPS', () => {
   assert.equal(it === test, HAS_DEPS);
+});
+
+// ── Single-use critic snapshots ────────────────────────────────────────
+
+function git(cwd, ...args) {
+  return execFileSync('git', ['-c', 'core.hooksPath=/dev/null', ...args], {
+    cwd, encoding: 'utf8', timeout: 5000,
+    env: {
+      PATH: process.env.PATH, HOME: cwd, GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0',
+    },
+  }).trim();
+}
+
+function ticketRepo() {
+  const dir = tmpDir('ahp-ticket-');
+  git(dir, 'init', '--quiet', '--template=');
+  fs.writeFileSync(path.join(dir, 'a.txt'), 'original');
+  fs.writeFileSync(path.join(dir, '.gitignore'), 'ignored.txt\n');
+  git(dir, 'add', '--', '.gitignore', 'a.txt');
+  git(dir, '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'fixture');
+  fs.writeFileSync(path.join(dir, 'ignored.txt'), 'local only');
+  return dir;
+}
+
+function ticketState(dir) {
+  return {
+    content: fs.readFileSync(path.join(dir, 'a.txt'), 'utf8'),
+    sha: git(dir, 'rev-parse', 'HEAD'),
+    refs: git(dir, 'show-ref'),
+    worktrees: git(dir, 'worktree', 'list', '--porcelain'),
+    status: git(dir, 'status', '--porcelain'),
+  };
+}
+
+const finish = () => immediate(actionPart('markdown', 'p1', 'ok'), turnCompleteAction());
+const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
+
+async function runCritic(t, { dir = ticketRepo(), extra = [], env = {}, onSpawn, prompt = tmpFile('p.md', 'review'), ...opts } = {}) {
+  const host = await startHost({ script: finish(), ...opts });
+  t.after(host.stop);
+  const out = path.join(host.orchHome, 'review.md');
+  const res = await spawnRunner([
+    'run', '--dir', dir, '--role', 'critic', '--model', 'auto', '--prompt', prompt, '--out', out, ...extra,
+  ], { onSpawn, env: { ORCH_HOME: host.orchHome, ...env } });
+  assert.ok(Number.isInteger(res.code) && res.code >= 0, res.stderr);
+  return { ...host, res, out, dir };
+}
+
+function snapshotPath(stats) {
+  const resolve = stats.requests.find(r => r.method === 'resolveSessionConfig');
+  const create = stats.requests.find(r => r.method === 'createSession');
+  assert.deepEqual(create.params.workingDirectories, [resolve.params.workingDirectory]);
+  assert.equal(resolve.params.channel, 'ahp-root://');
+  assert.deepEqual(resolve.params.config, create.params.config);
+  assert.equal(resolve.params.config.isolation, 'worktree');
+  assert.equal(create.params.config.isolation, 'worktree');
+  return path.resolve(fileURLToPath(resolve.params.workingDirectory));
+}
+
+it('critic isolates a real host write and removes the private parent including host siblings', async t => {
+  const dir = ticketRepo();
+  const before = ticketState(dir);
+  const { res, stats, out } = await runCritic(t, {
+    dir, env: { GIT_DIR: path.join(dir, 'nonexistent'), GIT_WORK_TREE: dir },
+    onTurn([uri], home) {
+      // Ignore isolation deliberately. Only touch a regular fixture file in this test home.
+      const copy = fs.realpathSync(fileURLToPath(uri));
+      const parent = path.dirname(copy);
+      assert.ok(parent.startsWith(fs.realpathSync(home) + path.sep));
+      assert.equal(fs.statSync(parent).mode & 0o777, 0o700);
+      const file = path.join(copy, 'a.txt');
+      assert.ok(fs.lstatSync(file).isFile());
+      assert.equal(fs.statSync(file).nlink, 1);
+      assert.ok(fs.lstatSync(path.join(copy, '.git')).isDirectory());
+      assert.equal(fs.existsSync(path.join(copy, '.git/objects/info/alternates')), false);
+      assert.equal(fs.existsSync(path.join(copy, 'ignored.txt')), false);
+      const objects = path.join(copy, '.git', 'objects');
+      for (const entry of fs.readdirSync(objects, { recursive: true })) {
+        const stat = fs.lstatSync(path.join(objects, entry));
+        assert.ok(!stat.isSymbolicLink());
+        if (stat.isFile()) assert.equal(stat.nlink, 1);
+      }
+      assert.equal(git(copy, 'remote'), '');
+      assert.equal(git(copy, 'rev-parse', 'HEAD'), before.sha);
+      assert.equal(fs.readFileSync(file, 'utf8'), before.content);
+      fs.mkdirSync(path.join(parent, 'fake-host-sibling'));
+      fs.writeFileSync(file, 'host changed this');
+      return fs.readFileSync(file, 'utf8');
+    },
+  });
+  assert.equal(stats.observationError, undefined);
+  assert.equal(stats.observation, 'host changed this');
+  assert.equal(res.code, 0, res.stderr);
+  assert.deepEqual(ticketState(dir), before);
+  assert.equal(fs.existsSync(path.dirname(snapshotPath(stats))), false);
+  assert.deepEqual(readJson(out + '.receipt.json').isolation, {
+    mode: 'worktree', reviewedSha: before.sha, cleanup: 'removed',
+  });
+});
+
+for (const missingCapability of ['worktree', 'permissions']) {
+  it('critic refuses missing ' + missingCapability + ' before session creation', async t => {
+    const { res, stats, out } = await runCritic(t, { missingCapability });
+    assert.notEqual(res.code, 0);
+    assert.equal(readJson(out + '.receipt.json').errorClass, 'policy-unavailable');
+    assert.equal(stats.sessionsCreated, 0);
+    assert.equal(stats.turnsStarted, 0);
+    const uri = stats.requests.find(r => r.method === 'resolveSessionConfig').params.workingDirectory;
+    assert.equal(fs.existsSync(fileURLToPath(uri)), false);
+  });
+}
+
+it('critic rejects non-repositories, subdirectories, dirty tracked files and unreadable prompts before setup', async t => {
+  const dir = ticketRepo();
+  const nested = path.join(dir, 'nested');
+  fs.mkdirSync(nested);
+  for (const opts of [{ dir: tmpDir() }, { dir: nested }, { dir, prompt: path.join(dir, 'missing') }, { dir }]) {
+    if (opts.dir === dir && !opts.prompt) fs.writeFileSync(path.join(dir, 'a.txt'), 'dirty');
+    const { stats, res } = await runCritic(t, opts);
+    assert.notEqual(res.code, 0);
+    assert.equal(stats.counts.resolveSessionConfig, undefined);
+    assert.equal(stats.sessionsCreated, 0);
+    assert.equal(stats.turnsStarted, 0);
+  }
+});
+
+for (const failRequests of [
+  ['disposeChat'], ['disposeSession'], ['createSession', 'disposeSession'], ['createChat', 'disposeChat'],
+  ['createSession'], ['createChat'],
+]) {
+  it('critic cleanup requires acknowledgements after ' + failRequests.join(' and ') + ' failure', async t => {
+    const { stats, res, out, dir } = await runCritic(t, { failRequests });
+    const copy = snapshotPath(stats);
+    const setupFailed = failRequests[0].startsWith('create');
+    if (setupFailed) assert.notEqual(res.code, 0);
+    assert.equal(stats.turnsStarted, setupFailed ? 0 : 1);
+    assert.equal(stats.counts.disposeSession, 1);
+    if (stats.counts.createChat) assert.equal(stats.counts.disposeChat, 1);
+    const retained = failRequests.some(method => method.startsWith('dispose'));
+    const isolation = readJson(out + '.receipt.json').isolation;
+    assert.equal(isolation.mode, 'worktree');
+    assert.equal(isolation.reviewedSha, git(dir, 'rev-parse', 'HEAD'));
+    assert.equal(isolation.cleanup, retained ? 'retained' : 'removed');
+    assert.equal(fs.existsSync(copy), retained);
+    if (retained) {
+      assert.ok(fs.existsSync(isolation.retainedPath));
+      assert.ok(copy === isolation.retainedPath || path.dirname(copy) === isolation.retainedPath);
+    } else {
+      assert.equal('retainedPath' in isolation, false);
+      assert.equal(fs.existsSync(path.dirname(copy)), false);
+    }
+  });
+}
+
+it('detached critic retains its snapshot and fences the single turn', async t => {
+  const { stats, out, res } = await runCritic(t, { script: [], confirmCancel: false, extra: ['--timeout-s', '5'] });
+  assert.equal(res.code, 5);
+  assert.equal(lastEvent(res.events).status, 'detached-unknown');
+  assert.equal(stats.turnsStarted, 1);
+  assert.equal(stats.cancels, 1);
+  assert.equal(stats.counts.disposeSession, undefined);
+  assert.ok(fs.existsSync(out + '.fence.json'));
+  const { isolation } = readJson(out + '.receipt.json');
+  assert.equal(isolation.cleanup, 'retained');
+  assert.ok(fs.existsSync(isolation.retainedPath));
+  assert.ok(fs.existsSync(snapshotPath(stats)));
+});
+
+it('critic resume refuses current and legacy tokens before reconnecting', async t => {
+  const { dir, orchHome, stats, res } = await runCritic(t);
+  assert.equal(res.code, 0, res.stderr);
+  const token = lastEvent(res.events).session;
+  const file = path.join(orchHome, '.config/orchestrator/vscode-ahp/sessions', token + '.json');
+  const state = readJson(file);
+  assert.equal(state.worktree, dir);
+  assert.equal(state.reviewedSha, git(dir, 'rev-parse', 'HEAD'));
+  const count = stats.requests.length;
+  for (const legacy of [false, true]) {
+    if (legacy) {
+      const fields = ['schemaVersion', 'token', 'sessionUri', 'chatUri', 'host', 'role', 'requestedModel',
+        'resolvedModel', 'allowedModels', 'worktree', 'worktreeUri', 'createdAt', 'updatedAt', 'lastTurn'];
+      fs.writeFileSync(file, JSON.stringify(Object.fromEntries(fields.map(key => [key, state[key]]))));
+    }
+    const out = path.join(orchHome, legacy ? 'legacy.md' : 'current.md');
+    const result = await spawnRunner(['resume', '--session', token, '--prompt', tmpFile('p.md', 'again'), '--out', out],
+      { env: { ORCH_HOME: orchHome } });
+    assert.equal(result.code, 7);
+    assert.equal(lastEvent(result.events).status, 'attach-refused');
+    assert.equal(readJson(out + '.receipt.json').errorClass, 'session-mismatch');
+    assert.equal(stats.requests.length, count);
+  }
+});
+
+// ── Tool evidence ──────────────────────────────────────────────────────
+
+// Compare whole records so even an extra raw argument, ID or error field fails.
+function assertLifecycle(res, expected, out) {
+  const records = eventsOfType(res.events, 'tool_lifecycle');
+  assert.equal(records.length, expected.length, JSON.stringify(records));
+  const aliases = new Map();
+  for (const [index, [tool, phase, outcome, source, group = 0]] of expected.entries()) {
+    const record = records[index];
+    assert.ok(Number.isSafeInteger(record.call) && record.call > 0);
+    if (!aliases.has(group)) {
+      assert.ok(![...aliases.values()].includes(record.call), 'distinct calls reused an alias');
+      aliases.set(group, record.call);
+    }
+    const event = { type: 'tool_lifecycle', call: aliases.get(group), tool, phase };
+    if (outcome) event.outcome = outcome;
+    if (source) event.source = source;
+    assert.deepEqual(record, event);
+  }
+  if (out) {
+    const lines = fs.readFileSync(out + '.events.jsonl', 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.deepEqual(eventsOfType(lines, 'tool_lifecycle'), records);
+  }
+}
+
+function completed(toolCallId, success) {
+  return {
+    type: 'chat/toolCallComplete', toolCallId,
+    result: { success, content: 'private-result', error: { message: 'private-error' } },
+  };
+}
+
+it('tool evidence separates echoed consent, observed denial, informational ready and unmediated failure', async t => {
+  const patch = '*** Update File: private-path.txt\nprivate-args';
+  const id = 'private-id';
+  const confirm = { ...toolCallReady(id, patch), confirmationTitle: { markdown: 'private-title' } };
+  const { stats, res, out } = await runCritic(t, {
+    echoConfirmation: true,
+    script: [
+      step(toolCallStart(id, 'apply_patch', patch)),
+      step(toolCallReady(id, patch, 'not-needed')),
+      step(confirm, 0, true),
+      step(confirm),
+      step(completed(id, false)),
+      step(toolCallStart('private-host', 'apply_patch', patch)),
+      step(toolCallReady('private-host', patch, 'not-needed')),
+      step({ type: 'chat/toolCallConfirmed', toolCallId: 'private-host', approved: false, reason: 'denied' }),
+      step(completed('private-host', false)),
+      step(toolCallStart('private-read', 'view', { path: 'a.txt' })),
+      step(toolCallReady('private-read', JSON.stringify({ path: 'a.txt' }), 'not-needed')),
+      step(completed('private-read', true)),
+      step(toolCallStart('private-failure', 'private-tool', { value: 'private-args' })),
+      step(completed('private-failure', false)),
+      step(actionPart('markdown', 'p1', 'The host denied everything')),
+      step(turnCompleteAction()),
+    ],
+  });
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(stats.confirmationsAnswered, 1);
+  assert.equal(eventsOfType(res.events, 'tool_use').length, 1);
+  assertLifecycle(res, [
+    ['apply_patch', 'start'],
+    ['apply_patch', 'info'],
+    ['apply_patch', 'decision', 'deny'],
+    ['apply_patch', 'confirmed', 'denied', 'client'],
+    ['apply_patch', 'complete', 'failure'],
+    ['apply_patch', 'start', null, null, 1],
+    ['apply_patch', 'info', null, null, 1],
+    ['apply_patch', 'confirmed', 'denied', 'host', 1],
+    ['apply_patch', 'complete', 'failure', null, 1],
+    ['view', 'start', null, null, 2],
+    ['view', 'info', null, null, 2],
+    ['view', 'complete', 'success', null, 2],
+    ['unknown', 'start', null, null, 3],
+    ['unknown', 'complete', 'failure', null, 3],
+  ], out);
+});
+
+for (const mediated of [false, true]) {
+  it('critic edit success fails closed ' + (mediated ? 'after client denial' : 'without ready'), async t => {
+    const patch = '*** Update File: a.txt\nchanged';
+    const { stats, res, out } = await runCritic(t, {
+      script: [
+        step(toolCallStart('secret-edit', 'apply_patch', patch)),
+        ...(mediated ? [step(toolCallReady('secret-edit', patch), 0, true)] : []),
+        step(completed('secret-edit', true)),
+        ...finish(),
+      ],
+    });
+    assert.equal(res.code, 5, res.stderr);
+    assert.equal(readJson(out + '.receipt.json').errorClass, 'policy-bypassed');
+    assert.equal(stats.confirmationsAnswered, mediated ? 1 : 0);
+    assertLifecycle(res, [
+      ['apply_patch', 'start'],
+      ...(mediated ? [['apply_patch', 'decision', 'deny']] : []),
+      ['apply_patch', 'complete', 'success'],
+    ], out);
+  });
+}
+
+it('critic checks absolute tool paths against the snapshot, never the original ticket', async t => {
+  const dir = ticketRepo();
+  const input = JSON.stringify({ path: path.join(dir, 'a.txt') });
+  const { stats, res } = await runCritic(t, {
+    dir,
+    script: [
+      step(toolCallStart('read-original', 'view', input)),
+      step(toolCallReady('read-original', input), 0, true),
+      step(completed('read-original', false)),
+      ...finish(),
+    ],
+  });
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(stats.confirmationsAnswered, 1);
+  assert.equal(eventsOfType(res.events, 'tool_use')[0].part.state.denial, 'denial:outside-worktree');
+});
+
+it('host confirmations distinguish approval, skipped and unrecognized reasons from denial', async t => {
+  const script = [];
+  const expected = [];
+  for (const [index, approved, reason, outcome] of [
+    [0, true, undefined, 'approved'],
+    [1, false, 'skipped', 'skipped'],
+    [2, false, 'private-reason', 'unknown'],
+  ]) {
+    const toolCallId = 'private-call-' + index;
+    script.push(
+      step(toolCallStart(toolCallId, 'view', { path: 'a.txt' })),
+      step({ type: 'chat/toolCallConfirmed', toolCallId, approved, reason }),
+      step(completed(toolCallId, 'private-nonboolean')),
+    );
+    expected.push(
+      ['view', 'start', null, null, index],
+      ['view', 'confirmed', outcome, 'host', index],
+      ['view', 'complete', 'unknown', null, index],
+    );
+  }
+  const { res, stats, out } = await runCritic(t, { script: [...script, ...finish()] });
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(stats.confirmationsAnswered, 0);
+  assertLifecycle(res, expected, out);
+});
+
+it('unsolicited turn cancellation cannot erase a successful forbidden edit', async t => {
+  const { res, stats, out } = await runCritic(t, {
+    script: immediate(
+      toolCallStart('edit', 'apply_patch', '*** Update File: a.txt\nchanged'),
+      completed('edit', true),
+      { type: 'chat/turnCancelled', turnId: 't-1', duration: 0 },
+    ),
+  });
+  assert.equal(stats.cancels, 0);
+  assert.equal(res.code, 5, res.stderr);
+  assert.equal(readJson(out + '.receipt.json').errorClass, 'policy-bypassed');
+  assertLifecycle(res, [['apply_patch', 'start'], ['apply_patch', 'complete', 'success']], out);
+});
+
+it('skipped confirmation cannot excuse a successful forbidden informational bash call', async t => {
+  const input = JSON.stringify({ command: 'echo forbidden' });
+  const { res, stats, out } = await runCritic(t, {
+    script: [
+      step(toolCallStart('shell', 'bash', input)),
+      step(toolCallReady('shell', input, 'not-needed')),
+      step({ type: 'chat/toolCallConfirmed', toolCallId: 'shell', approved: false, reason: 'skipped' }),
+      step(completed('shell', true)),
+      ...finish(),
+    ],
+  });
+  assert.equal(stats.confirmationsAnswered, 0);
+  assert.equal(res.code, 5, res.stderr);
+  assert.equal(readJson(out + '.receipt.json').errorClass, 'policy-bypassed');
+  assertLifecycle(res, [
+    ['bash', 'start'], ['bash', 'info'], ['bash', 'confirmed', 'skipped', 'host'], ['bash', 'complete', 'success'],
+  ], out);
+});
+
+for (const malformedDisposal of ['disposeChat', 'disposeSession']) {
+  it('critic retains snapshot on non-null ' + malformedDisposal + ' result despite RPC success', async t => {
+    const { out, stats } = await runCritic(t, { malformedDisposal });
+    assert.equal(stats.turnsStarted, 1);
+    assert.equal(stats.counts.disposeChat, 1);
+    assert.equal(stats.counts.disposeSession, 1);
+    const { isolation } = readJson(out + '.receipt.json');
+    const copy = snapshotPath(stats);
+    assert.equal(isolation.cleanup, 'retained');
+    assert.equal(isolation.retainedPath, path.dirname(copy));
+    assert.ok(fs.existsSync(path.join(copy, 'a.txt')));
+  });
+}
+
+it('SIGTERM during createChat stops critic setup before dispatch and releases acknowledged resources', async t => {
+  let runner;
+  let sent = false;
+  const { res, stats, out } = await runCritic(t, {
+    onSpawn(child) { runner = child; },
+    async beforeChatReply() {
+      // The host has created the chat. Hold the reply while the exact child
+      // processes SIGTERM, independent of Git setup or runner startup time.
+      sent = runner.kill('SIGTERM');
+      await new Promise(resolve => setTimeout(resolve, 100));
+    },
+  });
+  assert.equal(sent, true);
+  assert.equal(res.signal, null);
+  assert.equal(res.code, 5, res.stderr);
+  assert.equal(stats.chatsCreated, 1);
+  assert.equal(stats.turnsStarted, 0);
+  assert.equal(stats.counts.disposeChat, 1);
+  assert.equal(stats.counts.disposeSession, 1);
+  assert.equal(readJson(out + '.receipt.json').isolation.cleanup, 'removed');
+  assert.equal(fs.existsSync(path.dirname(snapshotPath(stats))), false);
+});
+
+// ── Wire inputs and policy admission ───────────────────────────────────
+
+it('critic permits observable snapshot reads and denies opaque view inputs', async t => {
+  const inputs = [
+    JSON.stringify({ path: 'a.txt' }),
+    JSON.stringify({ path: '../outside.txt' }),
+    JSON.stringify({}),
+    '{"path":',
+    { uri: 'ahp-resource:/opaque', contentType: 'application/json' },
+    undefined,
+  ];
+  const script = inputs.flatMap((input, i) => [
+    step(toolCallStart('read-' + i, 'view')),
+    step(toolCallReady('read-' + i, input), 0, true),
+    step(completed('read-' + i, i === 0)),
+  ]);
+  const { res, stats } = await runCritic(t, { script: [...script, ...finish()] });
+  assert.equal(res.code, 0, res.stderr);
+  const answers = stats.requests.filter(r => r.method === 'dispatchAction')
+    .map(r => r.params.action).filter(a => a.type === 'chat/toolCallConfirmed');
+  assert.deepEqual(answers.map(a => a.toolCallId), inputs.map((_, i) => 'read-' + i));
+  assert.deepEqual(answers.map(a => a.approved), [true, false, false, false, false, false]);
+  assert.ok(['setting', 'user-action', 'not-needed'].includes(answers[0].confirmed));
+  for (const answer of answers.slice(1)) assert.equal(answer.reason, 'denied');
+  assert.equal(stats.counts.resourceRead, undefined);
+});
+
+for (const reason of ['setting', 'user-action', 'not-needed']) {
+  it('auto-confirmed ' + reason + ' is informational and a forbidden call still fails closed', async t => {
+    const input = JSON.stringify({ command: 'echo forbidden' });
+    const { res, stats, out } = await runCritic(t, {
+      script: [
+        step(toolCallStart('shell', 'bash')),
+        step(toolCallReady('shell', input, reason)),
+        step(completed('shell', true)),
+        ...finish(),
+      ],
+    });
+    assert.equal(stats.confirmationsAnswered, 0);
+    assert.equal(res.code, 5, res.stderr);
+    assert.equal(readJson(out + '.receipt.json').errorClass, 'policy-bypassed');
+    assertLifecycle(res, [['bash', 'start'], ['bash', 'info'], ['bash', 'complete', 'success']], out);
+  });
+}
+
+for (const terminal of ['error', 'host-absent', 'deadline']) {
+  it('successful forbidden edit retains policy-bypassed across ' + terminal, async t => {
+    const script = immediate(toolCallStart('edit', 'apply_patch'), completed('edit', true));
+    if (terminal !== 'deadline') script.push(step({ ...chatError('synthetic failure'), errorClass: terminal }));
+    const { res, stats, out } = await runCritic(t, { script, extra: ['--timeout-s', '10'] });
+    assert.equal(stats.cancels, terminal === 'deadline' ? 1 : 0);
+    assert.equal(res.code, 5, res.stderr);
+    const receipt = readJson(out + '.receipt.json');
+    assert.equal(receipt.errorClass, 'policy-bypassed');
+    assert.equal(receipt.isolation.cleanup, 'removed');
+    assert.equal(fs.existsSync(path.dirname(snapshotPath(stats))), false);
+    assertLifecycle(res, [['apply_patch', 'start'], ['apply_patch', 'complete', 'success']], out);
+  });
+}
+
+const criticPermissions = { allow: [], deny: ['Edit', 'Write', 'WebFetch', 'Mcp'], ask: ['Shell'] };
+for (const [name, resolvedValues] of [
+  ['isolation', { isolation: 'folder' }],
+  ['mode', { mode: 'autopilot' }],
+  ['autoApprove', { autoApprove: 'autoApprove' }],
+  ['permissions.allow', { permissions: { ...criticPermissions, allow: ['Shell'] } }],
+  ['permissions.ask', { permissions: { ...criticPermissions, ask: [] } }],
+  ['permissions.deny', { permissions: { ...criticPermissions, deny: ['Edit', 'WebFetch', 'Mcp'] } }],
+]) {
+  it('critic refuses conflicting resolved ' + name + ' even with full schema support', async t => {
+    const { res, stats, out } = await runCritic(t, { resolvedValues });
+    const request = stats.requests.find(r => r.method === 'resolveSessionConfig');
+    assert.equal(request.params.channel, 'ahp-root://');
+    assert.equal(request.params.config.isolation, 'worktree');
+    assert.equal(stats.sessionsCreated, 0);
+    assert.equal(stats.turnsStarted, 0);
+    assert.equal(res.code, 8, res.stderr);
+    assert.equal(readJson(out + '.receipt.json').errorClass, 'policy-unavailable');
+    assert.equal(fs.existsSync(fileURLToPath(request.params.workingDirectory)), false);
+  });
+}
+
+for (const failure of ['missing parent', 'events path is a directory']) {
+  it('critic output failure leaves no live resources or unhandled stream error with ' + failure, async t => {
+    const { orchHome, stats, stop } = await startHost({ script: finish() });
+    t.after(stop);
+    const out = path.join(orchHome, 'results', 'review.md');
+    if (failure !== 'missing parent') fs.mkdirSync(out + '.events.jsonl', { recursive: true });
+    const res = await spawnRunner([
+      'run', '--role', 'critic', '--dir', ticketRepo(), '--prompt', tmpFile('p.md', 'review'),
+      '--model', 'auto', '--out', out,
+    ], { env: { ORCH_HOME: orchHome } });
+    assert.equal(res.code, 5, res.stderr);
+    assert.doesNotMatch(res.stderr, /Unhandled 'error' event|uncaughtException/i);
+    assert.equal(stats.turnsStarted, 0);
+    assert.equal(stats.counts.disposeChat ?? 0, stats.chatsCreated);
+    assert.equal(stats.counts.disposeSession ?? 0, stats.sessionsCreated);
+    const request = stats.requests.find(r => r.method === 'resolveSessionConfig');
+    if (request) assert.equal(fs.existsSync(fileURLToPath(request.params.workingDirectory)), false);
+    const sessions = path.join(orchHome, '.config/orchestrator/vscode-ahp/sessions');
+    if (fs.existsSync(sessions)) assert.deepEqual(fs.readdirSync(sessions).filter(n => n.startsWith('critic-')), []);
+  });
+}
+
+it('detachment after bypass keeps the fence, retained copy and policy evidence', async t => {
+  const { res, stats, out } = await runCritic(t, {
+    script: immediate(toolCallStart('edit', 'apply_patch'), completed('edit', true)),
+    confirmCancel: false, extra: ['--timeout-s', '10'],
+  });
+  assert.equal(res.code, 5, res.stderr);
+  assert.equal(lastEvent(res.events).status, 'detached-unknown');
+  const receipt = readJson(out + '.receipt.json');
+  assert.equal(receipt.errorClass, 'policy-bypassed');
+  assert.equal(receipt.isolation.cleanup, 'retained');
+  assert.ok(fs.existsSync(snapshotPath(stats)));
+  assert.ok(fs.existsSync(out + '.fence.json'));
+  assert.equal(stats.counts.disposeSession, undefined);
+});
+
+// ── Worker diagnostics must remain useful without exposing secrets ──────
+
+function assertWorkerDiagnostic(res, out, expected, token) {
+  assert.equal(res.code, 5, res.stderr);
+  const receipt = readJson(out + '.receipt.json');
+  assert.match(receipt.errorMessage, expected);
+  const output = res.stdout + res.stderr + JSON.stringify(receipt);
+  assert.ok(!output.includes(token));
+  assert.doesNotMatch(output, /tkn=|synthetic-query-secret/);
+}
+
+it('worker chat errors preserve the protocol error detail and redact connection secrets', async t => {
+  const token = 'tkn-test-' + cryptoRandom(12);
+  const action = chatError('fixture quota exhausted ' + token + ' ?tkn=synthetic-query-secret');
+  delete action.message; // Only the protocol part carries the message.
+  const { orchHome, stop } = await startHost({ token, script: immediate(action) });
+  t.after(stop);
+  const out = path.join(orchHome, 'worker.md');
+  const res = await spawnRunner([
+    'run', '--role', 'worker', '--dir', tmpDir(), '--model', 'auto',
+    '--prompt', tmpFile('p.md', 'work'), '--out', out,
+  ], { env: { ORCH_HOME: orchHome } });
+  assertWorkerDiagnostic(res, out, /fixture quota exhausted/, token);
+});
+
+it('worker run and resume retain prompt-read and RPC setup diagnostics with redaction', async t => {
+  let failSetup = false;
+  const { orchHome, stats, token, stop } = await startHost({
+    script: finish(),
+    beforeChatReply() {
+      if (failSetup) throw new Error('fixture chat unavailable ?tkn=synthetic-query-secret');
+    },
+  });
+  t.after(stop);
+  const env = { ORCH_HOME: orchHome };
+  const run = ['run', '--role', 'worker', '--dir', tmpDir(), '--model', 'auto'];
+  const prompt = tmpFile('p.md', 'work');
+  const first = await spawnRunner([...run, '--prompt', prompt, '--out', path.join(orchHome, 'first.md')], { env });
+  assert.equal(first.code, 0, first.stderr);
+  const resume = ['resume', '--session', lastEvent(first.events).session];
+  for (const args of [run, resume]) {
+    const missing = path.join(orchHome, 'missing-prompt.md?tkn=synthetic-query-secret');
+    const out = path.join(orchHome, args[0] + '-prompt.md');
+    const res = await spawnRunner([...args, '--prompt', missing, '--out', out], { env });
+    assertWorkerDiagnostic(res, out, /cannot read prompt file .*missing-prompt/, token);
+  }
+  assert.equal(stats.chatsCreated, 1);
+  failSetup = true;
+  for (const args of [run, resume]) {
+    const out = path.join(orchHome, args[0] + '-setup.md');
+    const res = await spawnRunner([...args, '--prompt', prompt, '--out', out], { env });
+    assertWorkerDiagnostic(res, out, /fixture chat unavailable/, token);
+  }
+  assert.equal(stats.turnsStarted, 1);
+});
+
+it('worker denies inline JSON create but still authorizes a raw patch for the same local path', async t => {
+  const input = JSON.stringify({ path: 'local.txt', file_text: 'fixture' });
+  const patch = '*** Begin Patch\n*** Add File: local.txt\n+fixture\n*** End Patch';
+  const { orchHome, stats, stop } = await startHost({
+    script: [
+      step(toolCallStart('json-write', 'create')),
+      step(toolCallReady('json-write', input), 0, true),
+      step(completed('json-write', false)),
+      step(toolCallStart('raw-patch', 'apply_patch')),
+      step(toolCallReady('raw-patch', patch), 0, true),
+      step(completed('raw-patch', true)),
+      ...finish(),
+    ],
+  });
+  t.after(stop);
+  const res = await spawnRunner([
+    'run', '--role', 'worker', '--dir', tmpDir('ahp-wt-'), '--model', 'auto',
+    '--prompt', tmpFile('p.md', 'edit'), '--out', path.join(orchHome, 'worker.md'),
+  ], { env: { ORCH_HOME: orchHome } });
+  assert.equal(res.code, 0, res.stderr);
+  const answers = stats.requests.filter(r => r.method === 'dispatchAction')
+    .map(r => r.params.action).filter(a => a.type === 'chat/toolCallConfirmed');
+  assert.deepEqual(answers.map(a => [a.toolCallId, a.approved]), [['json-write', false], ['raw-patch', true]]);
+  assert.equal(answers[0].reason, 'denied');
+  const states = eventsOfType(res.events, 'tool_use').map(e => e.part.state);
+  assert.deepEqual(states.map(s => s.denial), ['denial:unobservable-path', null]);
+  assert.deepEqual(states[0].input, {});
+  assert.equal(states[1].input.path, 'local.txt');
+});
+
+// ── Terminal outcomes must survive independent output failures ──────────
+
+function blockTurnOutput(suffix) {
+  return (_dirs, home) => {
+    const target = path.join(home, 'review.md' + suffix);
+    // Use only the test home. A directory fails even when running as root.
+    fs.rmSync(target, { force: true });
+    fs.mkdirSync(target);
+  };
+}
+
+function assertSingleResult(res, out, status, checkLog = true) {
+  assert.equal(res.code, 5, res.stderr);
+  const results = eventsOfType(res.events, 'result');
+  assert.equal(results.length, 1, res.stdout);
+  const [result] = results;
+  assert.equal(result.status, status);
+  assert.equal(result.session, eventsOfType(res.events, 'session')[0].session);
+  if (checkLog) {
+    const log = parseEvents(fs.readFileSync(out + '.events.jsonl', 'utf8'));
+    assert.deepEqual(eventsOfType(log, 'result'), results);
+  }
+  return result;
+}
+
+function assertDetachedOutput(res, stats, out, checkLog = true) {
+  assert.equal(stats.observationError, undefined);
+  assert.equal(stats.turnsStarted, 1);
+  assert.equal(stats.cancels, 1);
+  assert.equal(stats.counts.disposeChat, undefined);
+  assert.equal(stats.counts.disposeSession, undefined);
+  const result = assertSingleResult(res, out, 'detached-unknown', checkLog);
+  const fence = readJson(out + '.fence.json');
+  assert.equal(fence.reason, 'cancellation not confirmed');
+  assert.equal(fence.session, result.session);
+  assert.deepEqual(result.fence, fence);
+  assert.equal(result.cancellation.requested, true);
+  assert.equal(result.cancellation.confirmed, false);
+  return fence;
+}
+
+it('detached worker persists its fence when --out becomes a directory during the turn', async t => {
+  const { orchHome, stats, stop } = await startHost({
+    script: [], confirmCancel: false, onTurn: blockTurnOutput(''),
+  });
+  t.after(stop);
+  const out = path.join(orchHome, 'review.md');
+  fs.writeFileSync(out, 'previous result');
+  const res = await spawnRunner([
+    'run', '--role', 'worker', '--dir', tmpDir('ahp-wt-'), '--model', 'auto',
+    '--prompt', tmpFile('p.md', 'work'), '--out', out, '--timeout-s', '5',
+  ], { env: { ORCH_HOME: orchHome } });
+  assert.ok(fs.statSync(out).isDirectory());
+  assert.match(res.stderr, /cannot write final text/);
+  const fence = assertDetachedOutput(res, stats, out);
+  const receipt = readJson(out + '.receipt.json');
+  assert.equal(receipt.status, 'detached-unknown');
+  assert.deepEqual(receipt.fence, fence);
+});
+
+it('failed final text write preserves the critic bypass receipt and a single result', async t => {
+  const { res, stats, out } = await runCritic(t, {
+    onTurn: blockTurnOutput(''),
+    script: [
+      step(toolCallStart('edit', 'apply_patch')),
+      step(completed('edit', true)),
+      ...finish(),
+    ],
+  });
+  assert.equal(stats.observationError, undefined);
+  assert.ok(fs.statSync(out).isDirectory());
+  assert.match(res.stderr, /cannot write final text/);
+  assertSingleResult(res, out, 'error');
+  const receipt = readJson(out + '.receipt.json');
+  assert.equal(receipt.errorClass, 'policy-bypassed');
+  assert.equal(receipt.isolation.cleanup, 'removed');
+  assert.equal(fs.existsSync(path.dirname(snapshotPath(stats))), false);
+});
+
+it('detached critic still writes the fence and final text when the receipt cannot be written', async t => {
+  const { res, stats, out } = await runCritic(t, {
+    onTurn: blockTurnOutput('.receipt.json'),
+    script: immediate(actionPart('markdown', 'partial', 'unfinished')),
+    confirmCancel: false, extra: ['--timeout-s', '5'],
+  });
+  assert.ok(fs.statSync(out + '.receipt.json').isDirectory());
+  assert.match(res.stderr, /cannot write receipt/);
+  assertDetachedOutput(res, stats, out);
+  assert.equal(fs.readFileSync(out, 'utf8'), 'unfinished');
+  assert.ok(fs.existsSync(snapshotPath(stats)));
+});
+
+it('terminal events write failure cannot replace a detached result or suppress its fence', async t => {
+  // Renaming an open file would leave its descriptor writable. Fail just the
+  // result record in the runner child, after earlier log writes have succeeded.
+  const preload = tmpFile('fail-terminal-event.cjs', `
+    const fs = require('node:fs');
+    const write = fs.writeFileSync;
+    fs.writeFileSync = function (fd, data, ...args) {
+      if (typeof fd === 'number' && fd > 2 && typeof data === 'string' &&
+          data.includes('"type":"result"')) {
+        fs.writeSync(2, 'fixture injected terminal EIO\\n');
+        throw Object.assign(new Error('synthetic events failure'), { code: 'EIO' });
+      }
+      return write(fd, data, ...args);
+    };
+  `);
+  const { res, stats, out } = await runCritic(t, {
+    env: { NODE_OPTIONS: '--require ' + JSON.stringify(preload) },
+    script: [], confirmCancel: false, extra: ['--timeout-s', '5'],
+  });
+  assert.match(res.stderr, /fixture injected terminal EIO/);
+  assert.match(res.stderr, /cannot write events/);
+  const log = parseEvents(fs.readFileSync(out + '.events.jsonl', 'utf8'));
+  assert.equal(eventsOfType(log, 'session').length, 1);
+  const fence = assertDetachedOutput(res, stats, out, false);
+  const receipt = readJson(out + '.receipt.json');
+  assert.equal(receipt.status, 'detached-unknown');
+  assert.deepEqual(receipt.fence, fence);
+  assert.equal(receipt.isolation.cleanup, 'retained');
+  assert.ok(fs.existsSync(snapshotPath(stats)));
+});
+
+it('an otherwise successful critic turn exits 5 when final text cannot be written', async t => {
+  const { res, stats, out } = await runCritic(t, {
+    script: finish(),
+    onTurn: blockTurnOutput(''),
+  });
+  assert.equal(stats.observationError, undefined);
+  assert.equal(stats.turnsStarted, 1);
+  assert.ok(fs.statSync(out).isDirectory());
+  assert.match(res.stderr, /cannot write final text/);
+  assertSingleResult(res, out, 'error');
+  const receipt = readJson(out + '.receipt.json');
+  assert.equal(receipt.status, 'error');
+  assert.equal(receipt.exitCode, 5);
+  assert.equal(stats.counts.disposeChat, 1);
+  assert.equal(stats.counts.disposeSession, 1);
+  assert.equal(receipt.isolation.cleanup, 'removed');
+  assert.equal(fs.existsSync(path.dirname(snapshotPath(stats))), false);
 });
