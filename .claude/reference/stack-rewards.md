@@ -1,7 +1,7 @@
 # Technology Stack — Rewards/Tier System
 
-GSD research output for the agent rewards tier feature. Reference this when implementing
-or modifying the rewards engine (`core/rewards_engine.py`).
+Historical design notes. For the shipped implementation see `core/reward_system.py` and
+`core/rewards_config.py`. The sample code and storage layout below describe the proposal.
 
 ## Context: This Is an Additive Feature, Not a New Stack
 ## Recommended Stack
@@ -37,7 +37,7 @@ or modifying the rewards engine (`core/rewards_engine.py`).
 # If not present:
 ## Architectural Patterns for This Feature
 ### Pattern 1: Tier as a Computed Projection, Not Stored State
-# core/rewards_engine.py
+# Proposed rewards engine
 # In-memory cache: {agent_id: (tier, computed_at)}
 ### Pattern 2: Frozen Dataclass Tier Limits
 ### Pattern 3: Semaphore-per-Agent with Swap-on-Promotion

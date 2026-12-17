@@ -76,7 +76,7 @@ Updated automatically by the learning engine and manually by developers.
 - Skills are directories with `SKILL.md` files containing YAML frontmatter
 - Frontmatter fields: `name`, `description`, `always`, `task_types`, `requirements_bins`
 - `always: true` skills load for every task — use sparingly
-- `task_types` matches against `TaskType` enum values in `core/task_queue.py`
+- `task_types` matches against `TaskType` enum values in `core/task_types.py`
 - Skills in `builtins/` ship with Frood; `workspace/` skills are user-created
 - The loader parses YAML without PyYAML — uses a simple regex-based parser
 
