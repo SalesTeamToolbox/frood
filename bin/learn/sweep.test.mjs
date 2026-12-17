@@ -402,7 +402,7 @@ test("coverage: timeline-bounds from/to equal source re-read on sweep fixture", 
     const untilMs = Date.parse(until);
     const repos = [path.join(home, "repo")];
     const skip = (p) => isExcluded({ file: p }, { includeScratch: false, metaExclusions: [] });
-    const sources = [
+    const sources = withEnv("HOME", home, () => [
       { source: "cc", events: ccEvents, path: claudeProjectsDir() },
       { source: "oc", events: ocEvents, path: opencodeDb() },
       { source: "peer", events: peerEvents, path: mailboxDb() },
@@ -410,7 +410,7 @@ test("coverage: timeline-bounds from/to equal source re-read on sweep fixture", 
       { source: "desk", events: deskEvents, path: path.join(orchRoot(), "desk-daemon", "escalations.jsonl") },
       { source: "board", events: (opts) => boardEvents({ repos, ...opts }), path: path.join(repos[0], ".opencode", "board", "tickets") },
       { source: "receipt", events: receiptsEvents, path: path.join(orchRoot(), "streams") },
-    ];
+    ]);
     // New: runSweep computes from/to from the timeline it already built.
     const out = withEnv("HOME", home, () => runSweep({ since, until }));
     // Old: coverage re-reads every source (no fromTo -> re-read branch).

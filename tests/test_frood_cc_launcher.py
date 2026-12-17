@@ -622,11 +622,17 @@ def test_no_arg_defaults_to_all(monkeypatch, capsys):
     monkeypatch.setattr(
         launcher,
         "preflight",
-        lambda mode, token, no_check: {"go-claude/kimi-k3", "go-claude/glm-5.3-flash", "go-claude/deepseek-v4.1-flash"},
+        lambda mode, token, no_check: {
+            "go-claude/kimi-k3",
+            "go-claude/glm-5.3-flash",
+            "go-claude/deepseek-v4.1-flash",
+        },
     )
     monkeypatch.setattr(launcher, "fetch_routes", lambda token: {})
     monkeypatch.setattr(launcher, "find_claude", lambda env: "/usr/bin/claude")
-    monkeypatch.setattr(launcher, "launch_here", lambda *a, **k: (_ for _ in ()).throw(SystemExit(0)))
+    monkeypatch.setattr(
+        launcher, "launch_here", lambda *a, **k: (_ for _ in ()).throw(SystemExit(0))
+    )
     with pytest.raises(SystemExit) as exc:
         launcher.main([])
     assert exc.value.code == 0
@@ -968,3 +974,13 @@ def test_command_file_contents():
     for bad in ("takeover", "/llm/v1"):
         assert bad not in text, bad
     assert "frood-cc-launcher.py" in text
+
+
+@pytest.mark.parametrize("url", ["file:///example", "ftp://example.org", "http:///missing-host"])
+def test_preflight_requires_http_gateway(url, monkeypatch):
+    monkeypatch.setattr(
+        launcher.urllib.request, "build_opener", lambda *args: pytest.fail("network")
+    )
+    status, data, error = launcher._fetch_json(url, {})
+    assert status is data is None
+    assert error
