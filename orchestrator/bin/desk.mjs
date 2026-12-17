@@ -107,7 +107,7 @@ import crypto from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
-import { appendAck, appendEvent, atomicWrite, listStreams, migrate, noteStream, orchRoot, readAckLines, readEvents, readStream, streamsDir, unhandled } from "./handoff.mjs";
+import { appendAck, appendEvent, atomicWrite, listStreams, migrate, noteStream, orchRoot, readAckLines, readEvents, readStream, streamInScope, streamsDir, unhandled } from "./handoff.mjs";
 import { gate } from "./verdict-gate.mjs";
 import { checkScope, diffFrom, matchAny } from "./scope-check.mjs";
 import { workerOutcome } from "./outcome.mjs";
@@ -2066,7 +2066,7 @@ function handleStartResult(attempt, code, signal, stdout, stderr, rowSnapshot) {
 }
 
 function codexStart(row) {
-  return codexStream(readStream(row.stream)) || codexTicket(boardTicketFor(row));
+  return codexStream(readStream(row.stream)) || codexDeskTicket(row);
 }
 
 export async function sweepStartQueue(ctx) {
@@ -2295,16 +2295,37 @@ export function codexTicket(ticket) {
     ticket.rounds.some((r) => r?.critic?.source === "codex" || r?.critic?.fenced_source === "codex"));
 }
 
+// The event stream may be an alias. The ticket stream can already be leased
+// before board claim, and a slug alone is not unique across repositories.
+export function codexLease(repo, name) {
+  if (!name || typeof repo !== "string" || !repo) return null;
+  const stream = readStream(name);
+  if (stream?.held_by !== "codex") return null;
+  try {
+    return streamInScope(stream, fs.realpathSync(repo)) ? stream : null;
+  } catch {
+    return null;
+  }
+}
+
+function codexDeskTicket(ticket, board = boardTicketFor(ticket)) {
+  return codexTicket(board) || Boolean(codexLease(ticket?.repo, ticket?.ticket));
+}
+
 function codexStream(s) {
   return s?.held_by === "codex" || (s?.repo && codexTicket(boardTicketFor({ repo: s.repo, ticket: s.name })));
 }
 
 function codexRun(events, run) {
-  return codexTicketFile(events.get(`run:${run}:queued`)?.ticket);
+  const queued = events.get(`run:${run}:queued`);
+  if (queued?.ticket) return codexTicketFile(queued.ticket);
+  // Legacy events may only carry the output next to ticket.json.
+  const out = queued?.out || events.get(`run:${run}:done`)?.out || events.get(`run:${run}:dead`)?.out;
+  return typeof out === "string" && out && codexTicketFile(path.join(path.dirname(out), "ticket.json"));
 }
 
 function codexTicketFile(file) {
-  return typeof file === "string" && codexTicket(boardTicketFor(readTicket(file)));
+  return typeof file === "string" && codexDeskTicket(readTicket(file));
 }
 
 // One senior pass per ticket (owner rule 2026-12-11), the desk's mirror of board.mjs `ready`: the ticket's senior
@@ -2490,7 +2511,7 @@ export function sessionDriven(stream, ticketPath) {
     if (!t || typeof t !== "object" || Array.isArray(t)) return { driven: false, why: "" };
     if (t.driver === "session") return { driven: true, why: `ticket.json driver=session (${ticketPath})` };
     const b = boardTicketFor(t);
-    if (codexTicket(b)) return { driven: true, why: "Codex assignment or review" };
+    if (codexDeskTicket(t, b)) return { driven: true, why: "Codex lease, assignment or review" };
     if (b && Array.isArray(b.rounds)) {
       const native = b.rounds.find((r) => {
         if (!r || typeof r !== "object") return false;
@@ -4435,6 +4456,7 @@ async function sweepVerdicts(opts = {}) {
       if (!ev.run || events.has(vkey)) continue;
       // A session-driven run's critic run-done is the session's own review: never a desk verdict.
       const q = events.get(`run:${ev.run}:queued`);
+      if (!q?.ticket && codexRun(events, ev.run)) continue;
       if (sessionDriven(s.name, q && typeof q.ticket === "string" ? q.ticket : null).driven) continue;
       await verdictFlow(s.name, k, state);
     }

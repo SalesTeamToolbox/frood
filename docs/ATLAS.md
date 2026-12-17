@@ -483,7 +483,7 @@ node "$board" round "$id" --owner "$owner" --reviewed-sha "$sha" \
   --critic-receipt "$dir/critic.json" --findings "$dir/findings.md"
 ```
 
-trap: Fresh review jobs may return identical findings after reopen. Recorded job IDs cannot be reused. The Claude startup hook skips Codex holds and Learn skips their unsupported transcripts. Child events require verified parent, role and current lease and never count as receipts. A round re-reads both jobs and checks the exported bytes and HEAD. Codex approval is advisory. Model metadata grants no signoff and native senior evidence is unsupported. Desk and dispatch hold tickets with a Codex lease, assignment or review (even a fenced review) for session handling. Ready uses the actual checked-out branch (e.g. `codex/codex-board-handoff`) and refuses detached HEAD.
+trap: Fresh review jobs may return identical findings after reopen. Recorded job IDs cannot be reused. The Claude startup hook skips Codex holds and Learn skips their unsupported transcripts. Child events require verified parent, role and current lease and never count as receipts. A round re-reads both jobs and checks the exported bytes and HEAD. Codex approval is advisory. Model metadata grants no signoff and native senior evidence is unsupported. Desk and dispatch hold tickets with a Codex lease, assignment or review (even a fenced review) for session handling. Aliased runs also check the ticket stream in its repo before board claim. Review history alone takes no build slot after release. Ready uses the actual checked-out branch (e.g. `codex/codex-board-handoff`) and refuses detached HEAD.
 
 ### ticket-start (one-command ticket start)
 

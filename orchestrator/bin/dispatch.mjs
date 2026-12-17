@@ -51,8 +51,8 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { slotConfig, readSample, allowedSlots, heldCount } from "./slots.mjs";
 import { activeRuns } from "./oc-worker.mjs";
-import { codexTicket, sessionDriven } from "./desk.mjs";
-import { readAckLines, readEvents, readStream, streamInScope } from "./handoff.mjs";
+import { codexLease, codexTicket, sessionDriven } from "./desk.mjs";
+import { readAckLines, readEvents } from "./handoff.mjs";
 
 // build defaults to "auto" (the live machine slots decision, WORKER_SLOTS_MIN..MAX) for every Frood repo;
 // an adapter integer pins it. train stays 1: trains and suites are serial.
@@ -87,10 +87,11 @@ function boardTickets(root) {
     if (!t || t.schema !== 1 || typeof t.id !== "string") continue;
     // A Codex lease may precede the board claim. Only match a lease in this repo.
     if (["queued", "working", "ready"].includes(t.stage)) {
-      const stream = readStream(t.stream || t.assignment?.stream || t.id);
-      const leased = stream?.held_by === "codex" && streamInScope(stream, root);
-      t.codexHeld = leased || codexTicket(t);
-      if (leased) t.codexSession = stream.held_session;
+      const lease = codexLease(root, t.id) || codexLease(root, t.stream || t.assignment?.stream);
+      // A released review stays session-driven but no longer occupies a build slot.
+      t.codexActive = Boolean(lease) || t.assignment?.harness === "codex";
+      t.codexHeld = Boolean(lease) || codexTicket(t);
+      if (lease) t.codexSession = lease.held_session;
     }
     out.push(t);
   }
@@ -263,7 +264,7 @@ function queuePriorityHours(root) {
   if (typeof v !== "number" || !(v >= 0)) throw new Usage("adapter.json: queue_priority_hours must be a number >= 0");
   return v;
 }
-const buildingTicket = (t) => t.stage === "working" || (t.stage === "queued" && (t.codexHeld || t.assignment?.session));
+const buildingTicket = (t) => t.stage === "working" || (t.stage === "queued" && (t.codexActive || t.assignment?.session));
 const inFlightStage = (t) => t.stage === "ready" || Boolean(buildingTicket(t));
 const createdMs = (t) => {
   const ms = Date.parse(t.created ?? "");

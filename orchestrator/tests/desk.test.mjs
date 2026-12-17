@@ -3115,3 +3115,37 @@ test("Codex board assignments and reviews keep aliased runs session-driven after
     }
   });
 });
+
+test("Codex ticket lease before board claim freezes an aliased resume and waiting start only in its repo", async () => {
+  const h = home();
+  mkStream(h);
+  const { driveOnce, writeStartQueue, readStartQueue, sessionDriven } = await import("../bin/desk.mjs");
+  const dir = path.join(h, ".opencode", "board", "tickets");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "owned.json"), JSON.stringify({ stage: "queued", assignment: null, rounds: [] }));
+  const file = path.join(h, "ticket.json");
+  fs.writeFileSync(file, JSON.stringify({ repo: h, ticket: "owned" }));
+  const lease = (repo) => fs.writeFileSync(path.join(sdir(h), "owned.json"),
+    JSON.stringify({ name: "owned", repo, held_by: "codex", held_session: "holder" }));
+  await inHome(h, undefined, async () => {
+    lease(home());
+    assert.equal(sessionDriven("m6a", file).driven, false);
+    lease(h);
+    assert.equal(sessionDriven("m6a", file).driven, true);
+    appendEvent("m6a", { ...queued("worker-r1", 999999, "0"), ticket: file });
+    appendEvent("m6a", { ...doneEv, key: "run:critic-r1:done", run: "critic-r1", agent: "critic", out: path.join(h, "critic-r1.md") });
+    const verdict = evVerdict("worker-r1", h, { effective: "CHANGES_REQUESTED" });
+    appendEvent("m6a", verdict);
+    appendAck("m6a", verdict.key, `ACTION resume-worker node stub --out ${path.join(h, "worker-r2.md")} --session s`, { ticket: "owned" });
+    const queue = { schema: 1, rows: [{ state: "waiting", repo: h, stream: "m6a", ticket: "owned", last_try_at: null }] };
+    writeStartQueue(queue);
+    const acks = readAckLines("m6a");
+    const events = eventsOf(h);
+    assert.equal(cli(h, ["step", "m6a", verdict.key]).stdout, "HELD m6a codex\n");
+    assert.equal((await handleEvent("m6a", verdict.key)).outcome, "session-driven");
+    assert.deepEqual(await driveOnce({}), []);
+    assert.deepEqual(readStartQueue(), queue);
+    assert.deepEqual(readAckLines("m6a"), acks);
+    assert.deepEqual(eventsOf(h), events);
+  });
+});
