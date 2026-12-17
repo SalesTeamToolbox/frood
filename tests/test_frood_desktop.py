@@ -264,3 +264,23 @@ def test_installer_renders_template_no_keys(tmp_path, monkeypatch):
     assert "opencode auth export" not in unit_text
     assert "/usr/bin/env" in unit_text
     assert "XDG_RUNTIME_DIR=/run/user/1000" not in unit_text
+
+
+def test_wayland_discovery_requires_runtime_socket(tmp_path, monkeypatch):
+    import socket
+
+    monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    monkeypatch.delenv("DISPLAY", raising=False)
+    display = tmp_path / "wayland-0"
+    display.touch()
+    frood_desktop.setup_wayland_x11_env()
+    assert "WAYLAND_DISPLAY" not in os.environ
+    assert not frood_desktop.has_graphical_display()
+    display.unlink()
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.bind(str(display))
+        frood_desktop.setup_wayland_x11_env()
+        assert os.environ["WAYLAND_DISPLAY"] == "wayland-0"
+        assert frood_desktop.has_graphical_display()

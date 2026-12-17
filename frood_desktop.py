@@ -57,6 +57,17 @@ _started_proc: subprocess.Popen | None = None
 # ─── Display detection ──────────────────────────────────────────────────────
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Keep gateway requests and their authorization headers on the configured endpoint."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _runtime_dir() -> Path:
+    return Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+
+
 def get_display_environment() -> dict:
     """Get display environment info for GUI apps."""
     return {
@@ -74,8 +85,8 @@ def has_graphical_display() -> bool:
 
     # Check Wayland
     if env["wayland_display"]:
-        wayland_path = Path(f"/run/user/{os.getuid()}") / env["wayland_display"]
-        if wayland_path.exists():
+        wayland_path = _runtime_dir() / env["wayland_display"]
+        if wayland_path.is_socket():
             return True
 
     # Check X11
@@ -86,16 +97,12 @@ def has_graphical_display() -> bool:
         except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired):
             pass
 
-    # Check if we're in a known graphical session
-    session_type = env["xdg_session_type"] or ""
-    if session_type in ("wayland", "x11"):
-        for runtime_dir in [f"/run/user/{os.getuid()}", "/tmp"]:
-            runtime_path = Path(runtime_dir)
-            if runtime_path.exists():
-                if any(runtime_path.glob("wayland-*")):
-                    return True
-                if any(runtime_path.glob(".X11-unix/X*")):
-                    return True
+    if env["xdg_session_type"] == "wayland":
+        return any(sock.is_socket() for sock in _runtime_dir().glob("wayland-*"))
+    if env["xdg_session_type"] == "x11":
+        # Only probe the standard X11 socket directory. Never use it as XDG_RUNTIME_DIR.
+        x11 = Path("/tmp/.X11-unix")  # nosec B108
+        return any(sock.is_socket() for sock in x11.glob("X*"))
 
     return False
 
@@ -103,12 +110,8 @@ def has_graphical_display() -> bool:
 def setup_wayland_x11_env() -> None:
     """Set up environment variables for Wayland/X11 tray support."""
     if os.environ.get("XDG_SESSION_TYPE") == "wayland" and not os.environ.get("WAYLAND_DISPLAY"):
-        for runtime_dir in [f"/run/user/{os.getuid()}", "/tmp"]:
-            wayland_socket = Path(runtime_dir) / "wayland-0"
-            if wayland_socket.exists():
-                os.environ["WAYLAND_DISPLAY"] = "wayland-0"
-                os.environ["XDG_RUNTIME_DIR"] = runtime_dir
-                break
+        if (_runtime_dir() / "wayland-0").is_socket():
+            os.environ["WAYLAND_DISPLAY"] = "wayland-0"
 
     if not os.environ.get("XDG_RUNTIME_DIR"):
         os.environ["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"
@@ -201,7 +204,7 @@ def check_gateway_health() -> dict:
 
     try:
         req = urllib.request.Request(HEALTH_ENDPOINT, method="GET")
-        with urllib.request.urlopen(req, timeout=3) as resp:
+        with urllib.request.build_opener(_NoRedirect).open(req, timeout=3) as resp:
             if resp.status == 200:
                 result["gateway_up"] = True
     except Exception as exc:
@@ -211,7 +214,7 @@ def check_gateway_health() -> dict:
     # Try LLM models endpoint (proxy - may require auth)
     try:
         req = urllib.request.Request(MODELS_ENDPOINT, method="GET")
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with urllib.request.build_opener(_NoRedirect).open(req, timeout=5) as resp:
             if resp.status == 200:
                 data = json.loads(resp.read().decode())
                 result["models_endpoint_up"] = True
@@ -230,7 +233,7 @@ def check_gateway_health() -> dict:
             try:
                 req = urllib.request.Request(MODELS_ENDPOINT, method="GET")
                 req.add_header("Authorization", f"Bearer {gateway_token}")
-                with urllib.request.urlopen(req, timeout=5) as resp:
+                with urllib.request.build_opener(_NoRedirect).open(req, timeout=5) as resp:
                     if resp.status == 200:
                         data = json.loads(resp.read().decode())
                         result["models_endpoint_up"] = True
@@ -245,7 +248,7 @@ def check_gateway_health() -> dict:
         try:
             req = urllib.request.Request(GATEWAY_MODELS_ENDPOINT, method="GET")
             req.add_header("Authorization", f"Bearer {gateway_token}")
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with urllib.request.build_opener(_NoRedirect).open(req, timeout=5) as resp:
                 if resp.status == 200:
                     data = json.loads(resp.read().decode())
                     result["gateway_models_up"] = True
