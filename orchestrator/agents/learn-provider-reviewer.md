@@ -33,8 +33,8 @@ The learning hooks below are OUT OF SCOPE for this lens — external audit:
 - `knowledge-learn-worker.py`
 
 ## MCP skill invocation
-- Preferred: invoke `frood_data_analysis` via `frood_skill` MCP call when the Frood
-  MCP host exposes it.
+- When the harness permits MCP access, use only tools and prompts listed by the connected server.
+  Treat skill names as prompts and preserve their spelling, including hyphens.
 - When MCP is unavailable (or `--no-mcp`): fall back to the built-in deterministic
   prompt below.
 
@@ -44,8 +44,8 @@ Review provider routing read-only:
 1. `01-orchestrator-models.md` — role -> model chains (worker/critic/scout/senior/
    orchestrator), fallbacks, freeze notices (Kimi), price/intel notes, last audited
    date, staleness.
-2. `providers/` — provider modules, allow/deny lists (Google free-only, Alibaba
-   ignored, Nvidia free-only), provider routing decisions.
+2. `providers/` — discovery adapters. Distinguish dashboard model tiers in `core/agent_manager.py` from harness role chains.
+
 3. `bin/router-health.mjs` — health checks per model, down-marking (quota/not-in-plan/
    missing model), retry windows, `pool-health.json`, `--probe` behavior.
 4. `bin/pool-health.mjs` / `bin/check-routing.mjs` — companion health/routing tooling
@@ -62,7 +62,7 @@ Emit a single JSON object as your entire final message:
   "lens": "provider",
   "phase": 2,
   "mcpUsed": <bool>,
-  "mcpSkills": ["frood_data_analysis"],
+  "mcpSkills": ["frood_data-analysis"],
   "artifacts": [
     { "rel": "01-orchestrator-models.md", "present": true, "summary": "...", "risk": "..." },
     ...

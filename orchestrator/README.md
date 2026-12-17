@@ -34,7 +34,7 @@ Requires Node >= 22 (`package.json` `engines`). Two npm dependencies, both only 
   check pool health (`docs/designs/board.md`, "Scope").
 - Peer-mail carries wake-ups and links; the board, ticket, report and receipt files are the truth.
 - Rules the loop enforces (from `bin/board.mjs` and `docs/designs/board.md`): EGM gate for new modules or
-  risky scope, max 3 counted review rounds, sign-off bound to the shipped sha, senior review when triggered.
+  risky scope, 3 counted review rounds by default (the owner can authorize an extension), sign-off bound to the shipped sha, senior review when triggered.
 
 The desktop-app standard is nested sessions: when an orchestrator or ticket command starts the next session it
 calls `start_session` so the child nests under it in the sidebar (`parentSessionId`). Orphan notices stay top
@@ -54,7 +54,7 @@ tabs by hand.
 | Routing | `rules/01-orchestrator-models.md`, `bin/router-health.mjs`, `bin/pool-health.mjs` | Role agents pin their models. Health probes pick the first healthy agent per role and skip models that are down. |
 | Budget guardrails | `bin/cc-pace.mjs`, `bin/go-pace.mjs`, `hooks/pace-agent-gate.js`, `bin/context-size.mjs` | Weekly-allowance pace models for Claude Code and OpenCode Go, one senior pass per ticket, Sonnet for Mandate sessions, Haiku for EGM reviewers, a context-size guard at module boundaries. |
 | Workstation safety | `ops/workstation/` | Priority guard, box-wide suite lock, worker slot caps. See "Workstation guards" below. |
-| Learning | `/frood-learn`, `bin/learn/` | Process-aware review of real session artifacts (receipts, desk logs, peer-mail). |
+| Learning | `/frood-learn`, `../bin/learn/` | Process-aware review of real session artifacts (receipts, desk logs, peer-mail). |
 | Experimental: VS Code Copilot | `bin/vscode-ahp-*.mjs` | See below. |
 
 Details for each script are in the `bin/` table below and in [`docs/designs/`](docs/designs/board.md).
@@ -224,7 +224,7 @@ own model so a spawn cannot inherit the orchestrator's):
 | `orchestrator` | Runs one ticket end to end headless (worker, critic, senior loop). |
 | `orchestrator-free` | Last-resort free orchestrator; its tickets end READY and need human or senior review. |
 
-`scout`, `worker` and `critic` install to both harnesses; the rest are OpenCode only (`manifest.json`).
+`scout`, `worker`, `critic` and `senior` install to both harnesses. See `manifest.json` for the complete list of role variants and their targets.
 Availability: `bin/router-health.mjs` (per-role first healthy agent, `--probe`, `--decide <provider> ...`
 for provider policy) on top of `bin/pool-health.mjs`. Session continuity across `/clear`: `bin/handoff.mjs`
 with the `/frood-next` command. Refreshing the table: `/frood-model-router-refresh`.
@@ -235,7 +235,7 @@ with the `/frood-next` command. Refreshing the table: `/frood-model-router-refre
 npm test
 ```
 
-Runs `node --import ./bin/no-window.mjs --test --test-isolation=none "tests/**/*.test.mjs"`. Tests use a temp
+Runs `node --import ./bin/no-window.mjs --import ./tests/support/run-tmp.mjs --test --test-isolation=none "tests/**/*.test.mjs"`. Tests use a temp
 `ORCH_HOME`, so they never touch the real installed files.
 
 Machine rule: agents run at BelowNormal priority and only one heavy run at a time (the laptop is shared by

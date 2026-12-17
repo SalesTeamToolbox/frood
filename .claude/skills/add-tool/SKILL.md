@@ -37,9 +37,9 @@ Before generating code, read these files:
    - `execute(**kwargs)` (async, abstract) -> ToolResult
    - `ToolResult(output="", error="", success=True)` dataclass
 
-2. **An existing simple tool** (e.g., `tools/grep.py` or `tools/git.py`) -- Use as a style exemplar for imports, docstrings, error handling patterns, and how `ToolResult` is returned.
+2. **An existing simple tool** (e.g., `tools/knowledge_tool.py` or `tools/behaviour_tool.py`) -- Use as a style exemplar for imports, docstrings, error handling patterns, and how `ToolResult` is returned.
 
-3. **`frood.py`** -- Locate the `_register_tools()` method to understand the registration pattern and where to add the new tool.
+3. **`mcp_server.py`** — Inspect `_build_registry()` for MCP exposure. Confirm that the new tool adds something the harness lacks.
 
 ## Step 3: Generate the Tool File
 
@@ -118,26 +118,16 @@ class <ClassName>Tool(Tool):
 
 ## Step 4: Register the Tool
 
-Add the tool to `frood.py`:
+For a tool intended for MCP, follow the matching constructor in `mcp_server.py` inside `_build_registry()`.
+Import the class with `_safe_import` and pass the instance to `_register`. For example, for a tool taking a sandbox:
 
-1. **Import** at the top of the file with other tool imports:
-   ```python
-   from tools.<tool_name> import <ClassName>Tool
-   ```
+```python
+MyTool = _safe_import("tools.my_tool", "MyTool")
+_register(MyTool(sandbox=sandbox) if MyTool else None)
+```
 
-2. **Register** in `_register_tools()` method, placed in the appropriate section:
-   ```python
-   self.tool_registry.register(<ClassName>Tool(workspace))
-   ```
-   If the tool needs sandbox or other context, pass them:
-   ```python
-   self.tool_registry.register(<ClassName>Tool(workspace=workspace, sandbox=self.sandbox))
-   ```
-
-Place the registration in the appropriate comment group within `_register_tools()`:
-- **Core tools**: Shell, file, git operations
-- **Development tools**: Code search, grep, analysis
-- **Advanced tools**: App management, browser, memory
+Use the unprefixed name in the tool. Check the client-visible name through `mcp_registry.py` and test both
+successful registration and an unavailable optional dependency. Update the public tool list if it changes.
 
 ## Step 5: Generate the Test File
 
@@ -227,7 +217,7 @@ Review results:
 - Do NOT use blocking I/O in `execute()` -- all I/O must be async per CLAUDE.md
 - Do NOT forget `**kwargs` in the `execute()` signature -- the Tool ABC requires it
 - Do NOT place plugin/custom tools in `tools/` directly -- only built-in tools go in `tools/`. Plugins go in `CUSTOM_TOOLS_DIR` and are auto-discovered by `tools/plugin_loader.py`
-- Do NOT forget to import and register the tool in `frood.py`
+- Keep MCP registration in `mcp_server.py` separate from plugin loading in `frood.py`.
 - Do NOT use `ToolResult(output=...)` for errors -- use `ToolResult(error=..., success=False)`
 - Do NOT hardcode file paths -- use the workspace parameter from ToolContext
 - Do NOT create tools that duplicate existing tool functionality -- check `tool_registry` first
