@@ -1,4 +1,4 @@
-import test, { after } from "node:test";
+import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -12,13 +12,28 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BIN = path.join(HERE, "..", "bin", "session-pressure.mjs");
 const CLEAN = [];
 const REAL_HOME = os.homedir();
+// Real-home guard: the resolved state path must never be the real home, so a test run must
+// leave ~/.config/orchestrator/session-pressure.json byte-identical. Snapshotted before the
+// suite, re-asserted after (cf. desk-check.test.mjs realEscTmpRows).
+const REAL_STATE = path.join(REAL_HOME, ".config", "orchestrator", "session-pressure.json");
+let realStateBefore = null;
+before(() => {
+  realStateBefore = fs.existsSync(REAL_STATE) ? fs.readFileSync(REAL_STATE) : null;
+});
 after(() => {
   for (const d of CLEAN) fs.rmSync(d, { recursive: true, force: true, maxRetries: 10 });
 });
 // End-of-suite regression check: a run must never leave an orchestrator/undefined
-// directory behind (the leak fixed by the resolveHome guard in session-pressure.mjs).
+// directory behind (the leak fixed by the resolveHome guard in session-pressure.mjs), and
+// must not mutate the real home's state file.
 after(() => {
   const leakDir = path.join(HERE, "..", "undefined");
+  const realStateAfter = fs.existsSync(REAL_STATE) ? fs.readFileSync(REAL_STATE) : null;
+  assert.deepEqual(
+    realStateAfter,
+    realStateBefore,
+    `real ${REAL_STATE} changed during the run — an ORCH_HOME leak`,
+  );
   assert.ok(
     !fs.existsSync(leakDir),
     `orchestrator/undefined/ must not be left behind by a test run (found ${leakDir})`,
@@ -140,27 +155,31 @@ test("level: critical wins over warn", () => {
 });
 
 test("measure: ok level from a fixture", () => {
+  const h = home();
   const root = procRoot([{ pid: 100, id: "a1", cwd: "/home/user/r1" }]);
-  const m = measure(root, () => T);
+  const m = withHome(h, () => measure(root, () => T));
   assert.equal(m.freeGb > 8, true);
   assert.equal(m.claudeN, 1);
   assert.equal(m.load, 0.5);
 });
 
 test("measure: warn level from low MemAvailable", () => {
+  const h = home();
   const root = procRoot([{ pid: 100, id: "a1", cwd: "/home/user/r1" }], 6_000_000); // ~5.7 GB
-  const m = measure(root, () => T);
+  const m = withHome(h, () => measure(root, () => T));
   assert.equal(level(m.freeGb, m.claudeN, m.load), "warn");
 });
 
 test("measure: critical level from very low MemAvailable", () => {
+  const h = home();
   const root = procRoot([{ pid: 100, id: "a1", cwd: "/home/user/r1" }], 3_000_000); // ~2.9 GB
-  const m = measure(root, () => T);
+  const m = withHome(h, () => measure(root, () => T));
   assert.equal(level(m.freeGb, m.claudeN, m.load), "critical");
 });
 
 test("measure: missing /proc is a no-op (freeGb null, no throw)", () => {
-  const m = measure("/definitely/does/not/exist", () => T);
+  const h = home();
+  const m = withHome(h, () => measure("/definitely/does/not/exist", () => T));
   assert.equal(m.freeGb, null);
   assert.equal(m.claudeN, 0);
   assert.deepEqual(m.sessions, []);
@@ -168,12 +187,13 @@ test("measure: missing /proc is a no-op (freeGb null, no throw)", () => {
 });
 
 test("measure: counts mcp_server.py and opencode separately", () => {
+  const h = home();
   const root = procRoot([
     { pid: 100, id: "a1", comm: "claude", cwd: "/home/user/r1" },
     { pid: 200, cmd: "/usr/bin/python\0mcp_server.py\0", comm: "python", rss: 140000, cwd: "/home/user/r1" },
     { pid: 300, cmd: "/usr/bin/opencode\0", comm: "opencode", rss: 800000, cwd: "/home/user/r1" },
   ]);
-  const m = measure(root, () => T);
+  const m = withHome(h, () => measure(root, () => T));
   assert.equal(m.claudeN, 1);
   assert.equal(m.mcpN, 1);
   assert.equal(m.mcpRss, 140000 / (1024 * 1024));
@@ -340,7 +360,7 @@ test("notifyParts: summary + idle body capped at 8 oldest with +N more", () => {
   const h = home();
   const cwd = path.join(h, "myrepo");
   const root = procRoot([]);
-  const m = { ...measure(root, () => T), idle: [] };
+  const m = { ...withHome(h, () => measure(root, () => T)), idle: [] };
   // Build 10 fake idle sessions, oldest first
   const idle = [];
   for (let i = 0; i < 10; i++) {
@@ -462,14 +482,18 @@ test("resolveHome: refuses undefined, empty and relative homes; keeps absolute o
 });
 
 // Regression: writeState() and measure() must not create orchestrator/undefined/
-// when ORCH_HOME resolves to the string "undefined".
+// when ORCH_HOME resolves to the string "undefined". Runs hermetic: a temp
+// homeDir is passed explicitly, so nothing touches the real home.
 test("writeState + measure: no orchestrator/undefined when ORCH_HOME is \"undefined\"", () => {
   const saved = process.env.ORCH_HOME;
   const leakDir = path.join(HERE, "..", "undefined"); // <worktree>/orchestrator/undefined
+  const h = home();
   try {
     process.env.ORCH_HOME = undefined; // stores "undefined"
-    writeState({ lastLevel: "warn" });
-    measure("/proc", () => Date.now());
+    writeState({ lastLevel: "warn" }, h);
+    measure("/proc", () => Date.now(), h);
+    const stateFile = path.join(h, ".config", "orchestrator", "session-pressure.json");
+    assert.ok(fs.existsSync(stateFile), "state written under temp home");
     assert.ok(!fs.existsSync(leakDir), "no orchestrator/undefined created by writeState/measure");
   } finally {
     fs.rmSync(leakDir, { recursive: true, force: true }); // defensive: never leave it behind
