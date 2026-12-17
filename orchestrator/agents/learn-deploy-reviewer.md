@@ -25,7 +25,7 @@ Install/Deploy: `ops/install.mjs`, `ops/train.sh`, `ops/progress.sh`, desk daemo
 ## Key artifacts
 - `ops/`
 - `bin/desk.mjs`
-- `bin/train.mjs`
+- `orchestrator/bin/train-batch.mjs`
 
 ## Meta-review exclusion (REQUIRED, enforced)
 The learning hooks below are OUT OF SCOPE for this lens — external audit:
@@ -34,8 +34,8 @@ The learning hooks below are OUT OF SCOPE for this lens — external audit:
 - `knowledge-learn-worker.py`
 
 ## MCP skill invocation
-- Preferred: invoke `frood_deployment` via `frood_skill` MCP call when the Frood
-  MCP host exposes it.
+- When the harness permits MCP access, use only tools and prompts listed by the connected server.
+  Treat skill names as prompts and preserve their spelling, including hyphens.
 - When MCP is unavailable (or `--no-mcp`): fall back to the built-in deterministic
   prompt below.
 
@@ -43,14 +43,11 @@ The learning hooks below are OUT OF SCOPE for this lens — external audit:
 Review install/deploy tooling read-only:
 
 1. `ops/install.mjs` — installer entry, steps, env validation, idempotency, rollback.
-2. `ops/train.sh` — release train: `status` (prod/origin/DEPARTING/boarded/last),
-   lap tracking, heartbeat.
-3. `ops/progress.sh` — live progress bar, suite-lock, parse of verify.log
-   (Test Files/Tests/Duration/PASS/FAIL).
-4. `bin/desk.mjs` — desk daemon, live runs, peer-mail to session, PID tracking.
-5. `bin/train.mjs` — train orchestration, boarding, departing.
-6. Deployed sha vs built sha: `cat /opt/.../deployed-sha`, `BUILD` file; do not
-   claim "shipped" without reading the running sha.
+2. `ops/train.sh` — board verification, pinned tests, receipt and local HEAD readback.
+3. `ops/progress.sh` — progress reporting.
+4. `orchestrator/bin/desk.mjs` — daemon, live runs and notifications.
+5. `orchestrator/bin/train-batch.mjs` — batching and fallback to individual tickets.
+6. Treat a local commit receipt as local evidence. Require separate deployment evidence to claim a production release.
 
 For each artifact report: present (yes/no), one-line responsibility, and any risk.
 
@@ -61,7 +58,7 @@ Emit a single JSON object as your entire final message:
   "lens": "deploy",
   "phase": 2,
   "mcpUsed": <bool>,
-  "mcpSkills": ["frood_deployment"],
+  "mcpSkills": [],
   "artifacts": [
     { "rel": "ops/install.mjs", "present": true, "summary": "...", "risk": "..." },
     ...

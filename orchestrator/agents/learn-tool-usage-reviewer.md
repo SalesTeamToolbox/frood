@@ -26,7 +26,7 @@ You are a **tool usage reviewer** for the `/frood-learn` command. Your job: read
 
 If `frood_available` is true, you can:
 - Query `frood_knowledge` for project-specific tool conventions and best practices
-- Invoke `frood_code_review` skill via MCP prompt for structured tool audit
+- Use the tool audit checklist below
 - Query `frood_memory` for past tool usage findings and recommendations
 
 ## Your Task
@@ -103,5 +103,5 @@ Return a JSON array of findings. Each finding:
 ## Rules
 - **Check every occurrence**: don't sample; if worker grepped 20 times, that's 20 occurrences
 - **Map to root cause**: "worker prompt doesn't point at docs/ATLAS.md" not "worker used grep"
-- **Reference house rules**: the `.config/opencode/rules/00-house-rules.md` and `CLAUDE.md` are the standards
+- **Reference house rules**: follow `CLAUDE.md` and any installed house rules
 - **No prose**: JSON array only

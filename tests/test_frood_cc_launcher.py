@@ -622,11 +622,17 @@ def test_no_arg_defaults_to_all(monkeypatch, capsys):
     monkeypatch.setattr(
         launcher,
         "preflight",
-        lambda mode, token, no_check: {"go-claude/kimi-k3", "go-claude/glm-5.3-flash", "go-claude/deepseek-v4.1-flash"},
+        lambda mode, token, no_check: {
+            "go-claude/kimi-k3",
+            "go-claude/glm-5.3-flash",
+            "go-claude/deepseek-v4.1-flash",
+        },
     )
     monkeypatch.setattr(launcher, "fetch_routes", lambda token: {})
     monkeypatch.setattr(launcher, "find_claude", lambda env: "/usr/bin/claude")
-    monkeypatch.setattr(launcher, "launch_here", lambda *a, **k: (_ for _ in ()).throw(SystemExit(0)))
+    monkeypatch.setattr(
+        launcher, "launch_here", lambda *a, **k: (_ for _ in ()).throw(SystemExit(0))
+    )
     with pytest.raises(SystemExit) as exc:
         launcher.main([])
     assert exc.value.code == 0
@@ -968,3 +974,38 @@ def test_command_file_contents():
     for bad in ("takeover", "/llm/v1"):
         assert bad not in text, bad
     assert "frood-cc-launcher.py" in text
+
+
+@pytest.mark.parametrize("url", ["file:///example", "ftp://example.org", "http:///missing-host"])
+def test_preflight_requires_http_gateway(url, monkeypatch):
+    monkeypatch.setattr(
+        launcher.urllib.request, "build_opener", lambda *args: pytest.fail("network")
+    )
+    status, data, error = launcher._fetch_json(url, {})
+    assert status is data is None
+    assert error
+
+
+def test_preflight_stops_at_redirect(monkeypatch):
+    from email.message import Message
+    from io import BytesIO
+    from urllib.request import HTTPHandler
+    from urllib.response import addinfourl
+
+    requests = []
+
+    def redirect(self, req):
+        requests.append(req.full_url)
+        headers = Message()
+        headers["Location"] = "http://other.invalid/models"
+        response = addinfourl(BytesIO(b""), headers, req.full_url, 302)
+        response.msg = "Found"
+        return response
+
+    monkeypatch.setenv("no_proxy", "*")
+    monkeypatch.setattr(HTTPHandler, "http_open", redirect)
+    url = "http://gateway.invalid/models"
+    status, data, _ = launcher._fetch_json(url, {})
+    assert requests == [url]
+    assert status == 302
+    assert data is None

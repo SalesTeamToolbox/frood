@@ -591,11 +591,23 @@ def _ensure_frood(token_new):
 # --- HTTP preflight ------------------------------------------------------------
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Keep gateway requests and their authorization headers on the configured endpoint."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def _fetch_json(url: str, headers: dict, timeout: float = 5.0):
     """GET url, return (status, parsed_json_or_None, error_message_or_None)."""
-    req = urllib.request.Request(url, headers=headers, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as response:
+        req = urllib.request.Request(url, headers=headers, method="GET")
+    except ValueError as exc:
+        return None, None, str(exc)
+    if req.type not in ("http", "https") or not req.host:
+        return None, None, "Expected an HTTP or HTTPS gateway URL"
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout) as response:
             body = response.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", "replace")

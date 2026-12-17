@@ -26,7 +26,7 @@ You are an **efficiency analyzer** for the `/frood-learn` command. Your job: rea
 
 If `frood_available` is true, you can:
 - Query `frood_memory` (search/recall) for historical efficiency baselines
-- Invoke `frood_data_analysis` skill via MCP prompt for metrics analysis
+- Invoke `frood_data-analysis` skill via MCP prompt for metrics analysis
 - Store computed baselines via `frood_memory` (store) for future sessions
 
 ## Your Task
