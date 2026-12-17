@@ -236,7 +236,6 @@ function inlineArguments(input) {
 }
 
 function editPaths(toolName, toolInput) {
-  toolInput = inlineArguments(toolInput);
   if (typeof toolInput === 'string') return patchPaths(toolInput);
   if (!toolInput || typeof toolInput !== 'object') return [];
   const paths = [];
@@ -326,15 +325,18 @@ export function evaluateToolCall({ toolName, toolInput, toolCallId }, { worktree
 
   // --- read-only tools: inside worktree ---
   if (READ_ONLY_TOOLS.has(toolName)) {
-    const input = inlineArguments(toolInput);
-    const paths = editPaths(toolName, input);
     if (role === 'critic') {
+      const input = inlineArguments(toolInput);
       if (!input || typeof input !== 'object' || Array.isArray(input) || 'uri' in input) {
         return denial('unobservable-path');
       }
+      const paths = editPaths(toolName, input);
       if (toolName === 'view' && paths.length === 0) return denial('unobservable-path');
+      if (paths.some(p => resolveInsideDir(worktreeDir, p) == null)) return denial('outside-worktree');
+    } else {
+      const p = editPaths(toolName, toolInput)[0];
+      if (p != null && resolveInsideDir(worktreeDir, p) == null) return denial('outside-worktree');
     }
-    if (paths.some(p => resolveInsideDir(worktreeDir, p) == null)) return denial('outside-worktree');
     return { allow: true, denial: null, reason: 'read-only' };
   }
 

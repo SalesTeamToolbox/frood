@@ -1515,3 +1515,33 @@ it('worker run and resume retain prompt-read and RPC setup diagnostics with reda
   }
   assert.equal(stats.turnsStarted, 1);
 });
+
+it('worker denies inline JSON create but still authorizes a raw patch for the same local path', async t => {
+  const input = JSON.stringify({ path: 'local.txt', file_text: 'fixture' });
+  const patch = '*** Begin Patch\n*** Add File: local.txt\n+fixture\n*** End Patch';
+  const { orchHome, stats, stop } = await startHost({
+    script: [
+      step(toolCallStart('json-write', 'create')),
+      step(toolCallReady('json-write', input), 0, true),
+      step(completed('json-write', false)),
+      step(toolCallStart('raw-patch', 'apply_patch')),
+      step(toolCallReady('raw-patch', patch), 0, true),
+      step(completed('raw-patch', true)),
+      ...finish(),
+    ],
+  });
+  t.after(stop);
+  const res = await spawnRunner([
+    'run', '--role', 'worker', '--dir', tmpDir('ahp-wt-'), '--model', 'auto',
+    '--prompt', tmpFile('p.md', 'edit'), '--out', path.join(orchHome, 'worker.md'),
+  ], { env: { ORCH_HOME: orchHome } });
+  assert.equal(res.code, 0, res.stderr);
+  const answers = stats.requests.filter(r => r.method === 'dispatchAction')
+    .map(r => r.params.action).filter(a => a.type === 'chat/toolCallConfirmed');
+  assert.deepEqual(answers.map(a => [a.toolCallId, a.approved]), [['json-write', false], ['raw-patch', true]]);
+  assert.equal(answers[0].reason, 'denied');
+  const states = eventsOfType(res.events, 'tool_use').map(e => e.part.state);
+  assert.deepEqual(states.map(s => s.denial), ['denial:unobservable-path', null]);
+  assert.deepEqual(states[0].input, {});
+  assert.equal(states[1].input.path, 'local.txt');
+});

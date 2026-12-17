@@ -730,7 +730,7 @@ decides: worker requests folder isolation and asks before edits or shell command
 
 ### vscode-ahp-runner.mjs evaluateToolCall
 handler: orchestrator/bin/vscode-ahp-runner.mjs evaluateToolCall(toolCall, {worktreeDir, role, allowLocalCommit, allowedCommands})
-decides: deny unknown tools, unobservable writes, critic edits, out-of-root paths and unapproved commands. Check critic paths against the private copy. Informational ready gets no answer. The consent request gets one. tool_lifecycle records the call alias, phase and observed outcome separately from tool_use. A generic failure cannot prove a host denial.
+decides: deny unknown tools, unobservable writes, critic edits, out-of-root paths and unapproved commands. Decode inline JSON read paths for critics only and check them against the private copy. Worker writes still require an observable path from a structured input or raw patch. Informational ready gets no answer. The consent request gets one. tool_lifecycle records the call alias, phase and observed outcome separately from tool_use. A generic failure cannot prove a host denial.
 
 ### vscode-ahp-runner.mjs exit mapping
 handler: orchestrator/bin/vscode-ahp-runner.mjs cmdAgents/cmdRun/cmdResume/cmdCancel + failRun/terminalize
