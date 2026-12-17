@@ -61,7 +61,7 @@ Edit `{{ORCH_REPO}}/rules/01-orchestrator-models.md` (and, only on a winner flip
 1. Update `**Last audited:** <today>` with today's date + sources + live model count.
 2. Update the `Bang-for-buck audit <date>` table rows that changed (winner flips, ±10% req/5hr, new models, removed models). Keep the audit date in the header.
 3. Update `Subagent examples` only if a winner flipped (model string + req/5hr comment).
-4. Do NOT touch `opencode.json`, consuming repos, `02-progress-bar.md`, or any repo code. If the refresh also affects `command/orchestrator.md` EGM reviewer model (`claude-haiku-5-5` vs alternate), note it in the receipt as follow-up — do not edit it here.
+4. Do NOT touch `opencode.json`, consuming repos, `02-progress-bar.md`, or any repo code. If the refresh also affects `orchestrator/commands/frood-orchestrator.md` EGM reviewer model (`claude-haiku-5-5` vs alternate), note it in the receipt as follow-up — do not edit it here.
 
 Verify: `node {{ORCH_REPO}}/bin/check-routing.mjs` must print `OK`; then install with `node {{ORCH_REPO}}/bin/install.mjs`. Quote the new `Last audited` line, any flipped rows and the check-routing result. Commit the repo change by file name.
 
