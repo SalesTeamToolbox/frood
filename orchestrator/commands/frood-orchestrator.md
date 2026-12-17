@@ -283,9 +283,12 @@ snapshots available to the deterministic desk tick — it does not create data w
   for `orchestrator/undefined/.config/orchestrator/session-pressure.json`. Verify the source of each
   generated file before removing it. Preserve unrelated edits and rerun the gate on a clean tree.
 - **Before signing**, check the effective board verdict and scope. For free reviews run
-  `verdict-gate.mjs <findings.md> --free`. Check current board eligibility and senior requirements
-  separately. If human signoff is needed, batch final ticket IDs and full SHAs for explicit owner
-  approval. Record the approver, message reference, scope and SHA in the report. Silence or permission
+  `verdict-gate.mjs <findings.md> --free`. `APPROVED_FREE` alone cannot board. Obtain a paid critic,
+  paid senior or human signoff on the same SHA. Check senior requirements separately.
+  For human signoff, batch final ticket IDs and full SHAs for explicit owner approval. Verify the
+  worktree HEAD matches the approved SHA immediately before running `board.mjs signoff <id> --by human`.
+  This records that HEAD and satisfies the senior requirement at that SHA.
+  Record the approver, message reference, scope and SHA in the report. Silence or permission
   to continue work grants no signoff. A changed head needs fresh review, gates and any human approval.
 - **After shipping**, check the branch and HEAD in the canonical checkout. A new `oc-worker.mjs`
   reads `chains.mjs` beside the invoked script. Switching that checkout can change role order before
