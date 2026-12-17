@@ -35,8 +35,8 @@ The learning hooks below are OUT OF SCOPE for this lens — external audit:
 - `knowledge-learn-worker.py`
 
 ## MCP skill invocation
-- Preferred: invoke `frood_context` via `frood_skill` MCP call when the Frood
-  MCP host exposes it.
+- When the harness permits MCP access, use only tools and prompts listed by the connected server.
+  Treat skill names as prompts and preserve their spelling, including hyphens.
 - When MCP is unavailable (or `--no-mcp`): fall back to the built-in deterministic
   prompt below.
 

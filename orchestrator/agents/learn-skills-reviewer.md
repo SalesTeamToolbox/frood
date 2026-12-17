@@ -34,8 +34,8 @@ The learning hooks below are OUT OF SCOPE for this lens — external audit:
 - `knowledge-learn-worker.py`
 
 ## MCP skill invocation
-- Preferred: invoke `frood_debugging`, `frood_code_review`, `frood_data_analysis`
-  via `frood_skill` MCP calls when the Frood MCP host exposes them.
+- When the harness permits MCP access, use only tools and prompts listed by the connected server.
+  Treat skill names as prompts and preserve their spelling, including hyphens.
 - When MCP is unavailable (or `--no-mcp`): fall back to the built-in deterministic
   prompt below.
 
@@ -44,12 +44,13 @@ Review the skills layer read-only:
 
 1. `skills/loader.py` — SkillLoader, `load_all(include_archived=False)`, archive
    exclusion, `all_skills()`, `get(name)`, `is_enabled(name)`.
-2. `skills/builtins/` — each skill dir; count builtin skills (expect ~43); confirm
-   representative skills present: debugging, data-analysis, security-audit,
-   refactoring, project-planning.
+2. `skills/builtins/` — count the skill directories and compare the names with the published inventory.
+   Check representative prompts such as debugging, data-analysis and security-audit.
+
 3. `skills/reference/*` — checklists (debugging, data-analysis, documentation,
    performance, refactoring, security-audit).
-4. `skills/archive/` — archived skills, confirm excluded by default (`include_archived=false`).
+4. Confirm archived skills are excluded by default when a workspace provides them.
+
 5. `.claude/skills/` — project-level overrides, if present.
 6. MCP mapping: skill `name` is exposed as MCP prompt `frood_<name>` in
    `mcp_server.py` (`_skill_to_prompt`, `list_prompts`).
@@ -64,7 +65,7 @@ Emit a single JSON object as your entire final message:
   "lens": "skills",
   "phase": 2,
   "mcpUsed": <bool>,
-  "mcpSkills": ["frood_debugging","frood_code_review","frood_data_analysis"],
+  "mcpSkills": ["frood_debugging","frood_data-analysis"],
   "artifacts": [
     { "rel": "skills/loader.py", "present": true, "summary": "...", "risk": "..." },
     ...

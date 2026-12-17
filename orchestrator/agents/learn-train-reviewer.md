@@ -26,7 +26,7 @@ You are a **train reviewer** for the `/frood-learn` command. Your job: read a co
 
 If `frood_available` is true, you can:
 - Query `frood_memory` (search/recall) for past train conductor learnings
-- Invoke `frood_deployment` skill via MCP prompt for systematic deploy analysis
+- Use the train checks below to review the receipt
 - Store computed baselines via `frood_memory` (store) for future sessions
 
 ## Your Task
@@ -74,9 +74,9 @@ Look for:
 #### 6. Deploy/Verify Test Gaps
 Look for:
 - `bin/verdict-gate.mjs --free` not run on free critic before boarding
-- `ops/train.sh` not run in `verify` mode before `ready`
-- `ops/deployed.sh` not showing `IN SYNC` after train departure
-- **Signal**: train departs but `ops/deployed.sh` still shows old sha
+- Check `ops/train.sh` for board verification and the pinned test result.
+- Compare the local HEAD recorded in the receipt with the intended commit.
+- Where a repository also deploys, check its deployment evidence separately.
 
 ## Output Format
 

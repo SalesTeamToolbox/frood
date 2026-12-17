@@ -21,13 +21,15 @@ tray app. The route-by-route map is in [`ATLAS.md`](ATLAS.md) ("Claude Code gate
 
 ## Setup
 
-1. Start Frood: `python frood.py` (dashboard and gateway on `http://127.0.0.1:8000`).
-2. Set `FROOD_GATEWAY_TOKEN` in `.env`. It is never auto-generated and not editable from the dashboard; with no token
-   the gateway refuses every request. The launcher generates and stores one for you when it is missing.
-3. Add the provider keys you have: `NVIDIA_API_KEY`, `ZEN_API_KEY` and an OpenCode Go credential. Missing keys just
-   remove that provider's routes.
-4. Optional knobs live in `.env.example` under the gateway section (`GATEWAY_GO_MODELS`, `GATEWAY_NVIDIA_MODELS`,
-   `GATEWAY_ZEN_MODELS`, `GATEWAY_UPSTREAM_TIMEOUT_S`, `GATEWAY_GO_PACE_MAX_PCT`, `GATEWAY_GO_USAGE_PATH`).
+1. Configure provider access first. Add `NVIDIA_API_KEY` or `ZEN_API_KEY` to `.env`, or configure an OpenCode Go
+   credential. The gateway lists routes only for providers with credentials.
+2. For a manual start, set `FROOD_GATEWAY_TOKEN` in `.env` before running `python frood.py`. The server refuses
+   requests without a configured token. The dashboard settings editor cannot change it.
+3. Alternatively, run `python frood-cc-launcher.py all --check`. The launcher generates and stores a missing token,
+   starts or restarts Frood through systemd when needed, and checks the model list without launching Claude Code.
+   On a machine without systemd, start Frood manually and restart it after any token change.
+4. See `.env.example` for model lists, upstream timeouts and Go usage reporting. `GATEWAY_GO_PACE_MAX_PCT`
+   affects the status in `GET /gw/v1/routes` only.
 
 ## The launcher: `frood-cc-launcher.py`
 
@@ -49,7 +51,9 @@ python frood-cc-launcher.py handover   # move live desktop sessions to gateway t
   see them rather than trusting a table in a doc.
 - `cc` clears those variables so Claude Code uses your own subscription.
 - If Frood is down, the launcher starts it (`systemctl --user start frood.service`, or a transient unit when the
-  service is not installed) and waits up to 60 s. `--no-check` skips the health check and the start.
+  service is not installed) and waits up to 60 s. `--no-check` skips automatic startup, restart,
+  polling and the provider-specific tier check. It still checks health and authenticates to `/gw/v1/models`.
+  In `all` mode the list must still contain at least one model.
 - `handover` hands live desktop sessions to gateway terminals. Flags: `--mode go|zen|nvidia`, `--dry-run`, `--yes`,
   `--force`. Past 95% of the weekly Claude allowance the desktop app shows a warning with a move button for the same
   action.
@@ -57,21 +61,23 @@ python frood-cc-launcher.py handover   # move live desktop sessions to gateway t
 
 ## Vision delegation
 
-A text-only model can still be sent screenshots. When `VISION_DELEGATION_ENABLED=true`, images in the current turn
-are described by a vision-capable model and replaced with a text placeholder, then the original request proceeds
-unchanged. It is off by default, only providers listed in `VISION_DELEGATION_PROVIDERS` are used, and models that
-can see natively (the Claude models, GPT-4o class, the NVIDIA VL models) pass straight through with no extra call.
-`VISION_MODEL` pins the describing model. See `core/model_capabilities.py` for which models count as vision-capable.
+Claude Opus 5.5 [accepts images directly](https://platform.claude.com/docs/en/models/opus-5-5/overview).
+The launcher’s Opus tier can point to a different model, so check the selected model before sending images.
+
+On `/llm/chat/completions`, `/llm/v1/chat/completions`, `/llm/v1/messages` and `/v1/messages`, Frood checks
+the model against `core/model_capabilities.py`. Recognized vision models receive images directly. For text-only
+models, set `VISION_DELEGATION_ENABLED=true` and list permitted providers in `VISION_DELEGATION_PROVIDERS`.
+A permitted vision model can then describe current-turn images for the original model. Set `VISION_MODEL` to
+request a specific describing model. Delegation defaults to off. The strict `/gw` routes skip this preprocessing.
 
 For OpenCode there is also an in-process plugin, [`plugins/frood-vision`](../plugins/frood-vision/README.md), that
 answers image-bearing requests from a text-only orchestrator model with NVIDIA's vision model.
 
-Claude Opus 5.5 (the usual orchestrator) is vision-capable natively. It does not need delegation.
-
 ## Tray app (Linux)
 
-`frood_desktop.py` is a system-tray helper for Wayland and X11. `./install_desktop_app.sh` installs it as a
-`frood-desktop` systemd user unit. It shows gateway health (green, amber, red), starts Frood when the gateway is down
+`frood_desktop.py` is a system-tray helper for Wayland and X11. From the repository root, run
+`install_desktop_app.sh` with Bash. It installs an XDG autostart entry and writes a
+`frood-desktop` systemd user unit without enabling it. It shows gateway health (green, amber, red), starts Frood when the gateway is down
 if auto-start is on, and toggles OpenCode's `api_base` between the gateway and direct mode. It never reads or writes
 provider keys; on start, `frood.py` copies any provider keys from your environment that are missing from `.env`
 into `.env` (mode 0600) and never overwrites existing ones. Needs Python 3.11+, `pystray`, `pillow` and
