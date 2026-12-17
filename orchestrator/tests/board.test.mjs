@@ -2182,7 +2182,7 @@ test("finding 2: a free senior is refused, and cannot satisfy senior.required in
   gatesOk(cA, "p2-order-a");
   const a = board(cA, "ready", "p2-order-a", "--owner", "s1");
   assert.equal(a.status, 1, a.stderr);
-  assert.match(a.stderr, /senior review is required/);
+  assert.match(a.stderr, /is free/);
 
   // Order B: the paid critic is newest, so the free rule passes — the senior rule must still refuse. This is the
   // order that used to reach ready without a paid senior.
@@ -3256,16 +3256,84 @@ test("base_sha: a base_sha that is not an ancestor of HEAD is replaced from adap
 //   (b) a FAILING/absent-evidence model cannot sign off alone, whatever its name or price
 
 test("capability: a passing-evidence critic model satisfies the paid-signature rule (ready, no human backer)", () => {
-  // commandcode/claude-haiku-5-5 has passing critic entries (2026-11-12, 2026-11-18, 2026-12-11).
+  // opencode-go/deepseek-v4.1-flash is the live primary paid critic; it has passing evidence (2026-12-11 pst-d1-switch).
   const c = mk();
   workingTicket(c, "p2-cap-pass");
   const sha = landBlastFile(c);
-  assert.equal(round(c, "p2-cap-pass", { reviewed: sha }).status, 0);
-  signedCritic(c, "p2-cap-pass"); // critic-paid.json: agent=critic, model=commandcode/claude-haiku-5-5
+  const liveReceipt = fixtureJson(c, "critic-deepseek-live", "receipts/critic-paid.json", {
+    agent: "critic",
+    model: "opencode-go/deepseek-v4.1-flash",
+  });
+  assert.equal(round(c, "p2-cap-pass", { critic: liveReceipt, reviewed: sha }).status, 0);
+  signedCritic(c, "p2-cap-pass");
   gatesOk(c, "p2-cap-pass");
   const rd = board(c, "ready", "p2-cap-pass", "--owner", "s1");
   assert.equal(rd.status, 0, rd.stderr);
   assert.equal(rd.ticket.stage, "ready");
+});
+
+test("capability: live primary critic opencode-go/deepseek-v4.1-flash signs off alone (ready, no human backer)", () => {
+  const c = mk();
+  workingTicket(c, "p2-cap-deepseek-live");
+  const sha = landBlastFile(c);
+  const liveReceipt = fixtureJson(c, "critic-deepseek-live2", "receipts/critic-paid.json", {
+    agent: "critic",
+    model: "opencode-go/deepseek-v4.1-flash",
+  });
+  assert.equal(round(c, "p2-cap-deepseek-live", { critic: liveReceipt, reviewed: sha }).status, 0);
+  signedCritic(c, "p2-cap-deepseek-live");
+  gatesOk(c, "p2-cap-deepseek-live");
+  const rd = board(c, "ready", "p2-cap-deepseek-live", "--owner", "s1");
+  assert.equal(rd.status, 0, rd.stderr);
+  assert.equal(rd.ticket.stage, "ready");
+});
+
+test("capability: native critic --native-critic sonnet signs off alone (ready, no human backer)", () => {
+  const c = mk();
+  workingTicket(c, "p2-cap-native-sonnet");
+  const sha = landBlastFile(c);
+  assert.equal(round(c, "p2-cap-native-sonnet", { critic: null, native: "sonnet", reviewed: sha }).status, 0);
+  signedCritic(c, "p2-cap-native-sonnet");
+  gatesOk(c, "p2-cap-native-sonnet");
+  const rd = board(c, "ready", "p2-cap-native-sonnet", "--owner", "s1");
+  assert.equal(rd.status, 0, rd.stderr);
+  assert.equal(rd.ticket.stage, "ready");
+});
+
+test("capability: malformed/missing BAKEOFFS_PATH fails closed — ready refuses even a passing-model critic", () => {
+  const c = mk();
+  workingTicket(c, "p2-cap-failclosed");
+  const sha = landBlastFile(c);
+  // Passing-model critic: opencode-go/deepseek-v4.1-flash has passing evidence (12-11).
+  const passingReceipt = fixtureJson(c, "critic-deepseek-failclosed", "receipts/critic-paid.json", {
+    agent: "critic",
+    model: "opencode-go/deepseek-v4.1-flash",
+  });
+  assert.equal(round(c, "p2-cap-failclosed", { critic: passingReceipt, reviewed: sha }).status, 0);
+  signedCritic(c, "p2-cap-failclosed");
+  gatesOk(c, "p2-cap-failclosed");
+  // Malformed BAKEOFFS_PATH: ready must refuse with the no-evidence error.
+  const bad = path.join(c.root, "bakeoffs-bad.json");
+  fs.writeFileSync(bad, "{ not valid json");
+  const r = spawnSync(process.execPath, [BIN, "ready", "p2-cap-failclosed", "--owner", "s1"], {
+    cwd: c.repo,
+    env: { ...c.env, BAKEOFFS_PATH: bad },
+    encoding: "utf8",
+  });
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stderr, /no bake-off evidence/);
+  assert.equal(JSON.parse(bytes(ticketFile(c, "p2-cap-failclosed"))).stage, "working", "nothing was written");
+  // Missing BAKEOFFS_PATH: same result.
+  const missing = path.join(c.root, "bakeoffs-missing.json");
+  const r2 = spawnSync(process.execPath, [BIN, "ready", "p2-cap-failclosed", "--owner", "s1"], {
+    cwd: c.repo,
+    env: { ...c.env, BAKEOFFS_PATH: missing },
+    encoding: "utf8",
+  });
+  assert.equal(r2.status, 1, r2.stderr);
+  assert.match(r2.stderr, /no bake-off evidence/);
+  assert.equal(JSON.parse(bytes(ticketFile(c, "p2-cap-failclosed"))).stage, "working", "nothing was written");
+  fs.rmSync(bad, { force: true });
 });
 
 test("capability: a passing-evidence model on a *-free agent name still signs off alone", () => {

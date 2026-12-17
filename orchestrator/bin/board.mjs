@@ -459,23 +459,18 @@ function readBakeoffs() {
   }
 }
 // Latest critic-bake-off entry for a model wins; only pass === true counts as evidence.
+// Entries are compared by their `date` field (greatest date wins); non-object elements
+// in a malformed array are skipped so the gate still fails closed cleanly.
 function hasCriticEvidence(model) {
   if (!model) return false;
   const entries = readBakeoffs();
   let latest = null;
   for (const e of entries) {
-    if (e.role === "critic" && e.model === model) latest = e;
+    if (!e || typeof e !== "object") continue;
+    if (e.role !== "critic" || e.model !== model) continue;
+    if (!latest || (e.date || "") > (latest.date || "")) latest = e;
   }
   return Boolean(latest && latest.pass === true);
-}
-// A signoff satisfies the paid-signature rule iff it is a non-free senior/human, or a critic whose
-// model has passing bake-off evidence. Free-ness stays a cost/policy label only.
-function signoffSatisfiesPaidRule(s) {
-  if (!s || !s.by) return false;
-  if (s.by === "human") return true;
-  if (s.by === "senior") return !s.free; // a senior signoff must itself be paid (enforced at signoff)
-  if (s.by === "critic") return hasCriticEvidence(s.model);
-  return false;
 }
 function blockTicket(t, reason, note) {
   t.stage = "blocked";
@@ -1694,8 +1689,13 @@ function cmdReady(ctx, id) {
     // exactly as today's free path does. Agent name / price / policy no longer grant or withhold power.
     if (sig.by === "critic" && !hasCriticEvidence(sig.model) && !humanSameSha) {
       throw new Refuse(
-        `the signoff has no bake-off evidence for ${sig.model ?? "(unknown)"} — a paid critic, senior or human must sign this sha`,
+        `the signoff has no bake-off evidence for ${sig.model ?? "(unknown)"} — a bake-off-passing critic, senior or human must sign this sha`,
       );
+    }
+    // A free senior as the newest signoff is still refused (a senior signoff must be paid;
+    // new free seniors are refused at `signoff --by senior`, this guards legacy ones).
+    if (sig.by === "senior" && sig.free && !humanSameSha) {
+      throw new Refuse(`the signoff is free (${sig.free_source ?? "free"}) — a paid senior or a human must sign this sha`);
     }
     // A senior signoff must itself be a paid review (a human is non-free by definition), so the answer cannot
     // depend on the order the two signoffs arrived in: a free senior never satisfies the requirement.
