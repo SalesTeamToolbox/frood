@@ -458,7 +458,7 @@ trap: merge-friendly skips only the edit-vs-edit check; a glob or directory scop
 ### Native Codex ownership and review
 
 handler: orchestrator/bin/handoff.mjs, orchestrator/bin/board.mjs, orchestrator/bin/codex-evidence.mjs
-decides: the coordinator claims the existing ticket stream first, then the ticket. Run from the board repo with ticket ID `id` and absolute ticket worktree `wt`. The local Codex app-server verifies the coordinator thread and repository. A desktop session alone grants no ownership. Use the same `--by codex --session "$owner"` for stream updates and release. Release before transferring.
+decides: the coordinator claims the existing ticket stream first, then the ticket. Run from the board repo with ticket ID `id` and absolute ticket worktree `wt`. The local Codex app-server verifies the coordinator thread and repository. A desktop session alone grants no ownership. Use the same `--by codex --session "$owner"` for stream updates and release. Release before transferring. A liveness sweep cannot release a native claim.
 
 ```sh
 owner="$CODEX_THREAD_ID"
@@ -483,7 +483,7 @@ node "$board" round "$id" --owner "$owner" --reviewed-sha "$sha" \
   --critic-receipt "$dir/critic.json" --findings "$dir/findings.md"
 ```
 
-trap: round re-reads both jobs and checks the exported bytes and HEAD. Codex approval is advisory. Model metadata grants no signoff and native senior evidence is unsupported. Desk and dispatch hold tickets with a Codex lease, assignment or review (even a fenced review) for session handling. Ready uses the actual checked-out branch (e.g. `codex/codex-board-handoff`) and refuses detached HEAD.
+trap: Fresh review jobs may return identical findings after reopen. Recorded job IDs cannot be reused. The Claude startup hook skips Codex holds and Learn skips their unsupported transcripts. Child events require verified parent, role and current lease and never count as receipts. A round re-reads both jobs and checks the exported bytes and HEAD. Codex approval is advisory. Model metadata grants no signoff and native senior evidence is unsupported. Desk and dispatch hold tickets with a Codex lease, assignment or review (even a fenced review) for session handling. Ready uses the actual checked-out branch (e.g. `codex/codex-board-handoff`) and refuses detached HEAD.
 
 ### ticket-start (one-command ticket start)
 

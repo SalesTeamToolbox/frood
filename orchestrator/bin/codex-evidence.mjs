@@ -81,7 +81,6 @@ async function readThread(session, includeTurns) {
 }
 
 function extract(thread, { session, owner, ticket, role, repo, worktree, sha, since }) {
-  requireField(thread.agentRole === role && thread.parentThreadId === owner, "agent assignment mismatch");
   const { modelProvider: provider, model, turns } = thread;
   requireField(present(provider) && present(model), "missing model metadata");
   requireField(Array.isArray(turns) && turns.length === 1, "expected one dedicated turn");
@@ -116,11 +115,15 @@ function extract(thread, { session, owner, ticket, role, repo, worktree, sha, si
 
 // Board and handoff are synchronous CLIs. Only the selected evidence leaves
 // this helper process. Never propagate raw JSON parser or subprocess errors.
-if (process.argv[1] && path.resolve(process.argv[1]) === SELF) {
+async function main() {
   try {
     const job = JSON.parse(readFileSync(0, "utf8"));
     const thread = await readThread(job.session, job.includeTurns);
     requireField(thread?.id === job.session && present(thread.cwd), "thread identity mismatch");
+    if (job.includeTurns || job.owner !== undefined) {
+      requireField(present(job.owner) && present(job.role) && thread.agentRole === job.role &&
+        thread.parentThreadId === job.owner, "agent assignment mismatch");
+    }
     const evidence = job.includeTurns ? extract(thread, job) : null;
     process.stdout.write(JSON.stringify({ cwd: thread.cwd, evidence }));
   } catch (error) {
@@ -128,6 +131,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === SELF) {
     process.stdout.write(JSON.stringify({ reason }));
   }
 }
+
+if (process.argv[1] && path.resolve(process.argv[1]) === SELF) void main();
 
 function verify(job) {
   requireField(typeof job.session === "string" && UUID.test(job.session), "invalid session");
@@ -148,6 +153,13 @@ function verify(job) {
 export function assertCodexOwner(session, repo) {
   requireField(session === process.env.CODEX_THREAD_ID, "CODEX_THREAD_ID does not match owner");
   verify({ session, repo, includeTurns: false });
+}
+
+// Child bookkeeping needs assignment metadata only, including for a running turn.
+export function assertCodexChild({ session, owner, repo, role }) {
+  requireField(session !== owner && present(role), "invalid child");
+  assertCodexOwner(owner, repo);
+  verify({ session, owner, repo, role, includeTurns: false });
 }
 
 export function codexEvidence({ session, owner, repo, worktree, ticket, role, sha, since }) {

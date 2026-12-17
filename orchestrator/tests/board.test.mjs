@@ -3253,7 +3253,7 @@ test("Codex requires its own lease and two real job records, preserves advisory 
   const c = mk(), id = "codex-review";
   created(c, id);
   waived(c, id);
-  const owner = crypto.randomUUID(), sha = git(c.wt, "rev-parse", "HEAD");
+  const owner = crypto.randomUUID(), sha = landBlastFile(c);
   const sessions = { [owner]: { id: owner, cwd: c.repo } };
   c.env.CODEX_THREAD_ID = owner;
   const mock = path.join(c.root, "codex");
@@ -3275,27 +3275,39 @@ require("readline").createInterface({input: process.stdin}).on("line", line => {
   const result = take();
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.ticket.assignment.session, owner);
+  assert.equal(result.ticket.history.at(-1).harness, "codex");
+  const held = bytes(ticketFile(c, id));
+  for (const minutes of [120, 121]) {
+    const future = new Date(Date.now() + minutes * 60000).toISOString();
+    assert.equal(board(c, "watch", "--now", future).status, 0);
+  }
+  assert.deepEqual(bytes(ticketFile(c, id)), held);
+  assert.ok(fs.existsSync(lockDir(c, id)));
   c.env.CODEX_THREAD_ID = crypto.randomUUID();
   assert.match(board(c, "heartbeat", id, ...own).stderr, /does not match owner/);
   c.env.CODEX_THREAD_ID = owner;
-  editTicket(c, id, t => { t.assignment.since = new Date(Date.now() - 5000).toISOString(); });
-  const round = ["round", id, ...own, "--reviewed-sha", sha];
-  for (const role of ["worker", "critic"]) {
-    const session = crypto.randomUUID(), at = Math.floor(Date.now() / 1000);
-    const body = role === "worker" ? "RESULT: DONE\nTest report.\n" : fs.readFileSync(path.join(FIX, "findings/approved.md"), "utf8");
-    const text = body + "FROOD-CODEX " + JSON.stringify({ticket: id, role, repo: c.repo, worktree: c.wt, sha});
-    sessions[session] = { id: session, cwd: c.wt, parentThreadId: owner, agentRole: role,
-      modelProvider: "fixture", model: "example", turns: [{id: crypto.randomUUID(), startedAt: at, completedAt: at,
-        error: null, status: "completed", itemsView: "full", items: [{type: "agentMessage", phase: "final_answer", text}]}]};
-    fs.writeFileSync(mock + ".json", JSON.stringify(sessions));
-    const artifact = path.join(c.root, role + ".md"), out = artifact + ".json";
-    const args = ["codex-receipt", id, ...own, "--role", role, "--session", session, "--artifact", artifact, "--out", out];
-    const exported = board(c, ...args);
-    assert.equal(exported.status, 0, exported.stderr);
-    assert.equal(fs.readFileSync(artifact, "utf8"), body);
-    assert.match(board(c, ...args).stderr, /fresh file/);
-    round.push(role === "worker" ? "--report" : "--findings", artifact, "--" + role + "-receipt", out);
+  function exportJobs(prefix) {
+    editTicket(c, id, t => { t.assignment.since = new Date(Date.now() - 5000).toISOString(); });
+    const round = ["round", id, ...own, "--reviewed-sha", sha];
+    for (const role of ["worker", "critic"]) {
+      const session = crypto.randomUUID(), at = Math.floor(Date.now() / 1000);
+      const body = role === "worker" ? "RESULT: DONE\nTest report.\n" : fs.readFileSync(path.join(FIX, "findings/approved.md"), "utf8");
+      const text = body + "FROOD-CODEX " + JSON.stringify({ticket: id, role, repo: c.repo, worktree: c.wt, sha});
+      sessions[session] = { id: session, cwd: c.wt, parentThreadId: owner, agentRole: role,
+        modelProvider: "fixture", model: "example", turns: [{id: crypto.randomUUID(), startedAt: at, completedAt: at,
+          error: null, status: "completed", itemsView: "full", items: [{type: "agentMessage", phase: "final_answer", text}]}]};
+      fs.writeFileSync(mock + ".json", JSON.stringify(sessions));
+      const artifact = path.join(c.root, prefix + role + ".md"), out = artifact + ".json";
+      const args = ["codex-receipt", id, ...own, "--role", role, "--session", session, "--artifact", artifact, "--out", out];
+      const exported = board(c, ...args);
+      assert.equal(exported.status, 0, exported.stderr);
+      assert.equal(fs.readFileSync(artifact, "utf8"), body);
+      assert.match(board(c, ...args).stderr, /fresh file/);
+      round.push(role === "worker" ? "--report" : "--findings", artifact, "--" + role + "-receipt", out);
+    }
+    return round;
   }
+  const round = exportJobs("");
   const before = bytes(ticketFile(c, id));
   for (const file of ["worker.md", "critic.md", "worker.md.json", "critic.md.json"]) {
     const p = path.join(c.root, file), saved = bytes(p);
@@ -3317,4 +3329,23 @@ require("readline").createInterface({input: process.stdin}).on("line", line => {
   assert.equal(signoff.status, 0, signoff.stderr);
   assert.equal(signoff.ticket.signoffs.at(-1).free, true);
   assert.match(board(c, "ready", id, ...own).stderr, /free/i);
+
+  assert.equal(board(c, "signoff", id, "--by", "human").status, 0);
+  assert.equal(board(c, "gates", id, ...own).status, 0);
+  const ready = board(c, "ready", id, ...own);
+  assert.equal(ready.status, 0, ready.stderr);
+  assert.match(ready.stdout, /READY codex-review feat\/demo /);
+  const reopened = board(c, "reopen", id, ...own, "--harness", "codex", "--note", "retry after intermittent test failure");
+  assert.equal(reopened.status, 0, reopened.stderr);
+  assert.match(board(c, "signoff", id, ...own, "--by", "critic").stderr, /current assignment/);
+  const next = board(c, ...exportJobs("new-"));
+  assert.equal(next.status, 0, next.stderr);
+  assert.equal(next.ticket.rounds.length, 2);
+  assert.equal(next.ticket.rounds[1].critic.findings_sha256, review.critic.findings_sha256);
+  assert.notEqual(next.ticket.rounds[1].critic.session, review.critic.session);
+  assert.equal(board(c, "release", id, ...own).status, 0);
+  assert.equal(take().status, 0);
+  delete c.env.CODEX_THREAD_ID;
+  assert.equal(board(c, "release", id, "--force", "--by", "human", "--note", "Owner authorized recovery").status, 0);
+  assert.ok(!fs.existsSync(lockDir(c, id)));
 });

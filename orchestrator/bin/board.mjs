@@ -623,6 +623,7 @@ function write(ctx, id, o, cmd, fn, drop = false) {
         from,
         to: t.stage,
         by: one(o, "owner") || one(o, "by") || null,
+        ...(["claim", "reopen"].includes(cmd) && t.assignment?.harness === "codex" ? { harness: "codex" } : {}),
         note: text(o, "note") || null,
       });
       validateTicket(t, id);
@@ -1391,7 +1392,9 @@ function cmdRound(ctx, id) {
       // round, no signoff invalidation and no cap check, printing the ticket unchanged. A new round for the
       // same sha carries new findings (a new review), so it still counts.
       const dup = t.rounds.find((r) => r.counted && r.reviewed_sha === reviewedArg && r.critic?.findings_sha256 === findingsSha);
-      if (dup) return;
+      // Codex replays are keyed by verified job identity in recheck().
+      // Fresh jobs can legitimately return identical text after a reopen.
+      if (!native && dup) return;
       const cap = roundCap(t);
       if (counted >= cap) {
         // A listed transition (working -> blocked), so this succeeds and prints the blocked ticket. The round is
@@ -1434,7 +1437,7 @@ function cmdRound(ctx, id) {
         at: now(),
         counted: true,
         worker,
-        ...(native ? { report: path.resolve(need(o, "report")) } : {}),
+        ...(native ? { report: path.resolve(need(o, "report")), assigned_at: t.assignment.since } : {}),
         critic: roundCritic,
         reviewed_sha: head,
         // The absolute findings path whose text the board hashed at ~:1049 — desk.mjs
@@ -1518,7 +1521,7 @@ function requireCodexApproval(t, head) {
   if (t.assignment?.harness !== "codex") return;
   const latest = t.rounds.at(-1);
   if (latest?.critic?.source !== "codex" || latest.reviewed_sha !== head ||
-      latest.critic.owner !== t.assignment.owner || latest.at < t.assignment.since ||
+      latest.critic.owner !== t.assignment.owner || latest.assigned_at !== t.assignment.since ||
       !latest.critic.effective.startsWith("APPROVED")) {
     throw new Refuse("Codex signoff needs verified approval at HEAD under the current assignment");
   }
@@ -2073,6 +2076,9 @@ function sweepWrite(ctx, id, nowMs) {
   return withGlobalLock(ctx.root, () => {
     const t = readTicket(ctx.root, id);
     if (t.stage !== "working" || !t.assignment) return null;
+    // Session-driven jobs have no attached worker PID. Only an explicit
+    // release may transfer their assignment, including after sleep.
+    if (t.assignment.harness === "codex") return null;
     const live = liveWorker(ctx.root, t, ctx.adapter, nowMs);
     const from = t.stage;
     if (live) {

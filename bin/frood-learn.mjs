@@ -649,8 +649,20 @@ function resolveOcModel(eventModel, session, out) {
 function collectChildren(streamName) {
   const children = [];
   const seen = new Set();
-  const events = readStreamEvents(streamName);
+  // Codex thread IDs also look like Claude UUIDs. Exclude unsupported records
+  // before any transcript lookup or deduplication against supported children.
+  const codexIds = new Set();
+  const events = readStreamEvents(streamName).filter((e) => {
+    if (e.by !== "codex" && e.harness !== "codex") return true;
+    codexIds.add(e.session);
+    return false;
+  });
   const stream = readStreamState(streamName);
+  const claimantStream = stream?.held_by === "codex" ? null : stream;
+  if (stream?.held_by === "codex") {
+    codexIds.add(stream.held_session);
+    codexIds.add(stream.session);
+  }
 
   const add = (session, harness, role, source, model) => {
     if (!session || seen.has(session)) return null;
@@ -670,11 +682,11 @@ function collectChildren(streamName) {
       claimants.push({ session: e.session, by: e.by, source: "claim-event" });
     }
   }
-  if (stream) {
-    for (const s of [stream.held_session, stream.session]) {
+  if (claimantStream) {
+    for (const s of [claimantStream.held_session, claimantStream.session]) {
       if (s && !claimSeen.has(s)) {
         claimSeen.add(s);
-        claimants.push({ session: s, by: stream.held_by, source: "stream-state" });
+        claimants.push({ session: s, by: claimantStream.held_by, source: "stream-state" });
       }
     }
   }
@@ -684,7 +696,17 @@ function collectChildren(streamName) {
     let ticket;
     try { ticket = JSON.parse(fs.readFileSync(ticketPath, "utf8")); } catch {}
     if (ticket && Array.isArray(ticket.history)) {
+      // History can repeat the same owner without a harness, even before
+      // the marked entry. Only suppress inference, never an explicit CC claim.
+      if (ticket.assignment?.harness === "codex") {
+        codexIds.add(ticket.assignment.owner);
+        codexIds.add(ticket.assignment.session);
+      }
       for (const h of ticket.history) {
+        if (h.harness === "codex") codexIds.add(h.by);
+      }
+      for (const h of ticket.history) {
+        if (h.harness === "codex" || (!h.harness && codexIds.has(h.by))) continue;
         const by = h.by;
         if ((h.cmd === "claim" || h.cmd === "attach") && by && UUID_RE.test(by) && !claimSeen.has(by)) {
           claimSeen.add(by);
@@ -779,7 +801,7 @@ function collectChildren(streamName) {
   }
 
   // Claude Code subagents of the orchestrator session (held_session / session on the stream).
-  const orchSessionId = (stream && (stream.held_session || stream.session)) || null;
+  const orchSessionId = claimantStream?.held_session || claimantStream?.session;
   if (orchSessionId) {
     for (const sa of readClaudeCodeSubagents(orchSessionId)) {
       const child = add(sa.session, sa.harness, sa.role, "subagent", sa.model);

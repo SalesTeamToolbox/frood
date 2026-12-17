@@ -50,7 +50,7 @@ function fixture(t, role = "worker") {
   const repo = path.join(dir, "main");
   const worktree = path.join(dir, "job");
   const other = path.join(dir, "other");
-  const git = (...args) => execFileSync("git", args, { cwd: dir, stdio: "ignore" });
+  const git = (...args) => execFileSync("git", args, { cwd: dir, stdio: "ignore", timeout: 5000 });
   git("init", "-q", repo);
   git("init", "-q", other);
   git("-C", repo, "worktree", "add", "--orphan", "-b", "job", worktree);
@@ -78,7 +78,7 @@ function fixture(t, role = "worker") {
   return { job, binding, footer, body, thread, turn, final, save, other };
 }
 
-test("owner requires the active thread and the same Git common directory", t => {
+test("Codex owner requires the active thread and the same Git common directory", t => {
   const { job, thread, save, other } = fixture(t);
   process.env.CODEX_THREAD_ID = job.session;
   save({ includeTurns: false });
@@ -91,7 +91,7 @@ test("owner requires the active thread and the same Git common directory", t => 
 });
 
 for (const role of ["worker", "critic"]) {
-  test(`${role} preserves exact UTF-8 bytes and appends only a missing LF`, t => {
+  test(`Codex ${role} preserves exact UTF-8 bytes and appends only a missing LF`, t => {
     const { job, binding, body, thread, turn, final, save } = fixture(t, role);
     const expected = {
       body, receipt: {
@@ -108,7 +108,7 @@ for (const role of ["worker", "critic"]) {
   });
 }
 
-test("rejects stale, ambiguous, incomplete or misattributed history", t => {
+test("Codex rejects stale, ambiguous, incomplete or misattributed history", t => {
   const { job, thread, turn, final, save, other } = fixture(t);
   for (const change of [
     { startedAt: turn.startedAt - 1 }, { startedAt: null }, { completedAt: turn.startedAt - 1 },
@@ -127,7 +127,7 @@ test("rejects stale, ambiguous, incomplete or misattributed history", t => {
   }
 });
 
-test("requires exact job binding, distinct owner and a valid report", t => {
+test("Codex requires exact job binding, distinct owner and a valid report", t => {
   const { job, footer, final, save } = fixture(t);
   for (const change of [
     { owner: job.session }, { ticket: "other" }, { role: "critic" }, { role: "senior" },
@@ -141,14 +141,14 @@ test("requires exact job binding, distinct owner and a valid report", t => {
   }
 });
 
-test("critic findings must pass the verdict gate", t => {
+test("Codex critic findings must pass the verdict gate", t => {
   const { job, footer, final, save } = fixture(t, "critic");
   final.text = "VERDICT: APPROVED\n" + footer;
   save();
   assert.throws(() => codexEvidence(job), /invalid findings/);
 });
 
-test("invalid and oversized responses fail without exposing server output", t => {
+test("Codex invalid and oversized responses fail without exposing server output", t => {
   const { job, save } = fixture(t);
   for (const mode of ["malformed", "large", "rpc"]) {
     save({ mode });

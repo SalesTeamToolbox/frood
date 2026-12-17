@@ -3887,8 +3887,8 @@ export function sweepDriven(now = nowMs()) {
           touched = false;
         }
         if (!holder || !holder.alive || !touched) {
-          if (codexStream(readStream(stream))) return;
-  // A stream with no stream file under the current orchRoot() streams dir gets no
+          if (codexStream(readStream(s.name))) continue;
+          // A stream with no stream file under the current orchRoot() streams dir gets no
           // escalation row: refuse it and log one line instead (test-leak backstop).
           if (!streamHasFile(s.name)) {
             console.error(`daemon: escalation refused: no stream ${s.name} under ${orchRoot()}`);

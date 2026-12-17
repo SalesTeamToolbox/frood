@@ -53,7 +53,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { processStart, sameStart } from "./proc-tree.mjs";
 import { parseFollowups } from "./followups.mjs";
-import { assertCodexOwner } from "./codex-evidence.mjs";
+import { assertCodexChild, assertCodexOwner } from "./codex-evidence.mjs";
 import { getSetting } from "./settings.mjs";
 
 const STALE_MS = 72 * 3600_000;
@@ -635,14 +635,16 @@ function jsonLines(file) {
 export function appendEvent(name, ev) {
   checkName(name);
   if (!ev || typeof ev.key !== "string" || !ev.key) throw new Error("an event needs a key");
-  return withStreamLock(name, () => {
-    if (jsonLines(eventsFile(name)).some((l) => l.key === ev.key)) return false;
-    const { key, kind, run, out, ...rest } = ev;
-    const line = { key, kind, at: ev.at ?? new Date().toISOString(), ...(run !== undefined ? { run } : {}), ...(out !== undefined ? { out } : {}), ...rest };
-    fs.mkdirSync(streamsDir(), { recursive: true });
-    fs.appendFileSync(eventsFile(name), JSON.stringify(line) + "\n");
-    return true;
-  });
+  return withStreamLock(name, () => appendEventLocked(name, ev));
+}
+
+function appendEventLocked(name, ev) {
+  if (jsonLines(eventsFile(name)).some((l) => l.key === ev.key)) return false;
+  const { key, kind, run, out, ...rest } = ev;
+  const line = { key, kind, at: ev.at ?? new Date().toISOString(), ...(run !== undefined ? { run } : {}), ...(out !== undefined ? { out } : {}), ...rest };
+  fs.mkdirSync(streamsDir(), { recursive: true });
+  fs.appendFileSync(eventsFile(name), JSON.stringify(line) + "\n");
+  return true;
 }
 
 // Deduped events: the first line for a key wins, later duplicates are ignored.
@@ -1316,8 +1318,41 @@ function cmdDone(a, name) {
   return 0;
 }
 
+function childLease(name, owner, repo) {
+  const stream = readStream(name);
+  if (!owner || stream?.status !== "active" || stream.held_by !== "codex" ||
+      stream.held_session !== owner || stream.claim?.session !== owner ||
+      !Number.isFinite(Date.parse(stream.held_at)) || !Number.isFinite(Date.parse(stream.claim.at)) ||
+      stream.held_repo !== repo || !streamInScope(stream, repo)) {
+    throw new Error("Codex child requires an active parent lease in this repository");
+  }
+  return stream;
+}
+
+function appendChild(name, event) {
+  if (event.harness !== "codex") {
+    return withStreamLock(name, () => {
+      const stream = readStream(name);
+      if (stream?.held_by === "codex") throw heldError(name, stream);
+      return appendEventLocked(name, event);
+    });
+  }
+  const owner = process.env.CODEX_THREAD_ID;
+  const repo = repoScope();
+  const before = childLease(name, owner, repo);
+  assertCodexChild({ session: event.session, role: event.role, owner, repo });
+  // A release and re-claim by the same parent also invalidates the verified snapshot.
+  return withStreamLock(name, () => {
+    const current = childLease(name, owner, repo);
+    if (current.held_at !== before.held_at || current.claim.at !== before.claim.at || current.repo !== before.repo) {
+      throw new Error("Codex lease changed during child verification");
+    }
+    return appendEventLocked(name, event);
+  });
+}
+
 // Append a `child` event to a stream's events.jsonl, recording a child session
-// (an OpenCode worker/critic, a Claude Code subagent, or a nested Claude Code
+// (a Codex child, an OpenCode worker/critic, a Claude Code subagent, or a nested Claude Code
 // session) so /frood-learn <stream> can collect and review it. Dedupes by key
 // so re-recording the same child is a no-op. Never touches the stream pointer.
 function cmdChild(a) {
@@ -1329,7 +1364,7 @@ function cmdChild(a) {
   const role = a.get("role");
   if (!CHILD_ROLES.includes(role)) throw new Error("--role must be one of " + CHILD_ROLES.join(","));
   const key = `child:${name}:${session}`;
-  const added = appendEvent(name, {
+  const added = appendChild(name, {
     key,
     kind: "child",
     event: "child",

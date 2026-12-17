@@ -36,6 +36,9 @@ async function loadHandoff() {
   }
 }
 
+// Keep Codex leases and handbacks out of Claude resume prompts and titles.
+const forClaude = (s) => s.held_by !== "codex" && s.handback_to !== "codex";
+
 // Fallback when the module cannot be imported: the pointers alone, read-only, no migration and no events.
 function readPointers() {
   const out = [];
@@ -50,7 +53,7 @@ function readPointers() {
     if (!m || !NAME_RE.test(m[1])) continue;
     try {
       const s = JSON.parse(fs.readFileSync(path.join(streamsDir(), file), "utf8"));
-      if (!s || s.status !== "active" || s.consumed_at) continue;
+      if (!s || !forClaude(s) || s.status !== "active" || s.consumed_at) continue;
       if (!(Date.now() - Date.parse(s.written_at) <= STALE_MS)) continue;
       out.push({ name: m[1], next: String(s.next || ""), written_at: s.written_at, held_by: s.held_by ?? null, state: "pending" });
     } catch {}
@@ -72,7 +75,7 @@ function leaseLines() {
     if (!m || !NAME_RE.test(m[1])) continue;
     try {
       const s = JSON.parse(fs.readFileSync(path.join(streamsDir(), file), "utf8"));
-      if (!s || s.status !== "active") continue;
+      if (!s || !forClaude(s) || s.status !== "active") continue;
       const when = Date.parse(s.held_at || s.written_at);
       const at = Number.isFinite(when) ? when : 0;
       if (s.held_by === "oc") {
@@ -143,7 +146,7 @@ async function sessionTitle(input) {
       mod.migrate();
     } catch {}
     try {
-      streams = mod.listStreams();
+      streams = mod.listStreams().filter(forClaude);
     } catch {}
   } else {
     streams = readPointers();
@@ -180,7 +183,7 @@ async function main(raw) {
     } catch {}
     let streams = [];
     try {
-      streams = mod.listStreams();
+      streams = mod.listStreams().filter(forClaude);
     } catch {}
     let eventCount = 0;
     let eventStreams = 0;

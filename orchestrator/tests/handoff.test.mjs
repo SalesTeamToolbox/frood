@@ -1642,6 +1642,23 @@ function codexStream(t) {
       if (method === "initialized") return;
       const result = method === "initialize" ? { userAgent: "test" }
         : { thread: { id: params.threadId, cwd: process.env.TEST_CWD || process.cwd() } };
+      if (method === "thread/read" && params.threadId === "${codexOther}") {
+        if (params.includeTurns !== false) process.exit(1);
+        Object.assign(result.thread, {
+          agentRole: "worker", parentThreadId: "${codexOwner}",
+          ...JSON.parse(process.env.TEST_CHILD || "{}"),
+        });
+        if (process.env.TEST_REPLACE) {
+          const fs = require("node:fs");
+          const file = process.env.TEST_REPLACE;
+          if (fs.existsSync(file.slice(0, -5) + ".lock")) process.exit(1);
+          const stream = JSON.parse(fs.readFileSync(file));
+          const field = process.env.TEST_FIELD;
+          if (field === "at") stream.claim.at = new Date(0).toISOString();
+          else stream.held_at = new Date(0).toISOString();
+          fs.writeFileSync(file, JSON.stringify(stream));
+        }
+      }
       console.log(JSON.stringify({ id, result }));
     });
   `, { mode: 0o755 });
@@ -1675,6 +1692,58 @@ test("Codex lease verifies identity, supports progress, child and release, and r
   assert.equal(cli("release", ...nativeArgs, "--to", "cc").status, 0);
   assert.equal(stream(h, "s1").held_by, null);
   assert.equal(cli("claim", "--by", "cc").status, 0);
+});
+
+test("Codex child verifies parent, assignment and repository before recording or deduping", (t) => {
+  const { h, e, cli } = codexStream(t);
+  const child = (session = codexOther, harness = "codex") =>
+    cli("child", "--harness", harness, "--role", "worker", "--session", session);
+  const refused = (...args) => {
+    const before = eventsRaw(h, "s1");
+    assert.notEqual(child(...args).status, 0);
+    assert.equal(eventsRaw(h, "s1"), before);
+  };
+  refused();
+  assert.equal(cli("claim", ...nativeArgs).status, 0);
+  refused("ses_legacy");
+  refused(codexOwner);
+  refused("ses_legacy", "opencode");
+  refused(codexOther, "claude-code");
+  delete e.CODEX_THREAD_ID;
+  refused();
+  e.CODEX_THREAD_ID = codexOther;
+  refused();
+  e.CODEX_THREAD_ID = codexOwner;
+  e.TEST_CWD = path.dirname(h);
+  e.TEST_CHILD = JSON.stringify({ cwd: h });
+  refused();
+  delete e.TEST_CWD;
+  for (const change of [{ agentRole: "critic" }, { parentThreadId: codexOther }, { cwd: path.dirname(h) }, { id: codexOwner }]) {
+    e.TEST_CHILD = JSON.stringify(change);
+    refused();
+  }
+  delete e.TEST_CHILD;
+  const added = child();
+  assert.equal(added.status, 0, added.stderr);
+  const after = eventsRaw(h, "s1");
+  assert.equal(JSON.parse(child().stdout).duplicate, true);
+  assert.equal(eventsRaw(h, "s1"), after);
+  e.TEST_CHILD = JSON.stringify({ agentRole: "critic" });
+  refused();
+});
+
+test("Codex child refuses a replaced lease or refreshed claim during thread/read", (t) => {
+  const { h, e, cli } = codexStream(t);
+  assert.equal(cli("claim", ...nativeArgs).status, 0);
+  const before = eventsRaw(h, "s1");
+  e.TEST_REPLACE = jpath(h, "s1");
+  for (const field of ["held_at", "at"]) {
+    e.TEST_FIELD = field;
+    const result = cli("child", "--harness", "codex", "--role", "worker", "--session", codexOther);
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /lease changed during child verification/);
+    assert.equal(eventsRaw(h, "s1"), before);
+  }
 });
 
 test("Codex lease survives stale claims, takeover, same-id legacy calls and unqualified updates", (t) => {
