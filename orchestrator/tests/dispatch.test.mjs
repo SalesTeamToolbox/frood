@@ -780,3 +780,30 @@ test("status: stream last-event age appears in --json when a run names a stream"
   assert.ok(t.last_event_age_s != null, "last_event_age_s missing for streamed run");
   assert.ok(Number.isFinite(t.last_event_age_s) && t.last_event_age_s > 0);
 });
+
+test("Codex leases and assignments stay visible and block overlapping dispatch even in a joint plan", () => {
+  const repo = mk({ max_parallel: { build: 3, train: 1 } });
+  const streams = path.join(repo, ".config", "orchestrator", "streams");
+  fs.mkdirSync(streams, { recursive: true });
+  fs.writeFileSync(path.join(streams, "leased.json"), JSON.stringify({ name: "leased", repo, held_by: "codex", held_session: "holder" }));
+  ticket(repo, "leased", { scope: ["a.js"] });
+  ticket(repo, "assigned", { scope: ["b.js"] });
+  const file = path.join(repo, ".opencode", "board", "tickets", "assigned.json");
+  const board = JSON.parse(fs.readFileSync(file, "utf8"));
+  board.assignment = { harness: "codex", owner: "worker" };
+  fs.writeFileSync(file, JSON.stringify(board));
+  ticket(repo, "both", { scope: ["a.js", "b.js"] });
+  ticket(repo, "free", { scope: ["c.js"] });
+  const snapshot = (...args) => {
+    const r = spawnSync(process.execPath, [BIN, ...args, "--repo", repo, "--json"], {
+      env: { ...process.env, ORCH_HOME: repo }, encoding: "utf8", timeout: 60000,
+    });
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout);
+  };
+  const result = snapshot("plan", "leased", "assigned", "both", "free");
+  assert.deepEqual(result.groups, [["free"]]);
+  assert.deepEqual(result.held.find((t) => t.id === "both").waiting_on, ["assigned", "leased"]);
+  assert.equal(snapshot("status").counts.building, 2);
+  assert.equal(snapshot("status", "--session", "holder").tickets[0].id, "leased");
+});

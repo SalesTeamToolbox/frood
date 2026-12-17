@@ -221,7 +221,7 @@ function writeDigestQueue(items) {
 function queueRecipient(item) {
   try {
     const s = readStream(item.stream);
-    if (!s) return null;
+    if (!s || codexStream(s)) return null;
     // EGM H: an item whose stream has no live holder any more is dropped — the orphan path
     // pages the owner and the escalation is already in escalations.jsonl / `desk status`.
     if (streamOrphaned(item.stream).orphaned) return null;
@@ -395,6 +395,8 @@ function holderInStreamRepo(s) {
  *  callers (dpage, wakeHolder) still go through notifyHeldSession. Best-effort: never throws. */
 export function sendDeskMail(toSession, subject, body) {
   if (typeof toSession !== "string" || !HELD_SESSION_RE.test(toSession)) return false;
+  // Queue targets and nested parents can be named independently of the child lease.
+  if (listStreams().some((s) => s.held_by === "codex" && s.held_session === toSession)) return false;
   const file = mailboxDb();
   if (!fs.existsSync(file)) {
     // A held stream with no mailbox cannot be woken. Say so rather than fail silently:
@@ -467,6 +469,7 @@ function noticeAllowed(id, s = null) {
 // copy keeps the override subject with a `[nested <stream>]` marker after the `desk: ` prefix.
 function notifyHeldSession(stream, key, reason, cls = mailClass(reason), out = {}, extra = null) {
   const s = readStream(stream);
+  if (codexStream(s)) return false;
   // EGM V/AG: queue-notify mails run FIRST, before the held-session early return. Each target that is
   // not the stream's held_session is mailed directly (class now, never the digest queue), at most once
   // per notify:<target>:<stream>:<key> recorded on the row's escalated array. Side effects only: the
@@ -645,11 +648,14 @@ export function poll(ctx) {
   let wrote = 0;
   for (const s of listStreams(now)) {
     if (s.status !== "active") continue;
+    if (codexStream(s)) continue;
     if (ctx.by && s.held_by && s.held_by !== ctx.by) continue; // the other harness holds it: not this desk's to watch
     warnUnreadable(s.name, ctx, err);
+    const events = eventsOf(s.name);
     if (!slept) {
-      for (const r of runsOf(readEvents(s.name))) {
+      for (const r of runsOf(events.values())) {
         if (!r.queued || r.done || r.dead || runIsLive(r.queued)) continue;
+        if (codexRun(events, r.run)) continue;
         try {
           appendEvent(s.name, { key: `run:${r.run}:dead`, kind: "run-dead", run: r.run, out: r.queued.out, at: new Date(now).toISOString() });
         } catch (e) {
@@ -659,7 +665,7 @@ export function poll(ctx) {
     }
     for (const e of unhandled(s.name)) {
       const id = `${s.name}\0${e.key}`;
-      if (ctx.printed.has(id)) continue;
+      if (ctx.printed.has(id) || codexRun(events, runOf(e))) continue;
       ctx.printed.add(id);
       ctx.out(`EVENT ${s.name} ${e.key} ${e.kind} ${wordOf(e)}`);
       wrote++;
@@ -1609,6 +1615,7 @@ function streamHasFile(name) {
 }
 
 export function dpage(stream, key, reason) {
+  if (codexStream(readStream(stream))) return;
   // A stream with no stream file under the current orchRoot() streams dir gets no escalation
   // row: that is exactly how a test leak lands under the real home. Refuse the row and log
   // one line instead of writing it.
@@ -1701,6 +1708,7 @@ const parentLedgerKey = (name, s) => `parent:${name}:${s?.held_at ?? "unheld"}`;
  *  successful send; a failed send falls through to orphanPage (the owner is paged). A dry run sends
  *  nothing and writes no ledger, logging once per process instead. */
 export function pageOrphanOrParent(stream) {
+  if (codexStream(readStream(stream))) return false;
   let isOrphaned = false;
   try {
     isOrphaned = streamOrphaned(stream).orphaned;
@@ -2057,6 +2065,10 @@ function handleStartResult(attempt, code, signal, stdout, stderr, rowSnapshot) {
   });
 }
 
+function codexStart(row) {
+  return codexStream(readStream(row.stream)) || codexTicket(boardTicketFor(row));
+}
+
 export async function sweepStartQueue(ctx) {
   try {
     // 1. Reconcile every row (under the lock).
@@ -2065,7 +2077,7 @@ export async function sweepStartQueue(ctx) {
       const now = nowMs();
       let changed = false;
       for (const row of q.rows) {
-        if (row.state === "waiting") { if (reconcileWaiting(q, row, now)) changed = true; }
+        if (row.state === "waiting" && !codexStart(row)) { if (reconcileWaiting(q, row, now)) changed = true; }
         else if (row.state === "starting") { if (reconcileStarting(q, row, now, ctx)) changed = true; }
         else if (row.state === "started") { if (reconcileStarted(q, row, now)) changed = true; }
       }
@@ -2078,7 +2090,7 @@ export async function sweepStartQueue(ctx) {
     if (q.rows.some((r) => r.state === "starting")) return;
     // 3. Pick the oldest waiting row due for a start.
     const now = nowMs();
-    const due = q.rows.filter((r) => r.state === "waiting" && (r.last_try_at === null || now - r.last_try_at >= startEveryS() * 1000));
+    const due = q.rows.filter((r) => r.state === "waiting" && !codexStart(r) && (r.last_try_at === null || now - r.last_try_at >= startEveryS() * 1000));
     due.sort((a, b) => (a.enqueued_at ?? 0) - (b.enqueued_at ?? 0));
     const row = due[0];
     if (!row) return;
@@ -2106,15 +2118,17 @@ export async function sweepStartQueue(ctx) {
     }
     // Under the lock: set starting, attempt, last_try_at.
     const attempt = `attempt_${Date.now().toString(36)}${crypto.randomBytes(4).toString("hex")}`;
-    await withQueueLock(() => {
+    const reserved = await withQueueLock(() => {
       const q2 = readStartQueue();
       const r2 = q2.rows.find((r) => r.ticket === row.ticket && r.enqueued_at === row.enqueued_at && r.state === "waiting");
-      if (!r2) return; // taken by another tick or writer
+      if (!r2 || codexStart(r2)) return false;
       r2.state = "starting";
       r2.attempt = attempt;
       r2.last_try_at = now;
       writeStartQueue(q2);
+      return true;
     });
+    if (!reserved) return;
     ctx.pendingStartAttempt = attempt;
     ctx.pendingStartDone = false;
     const owner = row.notify ?? "desk-daemon";
@@ -2275,6 +2289,24 @@ function boardTicketFor(ticket) {
   }
 }
 
+// Codex has no desk executor. A fenced review retains the original critic source.
+export function codexTicket(ticket) {
+  return ticket?.assignment?.harness === "codex" || (Array.isArray(ticket?.rounds) &&
+    ticket.rounds.some((r) => r?.critic?.source === "codex" || r?.critic?.fenced_source === "codex"));
+}
+
+function codexStream(s) {
+  return s?.held_by === "codex" || (s?.repo && codexTicket(boardTicketFor({ repo: s.repo, ticket: s.name })));
+}
+
+function codexRun(events, run) {
+  return codexTicketFile(events.get(`run:${run}:queued`)?.ticket);
+}
+
+function codexTicketFile(file) {
+  return typeof file === "string" && codexTicket(boardTicketFor(readTicket(file)));
+}
+
 // One senior pass per ticket (owner rule 2026-12-11), the desk's mirror of board.mjs `ready`: the ticket's senior
 // pass carries to a later sha when `ready` already recorded it there (`senior.carried.sha`), or when the newest
 // live signoff at that sha is a paid critic signed after the pass and every guarded path in the diff was a
@@ -2433,7 +2465,8 @@ function recordVerdictRound({ stream, events, ticket, slug, boardTicket, run, fi
 // A run a live session drives itself: the desk daemon must not run its own critic/worker resume loop on
 // it (the double-loop of 2026-11-27: a second critic in parallel with the orchestrator's native one, a
 // resume onto a signed-off branch, a scope refit that deleted tests). Never throws: unreadable state
-// reads as not driven. A run is session-driven when either of these holds:
+// reads as not driven. Codex leases, assignments and reviews are always session-driven,
+// including when a stream has no ticket.json yet. Other runs are session-driven when:
 // (1) its ticket.json carries `"driver": "session"` — the orchestrator writes it once, before the first
 // dispatch, when the session will run the critic and the merge for that run itself; (2) its board ticket
 // has a recorded round whose critic ran natively — `critic.source === "native"` (what board.mjs stores at
@@ -2446,6 +2479,7 @@ function recordVerdictRound({ stream, events, ticket, slug, boardTicket, run, fi
 // claim would stop the desk driving every normal run.
 export function sessionDriven(stream, ticketPath) {
   try {
+    if (codexStream(readStream(stream))) return { driven: true, why: "Codex stream" };
     if (typeof ticketPath !== "string" || !ticketPath) return { driven: false, why: "" };
     let t = null;
     try {
@@ -2456,6 +2490,7 @@ export function sessionDriven(stream, ticketPath) {
     if (!t || typeof t !== "object" || Array.isArray(t)) return { driven: false, why: "" };
     if (t.driver === "session") return { driven: true, why: `ticket.json driver=session (${ticketPath})` };
     const b = boardTicketFor(t);
+    if (codexTicket(b)) return { driven: true, why: "Codex assignment or review" };
     if (b && Array.isArray(b.rounds)) {
       const native = b.rounds.find((r) => {
         if (!r || typeof r !== "object") return false;
@@ -2920,12 +2955,13 @@ function cmdStep(opts) {
     return 2;
   }
   // The other harness holds the stream: not this desk's to decide. Nothing is acked, so the event returns after a handback.
-  const holder = opts.by ? readStream(stream)?.held_by : null;
+  const s = readStream(stream);
+  const events = eventsOf(stream);
+  const holder = codexStream(s) || codexRun(events, runOfKey(key)) ? "codex" : opts.by ? s?.held_by : null;
   if (holder && holder !== opts.by) {
     console.log(`HELD ${stream} ${holder}`);
     return 0;
   }
-  const events = eventsOf(stream);
   if (!events.has(key)) {
     console.error(`desk: no event ${key} in stream ${stream}`);
     return 2;
@@ -3152,6 +3188,10 @@ function cmdVerdict(opts) {
     return 2;
   }
   const events = eventsOf(stream);
+  if (codexStream(readStream(stream)) || codexRun(events, run)) {
+    console.error(`HELD ${stream} codex`);
+    return 3;
+  }
   if (!events.has(`run:${run}:queued`) && !events.has(`run:${run}:done`)) {
     console.error(`desk: no run ${run} in stream ${stream}`);
     return 2;
@@ -3464,6 +3504,9 @@ export async function handleEvent(stream, key, by) {
     return { stream, key, line: "", outcome: "error", detail: e.message };
   }
   const ev = events.get(key);
+  if (codexStream(readStream(stream)) || codexRun(events, runOfKey(key))) {
+    return { stream, key, line: "", outcome: "session-driven", detail: "Codex" };
+  }
   // A finished critic run (critic*, cc-critic) is not stepped (step would ESCALATE agent-critic): it is verdicted,
   // like a session does.
   if (ev?.kind === "run-done" && isCriticAgent(ev.agent)) return await verdictFlow(stream, key, state);
@@ -3765,6 +3808,7 @@ export function sweepDriven(now = nowMs()) {
   }
   for (const s of streams) {
     if (!s || s.status === "done" || s.status === "parked") continue;
+    if (codexStream(s)) continue;
     let acks;
     try {
       acks = readAckLines(s.name);
@@ -3779,7 +3823,9 @@ export function sweepDriven(now = nowMs()) {
       if (!DRIVEN_ACTION_RE.test(c.action)) continue;
       let driven = false;
       try {
-        driven = sessionDriven(s.name, actionTicketPath(c.action)).driven;
+        const file = actionTicketPath(c.action);
+        if (codexTicketFile(file)) continue;
+        driven = sessionDriven(s.name, file).driven;
       } catch {
         driven = false;
       }
@@ -3841,7 +3887,8 @@ export function sweepDriven(now = nowMs()) {
           touched = false;
         }
         if (!holder || !holder.alive || !touched) {
-          // A stream with no stream file under the current orchRoot() streams dir gets no
+          if (codexStream(readStream(stream))) return;
+  // A stream with no stream file under the current orchRoot() streams dir gets no
           // escalation row: refuse it and log one line instead (test-leak backstop).
           if (!streamHasFile(s.name)) {
             console.error(`daemon: escalation refused: no stream ${s.name} under ${orchRoot()}`);
@@ -4374,6 +4421,7 @@ async function sweepVerdicts(opts = {}) {
   const state = readDaemonState();
   for (const s of listStreams(Date.now())) {
     if (s.status !== "active") continue;
+    if (codexStream(s)) continue;
     if (opts.by && s.held_by && s.held_by !== opts.by) continue;
     let events;
     try {

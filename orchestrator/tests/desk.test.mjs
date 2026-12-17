@@ -3066,3 +3066,52 @@ test("resolve: a legacy child: escalations.jsonl row is not an escalation (exit 
   const after = fs.existsSync(path.join(sdir(h), `${name}.acks.jsonl`)) ? fs.readFileSync(path.join(sdir(h), `${name}.acks.jsonl`), "utf8") : null;
   assert.equal(after, before, "refusal writes nothing");
 });
+
+test("Codex lease blocks unfiltered desk steps, verdicts and starts while status remains visible", async () => {
+  const h = home();
+  mkStream(h);
+  const { driveOnce, writeStartQueue, readStartQueue, sessionDriven, dpage } = await import("../bin/desk.mjs");
+  await inHome(h, undefined, async () => {
+    appendEvent("m6a", doneEv);
+    appendEvent("m6a", { ...doneEv, key: "run:critic-r1:done", run: "critic-r1", agent: "critic" });
+    heldStream(h, "m6a", "codex");
+    const before = eventsOf(h);
+    const queue = { schema: 1, rows: [{ state: "waiting", repo: h, stream: "m6a", ticket: "other", last_try_at: null }] };
+    writeStartQueue(queue);
+    assert.equal(sessionDriven("m6a", null).driven, true);
+    assert.equal(cli(h, ["step", "m6a", doneEv.key]).stdout, "HELD m6a codex\n");
+    assert.deepEqual(await driveOnce({}), []);
+    assert.deepEqual(readStartQueue(), queue);
+    assert.deepEqual(readAckLines("m6a"), []);
+    assert.deepEqual(eventsOf(h), before);
+    assert.equal(statusRows()[0].held_by, "codex");
+    dpage("m6a", doneEv.key, "owner-signoff");
+    assert.equal(fs.existsSync(path.join(orchRoot(), "desk-daemon", "escalations.jsonl")), false);
+    assert.equal(cli(h, ["watch", "--once", "--by", "codex"]).status, 2);
+  });
+});
+
+test("Codex board assignments and reviews keep aliased runs session-driven after lease release", async () => {
+  const h = home();
+  mkStream(h);
+  const { sessionDriven } = await import("../bin/desk.mjs");
+  const dir = path.join(h, ".opencode", "board", "tickets");
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(h, "ticket.json");
+  fs.writeFileSync(file, JSON.stringify({ repo: h, ticket: "owned", merge: "ff" }));
+  await inHome(h, undefined, async () => {
+    appendEvent("m6a", { ...queued("worker-r1", 999999, "0"), ticket: file });
+    appendEvent("m6a", doneEv);
+    for (const board of [
+      { assignment: { harness: "codex" } },
+      { rounds: [{ critic: { source: "codex" } }] },
+      { rounds: [{ critic: { source: "scope", fenced_source: "codex" } }] },
+    ]) {
+      fs.writeFileSync(path.join(dir, "owned.json"), JSON.stringify(board));
+      assert.equal(sessionDriven("m6a", file).driven, true);
+      assert.equal(poll(ctx()), 0);
+      assert.equal((await handleEvent("m6a", doneEv.key)).outcome, "session-driven");
+      assert.deepEqual(readAckLines("m6a"), []);
+    }
+  });
+});

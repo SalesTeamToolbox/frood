@@ -51,8 +51,8 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { slotConfig, readSample, allowedSlots, heldCount } from "./slots.mjs";
 import { activeRuns } from "./oc-worker.mjs";
-import { sessionDriven } from "./desk.mjs";
-import { readAckLines, readEvents } from "./handoff.mjs";
+import { codexTicket, sessionDriven } from "./desk.mjs";
+import { readAckLines, readEvents, readStream, streamInScope } from "./handoff.mjs";
 
 // build defaults to "auto" (the live machine slots decision, WORKER_SLOTS_MIN..MAX) for every Frood repo;
 // an adapter integer pins it. train stays 1: trains and suites are serial.
@@ -84,7 +84,15 @@ function boardTickets(root) {
   const out = [];
   for (const n of names.sort()) {
     const t = readJson(path.join(ticketsDir(root), n));
-    if (t && t.schema === 1 && typeof t.id === "string") out.push(t);
+    if (!t || t.schema !== 1 || typeof t.id !== "string") continue;
+    // A Codex lease may precede the board claim. Only match a lease in this repo.
+    if (["queued", "working", "ready"].includes(t.stage)) {
+      const stream = readStream(t.stream || t.assignment?.stream || t.id);
+      const leased = stream?.held_by === "codex" && streamInScope(stream, root);
+      t.codexHeld = leased || codexTicket(t);
+      if (leased) t.codexSession = stream.held_session;
+    }
+    out.push(t);
   }
   return out;
 }
@@ -255,7 +263,8 @@ function queuePriorityHours(root) {
   if (typeof v !== "number" || !(v >= 0)) throw new Usage("adapter.json: queue_priority_hours must be a number >= 0");
   return v;
 }
-const inFlightStage = (t) => t.stage === "working" || t.stage === "ready" || (t.stage === "queued" && Boolean(t.assignment?.session));
+const buildingTicket = (t) => t.stage === "working" || (t.stage === "queued" && (t.codexHeld || t.assignment?.session));
+const inFlightStage = (t) => t.stage === "ready" || Boolean(buildingTicket(t));
 const createdMs = (t) => {
   const ms = Date.parse(t.created ?? "");
   return Number.isFinite(ms) ? ms : null;
@@ -271,12 +280,12 @@ export function buildPlan(root, args, { now = Date.now() } = {}) {
   const mergeFriendlySet = mergeFriendly(root);
   const info = picked.map((t) => {
     const mandate = fs.existsSync(t.mandate_path ?? "") ? fs.readFileSync(t.mandate_path, "utf8") : "";
-    return { id: t.id, stage: t.stage, dispatched: inFlightStage(t), created: createdMs(t), ...fileSetsOf(t, root), depends: dependsOf(mandate).filter((d) => d !== t.id) };
+    return { id: t.id, stage: t.stage, codexHeld: t.codexHeld, dispatched: inFlightStage(t), created: createdMs(t), ...fileSetsOf(t, root), depends: dependsOf(mandate).filter((d) => d !== t.id) };
   });
   const held = [];
   const unknown = [];
   const live = [];
-  const inFlight = all.filter((t) => !inSet.has(t.id) && inFlightStage(t)).map((t) => ({ id: t.id, ...fileSetsOf(t, root) }));
+  const inFlight = all.filter((t) => (t.codexHeld || !inSet.has(t.id)) && inFlightStage(t)).map((t) => ({ id: t.id, ...fileSetsOf(t, root) }));
   // Queue priority: EGM-cleared queued tickets outside the list, not yet dispatched, created inside the window.
   const windowMs = queuePriorityHours(root) * 3600_000;
   const waiting = windowMs
@@ -287,6 +296,11 @@ export function buildPlan(root, args, { now = Date.now() } = {}) {
         .map((t) => ({ id: t.id, created: createdMs(t), ...fileSetsOf(t, root) }))
     : [];
   for (const i of info) {
+    // Keep held items in the overlap set even when the plan also names them.
+    if (i.codexHeld) {
+      held.push({ id: i.id, waiting_on: ["codex"] });
+      continue;
+    }
     const missing = i.depends.filter((d) => !stageOf.has(d));
     if (missing.length) {
       unknown.push({ id: i.id, unknown_ids: missing });
@@ -465,7 +479,7 @@ export function capStatus(root, kind, exclude = []) {
   const tickets = boardTickets(root);
   const running =
     kind === "build"
-      ? tickets.filter((t) => t.stage === "working" || (t.stage === "queued" && t.assignment?.session)).length
+      ? tickets.filter(buildingTicket).length
       : liveTrainMarkers(root, new Set(exclude));
   return { kind, running, max, ok: running < max, ...(auto ? { reason } : {}) };
 }
@@ -476,11 +490,6 @@ export function capStatus(root, kind, exclude = []) {
 
 const ORCH_HOME = process.env.ORCH_HOME || os.homedir();
 const STREAMS_DIR = path.join(ORCH_HOME, ".config", "orchestrator", "streams");
-
-function activeTicket(t) {
-  if (t.stage === "working" || t.stage === "ready") return true;
-  return t.stage === "queued" && t.assignment && t.assignment.session;
-}
 
 /** Walk up from `start` to the first dir holding `.opencode/board/` (no git involved). */
 function findBoardRoot(start) {
@@ -606,7 +615,7 @@ function streamLastAgeS(stream, now) {
 // stream named after the ticket is held by that session. Fails soft: an unreadable stream file is not a match.
 function heldBy(t, sid) {
   const a = t.assignment || {};
-  if (a.session === sid || a.owner === sid) return true;
+  if (a.session === sid || a.owner === sid || t.codexSession === sid) return true;
   try {
     const f = path.join(STREAMS_DIR, `${t.id}.json`);
     return JSON.parse(fs.readFileSync(f, "utf8")).held_session === sid;
@@ -621,14 +630,14 @@ export function statusData(root, opts = {}) {
   // 1. board tickets in an active stage, failing soft
   let tickets = [];
   try {
-    tickets = boardTickets(root).filter(activeTicket);
+    tickets = boardTickets(root).filter(inFlightStage);
   } catch { tickets = []; }
   if (ticketFilter) tickets = tickets.filter((t) => t.id === ticketFilter);
   const sid = opts.session || null;
   if (sid) tickets = tickets.filter((t) => heldBy(t, sid));
 
   // counts: `building` reuses capStatus --kind build; `ready` is staged-ready tickets.
-  const localBuilding = () => tickets.filter((t) => t.stage === "working" || (t.stage === "queued" && t.assignment?.session)).length;
+  const localBuilding = () => tickets.filter(buildingTicket).length;
   let building = 0;
   if (sid) building = localBuilding(); // one session's tickets: the repo-wide cap count would include others'
   else {
@@ -696,7 +705,7 @@ export function statusData(root, opts = {}) {
     ticketRows.push({
       id: t.id,
       stage: t.stage,
-      session: (t.assignment && t.assignment.session) || null,
+      session: t.assignment?.session || t.codexSession || null,
       run: runObj,
       ...(waiting ? { waiting_session: waiting } : {}),
       ...(streamAgeOf(t.stream || (t.assignment && t.assignment.stream) || (run && run.stream)) != null
