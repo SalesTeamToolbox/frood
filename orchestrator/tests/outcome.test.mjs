@@ -36,6 +36,7 @@ test("workerOutcome: a lone cc reader's cc-slot-timeout is no_pool, like no-heal
 });
 
 test("workerOutcome: critic verdicts map to done / changes_requested instead of error", () => {
+  assert.equal(workerOutcome({ exit: "escaped-worktree", verdict: "VERDICT: APPROVED", out: "/x" }), "error");
   assert.equal(workerOutcome({ exit: 0, verdict: "VERDICT: APPROVED", first_line: "VERDICT: APPROVED", out: "/x" }), "done");
   assert.equal(workerOutcome({ exit: 0, verdict: "", first_line: "VERDICT: APPROVED", out: "/x" }), "done");
   assert.equal(workerOutcome({ exit: 0, verdict: "VERDICT: APPROVED", first_line: "", out: "/x" }), "done");

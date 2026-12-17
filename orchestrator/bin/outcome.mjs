@@ -9,6 +9,8 @@ export function workerStatusLine(r) {
 }
 
 export function workerOutcome(r) {
+  // A completed out-of-worktree write invalidates even an APPROVED verdict.
+  if (r.exit === "escaped-worktree") return "error";
   if (r.exit === "timeout" || r.exit === "stalled") return r.landed ? "done" : "timeout";
   // A lone cc reader that gave up waiting for its ccread slot ran nothing either: same outcome as no healthy pool.
   if (r.exit === "no-healthy-pool" || r.exit === "cc-slot-timeout") return "no_pool";
