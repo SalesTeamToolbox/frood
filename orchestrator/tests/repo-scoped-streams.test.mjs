@@ -366,6 +366,7 @@ test("desk: mails matching and legacy holders, not a holder in another repo; nes
     else process.env.ORCH_HOME = savedHome;
   }
 
+  assert.equal(process.env.ORCH_HOME, savedHome, "restore ORCH_HOME without stringifying undefined");
   assert.equal(messages("ses-holder").length, 3, "matching + legacy + s5 holder each got one mail");
   assert.equal(messages("ses-parent").length, 1, "nested parent of a matching stream is mailed");
   assert.ok(messages("ses-parent")[0].subject.startsWith("desk: [nested s5]"), "parent mail carries the nested subject");

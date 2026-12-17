@@ -1,6 +1,7 @@
 import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -16,9 +17,14 @@ const REAL_HOME = os.homedir();
 // leave ~/.config/orchestrator/session-pressure.json byte-identical. Snapshotted before the
 // suite, re-asserted after (cf. desk-check.test.mjs realEscTmpRows).
 const REAL_STATE = path.join(REAL_HOME, ".config", "orchestrator", "session-pressure.json");
+function stateDigest() {
+  return fs.existsSync(REAL_STATE)
+    ? createHash("sha256").update(fs.readFileSync(REAL_STATE)).digest("hex")
+    : null;
+}
 let realStateBefore = null;
 before(() => {
-  realStateBefore = fs.existsSync(REAL_STATE) ? fs.readFileSync(REAL_STATE) : null;
+  realStateBefore = stateDigest();
 });
 after(() => {
   for (const d of CLEAN) fs.rmSync(d, { recursive: true, force: true, maxRetries: 10 });
@@ -28,7 +34,7 @@ after(() => {
 // must not mutate the real home's state file.
 after(() => {
   const leakDir = path.join(HERE, "..", "undefined");
-  const realStateAfter = fs.existsSync(REAL_STATE) ? fs.readFileSync(REAL_STATE) : null;
+  const realStateAfter = stateDigest();
   assert.deepEqual(
     realStateAfter,
     realStateBefore,
@@ -481,23 +487,24 @@ test("resolveHome: refuses undefined, empty and relative homes; keeps absolute o
   }
 });
 
-// Regression: writeState() and measure() must not create orchestrator/undefined/
-// when ORCH_HOME resolves to the string "undefined". Runs hermetic: a temp
-// homeDir is passed explicitly, so nothing touches the real home.
-test("writeState + measure: no orchestrator/undefined when ORCH_HOME is \"undefined\"", () => {
-  const saved = process.env.ORCH_HOME;
-  const leakDir = path.join(HERE, "..", "undefined"); // <worktree>/orchestrator/undefined
+// Keep even a regressed relative write inside the fixture. Omit homeDir so both
+// writers exercise the same fallback as desk-check.
+test("writeState + measure: invalid ORCH_HOME falls back to HOME without a relative write", () => {
   const h = home();
-  try {
-    process.env.ORCH_HOME = undefined; // stores "undefined"
-    writeState({ lastLevel: "warn" }, h);
-    measure("/proc", () => Date.now(), h);
-    const stateFile = path.join(h, ".config", "orchestrator", "session-pressure.json");
-    assert.ok(fs.existsSync(stateFile), "state written under temp home");
-    assert.ok(!fs.existsSync(leakDir), "no orchestrator/undefined created by writeState/measure");
-  } finally {
-    fs.rmSync(leakDir, { recursive: true, force: true }); // defensive: never leave it behind
-    if (saved === undefined) delete process.env.ORCH_HOME;
-    else process.env.ORCH_HOME = saved;
-  }
+  const cwd = process.cwd();
+  const stateFile = path.join(h, ".config", "orchestrator", "session-pressure.json");
+  withHome(h, () => {
+    process.env.ORCH_HOME = "undefined";
+    try {
+      process.chdir(h);
+      writeState({ lastLevel: "warn" });
+      assert.ok(fs.existsSync(stateFile), "state written under temp home");
+      fs.unlinkSync(stateFile);
+      measure(procRoot([]), () => T);
+      assert.ok(fs.existsSync(stateFile), "measure wrote under temp home");
+      assert.ok(!fs.existsSync(path.join(h, "undefined")), "no relative state directory");
+    } finally {
+      process.chdir(cwd);
+    }
+  });
 });
