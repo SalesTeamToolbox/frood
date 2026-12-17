@@ -156,7 +156,7 @@ An AI agent platform that operates across five direct providers (Zen, NVIDIA, Op
 
 ### Constraints
 
-- **API compatibility**: All providers use OpenAI Chat Completions compatible APIs
+- **API compatibility**: Check the route before choosing a request shape. The Claude Code gateway accepts Anthropic Messages and translates Zen and NVIDIA requests to OpenAI Chat Completions
 - **Tiered defaults**: L1 (StrongWall) when configured, free tier fallback, L2 premium opt-in
 - **Graceful degradation**: Missing API keys never crash Frood
 - **Backward compatible**: Users without new API keys keep existing routing

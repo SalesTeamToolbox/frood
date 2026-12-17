@@ -127,11 +127,11 @@ pip install qdrant-client
 <p>Set <code>QDRANT_URL=http://localhost:6333</code> and/or <code>REDIS_URL=redis://localhost:6379/0</code> in <code>.env</code>.</p>
 <h2 id="peer-mail">Peer-mail</h2>
 <p>Peer-mail is Frood's cross-session / cross-harness messaging. It carries wake-ups and links between agent sessions; the board and report files are the truth — peer-mail never carries code or secrets.</p>
-<p>Each session has an id (<code>$OPENCODE_SESSION_ID</code>).</p>
+<p>Use the session ID supplied by your harness. In Claude Code the peer-mail SessionStart hook supplies it. Use peer_sessions to look up the exact recipient ID.</p>
 <ul>
 <li><code>peer_inbox</code> — list unread messages first, then recently read.</li>
 <li><code>peer_read</code> — read a message body.</li>
-<li><code>peer_ack</code> — mark a message read (idempotent); an optional <code>reply_body</code> is delivered to the original sender as a new message in the same step.</li>
+<li><code>peer_ack</code> — acknowledge pickup (idempotent); an optional <code>reply_body</code> is delivered to the original sender as a new message in the same step.</li>
 <li><code>peer_send</code> / <code>peer_outbox</code> — send a message and check whether it was picked up.</li>
 </ul>
 <p>Sessions check the inbox at start and after any wait. When you finish work another session is waiting on, <code>peer_send</code> the receipt (commit sha, verdict, what remains) rather than assuming they will see the commit.</p>

@@ -21,11 +21,11 @@ JSON findings for the synthesizer.
 
 ## Focus
 Frood MCP server: `frood_context`, `frood_memory`, `frood_knowledge`,
-`frood_behaviour` tools and the skills-as-prompts exposure.
+`frood_behaviour`, `frood_node_sync`, `frood_python_exec` tools and the skills-as-prompts exposure.
 
 ## Key artifacts
 - `mcp_server.py` — the MCP server (stdio + SSE), tool registry, skill prompts
-- `scripts/github_app.py` — GitHub app wiring (read-only inspection)
+- `mcp_registry.py` — adapter for tool definitions and calls
 
 ## Meta-review exclusion (REQUIRED, enforced)
 The learning hooks below are OUT OF SCOPE for this lens — external audit:
@@ -34,8 +34,8 @@ The learning hooks below are OUT OF SCOPE for this lens — external audit:
 - `knowledge-learn-worker.py`
 
 ## MCP skill invocation
-- Preferred: invoke `frood_context` and `frood_knowledge` via `frood_skill` MCP calls
-  when the Frood MCP host exposes them.
+- When the harness permits MCP access, use only tools and prompts listed by the connected server.
+  Treat skill names as prompts and preserve their spelling, including hyphens.
 - When MCP is unavailable (or `--no-mcp`): fall back to the built-in deterministic
   prompt below.
 
@@ -45,12 +45,12 @@ Review the MCP server read-only:
 1. `mcp_server.py` — SERVER_NAME/SERVER_VERSION, tool registry build (groups, graceful
    import failures), `_build_registry`, `_load_skills`, `_skill_to_prompt`, skill
    name prefix `frood_`, `list_tools`/`call_tool`/`list_prompts` handlers.
-2. Confirmed skill prompts registered: `frood_debugging`, `frood_code_review`,
-   `frood_data_analysis`, `frood_memory`, plus any of `frood_knowledge`,
-   `frood_context`, `frood_behaviour`, `frood_deployment` that exist.
+2. Compare enabled skills with listed prompts such as `frood_debugging`, `frood_data-analysis` and
+   `frood_memory`. The tool list and prompt list are separate.
+
 3. Sandbox: `WorkspaceSandbox` enabled — confirm path validation is applied.
 4. Command filter + rate limiter instantiation.
-5. `scripts/github_app.py` — purpose, env vars, whether it calls external services.
+5. `mcp_registry.py` — name prefix, tool selection and error handling.
 
 For each artifact report: present (yes/no), one-line responsibility, and any risk.
 

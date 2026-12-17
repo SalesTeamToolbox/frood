@@ -13,7 +13,8 @@ Thanks for helping. Frood is MIT-licensed and small enough that most changes are
    ```
 
 3. Make your change. New modules need a `tests/test_*.py`.
-4. Run `make check` (ruff lint plus the pytest suite, stops on the first failure).
+4. Run `make check` for Ruff and pytest. Changes under `orchestrator/` also trigger the Node suite.
+   Install its dependencies first with `npm ci --prefix orchestrator` so the Copilot runner tests can run.
 5. Open a pull request against `main` with a clear description of what changed and how you checked it.
 
 CI (`.github/workflows/`) runs lint, tests, a security scan and a secret scan on every pull request.

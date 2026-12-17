@@ -530,12 +530,12 @@
 </code></pre>
 <ul>
 <li><strong>Tools:</strong> 6, exposed with a <code>frood_</code> prefix: <code>frood_memory</code>, <code>frood_knowledge</code>, <code>frood_context</code>, <code>frood_behaviour</code>, <code>frood_node_sync</code>, <code>frood_python_exec</code>.</li>
-<li><strong>Prompts:</strong> 27 skills (debugging, code review, security audit, memory, and more), exposed as MCP prompts named <code>frood_&lt;skill&gt;</code>.</li>
-<li>Every call routes through the <code>ToolRegistry</code> with the workspace sandbox, command filter (<code>deny</code>/<code>allowlist</code>), and rate limiter applied before execution.</li>
+<li><strong>Prompts:</strong> 27 skills (debugging, design review, security audit, memory, and more), exposed as MCP prompts named <code>frood_&lt;skill&gt;</code>.</li>
+<li>The MCP adapter dispatches tool calls through the rate-limited registry.</li>
 <li>Tools that fail to import are skipped gracefully, so the MCP server starts even when optional dependencies are missing.</li>
 </ul>
-<h3 id="security-layers-on-every-mcp-call">Security layers on every MCP call</h3>
-<p>Workspace sandbox → command filter → rate limiter → tool execution → result conversion.</p>
+<h3 id="tool-execution-safeguards">Tool execution safeguards</h3>
+<p>Each tool determines which inputs it validates. For example, the knowledge tool receives a workspace sandbox. The registry does not apply a shell command filter to every tool. Enable Python execution only for trusted clients.</p>
 <h2 id="related">Related</h2>
 <ul>
 <li><code>docs/frood-st/docs/installation.md</code> — clone → venv → install-dev → lint → test → run</li>

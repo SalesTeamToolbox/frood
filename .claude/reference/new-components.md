@@ -5,12 +5,8 @@
 1. Create `tools/my_tool.py` with class inheriting from `Tool` ABC
 2. Implement required properties: `name`, `description`, `parameters`
 3. Implement `async execute(**kwargs) -> ToolResult`
-4. Register in `frood.py` `_register_tools()`:
-   ```python
-   from tools.my_tool import MyTool
+4. For MCP exposure, follow `mcp_server.py`’s `_build_registry()` and the examples in `.claude/skills/add-tool/SKILL.md`.
 
-   registry.register(MyTool(sandbox=self._sandbox))
-   ```
 5. Create `tests/test_my_tool.py` with tests
 6. Run: `python -m pytest tests/test_my_tool.py -v`
 
@@ -31,11 +27,10 @@
 
 ## New Provider
 
-1. Add `ProviderSpec` to `PROVIDERS` dict in `providers/registry.py`
-2. Add `ModelSpec` entries to `MODELS` dict for each supported model
-3. Add API key field to `Settings` in `core/config.py`
-4. Add `os.getenv()` call in `Settings.from_env()`
-5. Add to `.env.example` with documentation
+1. Choose the target client using `.claude/skills/add-provider/SKILL.md`.
+2. For agent defaults and discovery, see `PROVIDER_MODELS` and `PROVIDER_TIERS` in `core/agent_manager.py`.
+3. Check the actual request path in `dashboard/server.py` or the separate Claude Code gateway in `dashboard/gateway.py`.
+4. Document new settings in `.env.example` and test both configured and missing-key behavior.
 
 ## New Config Field
 
