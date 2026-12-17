@@ -48,7 +48,7 @@ function mk() {
 }
 
 function board(c, ...args) {
-  const r = spawnSync(process.execPath, [BIN, ...args], { cwd: c.repo, env: c.env, encoding: "utf8" });
+  const r = spawnSync(process.execPath, [BIN, ...args], { cwd: c.repo, env: c.env, encoding: "utf8", timeout: 90_000 });
   // Success prints the ticket as the first line; `ready` adds its wake-up line, `verify` prints nothing.
   const first = String(r.stdout || "").split("\n").find((l) => l.trim());
   return { status: r.status, stdout: r.stdout, stderr: r.stderr, ticket: (() => { try { return JSON.parse(first); } catch { return null; } })() };
@@ -1138,7 +1138,7 @@ test("phase 2 case 1: round → signoff → gates → ready → verify → shipp
   assert.equal(sh.ticket.signoffs[0].reviewed_sha, sha);
 });
 
-test("phase 2 case 7: a free critic cannot reach ready until a human signs the same sha", () => {
+test("phase 2 case 7: an unmeasured free critic cannot reach ready until a human signs the same sha", () => {
   const c = mk();
   workingTicket(c, "p2-free");
   const sha = landBlastFile(c);
@@ -2172,7 +2172,7 @@ test("finding 2: a free senior is refused, and cannot satisfy senior.required in
   assert.equal(JSON.parse(bytes(ticketFile(c, "p2-free-senior"))).signoffs.length, 1, "the refused senior signoff wrote nothing");
 
   // (b) A ticket that already holds a free senior signoff (from before the guard) still cannot reach ready.
-  // Order A: the free senior is the newest signoff -> the senior rule refuses it (senior must be paid).
+  // Order A: the free senior is the newest signoff -> the free rule refuses it.
   const cA = mk();
   workingTicket(cA, "p2-order-a");
   const shaA = landBlastFile(cA);
@@ -3255,85 +3255,65 @@ test("base_sha: a base_sha that is not an ancestor of HEAD is replaced from adap
 //   (a) a bake-off-PASSING critic model's APPROVED satisfies the paid-signature rule
 //   (b) a FAILING/absent-evidence model cannot sign off alone, whatever its name or price
 
-test("capability: a passing-evidence critic model satisfies the paid-signature rule (ready, no human backer)", () => {
-  // opencode-go/deepseek-v4.1-flash is the live primary paid critic; it has passing evidence (2026-12-11 pst-d1-switch).
-  const c = mk();
-  workingTicket(c, "p2-cap-pass");
-  const sha = landBlastFile(c);
-  const liveReceipt = fixtureJson(c, "critic-deepseek-live", "receipts/critic-paid.json", {
-    agent: "critic",
-    model: "opencode-go/deepseek-v4.1-flash",
-  });
-  assert.equal(round(c, "p2-cap-pass", { critic: liveReceipt, reviewed: sha }).status, 0);
-  signedCritic(c, "p2-cap-pass");
-  gatesOk(c, "p2-cap-pass");
-  const rd = board(c, "ready", "p2-cap-pass", "--owner", "s1");
-  assert.equal(rd.status, 0, rd.stderr);
-  assert.equal(rd.ticket.stage, "ready");
+test("capability: aliases, unrun paid Go and ambiguous receipts cannot borrow a passing result", () => {
+  const measured = "commandcode/claude-haiku-5-5";
+  for (const [name, fields] of [
+    ["native", null], ["unrun", {model: "opencode-go/deepseek-v4.1-flash"}],
+    ["provider", {model: measured, provider: "opencode-go"}], ["partial", {partial: true}],
+    ["codex", {harness: "codex"}], ["wrong-role", {role: "worker"}],
+    ["mixed", {providerID: "commandcode", provider_id: "opencode"}],
+    ["different", {modelID: "gpt-6-luna"}], ["errors", {errors: ["failed"]}],
+    ["status", {status: 5}], ["invalid", {readonly_violation: true}],
+    ["verdict", {verdict: "VERDICT: CHANGES_REQUESTED"}], ["failed", {exit: 1}], ["alias", {model: "haiku"}], ["default", {model: "(agent default)"}],
+  ]) {
+    const c = mk(), id = "cap-" + name;
+    workingTicket(c, id);
+    installAgent(c, "critic", measured);
+    const reviewed = landBlastFile(c);
+    const opts = fields ? {critic: fixtureJson(c, name, "receipts/critic-paid.json", fields)} :
+      {critic: null, native: "sonnet"};
+    const recorded = round(c, id, {reviewed, ...opts});
+    assert.equal(recorded.status, 0, recorded.stderr);
+    signedCritic(c, id);
+    gatesOk(c, id);
+    const override = path.join(c.root, "override.json");
+    fs.writeFileSync(override, JSON.stringify([{role:"critic", model:fields?.model, provider:"opencode-go",
+      pass:true, fixture:"invalid override", date:"2026-12-11", outcome:"untrusted"}]));
+    c.env.BAKEOFFS_PATH = override;
+    const refused = board(c, "ready", id, "--owner", "s1");
+    assert.match(refused.stderr, /no bake-off evidence/, name);
+  }
 });
 
-test("capability: live primary critic opencode-go/deepseek-v4.1-flash signs off alone (ready, no human backer)", () => {
-  const c = mk();
-  workingTicket(c, "p2-cap-deepseek-live");
-  const sha = landBlastFile(c);
-  const liveReceipt = fixtureJson(c, "critic-deepseek-live2", "receipts/critic-paid.json", {
-    agent: "critic",
-    model: "opencode-go/deepseek-v4.1-flash",
-  });
-  assert.equal(round(c, "p2-cap-deepseek-live", { critic: liveReceipt, reviewed: sha }).status, 0);
-  signedCritic(c, "p2-cap-deepseek-live");
-  gatesOk(c, "p2-cap-deepseek-live");
-  const rd = board(c, "ready", "p2-cap-deepseek-live", "--owner", "s1");
-  assert.equal(rd.status, 0, rd.stderr);
-  assert.equal(rd.ticket.stage, "ready");
-});
-
-test("capability: native critic --native-critic sonnet signs off alone (ready, no human backer)", () => {
-  const c = mk();
-  workingTicket(c, "p2-cap-native-sonnet");
-  const sha = landBlastFile(c);
-  assert.equal(round(c, "p2-cap-native-sonnet", { critic: null, native: "sonnet", reviewed: sha }).status, 0);
-  signedCritic(c, "p2-cap-native-sonnet");
-  gatesOk(c, "p2-cap-native-sonnet");
-  const rd = board(c, "ready", "p2-cap-native-sonnet", "--owner", "s1");
-  assert.equal(rd.status, 0, rd.stderr);
-  assert.equal(rd.ticket.stage, "ready");
-});
-
-test("capability: malformed/missing BAKEOFFS_PATH fails closed — ready refuses even a passing-model critic", () => {
-  const c = mk();
-  workingTicket(c, "p2-cap-failclosed");
-  const sha = landBlastFile(c);
-  // Passing-model critic: opencode-go/deepseek-v4.1-flash has passing evidence (12-11).
-  const passingReceipt = fixtureJson(c, "critic-deepseek-failclosed", "receipts/critic-paid.json", {
-    agent: "critic",
-    model: "opencode-go/deepseek-v4.1-flash",
-  });
-  assert.equal(round(c, "p2-cap-failclosed", { critic: passingReceipt, reviewed: sha }).status, 0);
-  signedCritic(c, "p2-cap-failclosed");
-  gatesOk(c, "p2-cap-failclosed");
-  // Malformed BAKEOFFS_PATH: ready must refuse with the no-evidence error.
-  const bad = path.join(c.root, "bakeoffs-bad.json");
-  fs.writeFileSync(bad, "{ not valid json");
-  const r = spawnSync(process.execPath, [BIN, "ready", "p2-cap-failclosed", "--owner", "s1"], {
-    cwd: c.repo,
-    env: { ...c.env, BAKEOFFS_PATH: bad },
-    encoding: "utf8",
-  });
-  assert.equal(r.status, 1, r.stderr);
-  assert.match(r.stderr, /no bake-off evidence/);
-  assert.equal(JSON.parse(bytes(ticketFile(c, "p2-cap-failclosed"))).stage, "working", "nothing was written");
-  // Missing BAKEOFFS_PATH: same result.
-  const missing = path.join(c.root, "bakeoffs-missing.json");
-  const r2 = spawnSync(process.execPath, [BIN, "ready", "p2-cap-failclosed", "--owner", "s1"], {
-    cwd: c.repo,
-    env: { ...c.env, BAKEOFFS_PATH: missing },
-    encoding: "utf8",
-  });
-  assert.equal(r2.status, 1, r2.stderr);
-  assert.match(r2.stderr, /no bake-off evidence/);
-  assert.equal(JSON.parse(bytes(ticketFile(c, "p2-cap-failclosed"))).stage, "working", "nothing was written");
-  fs.rmSync(bad, { force: true });
+test("capability: missing, invalid, ambiguous and superseded measurements cannot authorize ready", () => {
+  const c = mk(), id = "cap-registry";
+  workingTicket(c, id);
+  const reviewed = landBlastFile(c);
+  assert.equal(round(c, id, {reviewed}).status, 0);
+  const sig = signedCritic(c, id).signoffs.at(-1);
+  assert.equal(sig.provider, "commandcode");
+  gatesOk(c, id);
+  const before = bytes(ticketFile(c, id));
+  // Copy the CLI into an isolated installation. No production path override.
+  const bin = path.join(c.root, "bin");
+  fs.cpSync(path.dirname(BIN), bin, {recursive: true});
+  const registry = path.join(c.root, "bakeoffs.json");
+  const good = {role:"critic", provider:sig.provider, model:sig.model, pass:true, date:"2026-11-12",
+    fixture:"fixture", outcome:"caught"};
+  const ready = () => spawnSync(process.execPath, [path.join(bin, "board.mjs"), "ready", id, "--owner", "s1"],
+    {cwd:c.repo, env:c.env, encoding:"utf8", timeout:15000});
+  for (const data of [null, "{", [good, null], [good, good], [{...good, pass:"yes"}],
+    [{...good, provider:"opencode"}], [{...good, date:"2026-02-30"}], [{...good, role:"worker"}],
+    [{...good, providerID:"opencode-go"}], [good, {...good, pass:false}],
+    [{...good, date:"2026-11-18", pass:false}, good]]) {
+    if (data) fs.writeFileSync(registry, typeof data === "string" ? data : JSON.stringify(data));
+    const r = ready();
+    assert.match(r.stderr, /no bake-off evidence/);
+    assert.deepEqual(bytes(ticketFile(c, id)), before);
+  }
+  fs.writeFileSync(registry, JSON.stringify([good]));
+  const r = ready();
+  assert.equal(r.status, 0, r.stderr);
 });
 
 test("capability: a passing-evidence model on a *-free agent name still signs off alone", () => {
@@ -3418,4 +3398,62 @@ test("capability: a paid-model critic with absent evidence cannot sign off alone
   assert.equal(refused.status, 1, refused.stderr);
   assert.match(refused.stderr, /no bake-off evidence/);
   assert.equal(JSON.parse(bytes(ticketFile(c, "p2-cap-absent"))).stage, "working", "nothing was written");
+});
+
+test("capability: a stale or inconsistent critic signature cannot authorize a different review", () => {
+  const c = mk(), id = "cap-stale";
+  workingTicket(c, id);
+  const reviewed = landBlastFile(c);
+  assert.equal(round(c, id, { reviewed }).status, 0);
+  signedCritic(c, id);
+  gatesOk(c, id);
+  const original = bytes(ticketFile(c, id));
+  for (const patch of [
+    { model: "commandcode/gpt-6-luna" }, { provider: null }, { receipt_sha256: null },
+    { receipt_sha256: "0".repeat(64) }, { free: true },
+  ]) {
+    fs.writeFileSync(ticketFile(c, id), original);
+    editTicket(c, id, t => Object.assign(t.signoffs.at(-1), patch));
+    assert.match(board(c, "ready", id, "--owner", "s1").stderr, /no bake-off evidence/);
+  }
+});
+
+test("capability: a paid senior on the same sha covers an advisory critic in either order", () => {
+  for (const seniorFirst of [true, false]) {
+    const c = mk(), id = "cap-senior";
+    workingTicket(c, id);
+    const reviewed = landBlastFile(c);
+    assert.equal(round(c, id, { reviewed, critic: null, native: "sonnet" }).status, 0);
+    if (!seniorFirst) signedCritic(c, id);
+    const senior = board(c, "signoff", id, "--by", "senior", "--owner", "s1",
+      "--findings", fixture(c, "findings/senior.md"), "--native", "fable");
+    assert.equal(senior.status, 0, senior.stderr);
+    if (seniorFirst) signedCritic(c, id);
+    gatesOk(c, id);
+    const ready = board(c, "ready", id, "--owner", "s1");
+    assert.equal(ready.status, 0, ready.stderr);
+  }
+});
+
+test("capability: neither a paid advisory critic nor a qualified free critic carries an earlier senior pass", () => {
+  for (const free of [true, false]) {
+    const c = mk(), id = "cap-carry";
+    guardedWorkingTicket(c, id);
+    landBlastFile(c);
+    const first = commitFile(c, "ops/release.sh", "exit 1\n");
+    assert.equal(round(c, id, { reviewed: first, findingsMarker: "r1" }).status, 0);
+    const senior = board(c, "signoff", id, "--by", "senior", "--owner", "s1",
+      "--findings", fixture(c, "findings/changes.md"), "--native", "fable");
+    assert.equal(senior.status, 0, senior.stderr);
+    const reviewed = commitFile(c, "ops/release.sh", "exit 0\n");
+    const critic = fixtureJson(c, "carry", "receipts/critic-paid.json", {
+      model: free ? "opencode/deepseek-v4.1-flash-free" : "opencode-go/deepseek-v4.1-flash",
+    });
+    assert.equal(round(c, id, { reviewed, critic, findingsMarker: "r2" }).status, 0);
+    signedCritic(c, id);
+    gatesOk(c, id);
+    const ready = board(c, "ready", id, "--owner", "s1");
+    assert.equal(ready.status, 1, ready.stderr);
+    assert.match(ready.stderr, free ? /senior review is required/ : /no bake-off evidence/);
+  }
 });

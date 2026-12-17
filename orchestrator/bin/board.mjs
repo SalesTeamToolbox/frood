@@ -434,43 +434,59 @@ function criticFree(agent, rawModel) {
   const free = (model.startsWith("opencode/") && model.endsWith("-free")) || isPolicyFree(model); // owner-allowlisted free-only provider model
   return { free, model, free_source: `model:${model}` };
 }
-// Sign-off eligibility by demonstrated capability, not price/name (owner decision 2026-12-16).
-// A critic receipt satisfies the paid-signature rule iff its model has a PASSING critic-bake-off
-// entry in orchestrator/bakeoffs.json. Agent name (*-free), model prefix (opencode/*-free) and
-// isPolicyFree grant no sign-off power on their own — they remain cost/policy tracking only.
-// Malformed or missing file fails closed: no model has evidence, so no model signs off alone.
-const BAKEOFFS_PATH = process.env.BAKEOFFS_PATH || path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "bakeoffs.json");
-let bakeoffCache = null;
-let bakeoffCachePath = null;
-function readBakeoffs() {
-  if (bakeoffCache !== null && bakeoffCachePath === BAKEOFFS_PATH) return bakeoffCache;
-  try {
-    const raw = fs.readFileSync(BAKEOFFS_PATH, "utf8");
-    const data = JSON.parse(raw);
-    if (!isArr(data)) throw new Error("bakeoffs.json is not an array");
-    bakeoffCache = data;
-    bakeoffCachePath = BAKEOFFS_PATH;
-    return data;
-  } catch {
-    // Malformed or missing → fail closed: no evidence for any model.
-    bakeoffCache = [];
-    bakeoffCachePath = BAKEOFFS_PATH;
-    return [];
-  }
+// A completed receipt records a provider-qualified model. Resolved defaults,
+// aliases and Codex thread metadata are useful for reporting only.
+function exactProvider(model) {
+  return isStr(model) && /^[a-z0-9][a-z0-9.-]*\/[^\s/]+(?:\/[^\s/]+)*$/.test(model) ? model.split("/")[0] : null;
 }
-// Latest critic-bake-off entry for a model wins; only pass === true counts as evidence.
-// Entries are compared by their `date` field (greatest date wins); non-object elements
-// in a malformed array are skipped so the gate still fails closed cleanly.
-function hasCriticEvidence(model) {
-  if (!model) return false;
-  const entries = readBakeoffs();
-  let latest = null;
-  for (const e of entries) {
-    if (!e || typeof e !== "object") continue;
-    if (e.role !== "critic" || e.model !== model) continue;
-    if (!latest || (e.date || "") > (latest.date || "")) latest = e;
+
+function receiptProvider(cr) {
+  const provider = exactProvider(cr.model);
+  if (!provider || cr.exit !== 0 || cr.partial !== false || !isStr(cr.session) || !cr.session.trim() ||
+      !isStr(cr.agent) || !AGENT_RE.test(cr.agent) || !/^critic(?:-|$)/.test(cr.agent) ||
+      (Object.hasOwn(cr, "role") && cr.role !== "critic") ||
+      (Object.hasOwn(cr, "harness") && cr.harness !== "opencode") ||
+      !isArr(cr.errors) || cr.errors.length || cr.readonly_violation || (Object.hasOwn(cr, "status") && cr.status !== 0) ||
+      cr.verdict !== "VERDICT: APPROVED" || cr.first_line !== cr.verdict) return null;
+  for (const key of ["provider", "providerID", "providerId", "provider_id"]) {
+    if (Object.hasOwn(cr, key) && cr[key] !== provider) return null;
   }
-  return Boolean(latest && latest.pass === true);
+  const id = cr.model.slice(provider.length + 1);
+  for (const key of ["modelID", "modelId", "model_id"]) {
+    if (Object.hasOwn(cr, key) && cr[key] !== id && cr[key] !== cr.model) return null;
+  }
+  return provider;
+}
+
+// The registry ships with the board. Never select it via caller environment.
+// Reject malformed rows and duplicate observations instead of picking by order.
+function hasCriticEvidence(t, sig) {
+  const round = t.rounds.findLast(r => r.counted === true);
+  const review = round?.critic;
+  if (review?.source !== "receipt" || typeof sig.free !== "boolean" ||
+      !review.receipt_sha256 || review.receipt_sha256 !== sig.receipt_sha256 ||
+      round.reviewed_sha !== sig.reviewed_sha || review.model !== sig.model || review.provider !== sig.provider ||
+      review.free !== sig.free || review.critic_verdict !== "APPROVED" ||
+      review.effective !== (sig.free ? "APPROVED_FREE" : "APPROVED")) return false;
+  if (!sig.provider || exactProvider(sig.model) !== sig.provider) return false;
+  try {
+    const records = JSON.parse(fs.readFileSync(new URL("../bakeoffs.json", import.meta.url), "utf8"));
+    if (!isArr(records)) return false;
+    let latest;
+    const seen = new Set();
+    for (const e of records) {
+      if (!e || Object.keys(e).length !== 7 || e.role !== "critic" || !e.provider || exactProvider(e.model) !== e.provider ||
+          typeof e.pass !== "boolean" || ![e.fixture, e.outcome, e.date].every(v => isStr(v) && v.trim()) ||
+          !/^\d{4}-\d{2}-\d{2}$/.test(e.date) || new Date(e.date).toISOString().slice(0, 10) !== e.date) return false;
+      const key = e.model + " " + e.date;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      if (e.provider === sig.provider && e.model === sig.model && (!latest || e.date > latest.date)) latest = e;
+    }
+    return latest?.pass === true;
+  } catch {
+    return false;
+  }
 }
 function blockTicket(t, reason, note) {
   t.stage = "blocked";
@@ -1220,6 +1236,7 @@ function doneRoundCritic(o, findingsText) {
       source: "receipt",
       alias: isStr(cr.agent) ? cr.agent : null,
       model: f.model,
+      provider: receiptProvider(cr),
       free: f.free,
       free_source: f.free_source,
       critic_verdict: g.critic,
@@ -1426,7 +1443,7 @@ function seniorSignoff(o) {
 // The ticket's recorded senior passes. Tickets from before `senior_passes` existed count their senior signoffs.
 function seniorPasses(t) {
   if (isArr(t.senior_passes)) return t.senior_passes;
-  return t.signoffs.filter((s) => s.by === "senior" && !s.free).map((s) => ({ verdict: "APPROVED", model: s.model, reviewed_sha: s.reviewed_sha, reasons: [], at: s.at }));
+  return t.signoffs.filter((s) => s.by === "senior" && s.free === false).map((s) => ({ verdict: "APPROVED", model: s.model, reviewed_sha: s.reviewed_sha, reasons: [], at: s.at }));
 }
 function cmdSignoff(ctx, id) {
   const o = ctx.o;
@@ -1450,7 +1467,14 @@ function cmdSignoff(ctx, id) {
       if (!r) throw new Refuse("signoff --by critic needs a counted round");
       const verdict = String(r.critic?.effective ?? "MISSING");
       if (!verdict.startsWith("APPROVED")) throw new Refuse(`the latest counted round is ${verdict}, not APPROVED`);
-      s = { model: r.critic.model, free: r.critic.free, free_source: r.critic.free_source, reviewed_sha: r.reviewed_sha };
+      s = {
+        model: r.critic.model,
+        provider: r.critic.source === "receipt" ? r.critic.provider ?? null : null,
+        receipt_sha256: r.critic.receipt_sha256,
+        free: r.critic.free,
+        free_source: r.critic.free_source,
+        reviewed_sha: r.reviewed_sha,
+      };
     } else if (by === "senior") {
       // One senior pass per ticket (owner rule 2026-12-11): re-running the senior after fix rounds is what drained
       // the Fable budget. The critic verifies the fixes; `ready` carries the pass.
@@ -1683,25 +1707,20 @@ function cmdReady(ctx, id) {
         throw new Refuse(`signed-off sha leaves the ticket scope — ${reasons.join("; ")}`);
       }
     }
-    const humanSameSha = live.some((s) => s.by === "human" && s.reviewed_sha === sig.reviewed_sha);
-    // A critic signoff satisfies the paid-signature rule iff its model has passing bake-off evidence.
-    // Without evidence it cannot sign off alone — ready demands a human (or paid senior) on the same sha,
-    // exactly as today's free path does. Agent name / price / policy no longer grant or withhold power.
-    if (sig.by === "critic" && !hasCriticEvidence(sig.model) && !humanSameSha) {
+    const humanSameSha = live.some((s) => s.by === "human" && s.free === false && s.reviewed_sha === sig.reviewed_sha);
+    const seniorSameSha = live.some(
+      (s) => (s.by === "senior" || s.by === "human") && s.free === false && s.reviewed_sha === sig.reviewed_sha,
+    );
+    if (sig.by === "critic" && !seniorSameSha && !hasCriticEvidence(t, sig)) {
       throw new Refuse(
-        `the signoff has no bake-off evidence for ${sig.model ?? "(unknown)"} — a bake-off-passing critic, senior or human must sign this sha`,
+        `the signoff has no bake-off evidence for ${sig.model ?? "(unknown)"} with this provider — a qualified critic, paid senior or human must sign this sha`,
       );
     }
     // A free senior as the newest signoff is still refused (a senior signoff must be paid;
     // new free seniors are refused at `signoff --by senior`, this guards legacy ones).
-    if (sig.by === "senior" && sig.free && !humanSameSha) {
+    if (sig.by === "senior" && sig.free !== false && !humanSameSha) {
       throw new Refuse(`the signoff is free (${sig.free_source ?? "free"}) — a paid senior or a human must sign this sha`);
     }
-    // A senior signoff must itself be a paid review (a human is non-free by definition), so the answer cannot
-    // depend on the order the two signoffs arrived in: a free senior never satisfies the requirement.
-    const seniorSameSha = live.some(
-      (s) => (s.by === "senior" || s.by === "human") && !s.free && s.reviewed_sha === sig.reviewed_sha,
-    );
     // One senior pass per ticket: after the senior ran, the fixes are verified by a paid critic, never by a
     // second senior. The pass carries when the newest live signoff is a paid critic signed after it, and every
     // guarded path the diff touches now was already a reason when the senior looked.
@@ -1709,7 +1728,7 @@ function cmdReady(ctx, id) {
     if (t.senior.required && !seniorSameSha) {
       const passes = seniorPasses(t);
       const pass = passes[passes.length - 1];
-      if (pass && sig.by === "critic" && !sig.free && String(sig.at) > String(pass.at)) {
+      if (pass && sig.by === "critic" && sig.free === false && String(sig.at) > String(pass.at)) {
         const covered = new Set(isArr(pass.reasons) ? pass.reasons : []);
         const uncovered = t.senior.reasons.filter((r) => r.startsWith("guarded path:") && !covered.has(r));
         if (!uncovered.length && isArr(pass.reasons)) carried = { pass_at: pass.at, verdict: pass.verdict, sha: sig.reviewed_sha, at: now() };
