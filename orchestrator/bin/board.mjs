@@ -7,7 +7,10 @@
 //          (the Mandate needs >=1 blast-radius bullet, an "Atlas refs consulted / updated?" line and a "Token surface:" line)
 //   egm <id> approve --report <path> --by <who>  |  waive --reason <text> --by <who>
 //   egm <id> reopen --owner <s> --trigger <name>
-//   claim <id> --owner <s> --harness claude|opencode --worktree <path>
+//   claim <id> --owner <s> --harness claude|opencode|codex --worktree <path>
+//   codex-receipt <id> --owner <coordinator> --role worker|critic --session <job> --artifact <path> --out <receipt>
+//       Codex round requires --report <worker artifact> as well as --findings and both receipt files.
+//       Only new, completed jobs under this coordinator qualify. Native Codex verdicts are advisory.
 //   heartbeat <id> --owner <s>
 //   attach <id> --owner <s> --pid <n> --out <path>
 //   session <id> --session <sid>     (records the desktop session holding the ticket in assignment.session; queued or
@@ -42,7 +45,7 @@
 //                              live signoff is a paid critic signed after that pass and every current
 //                              `guarded path:` reason was in the pass's reasons; recorded as `senior.carried`)
 //   verify <id> --sha <sha>      |   shipped <id> --sha <sha>
-//   reopen <id> --owner <s> --harness claude|opencode --note <why> [--worktree <path>]
+//   reopen <id> --owner <s> --harness claude|opencode|codex --note <why> [--worktree <path>]
 //          (ready -> working after the train refused the sha: every live signoff is invalidated, the round cap
 //           and gate results are cleared, the round cap starts a fresh lap of 3, at most 2 reopens per ticket;
 //           history and counted rounds are kept. The senior trigger "counted rounds > 2" stays cumulative, so a
@@ -87,6 +90,8 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { assertCodexOwner, codexEvidence } from "./codex-evidence.mjs";
+import { readStream, streamInScope } from "./handoff.mjs";
 import { gate } from "./verdict-gate.mjs";
 import { suiteLockState } from "./suite-lock-state.mjs";
 import { agentModel, isPolicyFree } from "./pool-health.mjs";
@@ -408,6 +413,7 @@ function readReceipt(p, what) {
   if (!isFile(p)) throw new Usage(`${what} not found: ${p}`);
   const v = readJson(p);
   if (!v || typeof v !== "object" || isArr(v)) throw new Usage(`${what} is not a JSON object: ${p}`);
+  if (v.source === "codex") throw new Refuse("Codex receipt requires a native Codex round");
   return v;
 }
 // Free-ness (design B5): the agent name first, then the resolved model. Nothing resolvable => free, because a
@@ -605,6 +611,9 @@ function write(ctx, id, o, cmd, fn, drop = false) {
       const t = readTicket(ctx.root, id);
       const from = t.stage;
       checkEpoch(t, o);
+      if (t.assignment?.harness === "codex" && !ctx.humanAction && ctx.codexOwner !== t.assignment.owner) {
+        throw new Refuse("Codex owner verification required");
+      }
       const wantsDrop = fn(t) === DROP; // a round that blocks, or `ready`, releases the lock in this callback
       t.epoch += 1;
       t.updated = now();
@@ -1001,7 +1010,8 @@ function cmdClaim(ctx, id) {
   const o = ctx.o;
   const owner = need(o, "owner");
   const harness = need(o, "harness");
-  if (harness !== "claude" && harness !== "opencode") throw new Usage("--harness must be claude or opencode");
+  if (!["claude", "opencode", "codex"].includes(harness)) throw new Usage("--harness must be claude or opencode or codex");
+  if (harness === "codex") codexOwner(ctx, owner);
   const wt = path.resolve(need(o, "worktree"));
   if (!isDir(wt)) throw new Usage(`--worktree does not exist: ${wt}`);
   const here = commonDir(ctx.root);
@@ -1026,12 +1036,13 @@ function cmdClaim(ctx, id) {
     if (t.egm.status === "pending") {
       throw new Refuse(`egm is pending — approve or waive it before claiming ${id}`);
     }
+    checkClaim(ctx, t, owner, harness);
     takeTicketLock(ctx, id, owner, harness);
     t.stage = STAGE.claim.to;
     t.worktree = wt;
     // Keep an ancestor base_sha; otherwise replace from adapter.base (first claims unchanged).
     t.base_sha = keepBase;
-    t.assignment = { owner, harness, since: now(), missed_sweeps: 0, worker: null, ...keepSession(t) };
+    t.assignment = { owner, harness, since: now(), missed_sweeps: 0, worker: null, ...(harness === "codex" ? { session: owner } : keepSession(t)) };
   });
 }
 function cmdHeartbeat(ctx, id) {
@@ -1041,6 +1052,7 @@ function cmdHeartbeat(ctx, id) {
     checkEpoch(t, ctx.o);
     const cur = readLock(ctx.root, id);
     if (!cur) throw new Refuse(`ticket ${id} has no lock to heartbeat`);
+    if (t.assignment?.harness === "codex" && ctx.codexOwner !== owner) throw new Refuse("Codex owner verification required");
     if (cur.owner !== owner) throw new Refuse(`ticket ${id} is locked by ${cur.owner}, not ${owner}`);
     writeJson(path.join(lockPath(ctx.root, id), "owner.json"), { ...cur, heartbeat: now() });
     return t; // lock file only: no ticket write, no history entry
@@ -1207,9 +1219,106 @@ function doneRoundCritic(o, findingsText) {
     receipt_sha256: null,
   };
 }
-function cmdRound(ctx, id) {
+// Codex is session driven. Verify the coordinator before entering the global
+// board lock. Only the same assignment may consume that check under the lock.
+function codexOwner(ctx, owner) {
+  try { assertCodexOwner(owner, ctx.root); }
+  catch (e) { throw new Refuse(`Codex owner: ${e.message}`); }
+  ctx.codexOwner = owner;
+}
+
+function checkClaim(ctx, t, owner, harness) {
+  const stream = readStream(t.id);
+  if (harness !== "codex") {
+    if (stream?.held_by === "codex" && streamInScope(stream, ctx.root)) {
+      throw new Refuse("release the Codex stream before changing harness");
+    }
+    return;
+  }
+  if (ctx.codexOwner !== owner || (t.assignment?.session && t.assignment.session !== owner)) {
+    throw new Refuse("Codex claim conflicts with the assigned desktop session");
+  }
+  if (!streamInScope(stream, ctx.root) || stream.held_by !== "codex" || stream.held_session !== owner) {
+    throw new Refuse("claim the matching Codex stream first");
+  }
+}
+
+function codexJob(ctx, t, session, role, sha) {
+  needOwner(t, need(ctx.o, "owner"));
+  if (t.assignment.harness !== "codex" || ctx.codexOwner !== t.assignment.owner || t.assignment.owner === session) {
+    throw new Refuse("Codex evidence requires an independent job under a Codex assignment");
+  }
+  try {
+    return codexEvidence({ session, role, sha, ticket: t.id, owner: t.assignment.owner,
+      since: t.assignment.since, repo: fs.realpathSync(ctx.root), worktree: fs.realpathSync(needWorktree(t)) });
+  } catch (e) { throw new Refuse(`Codex ${role}: ${e.message}`); }
+}
+
+function cmdCodexReceipt(ctx, id) {
+  const { root, o } = ctx;
+  const t = readTicket(root, id);
+  checkEpoch(t, o);
+  assertFrom("round", t);
+  const sha = headOf(needWorktree(t));
+  const role = need(o, "role");
+  if (!["worker", "critic"].includes(role)) throw new Usage("--role must be worker or critic");
+  const artifact = path.resolve(need(o, "artifact"));
+  const receiptFile = path.resolve(need(o, "out"));
+  const { receipt, body } = codexJob(ctx, t, need(o, "session"), role, sha);
+  if (readTicket(root, id).epoch !== t.epoch || headOf(t.worktree) !== sha) {
+    throw new Conflict("assignment or HEAD changed during receipt export");
+  }
+  if (artifact === receiptFile || fs.existsSync(artifact) || fs.existsSync(receiptFile)) {
+    throw new Refuse("Codex export requires two fresh file paths");
+  }
+  fs.writeFileSync(artifact, body, { flag: "wx", mode: 0o600 });
+  fs.writeFileSync(receiptFile, JSON.stringify(receipt, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+  return { artifact, receipt: receiptFile, role, sha };
+}
+
+// The export is a locator, never authority. Reconstruct both receipts and
+// compare the exact files again inside write() after the slow RPCs finish.
+function codexRound(ctx, t) {
   const o = ctx.o;
-  const owner = need(o, "owner");
+  if (o["native-critic"] !== undefined) throw new Refuse("Codex rounds require two verified receipts");
+  const reviewedArg = need(o, "reviewed-sha");
+  if (headOf(needWorktree(t)) !== reviewedArg) throw new Refuse("Codex review is not at HEAD");
+  const files = [];
+  function verify(role, artifact) {
+    const file = path.resolve(need(o, role + "-receipt"));
+    const payload = fs.readFileSync(file);
+    const { session } = JSON.parse(payload);
+    const { receipt, body } = codexJob(ctx, t, session, role, reviewedArg);
+    if (!payload.equals(Buffer.from(JSON.stringify(receipt, null, 2) + "\n"))) {
+      throw new Refuse(`Codex ${role} receipt mismatch`);
+    }
+    const digest = crypto.createHash("sha256").update(payload).digest("hex");
+    files.push([file, digest], [path.resolve(need(o, artifact)), receipt.sha256]);
+    return { proof: { ...receipt, receipt_sha256: digest }, body };
+  }
+  const worker = verify("worker", "report").proof;
+  const { proof, body: findingsText } = verify("critic", "findings");
+  if (worker.session === proof.session || worker.turn === proof.turn) throw new Refuse("Codex roles must be independent");
+  const g = gate(findingsText, { free: true });
+  const critic = { ...proof, alias: "codex", free: true, free_source: "codex:advisory",
+    critic_verdict: g.critic, effective: g.effective, reasons: g.reasons, findings_sha256: proof.sha256 };
+  return {
+    worker: { ...worker, outcome: "done", agent: "codex" }, critic, reviewedArg, findingsText,
+    findingsSha: proof.sha256, cost: null, done: true,
+    recheck(current) {
+      if (current.epoch !== t.epoch) throw new Conflict("ticket changed during Codex verification");
+      if (headOf(current.worktree) !== reviewedArg) throw new Refuse("HEAD changed during Codex verification");
+      for (const [file, hash] of files) {
+        if (sha256(file) !== hash) throw new Refuse("Codex receipt or artifact changed");
+      }
+      if (current.rounds.some(r => r.worker?.session === worker.session || r.critic?.session === proof.session)) {
+        throw new Refuse("Codex job already recorded");
+      }
+    },
+  };
+}
+
+function legacyRound(o) {
   const workerPath = path.resolve(need(o, "worker-receipt"));
   const wr = readReceipt(workerPath, "worker receipt");
   const outcome = workerOutcome(wr);
@@ -1242,10 +1351,22 @@ function cmdRound(ctx, id) {
   // read happens once even though doneRoundCritic hashes the same file for the stored round.
   const findingsSha = done ? sha256(path.resolve(need(o, "findings"))) : null;
 
+  return { worker, critic, reviewedArg, findingsText, findingsSha, cost, done, outcome, wr };
+}
+
+function cmdRound(ctx, id) {
+  const o = ctx.o;
+  const owner = need(o, "owner");
+  const first = readTicket(ctx.root, id);
+  const native = first.assignment?.harness === "codex";
+  const review = native ? codexRound(ctx, first) : legacyRound(o);
+  const { worker, critic, reviewedArg, findingsText, findingsSha, cost, done, outcome, wr } = review;
   return write(ctx, id, o, "round", (t) => {
     assertFrom("round", t);
     needOwner(t, owner);
     const wt = needWorktree(t);
+    if (native !== (t.assignment.harness === "codex")) throw new Conflict("executor changed during review");
+    review.recheck?.(t);
     const head = headOf(wt);
     // The cap is per lap: a `reopen` starts a new one after the round it was reopened at (rounds are never reset).
     const floor = isArr(t.reopens) && t.reopens.length ? t.reopens[t.reopens.length - 1].after_round : 0;
@@ -1291,6 +1412,7 @@ function cmdRound(ctx, id) {
           for (const p of fence.denied) reasons.push(`denied path: ${p}`);
           if (!reasons.length) reasons.push(`scope check failed: ${fence.error ?? "the diff could not be computed"}`);
           roundCritic = {
+            ...(native ? critic : {}),
             source: "scope",
             // The fence replaces the critic with a scope review, but keeps the original source so
             // the desk can still recognise a round the session ran natively (fenced_source: "native").
@@ -1312,6 +1434,7 @@ function cmdRound(ctx, id) {
         at: now(),
         counted: true,
         worker,
+        ...(native ? { report: path.resolve(need(o, "report")) } : {}),
         critic: roundCritic,
         reviewed_sha: head,
         // The absolute findings path whose text the board hashed at ~:1049 — desk.mjs
@@ -1372,6 +1495,7 @@ function seniorSignoff(o) {
     throw new Usage("--by senior needs exactly one of --receipt or --native");
   }
   let proof;
+  if (native && !["haiku", "sonnet", "opus", "fable"].includes(native)) throw new Usage("unsupported native senior alias");
   if (native) proof = { model: native, free: false, free_source: `native:${native}` };
   else {
     const receipt = readReceipt(receiptArg, "senior receipt");
@@ -1390,6 +1514,16 @@ function seniorPasses(t) {
   if (isArr(t.senior_passes)) return t.senior_passes;
   return t.signoffs.filter((s) => s.by === "senior" && !s.free).map((s) => ({ verdict: "APPROVED", model: s.model, reviewed_sha: s.reviewed_sha, reasons: [], at: s.at }));
 }
+function requireCodexApproval(t, head) {
+  if (t.assignment?.harness !== "codex") return;
+  const latest = t.rounds.at(-1);
+  if (latest?.critic?.source !== "codex" || latest.reviewed_sha !== head ||
+      latest.critic.owner !== t.assignment.owner || latest.at < t.assignment.since ||
+      !latest.critic.effective.startsWith("APPROVED")) {
+    throw new Refuse("Codex signoff needs verified approval at HEAD under the current assignment");
+  }
+}
+
 function cmdSignoff(ctx, id) {
   const o = ctx.o;
   const by = need(o, "by");
@@ -1405,6 +1539,10 @@ function cmdSignoff(ctx, id) {
     if (by !== "human") needOwner(t, owner);
     if (!t.rounds.length) throw new Refuse(`signoff needs at least one round`);
     const wt = needWorktree(t);
+    if (t.assignment?.harness === "codex") {
+      if (by === "senior") throw new Refuse("native Codex senior evidence is unsupported");
+      requireCodexApproval(t, headOf(wt));
+    }
     let s;
     if (by === "critic") {
       // The latest counted round is the review being endorsed; an uncounted one reviewed nothing.
@@ -1617,6 +1755,7 @@ async function cmdGates(ctx, id) {
 function cmdReady(ctx, id) {
   const o = ctx.o;
   const owner = need(o, "owner");
+  let branch = `${ctx.adapter.branch_prefix}${id}`;
   const t = write(ctx, id, o, "ready", (t) => {
     assertFrom("ready", t);
     needOwner(t, owner);
@@ -1624,6 +1763,7 @@ function cmdReady(ctx, id) {
     const dirty = dirtyLines(wt);
     if (dirty.length) throw new Refuse(`worktree is dirty (${dirty[0]}) — commit or clean it first`);
     const head = headOf(wt);
+    requireCodexApproval(t, head);
     const live = t.signoffs.filter((s) => !s.invalidated_by);
     const sig = live[live.length - 1]; // the newest signoff that a later round has not invalidated
     if (!sig) {
@@ -1704,6 +1844,10 @@ function cmdReady(ctx, id) {
         throw new Refuse(`blast radius "${b.caller}" test ${b.test} does not exist in the worktree`);
       }
     }
+    if (t.assignment.harness === "codex") {
+      branch = tryGit(wt, ["symbolic-ref", "--short", "HEAD"]);
+      if (!branch) throw new Refuse("Codex ready needs a ticket branch");
+    }
     t.stage = "ready";
     // The owner and worker are gone, but the desktop session stays visible: the dispatcher needs it while the
     // ticket waits for the train (`desk status`). Only a recorded session survives; otherwise assignment is null.
@@ -1712,7 +1856,6 @@ function cmdReady(ctx, id) {
       : null;
     return DROP; // ready releases the lock
   });
-  const branch = `${ctx.adapter.branch_prefix}${id}`;
   return [t, `READY ${id} ${branch} ${t.signoffs.filter((s) => !s.invalidated_by).pop().reviewed_sha} — board verify then train`];
 }
 
@@ -1749,7 +1892,8 @@ function cmdReopen(ctx, id) {
   const o = ctx.o;
   const owner = need(o, "owner");
   const harness = need(o, "harness");
-  if (harness !== "claude" && harness !== "opencode") throw new Usage("--harness must be claude or opencode");
+  if (!["claude", "opencode", "codex"].includes(harness)) throw new Usage("--harness must be claude or opencode or codex");
+  if (harness === "codex") codexOwner(ctx, owner);
   const note = text(o, "note");
   if (!note) throw new Usage("--note is required (what the train refused)");
   if (note.length < 20) throw new Refuse("reopen needs --note of at least 20 characters naming the train failure");
@@ -1771,6 +1915,7 @@ function cmdReopen(ctx, id) {
     const live = t.signoffs.filter((s) => !s.invalidated_by);
     const refused = live.length ? live[live.length - 1].reviewed_sha : null;
     for (const s of live) s.invalidated_by = `reopen ${reopens.length + 1}`;
+    checkClaim(ctx, t, owner, harness);
     takeTicketLock(ctx, id, owner, harness);
     // Gate results go too: `ready` matches gates by sha, so green gates at the refused sha would otherwise carry a
     // same-sha re-ready (a flaky lap) through without a single gate run. The log files stay on disk as evidence.
@@ -1778,7 +1923,7 @@ function cmdReopen(ctx, id) {
     t.reopens = [...reopens, { n: reopens.length + 1, at: now(), by: owner, note, after_round: after, refused_sha: refused }];
     t.stage = STAGE.reopen.to;
     t.worktree = wt;
-    t.assignment = { owner, harness, since: now(), missed_sweeps: 0, worker: null, ...keepSession(t) };
+    t.assignment = { owner, harness, since: now(), missed_sweeps: 0, worker: null, ...(harness === "codex" ? { session: owner } : keepSession(t)) };
     t.blocked = null;
   });
 }
@@ -1814,6 +1959,9 @@ function cmdSession(ctx, id) {
   return write(ctx, id, o, "session", (t) => {
     assertFrom("session", t);
     t.assignment = t.assignment ?? { owner: null, harness: null, since: null, missed_sweeps: 0, worker: null };
+    if (t.assignment.harness === "codex" && t.assignment.owner !== sid) {
+      throw new Refuse("release the Codex assignment before changing sessions");
+    }
     t.assignment.session = sid;
   });
 }
@@ -2063,6 +2211,7 @@ const COMMANDS = {
   extend: (ctx, id) => cmdExtend(ctx, id),
   close: (ctx, id) => cmdClose(ctx, id),
   quarantine: (ctx, id) => cmdQuarantine(ctx, id),
+  "codex-receipt": cmdCodexReceipt,
   round: (ctx, id) => cmdRound(ctx, id),
   signoff: (ctx, id) => cmdSignoff(ctx, id),
   gates: (ctx, id) => cmdGates(ctx, id),
@@ -2076,6 +2225,17 @@ async function main(argv) {
   const o = parseArgs(rest, ["json", "force"]);
   const ctx = { root: repoRoot(one(o, "repo") || process.cwd()), o };
   ctx.adapter = readAdapter(ctx.root);
+  const id = o._[0];
+  ctx.humanAction = one(o, "by") === "human" &&
+    (["close", "extend", "signoff", "unblock"].includes(cmd) || (cmd === "release" && o.force === true));
+  if (ID_RE.test(id ?? "") && !ctx.humanAction &&
+      ["heartbeat", "attach", "session", "scope", "egm", "release", "fail", "round", "codex-receipt", "signoff", "gates", "ready"].includes(cmd)) {
+    const { assignment } = readTicket(ctx.root, id);
+    if (assignment?.harness === "codex") {
+      if (cmd === "attach") throw new Refuse("Codex sessions cannot attach oc-worker jobs");
+      codexOwner(ctx, assignment.owner);
+    }
+  }
   // Object.hasOwn, not `COMMANDS[cmd]`: a bare lookup would find Object.prototype members ("toString",
   // "constructor", "hasOwnProperty") and exit 0 having done nothing.
   if (Object.hasOwn(COMMANDS, cmd)) return COMMANDS[cmd](ctx, o._[0]);

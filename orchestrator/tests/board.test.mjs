@@ -3248,3 +3248,73 @@ test("base_sha: a base_sha that is not an ancestor of HEAD is replaced from adap
   assert.equal(claimed.ticket.base_sha, adapterBase, "bogus base_sha replaced from adapter.base");
   assert.notEqual(claimed.ticket.base_sha, "0000000000000000000000000000000000000000");
 });
+
+test("Codex requires its own lease and two real job records, preserves advisory review", () => {
+  const c = mk(), id = "codex-review";
+  created(c, id);
+  waived(c, id);
+  const owner = crypto.randomUUID(), sha = git(c.wt, "rev-parse", "HEAD");
+  const sessions = { [owner]: { id: owner, cwd: c.repo } };
+  c.env.CODEX_THREAD_ID = owner;
+  const mock = path.join(c.root, "codex");
+  fs.writeFileSync(mock, `#!/usr/bin/env node
+const sessions = JSON.parse(require("fs").readFileSync(__filename + ".json"));
+require("readline").createInterface({input: process.stdin}).on("line", line => {
+  const {id, params, method} = JSON.parse(line);
+  if (id) console.log(JSON.stringify({id, result: method === "initialize" ? {} : {thread: sessions[params.threadId]}}));
+});`, { mode: 0o755 });
+  c.env.PATH = c.root + path.delimiter + c.env.PATH;
+  fs.writeFileSync(mock + ".json", JSON.stringify(sessions));
+  const own = ["--owner", owner];
+  const take = () => board(c, "claim", id, ...own, "--harness", "codex", "--worktree", c.wt);
+  assert.match(take().stderr, /matching Codex stream/);
+  const dir = path.join(c.env.ORCH_HOME, ".config", "orchestrator", "streams");
+  fs.mkdirSync(dir, {recursive: true});
+  fs.writeFileSync(path.join(dir, id + ".json"), JSON.stringify({repo: c.repo, held_by: "codex", held_session: owner}));
+  assert.match(claim(c, id).stderr, /release the Codex stream/);
+  const result = take();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.ticket.assignment.session, owner);
+  c.env.CODEX_THREAD_ID = crypto.randomUUID();
+  assert.match(board(c, "heartbeat", id, ...own).stderr, /does not match owner/);
+  c.env.CODEX_THREAD_ID = owner;
+  editTicket(c, id, t => { t.assignment.since = new Date(Date.now() - 5000).toISOString(); });
+  const round = ["round", id, ...own, "--reviewed-sha", sha];
+  for (const role of ["worker", "critic"]) {
+    const session = crypto.randomUUID(), at = Math.floor(Date.now() / 1000);
+    const body = role === "worker" ? "RESULT: DONE\nTest report.\n" : fs.readFileSync(path.join(FIX, "findings/approved.md"), "utf8");
+    const text = body + "FROOD-CODEX " + JSON.stringify({ticket: id, role, repo: c.repo, worktree: c.wt, sha});
+    sessions[session] = { id: session, cwd: c.wt, parentThreadId: owner, agentRole: role,
+      modelProvider: "fixture", model: "example", turns: [{id: crypto.randomUUID(), startedAt: at, completedAt: at,
+        error: null, status: "completed", itemsView: "full", items: [{type: "agentMessage", phase: "final_answer", text}]}]};
+    fs.writeFileSync(mock + ".json", JSON.stringify(sessions));
+    const artifact = path.join(c.root, role + ".md"), out = artifact + ".json";
+    const args = ["codex-receipt", id, ...own, "--role", role, "--session", session, "--artifact", artifact, "--out", out];
+    const exported = board(c, ...args);
+    assert.equal(exported.status, 0, exported.stderr);
+    assert.equal(fs.readFileSync(artifact, "utf8"), body);
+    assert.match(board(c, ...args).stderr, /fresh file/);
+    round.push(role === "worker" ? "--report" : "--findings", artifact, "--" + role + "-receipt", out);
+  }
+  const before = bytes(ticketFile(c, id));
+  for (const file of ["worker.md", "critic.md", "worker.md.json", "critic.md.json"]) {
+    const p = path.join(c.root, file), saved = bytes(p);
+    fs.appendFileSync(p, " ");
+    assert.match(board(c, ...round).stderr, /receipt mismatch|artifact changed/);
+    fs.writeFileSync(p, saved);
+  }
+  assert.match(board(c, ...round, "--native-critic", "sonnet").stderr, /two verified receipts/);
+  assert.match(board(c, ...round, "--reviewed-sha", "0".repeat(40)).stderr, /not at HEAD/);
+  assert.deepEqual(bytes(ticketFile(c, id)), before);
+  const recorded = board(c, ...round);
+  assert.equal(recorded.status, 0, recorded.stderr);
+  const review = recorded.ticket.rounds[0];
+  assert.equal(review.critic.effective, "APPROVED_FREE");
+  assert.equal(review.critic.provider, "fixture");
+  assert.equal(review.worker.sha, sha);
+  assert.match(board(c, ...round).stderr, /already recorded/);
+  const signoff = board(c, "signoff", id, ...own, "--by", "critic");
+  assert.equal(signoff.status, 0, signoff.stderr);
+  assert.equal(signoff.ticket.signoffs.at(-1).free, true);
+  assert.match(board(c, "ready", id, ...own).stderr, /free/i);
+});
