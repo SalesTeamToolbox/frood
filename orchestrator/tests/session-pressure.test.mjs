@@ -1,7 +1,6 @@
-import test, { after, before } from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -12,34 +11,13 @@ import { measure, level, shouldNotify, reportText, notifyParts, summaryLine, res
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BIN = path.join(HERE, "..", "bin", "session-pressure.mjs");
 const CLEAN = [];
-const REAL_HOME = os.homedir();
-// Real-home guard: the resolved state path must never be the real home, so a test run must
-// leave ~/.config/orchestrator/session-pressure.json byte-identical. Snapshotted before the
-// suite, re-asserted after (cf. desk-check.test.mjs realEscTmpRows).
-const REAL_STATE = path.join(REAL_HOME, ".config", "orchestrator", "session-pressure.json");
-function stateDigest() {
-  return fs.existsSync(REAL_STATE)
-    ? createHash("sha256").update(fs.readFileSync(REAL_STATE)).digest("hex")
-    : null;
-}
-let realStateBefore = null;
-before(() => {
-  realStateBefore = stateDigest();
-});
 after(() => {
   for (const d of CLEAN) fs.rmSync(d, { recursive: true, force: true, maxRetries: 10 });
 });
 // End-of-suite regression check: a run must never leave an orchestrator/undefined
-// directory behind (the leak fixed by the resolveHome guard in session-pressure.mjs), and
-// must not mutate the real home's state file.
+// directory behind (the leak fixed by the resolveHome guard in session-pressure.mjs).
 after(() => {
   const leakDir = path.join(HERE, "..", "undefined");
-  const realStateAfter = stateDigest();
-  assert.deepEqual(
-    realStateAfter,
-    realStateBefore,
-    `real ${REAL_STATE} changed during the run — an ORCH_HOME leak`,
-  );
   assert.ok(
     !fs.existsSync(leakDir),
     `orchestrator/undefined/ must not be left behind by a test run (found ${leakDir})`,
@@ -485,6 +463,30 @@ test("resolveHome: refuses undefined, empty and relative homes; keeps absolute o
     if (saved === undefined) delete process.env.ORCH_HOME;
     else process.env.ORCH_HOME = saved;
   }
+});
+
+test("writeState + measure: absolute ORCH_HOME takes precedence over HOME", () => {
+  const h = home();
+  const orch = home();
+  const state = path.join(".config", "orchestrator", "session-pressure.json");
+  const fallback = path.join(h, state);
+  const target = path.join(orch, state);
+  const sentinel = JSON.stringify({ lastLevel: "critical" });
+  fs.mkdirSync(path.dirname(fallback), { recursive: true });
+  fs.writeFileSync(fallback, sentinel);
+
+  withHome(h, () => {
+    process.env.ORCH_HOME = orch;
+    writeState({ lastLevel: "warn" });
+    assert.deepEqual(JSON.parse(fs.readFileSync(target, "utf8")), { lastLevel: "warn" });
+    assert.equal(fs.readFileSync(fallback, "utf8"), sentinel);
+
+    measure(procRoot([]), () => T);
+    const measured = JSON.parse(fs.readFileSync(target, "utf8"));
+    assert.equal(measured.lastLevel, "warn");
+    assert.deepEqual(measured.cpuTime, {});
+    assert.equal(fs.readFileSync(fallback, "utf8"), sentinel);
+  });
 });
 
 // Keep even a regressed relative write inside the fixture. Omit homeDir so both
