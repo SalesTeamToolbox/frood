@@ -15,9 +15,9 @@
 //   node handoff.mjs list  [--json]          prune finished streams, then print the table
 //   node handoff.mjs ack   --stream <n> --key <k> [--action <line>] [--ticket <slug>] [--resolved]
 //   node handoff.mjs done  --stream <n>      status done, done_at = now
-//   node handoff.mjs claim --stream <n> --by <cc|oc> [--session <id>] [--takeover]   take the stream lease
-//   node handoff.mjs release --stream <n> --by <cc|oc> [--to <cc|oc>]               give it up (optionally hand back)
-//   write and note also take --by <cc|oc>: refused when the OTHER harness holds the lease.
+//   node handoff.mjs claim --stream <n> --by <cc|oc|codex> [--session <id>] [--takeover]   take the stream lease
+//   node handoff.mjs release --stream <n> --by <cc|oc|codex> [--to <cc|oc|codex>]               give it up (optionally hand back)
+//   write and note also take --by <cc|oc|codex>: refused when the OTHER harness holds the lease.
 //
 // Exit codes: 0 ok, 1 no stream / parked / done, 2 usage or lock timeout, 3 held by the other harness,
 //             4 claimed by a live session (only with --session; --takeover overrides),
@@ -32,7 +32,9 @@
 //   <name>.acks.jsonl   append-only acks from the desk (one line per handled event key)
 //   <name>.lease.jsonl  append-only takeover/handback audit lines (never in events: the desk would wake on them)
 // The lease (held_by, held_session, held_at, taken_from, handback_to) lives on the pointer; the holder is the
-// HARNESS (cc | oc), not a session id, because /clear gives a new session id every module.
+// harness for cc and oc because /clear gives a new session id every module. Codex requires the verified
+// --by codex --session <thread UUID> pair on claim, consume, note, write, done and release. Neither TTL
+// expiry nor --takeover allows a transfer to or from Codex.
 // The session claim (claim: { session, at, taken_from }) also lives on the pointer, written only when `--session` is
 // passed: /frood-next records it at step 3 and refreshes it at step 5, so two /frood-next runs the same day cannot both load the
 // same stream. There is no pid and no heartbeat; the TTL is the liveness proxy (10 min, ORCH_CLAIM_TTL_MIN overrides,
@@ -51,6 +53,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { processStart, sameStart } from "./proc-tree.mjs";
 import { parseFollowups } from "./followups.mjs";
+import { assertCodexOwner } from "./codex-evidence.mjs";
 import { getSetting } from "./settings.mjs";
 
 const STALE_MS = 72 * 3600_000;
@@ -62,11 +65,11 @@ const NEXT_CUT = 80;
 const CLAIM_TTL_MS = 10 * 60_000;
 const NAME_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const STATUSES = ["active", "parked", "done"];
-const HARNESSES = ["cc", "oc"];
+const HARNESSES = ["cc", "oc", "codex"];
 const SESSION_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const LEASE_KEYS = ["held_by", "held_session", "held_at", "taken_from", "handback_to", "held_parent", "held_repo"];
 const CLAIM_KEYS = ["session", "at", "taken_from"];
-const CHILD_HARNESSES = ["opencode", "claude-code"];
+const CHILD_HARNESSES = ["opencode", "claude-code", "codex"];
 const CHILD_ROLES = ["worker", "critic", "scout", "senior", "nested", "orchestrator"];
 // The three pool profiles. `auto` (today's behaviour, cross-harness hopping) is the default; a missing
 // `pool_profile` field on a pointer reads as `auto`. `claude` pins the stream to headless Claude Code
@@ -402,6 +405,32 @@ function heldError(name, s) {
 }
 const heldByOther = (cur, by) => Boolean(by && cur?.held_by && cur.held_by !== by);
 
+// Verify thread metadata outside the pointer lock. Check the current lease and session inside it,
+// including when a legacy caller omitted both flags. Only claim may acquire an unheld stream.
+function withStreamMutation(name, { by, session }, mutate, { claiming = false } = {}) {
+  const native = by === "codex";
+  const repo = native ? repoScope() : null;
+  if (native) {
+    if (!session || !repo) throw new Error("Codex requires --session in a git repository");
+    assertCodexOwner(session, repo);
+  }
+  return withStreamLock(name, () => {
+    const cur = readStream(name);
+    if (cur?.held_by === "codex" && (!native || cur.held_session !== session)) throw heldError(name, cur);
+    if (native) {
+      if (!streamInScope(cur, repo) || (cur.held_repo && cur.held_repo !== repo)) {
+        throw new Error("Codex requires an existing stream in this repository");
+      }
+      if (cur.held_by && cur.held_by !== by) throw heldError(name, cur);
+      if (!claiming && !cur.held_by) throw new Error("Claim the stream with Codex first");
+      if (cur.claim && cur.claim.session !== session) {
+        throw Object.assign(new Error(`stream ${name} claimed by ${cur.claim.session}; release first`), { exitCode: 4 });
+      }
+    }
+    return mutate(cur, repo);
+  });
+}
+
 // ---------------------------------------------------------------- the session claim
 
 // TTL in ms: 10 min by default, ORCH_CLAIM_TTL_MIN overrides it. 0 turns enforcement off — with a zero TTL no claim
@@ -472,7 +501,23 @@ function ticketAge(t, nowMs) {
   return Number.isFinite(tms) ? Math.max(0, nowMs - tms) : null;
 }
 
-function boardTicketBusy(repo, id, session, nowMs) {
+// Use one ticket snapshot for both ownership and liveness. A Codex assignment requires
+// explicit release, even without session flags, after expiry, or with --takeover.
+function streamTicket(cur, currentRepo, id) {
+  const repo = cur.repo || currentRepo || (typeof cur.plan === "string" && cur.plan && repoScope(path.dirname(cur.plan)));
+  if (!repo || typeof repo !== "string") return null;
+  return readJsonQuiet(path.join(repo, ".opencode", "board", "tickets", `${id}.json`));
+}
+
+function nativeTicketConflict(ticket, id, by, session) {
+  const a = ticket?.assignment;
+  if (!a || ticket.stage !== "working") return null;
+  if (by !== "codex" && a.harness !== "codex") return null;
+  if (by === "codex" && a.harness === by && a.owner === session && (!a.session || a.session === session)) return null;
+  return { code: 6, msg: `stream ${id} has a board assignment; release it before transferring` };
+}
+
+function boardTicketBusy(repo, ticket, id, session, nowMs) {
   if (!repo || typeof repo !== "string") return { busy: false };
   const board = path.join(repo, ".opencode", "board");
   let staleMinutes;
@@ -482,12 +527,6 @@ function boardTicketBusy(repo, id, session, nowMs) {
     staleMinutes = undefined;
   }
   if (!Number.isFinite(staleMinutes) || staleMinutes <= 0) staleMinutes = undefined;
-  let ticket;
-  try {
-    ticket = readJsonQuiet(path.join(board, "tickets", `${id}.json`));
-  } catch {
-    ticket = null;
-  }
   if (!ticket || typeof ticket !== "object" || Array.isArray(ticket)) return { busy: false };
   if (ticket.stage !== "working") return { busy: false };
   const assignment = ticket.assignment;
@@ -707,8 +746,7 @@ export function writeStream(name, fields = {}) {
   checkName(name);
   const now = new Date().toISOString();
   if (fields.status !== undefined && !STATUSES.includes(fields.status)) throw new Error(`bad --status ${fields.status}`);
-  return withStreamLock(name, () => {
-    const cur = readStream(name);
+  return withStreamMutation(name, fields, (cur, nativeRepo) => {
     if (heldByOther(cur, fields.by)) throw heldError(name, cur);
     const status = fields.status ?? "active"; // a write always makes the stream active unless explicitly set
     const claim = cur?.claim;
@@ -727,6 +765,7 @@ export function writeStream(name, fields = {}) {
       done_at: status === "done" ? cur?.done_at ?? now : cur?.done_at ?? null,
       claim: isProgressWrite ? { ...claim, at: now } : null,
     };
+    if (nativeRepo && !streamInScope(obj, nativeRepo)) throw new Error("Cannot move a Codex lease to another repo");
     if (cur?.noted_at) obj.noted_at = cur.noted_at;
     for (const k of LEASE_KEYS) obj[k] = cur?.[k] ?? null;
     obj.followups_deferred = fields.followupsDeferred !== undefined ? fields.followupsDeferred : (cur?.followups_deferred ?? null);
@@ -773,8 +812,7 @@ function cmdPool(argv) {
   name = checkName(name);
   if (!pool) throw new Error(`--pool is required (one of ${POOL_PROFILES.join(", ")})`);
   if (!POOL_PROFILES.includes(pool)) throw new Error(`bad --pool ${pool}; expected ${POOL_PROFILES.join(", ")}`);
-  return withStreamLock(name, () => {
-    const cur = readStream(name);
+  return withStreamMutation(name, {}, (cur) => {
     if (!cur) {
       console.error(`handoff: no stream ${name}`);
       return 1;
@@ -790,8 +828,7 @@ function cmdPool(argv) {
 // The desk's update: next/done/waiting only — consumed_at and written_at stay as they are.
 export function noteStream(name, fields = {}) {
   checkName(name);
-  return withStreamLock(name, () => {
-    const cur = readStream(name);
+  return withStreamMutation(name, fields, (cur) => {
     if (!cur) return null;
     if (heldByOther(cur, fields.by)) throw heldError(name, cur);
     const { state, ...obj } = cur;
@@ -806,18 +843,20 @@ export function noteStream(name, fields = {}) {
 
 // Mark consumed. Accepted for pending, consumed and stale streams (M4); parked and done are refused. With `session`
 // the claim is enforced first, in the same lock acquisition (step 5 of /frood-next): a refused consume writes nothing at all.
-export function consumeStream(name, { session, takeover = false } = {}) {
+export function consumeStream(name, { by, session, takeover = false } = {}) {
   checkName(name);
-  return withStreamLock(name, () => {
-    const cur = readStream(name);
+  return withStreamMutation(name, { by, session }, (cur, nativeRepo) => {
     if (!cur) return { code: 1, msg: `no stream ${name}` };
     // Repo scope: refused before any write and before the board-ticket guard; --takeover does not override.
-    let currentRepo = null;
+    let currentRepo = nativeRepo;
     if (SCOPED()) {
-      currentRepo = repoScope(process.cwd());
+      currentRepo ??= repoScope(process.cwd());
       if (!streamInScope(cur, currentRepo)) return scopeRefusal(name, cur, currentRepo);
     }
     if (cur.state === "parked" || cur.state === "done") return { code: 1, msg: `stream ${name} is ${cur.state}` };
+    const ticket = streamTicket(cur, currentRepo, name);
+    const conflict = nativeTicketConflict(ticket, name, by, session);
+    if (conflict) return conflict;
     let claim;
     let expired;
     if (session !== undefined) {
@@ -826,7 +865,7 @@ export function consumeStream(name, { session, takeover = false } = {}) {
       claim = d.claim;
       expired = d.expired;
       // Board-ticket liveness guard: a `working` ticket owned by another live session must not be silently consumed.
-      const b = boardTicketBusy(cur.repo, name, session, Date.now());
+      const b = boardTicketBusy(cur.repo, ticket, name, session, Date.now());
       if (b.busy) {
         if (!takeover) return { code: 6, msg: `stream ${name} ticket ${b.id} is worked by session ${b.session} (board, updated ${fmtAge(b.ageMs ?? 0)} ago); re-run with --takeover to take it over` };
         const takeAt = new Date().toISOString();
@@ -845,12 +884,12 @@ export function consumeStream(name, { session, takeover = false } = {}) {
   });
 }
 
-export function markDone(name) {
+export function markDone(name, fields = {}) {
   checkName(name);
-  return withStreamLock(name, () => {
-    const cur = readStream(name);
+  return withStreamMutation(name, fields, (cur) => {
     if (!cur) return null;
     const { state, ...obj } = cur;
+    if (fields.followupsDeferred) obj.followups_deferred = fields.followupsDeferred;
     obj.status = "done";
     obj.done_at = new Date().toISOString();
     obj.held_by = obj.held_session = obj.held_at = obj.held_repo = null; // a done stream is not held
@@ -870,19 +909,21 @@ export function markDone(name) {
 // when the child goes idle. It is stored as `held_parent` and cleared with the lease.
 export function claimStream(name, by, { session, takeover = false, parent } = {}) {
   checkName(name);
-  return withStreamLock(name, () => {
-    const cur = readStream(name);
+  return withStreamMutation(name, { by, session }, (cur, nativeRepo) => {
     if (!cur) return { code: 1, msg: `no stream ${name}` };
     // Repo scope: a stream outside this orchestrator's repo is refused before any write and before the
     // board-ticket guard; --takeover does not override. Pointer and events stay byte-identical.
-    let currentRepo = null;
+    let currentRepo = nativeRepo;
     if (SCOPED()) {
-      currentRepo = repoScope(process.cwd());
+      currentRepo ??= repoScope(process.cwd());
       if (!streamInScope(cur, currentRepo)) return scopeRefusal(name, cur, currentRepo);
     }
     if (cur.state === "parked" || cur.state === "done") return { code: 1, msg: `stream ${name} is ${cur.state}` };
     const { state, ...obj } = cur;
     const now = new Date().toISOString();
+    const ticket = streamTicket(cur, currentRepo, name);
+    const conflict = nativeTicketConflict(ticket, name, by, session);
+    if (conflict) return conflict;
     let claim;
     let expired;
     if (session !== undefined) {
@@ -891,7 +932,7 @@ export function claimStream(name, by, { session, takeover = false, parent } = {}
       claim = d.claim;
       expired = d.expired;
       // Board-ticket liveness guard: a `working` ticket owned by another live session must not be silently claimed.
-      const b = boardTicketBusy(cur.repo, name, session, Date.now());
+      const b = boardTicketBusy(cur.repo, ticket, name, session, Date.now());
       if (b.busy) {
         if (!takeover) return { code: 6, msg: `stream ${name} ticket ${b.id} is worked by session ${b.session} (board, updated ${fmtAge(b.ageMs ?? 0)} ago); re-run with --takeover to take it over` };
         fs.appendFileSync(leaseFile(name), JSON.stringify({
@@ -916,7 +957,7 @@ export function claimStream(name, by, { session, takeover = false, parent } = {}
     }
     if (session !== undefined) obj.claim = claim;
     // Record the repo this orchestrator ran in when it took the lease (repo-scoped streams only).
-    if (SCOPED() && currentRepo) obj.held_repo = currentRepo;
+    if (currentRepo) obj.held_repo = currentRepo;
     saveStream(name, obj);
     // Record every claim on the stream so /frood-learn can collect claimants
     // even after the stream is done (held_session / session cleared). Written
@@ -934,16 +975,15 @@ export function claimStream(name, by, { session, takeover = false, parent } = {}
     const out = { code: 0, value: obj };
     if (expired) out.note = claimExpiredLine(name, expired);
     return out;
-  });
+  }, { claiming: true });
 }
 
 // Give the lease up (only lease fields change). `to` records who should pick it up next. The holder's release also
 // clears the session claim: the session is handing the stream over, so the next /frood-next must not meet its own ghost.
 // A release by a harness that does not hold the lease leaves a live claim alone (it is not giving anything up).
-export function releaseStream(name, by, { to } = {}) {
+export function releaseStream(name, by, { to, session } = {}) {
   checkName(name);
-  return withStreamLock(name, () => {
-    const cur = readStream(name);
+  return withStreamMutation(name, { by, session }, (cur) => {
     if (!cur) return { code: 1, msg: `no stream ${name}` };
     const { state, ...obj } = cur;
     const now = new Date().toISOString();
@@ -968,6 +1008,7 @@ export function releaseStream(name, by, { to } = {}) {
 export function pruneStream(name) {
   checkName(name);
   withStreamLock(name, () => {
+    if (readStream(name)?.held_by === "codex") return;
     for (const file of [streamFile(name), eventsFile(name), acksFile(name), leaseFile(name)]) {
       try {
         fs.rmSync(file, { force: true });
@@ -1006,10 +1047,11 @@ function usage() {
       "       handoff.mjs show [--stream <n>] | consume [--stream <n>] | list [--json]\n" +
       "       handoff.mjs ack --stream <n> --key <k> [--action <line>] [--ticket <slug>] [--resolved]\n" +
       "       handoff.mjs done --stream <n> [--followups-deferred <reason>]\n" +
-      "       handoff.mjs claim --stream <n> --by <cc|oc> [--session <id>] [--parent <id>] [--takeover]\n" +
-      "       handoff.mjs release --stream <n> --by <cc|oc> [--to <cc|oc>]\n" +
-      "       handoff.mjs child --stream <n> --session <id> --harness <opencode|claude-code> --role <worker|critic|scout|senior|nested|orchestrator>\n" +
-      "       (write and note also take --by <cc|oc>; exit 3 = held by the other harness; exit 4 = claimed by a live session with --session;\n" +
+      "       handoff.mjs claim --stream <n> --by <cc|oc|codex> [--session <id>] [--parent <id>] [--takeover]\n" +
+      "       handoff.mjs release --stream <n> --by <cc|oc|codex> [--to <cc|oc|codex>]\n" +
+      "       handoff.mjs child --stream <n> --session <id> --harness <opencode|claude-code|codex> --role <worker|critic|scout|senior|nested|orchestrator>\n" +
+      "       Codex requires --by codex --session <thread UUID> on claim, consume, note, write, done and release. Release before transferring.\n" +
+      "       (write and note also take --by <cc|oc|codex>; exit 3 = held by the other harness; exit 4 = claimed by a live session with --session;\n" +
     "        exit 5 = refused: open follow-ups in the plan's Handoff, ticket or defer them, or pass --followups-deferred;\n" +
     "        exit 6 = the stream's board ticket is worked by another live session with --session; --takeover overrides;\n" +
     "        exit 7 = the stream belongs to another repo; cross-repo work goes to /frood-ticket <repo>)",
@@ -1021,11 +1063,11 @@ function leaseArgs(a, { requireBy = false } = {}) {
   const pick = (k) => {
     if (!a.has(k)) return undefined;
     const v = a.get(k);
-    if (!HARNESSES.includes(v)) throw new Error(`--${k} must be cc or oc`);
+    if (!HARNESSES.includes(v)) throw new Error(`--${k} must be cc or oc or codex`);
     return v;
   };
   const by = pick("by");
-  if (requireBy && by === undefined) throw new Error("--by must be cc or oc");
+  if (requireBy && by === undefined) throw new Error("--by must be cc or oc or codex");
   const to = pick("to");
   let session;
   if (a.has("session")) {
@@ -1067,9 +1109,9 @@ function cmdClaim(a) {
 }
 
 function cmdRelease(a) {
-  const { by, to } = leaseArgs(a, { requireBy: true });
+  const { by, to, session } = leaseArgs(a, { requireBy: true });
   const name = requireStream(a);
-  const out = releaseStream(name, by, { to });
+  const out = releaseStream(name, by, { to, session });
   if (out.code === 0) out.value = readStream(name);
   return leaseResult(out);
 }
@@ -1111,8 +1153,9 @@ function cmdWrite(a, name) {
 }
 
 function cmdNote(a, name) {
-  const { by } = leaseArgs(a);
+  const { by, session } = leaseArgs(a);
   const obj = noteStream(name, {
+    session,
     by,
     next: a.has("next") ? a.get("next") ?? "" : undefined,
     done: a.has("done") ? a.get("done") ?? "" : undefined,
@@ -1218,9 +1261,9 @@ function cmdConsume(a) {
     }
     target = pending[0].name;
   }
-  const session = a.get("session");
+  const { by, session } = leaseArgs(a);
   const takeover = a.has("takeover");
-  const out = consumeStream(target, { session, takeover });
+  const out = consumeStream(target, { by, session, takeover });
   if (out.code !== 0) {
     console.error(`handoff: ${out.msg}`);
     return out.code;
@@ -1268,11 +1311,7 @@ function cmdDone(a, name) {
   }
   const deferred = deferredReasonOf(a);
   const g = followupsGate(cur.plan, deferred); // throws (exit 5) before anything is written
-  const obj = markDone(name); // gate-free; preserves an existing followups_deferred via the spread
-  if (g.deferredInfo) {
-    obj.followups_deferred = g.deferredInfo;
-    saveStream(name, obj);
-  }
+  const obj = markDone(name, { ...leaseArgs(a), followupsDeferred: g.deferredInfo });
   console.log(JSON.stringify(obj));
   return 0;
 }
@@ -1286,7 +1325,7 @@ function cmdChild(a) {
   const session = a.get("session");
   if (typeof session !== "string" || !SESSION_RE.test(session)) throw new Error("bad --session");
   const harness = a.get("harness");
-  if (!CHILD_HARNESSES.includes(harness)) throw new Error("--harness must be opencode or claude-code");
+  if (!CHILD_HARNESSES.includes(harness)) throw new Error("--harness must be opencode or claude-code or codex");
   const role = a.get("role");
   if (!CHILD_ROLES.includes(role)) throw new Error("--role must be one of " + CHILD_ROLES.join(","));
   const key = `child:${name}:${session}`;
