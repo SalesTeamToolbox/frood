@@ -984,3 +984,28 @@ def test_preflight_requires_http_gateway(url, monkeypatch):
     status, data, error = launcher._fetch_json(url, {})
     assert status is data is None
     assert error
+
+
+def test_preflight_stops_at_redirect(monkeypatch):
+    from email.message import Message
+    from io import BytesIO
+    from urllib.request import HTTPHandler
+    from urllib.response import addinfourl
+
+    requests = []
+
+    def redirect(self, req):
+        requests.append(req.full_url)
+        headers = Message()
+        headers["Location"] = "http://other.invalid/models"
+        response = addinfourl(BytesIO(b""), headers, req.full_url, 302)
+        response.msg = "Found"
+        return response
+
+    monkeypatch.setenv("no_proxy", "*")
+    monkeypatch.setattr(HTTPHandler, "http_open", redirect)
+    url = "http://gateway.invalid/models"
+    status, data, _ = launcher._fetch_json(url, {})
+    assert requests == [url]
+    assert status == 302
+    assert data is None
