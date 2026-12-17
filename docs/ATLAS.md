@@ -734,7 +734,7 @@ decides: deny unknown tools, unobservable writes, critic edits, out-of-root path
 
 ### vscode-ahp-runner.mjs exit mapping
 handler: orchestrator/bin/vscode-ahp-runner.mjs cmdAgents/cmdRun/cmdResume/cmdCancel + failRun/terminalize
-decides: done/0, usage/2, no-final-message/3, timeout/4, error or detached-unknown/5, no_pool/6, attach-refused/7, not-allowed/8. Critic sessions are single-use. A forbidden edit that succeeds triggers policy-bypassed. releaseResources removes only the generated snapshot parent after safe disposal and reports retainedPath when cleanup is uncertain.
+decides: done/0, usage/2, no-final-message/3, timeout/4, error or detached-unknown/5, no_pool/6, attach-refused/7, not-allowed/8. Critic sessions are single-use. A forbidden edit that succeeds triggers policy-bypassed. Persist the detached fence before final output. Output failures preserve detachment and policy failures, and prevent a successful exit if the final text cannot be written. releaseResources removes only the generated snapshot parent after safe disposal and reports retainedPath when cleanup is uncertain.
 
 ### Verdict gate (verdict-gate)
 handler: orchestrator/bin/verdict-gate.mjs gate() (CLI `<findings.md> [--free]`; imported by board.mjs, desk.mjs, oc-worker.mjs)

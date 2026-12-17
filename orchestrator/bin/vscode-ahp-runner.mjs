@@ -452,9 +452,22 @@ async function releaseResources(resources, detached) {
 
 // ── Event emission & output writers ─────────────────────────────────────
 
-/** Writes one NDJSON event to stdout and (when configured) the events file. */
 let eventsFd = null;
 let outPath = null;
+
+// Keep output failures local so a live turn can finish and publish its
+// fence. Report each failed destination once, without raw I/O errors.
+const failedOutputs = new Set();
+
+function outputFailed(name) {
+  if (failedOutputs.has(name)) return;
+  failedOutputs.add(name);
+  try { fs.writeSync(2, 'ahp-runner: cannot write ' + name + '\n'); } catch {}
+}
+
+function tryOutput(name, write) {
+  try { write(); } catch { outputFailed(name); }
+}
 
 function openEventsStream() {
   if (!outPath || eventsFd !== null) return;
@@ -464,15 +477,58 @@ function openEventsStream() {
   try { fs.fchmodSync(eventsFd, 0o600); } catch {}
 }
 
+function encodeEvent(event) {
+  try { return JSON.stringify(event) + '\n'; }
+  catch { outputFailed('event encoding'); return null; }
+}
+
+function recordEvent(event) {
+  const line = encodeEvent(event);
+  if (line && eventsFd !== null && !failedOutputs.has('events')) {
+    tryOutput('events', () => fs.writeFileSync(eventsFd, line));
+  }
+  return line;
+}
+
 function emit(event) {
-  const line = JSON.stringify(event);
-  process.stdout.write(line + '\n');
-  if (eventsFd !== null) {
-    try { fs.writeFileSync(eventsFd, line + '\n'); }
-    catch (err) {
-      fs.closeSync(eventsFd);
-      eventsFd = null;
-      throw err;
+  const line = recordEvent(event);
+  if (line && !failedOutputs.has('stdout')) {
+    tryOutput('stdout', () => process.stdout.write(line));
+  }
+}
+
+// Once an outcome has failed, later output errors cannot replace it.
+function applyOutputFailure(receipt) {
+  if (receipt.exitCode !== 0 || !failedOutputs.size) return false;
+  Object.assign(receipt, {
+    status: 'error', exitLabel: 'error', exitCode: 5,
+    errorClass: DEFAULT_CLASS, errorMessage: 'cannot write turn output',
+  });
+  return true;
+}
+
+async function publishResult(receipt, result) {
+  applyOutputFailure(receipt);
+  tryOutput('receipt', () => writeReceipt(receipt));
+  applyOutputFailure(receipt);
+
+  // Record once before publishing to stdout. If the log fails on this
+  // very record, correct the writable receipt and the still-unsent result.
+  result.status = receipt.status;
+  let line = recordEvent(result);
+  if (applyOutputFailure(receipt)) {
+    tryOutput('receipt', () => writeReceipt(receipt));
+    result.status = receipt.status;
+    line = encodeEvent(result);
+  }
+  if (line && !failedOutputs.has('stdout')) {
+    try {
+      await new Promise((resolve, reject) => {
+        process.stdout.write(line, err => err ? reject(err) : resolve());
+      });
+    } catch {
+      outputFailed('stdout');
+      if (applyOutputFailure(receipt)) tryOutput('receipt', () => writeReceipt(receipt));
     }
   }
 }
@@ -671,13 +727,11 @@ async function runTurn(opts) {
       : { requested: false, confirmed: false, reason: null, at: null };
     const fence = t.status === 'detached-unknown'
       ? { reason: t.reason, session: token, at: new Date().toISOString() } : null;
-    emit({
-      type: 'result', status: t.status, session: token, actualModel: turn.actualModel,
-      finalText: turn.finalText, out: outPath || null,
-      cancellation, fence,
-    });
-    writeFinalText(turn.finalText);
-    writeReceipt({
+    // Persist the fence independently before any normal output, even if
+    // the final text, receipt or event destination is unwritable.
+    if (fence) tryOutput('fence', () => writeFence(fence.reason, fence.session, fence.at));
+    tryOutput('final text', () => writeFinalText(turn.finalText));
+    const receipt = {
       ...cleanup,
       schemaVersion: 1, command: 'run', status: t.status,
       exitLabel: t.exitLabel, exitCode: t.exitCode, session: token, role,
@@ -690,9 +744,13 @@ async function runTurn(opts) {
       sessionConfig: opts.sessionConfig || null,
       errorClass: t.errorClass || null,
       errorMessage: t.message || null,
+    };
+    await publishResult(receipt, {
+      type: 'result', session: token, actualModel: turn.actualModel,
+      finalText: turn.finalText, out: outPath || null,
+      cancellation, fence,
     });
-    if (fence) writeFence(fence.reason, fence.session, fence.at);
-    resolveTurn({ exitCode: t.exitCode, status: t.status });
+    resolveTurn({ exitCode: receipt.exitCode, status: receipt.status });
   };
 
   const terminalize = (t, completed = false) => {
@@ -1083,9 +1141,7 @@ function failRun(outPath, err, token, cleanup = {}, role = 'worker') {
       role === 'worker' ? redact(String(err)) : 'session setup failed',
     ...cleanup,
   };
-  if (outPath) {
-    try { writeReceipt(receipt); } catch { process.stderr.write('ahp-runner: cannot write receipt\n'); }
-  }
+  if (outPath) tryOutput('receipt', () => writeReceipt(receipt));
   emit({ type: 'result', status: label, session: token || null, actualModel: null, finalText: '', out: outPath || null, cancellation: receipt.cancellation, fence: null });
   process.exit(code);
 }
@@ -1191,7 +1247,7 @@ async function cmdRun(args) {
     });
     state.updatedAt = new Date().toISOString();
     state.lastTurn = { turnId, status: result.status };
-    writeStateFile(token, state);
+    tryOutput('session state', () => writeStateFile(token, state));
     return result.exitCode;
   } catch (err) {
     const cleanup = await releaseResources(resources, false);
@@ -1264,7 +1320,11 @@ async function cmdResume(args) {
   });
 
   const s2 = readStateFile(token);
-  if (s2) { s2.updatedAt = new Date().toISOString(); s2.lastTurn = { turnId: resumeTurnId, status: result.status }; writeStateFile(token, s2); }
+  if (s2) {
+    s2.updatedAt = new Date().toISOString();
+    s2.lastTurn = { turnId: resumeTurnId, status: result.status };
+    tryOutput('session state', () => writeStateFile(token, s2));
+  }
   process.exit(result.exitCode);
 }
 
@@ -1338,6 +1398,10 @@ if (IS_MAIN) {
     let args;
     try { args = parseArgs(argv); } catch (err) { return usageError(err.message); }
     const cmd = args._;
+    if (cmd === 'run' || cmd === 'resume') {
+      // A closed pipe can report EPIPE asynchronously after write returns.
+      process.stdout.on('error', () => outputFailed('stdout'));
+    }
     worker = cmd === 'resume' || (cmd === 'run' && args.role === 'worker');
     let code;
     if (cmd === 'agents') code = await cmdAgents(args);

@@ -1545,3 +1545,145 @@ it('worker denies inline JSON create but still authorizes a raw patch for the sa
   assert.deepEqual(states[0].input, {});
   assert.equal(states[1].input.path, 'local.txt');
 });
+
+// ── Terminal outcomes must survive independent output failures ──────────
+
+function blockTurnOutput(suffix) {
+  return (_dirs, home) => {
+    const target = path.join(home, 'review.md' + suffix);
+    // Use only the test home. A directory fails even when running as root.
+    fs.rmSync(target, { force: true });
+    fs.mkdirSync(target);
+  };
+}
+
+function assertSingleResult(res, out, status, checkLog = true) {
+  assert.equal(res.code, 5, res.stderr);
+  const results = eventsOfType(res.events, 'result');
+  assert.equal(results.length, 1, res.stdout);
+  const [result] = results;
+  assert.equal(result.status, status);
+  assert.equal(result.session, eventsOfType(res.events, 'session')[0].session);
+  if (checkLog) {
+    const log = parseEvents(fs.readFileSync(out + '.events.jsonl', 'utf8'));
+    assert.deepEqual(eventsOfType(log, 'result'), results);
+  }
+  return result;
+}
+
+function assertDetachedOutput(res, stats, out, checkLog = true) {
+  assert.equal(stats.observationError, undefined);
+  assert.equal(stats.turnsStarted, 1);
+  assert.equal(stats.cancels, 1);
+  assert.equal(stats.counts.disposeChat, undefined);
+  assert.equal(stats.counts.disposeSession, undefined);
+  const result = assertSingleResult(res, out, 'detached-unknown', checkLog);
+  const fence = readJson(out + '.fence.json');
+  assert.equal(fence.reason, 'cancellation not confirmed');
+  assert.equal(fence.session, result.session);
+  assert.deepEqual(result.fence, fence);
+  assert.equal(result.cancellation.requested, true);
+  assert.equal(result.cancellation.confirmed, false);
+  return fence;
+}
+
+it('detached worker persists its fence when --out becomes a directory during the turn', async t => {
+  const { orchHome, stats, stop } = await startHost({
+    script: [], confirmCancel: false, onTurn: blockTurnOutput(''),
+  });
+  t.after(stop);
+  const out = path.join(orchHome, 'review.md');
+  fs.writeFileSync(out, 'previous result');
+  const res = await spawnRunner([
+    'run', '--role', 'worker', '--dir', tmpDir('ahp-wt-'), '--model', 'auto',
+    '--prompt', tmpFile('p.md', 'work'), '--out', out, '--timeout-s', '5',
+  ], { env: { ORCH_HOME: orchHome } });
+  assert.ok(fs.statSync(out).isDirectory());
+  assert.match(res.stderr, /cannot write final text/);
+  const fence = assertDetachedOutput(res, stats, out);
+  const receipt = readJson(out + '.receipt.json');
+  assert.equal(receipt.status, 'detached-unknown');
+  assert.deepEqual(receipt.fence, fence);
+});
+
+it('failed final text write preserves the critic bypass receipt and a single result', async t => {
+  const { res, stats, out } = await runCritic(t, {
+    onTurn: blockTurnOutput(''),
+    script: [
+      step(toolCallStart('edit', 'apply_patch')),
+      step(completed('edit', true)),
+      ...finish(),
+    ],
+  });
+  assert.equal(stats.observationError, undefined);
+  assert.ok(fs.statSync(out).isDirectory());
+  assert.match(res.stderr, /cannot write final text/);
+  assertSingleResult(res, out, 'error');
+  const receipt = readJson(out + '.receipt.json');
+  assert.equal(receipt.errorClass, 'policy-bypassed');
+  assert.equal(receipt.isolation.cleanup, 'removed');
+  assert.equal(fs.existsSync(path.dirname(snapshotPath(stats))), false);
+});
+
+it('detached critic still writes the fence and final text when the receipt cannot be written', async t => {
+  const { res, stats, out } = await runCritic(t, {
+    onTurn: blockTurnOutput('.receipt.json'),
+    script: immediate(actionPart('markdown', 'partial', 'unfinished')),
+    confirmCancel: false, extra: ['--timeout-s', '5'],
+  });
+  assert.ok(fs.statSync(out + '.receipt.json').isDirectory());
+  assert.match(res.stderr, /cannot write receipt/);
+  assertDetachedOutput(res, stats, out);
+  assert.equal(fs.readFileSync(out, 'utf8'), 'unfinished');
+  assert.ok(fs.existsSync(snapshotPath(stats)));
+});
+
+it('terminal events write failure cannot replace a detached result or suppress its fence', async t => {
+  // Renaming an open file would leave its descriptor writable. Fail just the
+  // result record in the runner child, after earlier log writes have succeeded.
+  const preload = tmpFile('fail-terminal-event.cjs', `
+    const fs = require('node:fs');
+    const write = fs.writeFileSync;
+    fs.writeFileSync = function (fd, data, ...args) {
+      if (typeof fd === 'number' && fd > 2 && typeof data === 'string' &&
+          data.includes('"type":"result"')) {
+        fs.writeSync(2, 'fixture injected terminal EIO\\n');
+        throw Object.assign(new Error('synthetic events failure'), { code: 'EIO' });
+      }
+      return write(fd, data, ...args);
+    };
+  `);
+  const { res, stats, out } = await runCritic(t, {
+    env: { NODE_OPTIONS: '--require ' + JSON.stringify(preload) },
+    script: [], confirmCancel: false, extra: ['--timeout-s', '5'],
+  });
+  assert.match(res.stderr, /fixture injected terminal EIO/);
+  assert.match(res.stderr, /cannot write events/);
+  const log = parseEvents(fs.readFileSync(out + '.events.jsonl', 'utf8'));
+  assert.equal(eventsOfType(log, 'session').length, 1);
+  const fence = assertDetachedOutput(res, stats, out, false);
+  const receipt = readJson(out + '.receipt.json');
+  assert.equal(receipt.status, 'detached-unknown');
+  assert.deepEqual(receipt.fence, fence);
+  assert.equal(receipt.isolation.cleanup, 'retained');
+  assert.ok(fs.existsSync(snapshotPath(stats)));
+});
+
+it('an otherwise successful critic turn exits 5 when final text cannot be written', async t => {
+  const { res, stats, out } = await runCritic(t, {
+    script: finish(),
+    onTurn: blockTurnOutput(''),
+  });
+  assert.equal(stats.observationError, undefined);
+  assert.equal(stats.turnsStarted, 1);
+  assert.ok(fs.statSync(out).isDirectory());
+  assert.match(res.stderr, /cannot write final text/);
+  assertSingleResult(res, out, 'error');
+  const receipt = readJson(out + '.receipt.json');
+  assert.equal(receipt.status, 'error');
+  assert.equal(receipt.exitCode, 5);
+  assert.equal(stats.counts.disposeChat, 1);
+  assert.equal(stats.counts.disposeSession, 1);
+  assert.equal(receipt.isolation.cleanup, 'removed');
+  assert.equal(fs.existsSync(path.dirname(snapshotPath(stats))), false);
+});
