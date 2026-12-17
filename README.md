@@ -164,17 +164,17 @@ If an upstream refuses, you pick another `/model`; subagents run elsewhere only 
 you are back on your own plan. Live tier ids come from `status`; they are not hard-coded here because they change
 faster than a Vogon can read a poem.
 
-**Vision for the visually challenged.** Text-only models get eyes through
-[gateway vision delegation](docs/gateway.md#vision-delegation): images are described by a vision model and the text
-goes on to the one you picked. Off by default; turn it on with `VISION_DELEGATION_ENABLED=true`.
+**Screenshots.** Claude Opus 5.5 reads images directly. With `/gw`, image support depends on the model you pick.
+The separate [LLM proxy](docs/gateway.md#vision-delegation) can ask an approved provider to describe images
+for a text-only model. This is off by default.
 
 ### 🖥️ Your towel in the system tray
 
 `frood_desktop.py` is a tray helper for Wayland (Hyprland, GNOME, KDE) and X11:
 
 ```bash
-./install_desktop_app.sh                # installs the frood-desktop systemd user unit
-systemctl --user start frood-desktop
+./install_desktop_app.sh                # installs XDG autostart and writes a disabled user unit
+systemctl --user start frood-desktop    # optional, to start it before your next login
 ```
 
 | It sees | It does |

@@ -2,16 +2,8 @@
 
 ## Purpose
 
-Verify OpenRouter model availability against the MODELS dict, check pip package versions against PyPI, and flag stale or dead entries in model routing configuration. This agent helps prevent production failures caused by dead models (Pitfall 90) and outdated dependencies.
-
-## Context
-
-Frood uses a dynamic model routing system with multiple LLM providers:
-
-- **Model registry:** `providers/registry.py` contains the `MODELS` dict (model ID -> ModelSpec) and `PROVIDERS` dict (provider name -> ProviderSpec)
-- **Routing config:** `model_router.py` contains the `FREE_ROUTING` dict with fallback model lists per task type
-- **Dependencies:** `requirements.txt` has pinned pip package versions
-- **Known issue:** Dead OR free models have caused infrastructure failures (Pitfall 90, 91) — ComplexityAssessor, IntentClassifier, and Learner broke when models went offline
+Check model availability and pinned Python dependencies. Separate provider outages from configuration mistakes.
+Use `core/agent_manager.py` for category defaults and discovered tiers, and `requirements.txt` for dependencies.
 
 ### External APIs
 
@@ -20,14 +12,12 @@ Frood uses a dynamic model routing system with multiple LLM providers:
 
 ## Analysis Steps
 
-1. **Extract model registry:**
-   Read `providers/registry.py`. Extract all model IDs from the `MODELS` dict. Group by provider (openrouter, gemini, cerebras, groq, mistral, sambanova, together, etc.). Note the total count per provider.
-
-2. **Check OpenRouter model availability:**
-   Fetch `https://openrouter.ai/api/v1/models` using `curl` or the WebFetch tool. Extract the `id` field from each model in the `data` array. Cross-reference against all OpenRouter model IDs in the MODELS dict. Flag any IDs not found in the API response as DEAD or RENAMED. Check if similar model IDs exist (suggesting a rename).
-
-3. **Check fallback model lists:**
-   Read `model_router.py`. Find the `FREE_ROUTING` dict and any other hardcoded model ID lists (critic models, fallback chains). Cross-reference each model ID against the OpenRouter API response. Flag dead models in fallback lists — these cause silent failures and wasted retry time (Pitfall 91).
+1. Read `PROVIDER_MODELS` and the refresh functions that populate `PROVIDER_TIERS` in `core/agent_manager.py`.
+   Group model IDs by provider and distinguish static defaults from discovered models.
+2. Compare only OpenRouter IDs with the OpenRouter catalog. For other providers, use their own catalog.
+   Report a model as unverified if the provider is unreachable or the account may lack access.
+3. Trace fallback choices through `get_fallback_models`. Check strict gateway routes separately in
+   `dashboard/gateway.py`. A gateway refusal does not trigger provider substitution.
 
 4. **Check pip dependencies:**
    Read `requirements.txt`. For each package with a pinned version (e.g., `openai==1.x.x`), fetch `https://pypi.org/pypi/<package>/json` and compare `info.version` (latest) against the pinned version. Flag packages that are:
@@ -61,7 +51,7 @@ Frood uses a dynamic model routing system with multiple LLM providers:
 ## Stale Fallbacks
 | File | Line | Model ID | Status | Impact |
 |------|------|----------|--------|--------|
-| model_router.py | 45 | or-free-mistral-small | DEAD | Critic fallback will fail, wasting retry time |
+| core/agent_manager.py | <line> | <model ID> | <status> | <affected category> |
 
 ## Package Versions
 | Package | Pinned | Latest | Behind | Action |

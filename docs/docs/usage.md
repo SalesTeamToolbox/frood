@@ -96,11 +96,11 @@ Set `QDRANT_URL=http://localhost:6333` and/or `REDIS_URL=redis://localhost:6379/
 
 Peer-mail is Frood's cross-session / cross-harness messaging. It carries wake-ups and links between agent sessions; the board and report files are the truth — peer-mail never carries code or secrets.
 
-Each session has an id: Claude Code gets one injected at session start (also in `$CLAUDE_CODE_SESSION_ID`), OpenCode sessions have `$OPENCODE_SESSION_ID`.
+Use the session ID supplied by your harness. In Claude Code the peer-mail SessionStart hook supplies it. Use peer_sessions to look up the exact recipient ID.
 
 - `peer_inbox` — list unread messages first, then recently read.
 - `peer_read` — read a message body.
-- `peer_ack` — mark a message read (idempotent); an optional `reply_body` is delivered to the original sender as a new message in the same step.
+- `peer_ack` — acknowledge pickup (idempotent); an optional `reply_body` is delivered to the original sender as a new message in the same step.
 - `peer_send` / `peer_outbox` — send a message and check whether it was picked up.
 
 Sessions check the inbox at start and after any wait. When you finish work another session is waiting on, `peer_send` the receipt (commit sha, verdict, what remains) rather than assuming they will see the commit.
