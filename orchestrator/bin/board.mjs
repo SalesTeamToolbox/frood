@@ -448,12 +448,27 @@ function receiptProvider(cr) {
       (Object.hasOwn(cr, "harness") && cr.harness !== "opencode") ||
       !isArr(cr.errors) || cr.errors.length || cr.readonly_violation || (Object.hasOwn(cr, "status") && cr.status !== 0) ||
       cr.verdict !== "VERDICT: APPROVED" || cr.first_line !== cr.verdict) return null;
-  for (const key of ["provider", "providerID", "providerId", "provider_id"]) {
-    if (Object.hasOwn(cr, key) && cr[key] !== provider) return null;
+  // sessionTree records the root at depth zero. Children can use other models.
+  const identities = [cr];
+  if (cr.tree != null) {
+    const sessions = cr.tree.sessions;
+    if (!isArr(sessions)) return null;
+    if (sessions.length) {
+      const roots = sessions.filter(s => s?.depth === 0 || s?.id === cr.session);
+      if (roots.length !== 1) return null;
+      const [root] = roots;
+      if (root.depth !== 0 || root.id !== cr.session || (root.model != null && root.model !== cr.model)) return null;
+      identities.push(root);
+    }
   }
   const id = cr.model.slice(provider.length + 1);
-  for (const key of ["modelID", "modelId", "model_id"]) {
-    if (Object.hasOwn(cr, key) && cr[key] !== id && cr[key] !== cr.model) return null;
+  for (const identity of identities) {
+    for (const key of ["provider", "providerID", "providerId", "provider_id"]) {
+      if (Object.hasOwn(identity, key) && identity[key] !== provider) return null;
+    }
+    for (const key of ["modelID", "modelId", "model_id"]) {
+      if (Object.hasOwn(identity, key) && identity[key] !== id && identity[key] !== cr.model) return null;
+    }
   }
   return provider;
 }

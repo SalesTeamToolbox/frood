@@ -3285,6 +3285,40 @@ test("capability: aliases, unrun paid Go and ambiguous receipts cannot borrow a 
   }
 });
 
+test("capability: optional session tree must agree with the critic receipt at the root", () => {
+  const root = { id: "ses_fixture_critic_paid", depth: 0, model: "commandcode/claude-haiku-5-5" };
+  const child = { id: "ses_child", depth: 1, model: "opencode-go/deepseek-v4.1-flash" };
+  for (const [name, sessions, eligible] of [
+    ["missing", null, true],
+    ["empty", [], true],
+    ["consistent", [root, child], true],
+    ["unknown", [{ ...root, model: null }, child], true],
+    ["session", [{ ...root, id: "ses_other" }], false],
+    ["model", [{ ...root, model: "commandcode/gpt-6-luna" }], false],
+    ["provider", [{ ...root, model: "other/claude-haiku-5-5" }], false],
+    ["provider-field", [{ ...root, providerID: "other" }], false],
+    ["duplicate", [root, root], false],
+    ["second-root", [root, { ...child, depth: 0 }], false],
+  ]) {
+    const c = mk(), id = "tree-" + name;
+    workingTicket(c, id);
+    const reviewed = landBlastFile(c);
+    const critic = fixtureJson(c, id, "receipts/critic-paid.json", {
+      tree: sessions ? { sessions } : undefined,
+    });
+    const recorded = round(c, id, { reviewed, critic });
+    assert.equal(recorded.status, 0, recorded.stderr);
+    signedCritic(c, id);
+    gatesOk(c, id);
+    const result = board(c, "ready", id, "--owner", "s1");
+    if (eligible) assert.equal(result.status, 0, name + result.stderr);
+    else {
+      assert.notEqual(result.status, 0, name);
+      assert.match(result.stderr, /no bake-off evidence/, name);
+    }
+  }
+});
+
 test("capability: missing, invalid, ambiguous and superseded measurements cannot authorize ready", () => {
   const c = mk(), id = "cap-registry";
   workingTicket(c, id);
