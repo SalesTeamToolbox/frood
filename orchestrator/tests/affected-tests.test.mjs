@@ -347,3 +347,45 @@ test("--run executes the selection under the lock and returns its exit code", { 
   assert.equal(fs.existsSync(path.join(root2, "held")), false, "no lock dir created");
   assert.equal(fs.existsSync(path.join(root2, "history.jsonl")), false, "no lock history written");
 });
+
+test("--run uses the full timeout from half the files without expanding the selection", () => {
+  const d = mkrepo({
+    "orchestrator/bin/no-window.mjs": fs.readFileSync(REAL_NOWINDOW, "utf8"),
+    "orchestrator/tests/a.test.mjs": "",
+    "orchestrator/tests/b.test.mjs": "",
+    "orchestrator/tests/c.test.mjs": "",
+    "orchestrator/tests/d.test.mjs": "",
+  });
+  const run = (...args) => {
+    const r = cli(d, ["--run", ...args], { extraEnv: { FROOD_SUITE_LOCK_HELD: "1" } });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stderr;
+  };
+
+  append(d, "orchestrator/tests/a.test.mjs", "// touch\n");
+  assert.match(run(), /timeout 600s \(selected mode\)/);
+  append(d, "orchestrator/tests/b.test.mjs", "// touch\n");
+  assert.match(run(), /timeout 1200s \(selected mode\)/);
+  assert.match(run("--timeout", "45"), /timeout 45s \(selected mode\)/);
+  assert.doesNotMatch(run("--json"), /affected-tests: timeout/);
+  append(d, "orchestrator/tests/c.test.mjs", "// touch\n");
+  assert.match(run(), /timeout 1200s \(full mode\)/);
+});
+
+test("--run reports timeout termination, returns 124 and releases the lock", () => {
+  const d = mkrepo({
+    "orchestrator/bin/no-window.mjs": fs.readFileSync(REAL_NOWINDOW, "utf8"),
+    "orchestrator/ops/workstation/suite-lock.sh": fs.readFileSync(REAL_LOCK, "utf8"),
+    "orchestrator/tests/slow.test.mjs":
+      'import test from "node:test";\ntest("slow", () => new Promise(resolve => setTimeout(resolve, 5000)));\n',
+  });
+  append(d, "orchestrator/tests/slow.test.mjs", "// touch\n");
+  const root = lockRoot();
+  const r = cli(d, ["--run", "--timeout", "1"], {
+    extraEnv: { SUITE_LOCK_ROOT: root, LC_ALL: "C" },
+  });
+  assert.equal(r.status, 124, r.stderr);
+  assert.match(r.stderr, /timeout 1s \(full mode\)/);
+  assert.match(r.stderr, /sending signal TERM/);
+  assert.equal(fs.existsSync(path.join(root, "held")), false);
+});

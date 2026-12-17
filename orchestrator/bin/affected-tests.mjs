@@ -347,15 +347,16 @@ function computeChanged(repoDir, baseOpt, headOpt) {
 // lock; otherwise run `timeout <s> node --import ./bin/no-window.mjs --test
 // --test-isolation=none <files>` from orchestrator/, through the box-wide
 // suite lock unless FROOD_SUITE_LOCK_HELD=1. Exits with the test run's code.
-function runSelection({ repoDir, mode, files, timeoutS }) {
+function runSelection({ repoDir, mode, files, timeoutS, verbose }) {
   const orchDir = path.join(repoDir, "orchestrator");
   if (mode === "none") {
     console.log("affected-tests: nothing to run");
     process.exit(0);
   }
+  const timeoutArgs = verbose ? ["--verbose", String(timeoutS)] : [String(timeoutS)];
   const nodeArgs = ["--import", "./bin/no-window.mjs", "--test", "--test-isolation=none", ...files];
   if (process.env.FROOD_SUITE_LOCK_HELD === "1") {
-    const r = spawnSync("timeout", [String(timeoutS), "node", ...nodeArgs], {
+    const r = spawnSync("timeout", [...timeoutArgs, "node", ...nodeArgs], {
       cwd: orchDir,
       stdio: "inherit",
       timeout: (timeoutS + 30) * 1000,
@@ -383,7 +384,7 @@ function runSelection({ repoDir, mode, files, timeoutS }) {
     "  kill -KILL $pid 2>/dev/null; wait $pid 2>/dev/null; fi;",
     "  suite_lock_release; exit 130; };",
     "trap cleanup_term TERM; trap cleanup_int INT;",
-    `FROOD_SUITE_LOCK_HELD=1 timeout ${timeoutS} node --import ./bin/no-window.mjs --test --test-isolation=none ${filesQ} & pid=$!;`,
+    `FROOD_SUITE_LOCK_HELD=1 timeout ${timeoutArgs.join(" ")} node --import ./bin/no-window.mjs --test --test-isolation=none ${filesQ} & pid=$!;`,
     "wait $pid; rc=$?;",
     "trap - TERM INT;",
     "suite_lock_release; exit $rc",
@@ -478,17 +479,23 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   }
 
   if (opts.run) {
+    // Large serial selections can exhaust 600s before reaching the 60% full-suite threshold.
+    const large = mode === "selected" && files.length * 2 >= total;
+    const timeoutS = opts.timeout ?? (mode === "full" || large ? 1200 : 600);
     if (opts.json) {
       console.log(
         JSON.stringify({ base, head, changed, mode, reasons, files, total }),
       );
     } else {
       for (const r of reasons) console.error(`affected-tests: ${r}`);
-      if (mode !== "none") for (const f of files) console.error(`affected-tests: run ${f}`);
+      if (mode !== "none") {
+        console.error(`affected-tests: timeout ${timeoutS}s (${mode} mode)`);
+        for (const f of files) console.error(`affected-tests: run ${f}`);
+      }
     }
     // runSelection exits the process itself: directly for mode none and
     // FROOD_SUITE_LOCK_HELD=1, via the bash child's close handler otherwise.
-    runSelection({ repoDir, mode, files, timeoutS: opts.timeout ?? (mode === "full" ? 1200 : 600) });
+    runSelection({ repoDir, mode, files, timeoutS, verbose: !opts.json });
   } else {
     if (opts.json) {
       console.log(JSON.stringify({ base, head, changed, mode, reasons, files, total }));
