@@ -353,15 +353,21 @@ function runSelection({ repoDir, mode, files, timeoutS, verbose }) {
     console.log("affected-tests: nothing to run");
     process.exit(0);
   }
-  const timeoutArgs = verbose ? ["--verbose", String(timeoutS)] : [String(timeoutS)];
+  function finish(code) {
+    if (verbose && code === 124) {
+      console.error(`affected-tests: exit 124 (possible timeout after ${timeoutS}s or child exit 124)`);
+    }
+    process.exit(typeof code === "number" ? code : 1);
+  }
+
   const nodeArgs = ["--import", "./bin/no-window.mjs", "--test", "--test-isolation=none", ...files];
   if (process.env.FROOD_SUITE_LOCK_HELD === "1") {
-    const r = spawnSync("timeout", [...timeoutArgs, "node", ...nodeArgs], {
+    const r = spawnSync("timeout", [String(timeoutS), "node", ...nodeArgs], {
       cwd: orchDir,
       stdio: "inherit",
       timeout: (timeoutS + 30) * 1000,
     });
-    process.exit(typeof r.status === "number" ? r.status : 1);
+    finish(r.status);
   }
   const lockSh = path.join(orchDir, "ops", "workstation", "suite-lock.sh");
   if (!fs.existsSync(lockSh)) {
@@ -384,7 +390,7 @@ function runSelection({ repoDir, mode, files, timeoutS, verbose }) {
     "  kill -KILL $pid 2>/dev/null; wait $pid 2>/dev/null; fi;",
     "  suite_lock_release; exit 130; };",
     "trap cleanup_term TERM; trap cleanup_int INT;",
-    `FROOD_SUITE_LOCK_HELD=1 timeout ${timeoutArgs.join(" ")} node --import ./bin/no-window.mjs --test --test-isolation=none ${filesQ} & pid=$!;`,
+    `FROOD_SUITE_LOCK_HELD=1 timeout ${timeoutS} node --import ./bin/no-window.mjs --test --test-isolation=none ${filesQ} & pid=$!;`,
     "wait $pid; rc=$?;",
     "trap - TERM INT;",
     "suite_lock_release; exit $rc",
@@ -400,9 +406,7 @@ function runSelection({ repoDir, mode, files, timeoutS, verbose }) {
       }
     });
   }
-  child.on("close", (code) => {
-    process.exit(typeof code === "number" ? code : 1);
-  });
+  child.on("close", finish);
 }
 
 function parseArgs(argv) {

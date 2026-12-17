@@ -372,7 +372,7 @@ test("--run uses the full timeout from half the files without expanding the sele
   assert.match(run(), /timeout 1200s \(full mode\)/);
 });
 
-test("--run reports timeout termination, returns 124 and releases the lock", () => {
+test("--run reports a possible timeout, returns 124 and releases the lock", () => {
   const d = mkrepo({
     "orchestrator/bin/no-window.mjs": fs.readFileSync(REAL_NOWINDOW, "utf8"),
     "orchestrator/ops/workstation/suite-lock.sh": fs.readFileSync(REAL_LOCK, "utf8"),
@@ -381,11 +381,30 @@ test("--run reports timeout termination, returns 124 and releases the lock", () 
   });
   append(d, "orchestrator/tests/slow.test.mjs", "// touch\n");
   const root = lockRoot();
-  const r = cli(d, ["--run", "--timeout", "1"], {
-    extraEnv: { SUITE_LOCK_ROOT: root, LC_ALL: "C" },
-  });
+  const bin = tmp();
+  fs.writeFileSync(path.join(bin, "timeout"), `#!/bin/sh
+[ "$1" = "1" ] && [ "$2" = "node" ] || exit 125
+PATH="$ORIGINAL_PATH" exec timeout "$@"
+`, { mode: 0o755 });
+  const extraEnv = {
+    SUITE_LOCK_ROOT: root,
+    ORIGINAL_PATH: process.env.PATH,
+    PATH: `${bin}:${process.env.PATH}`,
+  };
+  const args = ["--run", "--timeout", "1"];
+  const r = cli(d, args, { extraEnv });
   assert.equal(r.status, 124, r.stderr);
   assert.match(r.stderr, /timeout 1s \(full mode\)/);
-  assert.match(r.stderr, /sending signal TERM/);
+  const diagnostic = /affected-tests: exit 124 .*possible timeout after 1s or child exit 124/;
+  assert.match(r.stderr, diagnostic);
   assert.equal(fs.existsSync(path.join(root, "held")), false);
+
+  const held = { extraEnv: { ...extraEnv, FROOD_SUITE_LOCK_HELD: "1" } };
+  const direct = cli(d, args, held);
+  assert.equal(direct.status, 124, direct.stderr);
+  assert.match(direct.stderr, diagnostic);
+
+  const json = cli(d, [...args, "--json"], held);
+  assert.equal(json.status, 124, json.stderr);
+  assert.doesNotMatch(json.stderr, /affected-tests: exit 124/);
 });
