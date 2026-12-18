@@ -6,14 +6,22 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-import { measure, level, shouldNotify, reportText, notifyParts, summaryLine } from "../bin/session-pressure.mjs";
+import { measure, level, shouldNotify, reportText, notifyParts, summaryLine, resolveHome, writeState } from "../bin/session-pressure.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BIN = path.join(HERE, "..", "bin", "session-pressure.mjs");
 const CLEAN = [];
-const REAL_HOME = os.homedir();
 after(() => {
   for (const d of CLEAN) fs.rmSync(d, { recursive: true, force: true, maxRetries: 10 });
+});
+// End-of-suite regression check: a run must never leave an orchestrator/undefined
+// directory behind (the leak fixed by the resolveHome guard in session-pressure.mjs).
+after(() => {
+  const leakDir = path.join(HERE, "..", "undefined");
+  assert.ok(
+    !fs.existsSync(leakDir),
+    `orchestrator/undefined/ must not be left behind by a test run (found ${leakDir})`,
+  );
 });
 
 function home() {
@@ -131,27 +139,31 @@ test("level: critical wins over warn", () => {
 });
 
 test("measure: ok level from a fixture", () => {
+  const h = home();
   const root = procRoot([{ pid: 100, id: "a1", cwd: "/home/user/r1" }]);
-  const m = measure(root, () => T);
+  const m = withHome(h, () => measure(root, () => T));
   assert.equal(m.freeGb > 8, true);
   assert.equal(m.claudeN, 1);
   assert.equal(m.load, 0.5);
 });
 
 test("measure: warn level from low MemAvailable", () => {
+  const h = home();
   const root = procRoot([{ pid: 100, id: "a1", cwd: "/home/user/r1" }], 6_000_000); // ~5.7 GB
-  const m = measure(root, () => T);
+  const m = withHome(h, () => measure(root, () => T));
   assert.equal(level(m.freeGb, m.claudeN, m.load), "warn");
 });
 
 test("measure: critical level from very low MemAvailable", () => {
+  const h = home();
   const root = procRoot([{ pid: 100, id: "a1", cwd: "/home/user/r1" }], 3_000_000); // ~2.9 GB
-  const m = measure(root, () => T);
+  const m = withHome(h, () => measure(root, () => T));
   assert.equal(level(m.freeGb, m.claudeN, m.load), "critical");
 });
 
 test("measure: missing /proc is a no-op (freeGb null, no throw)", () => {
-  const m = measure("/definitely/does/not/exist", () => T);
+  const h = home();
+  const m = withHome(h, () => measure("/definitely/does/not/exist", () => T));
   assert.equal(m.freeGb, null);
   assert.equal(m.claudeN, 0);
   assert.deepEqual(m.sessions, []);
@@ -159,12 +171,13 @@ test("measure: missing /proc is a no-op (freeGb null, no throw)", () => {
 });
 
 test("measure: counts mcp_server.py and opencode separately", () => {
+  const h = home();
   const root = procRoot([
     { pid: 100, id: "a1", comm: "claude", cwd: "/home/user/r1" },
     { pid: 200, cmd: "/usr/bin/python\0mcp_server.py\0", comm: "python", rss: 140000, cwd: "/home/user/r1" },
     { pid: 300, cmd: "/usr/bin/opencode\0", comm: "opencode", rss: 800000, cwd: "/home/user/r1" },
   ]);
-  const m = measure(root, () => T);
+  const m = withHome(h, () => measure(root, () => T));
   assert.equal(m.claudeN, 1);
   assert.equal(m.mcpN, 1);
   assert.equal(m.mcpRss, 140000 / (1024 * 1024));
@@ -331,7 +344,7 @@ test("notifyParts: summary + idle body capped at 8 oldest with +N more", () => {
   const h = home();
   const cwd = path.join(h, "myrepo");
   const root = procRoot([]);
-  const m = { ...measure(root, () => T), idle: [] };
+  const m = { ...withHome(h, () => measure(root, () => T)), idle: [] };
   // Build 10 fake idle sessions, oldest first
   const idle = [];
   for (let i = 0; i < 10; i++) {
@@ -418,4 +431,82 @@ test("CLI: runs and exits 0 with ORCH_NO_NOTIFY=1 (state written to temp ORCH_HO
   const r = spawnSync(process.execPath, [BIN], { env, encoding: "utf8", timeout: 30_000 });
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /\d+ sessions/);
+});
+
+// resolveHome: an undefined / empty / relative home is refused and falls back to
+// os.homedir(); an absolute ORCH_HOME and the default home are unchanged.
+test("resolveHome: refuses undefined, empty and relative homes; keeps absolute ones", () => {
+  const saved = process.env.ORCH_HOME;
+  try {
+    // assigning undefined to a process.env key stores the string "undefined"
+    process.env.ORCH_HOME = undefined;
+    assert.equal(resolveHome(undefined), os.homedir(), '"undefined" ORCH_HOME falls back');
+
+    process.env.ORCH_HOME = "";
+    assert.equal(resolveHome(undefined), os.homedir(), 'empty ORCH_HOME falls back');
+
+    process.env.ORCH_HOME = "relative/path";
+    assert.equal(resolveHome(undefined), os.homedir(), 'relative ORCH_HOME falls back');
+
+    // an explicit homeDir is validated the same way
+    assert.equal(resolveHome(""), os.homedir(), 'empty homeDir falls back');
+    assert.equal(resolveHome("relative"), os.homedir(), 'relative homeDir falls back');
+
+    // absolute homes are unchanged
+    assert.equal(resolveHome("/abs/home"), "/abs/home", 'absolute homeDir unchanged');
+    process.env.ORCH_HOME = "/abs/orch";
+    assert.equal(resolveHome(undefined), "/abs/orch", 'absolute ORCH_HOME unchanged');
+    // default (ORCH_HOME unset) is the real home
+    delete process.env.ORCH_HOME;
+    assert.equal(resolveHome(undefined), os.homedir(), 'default home is os.homedir()');
+  } finally {
+    if (saved === undefined) delete process.env.ORCH_HOME;
+    else process.env.ORCH_HOME = saved;
+  }
+});
+
+test("writeState + measure: absolute ORCH_HOME takes precedence over HOME", () => {
+  const h = home();
+  const orch = home();
+  const state = path.join(".config", "orchestrator", "session-pressure.json");
+  const fallback = path.join(h, state);
+  const target = path.join(orch, state);
+  const sentinel = JSON.stringify({ lastLevel: "critical" });
+  fs.mkdirSync(path.dirname(fallback), { recursive: true });
+  fs.writeFileSync(fallback, sentinel);
+
+  withHome(h, () => {
+    process.env.ORCH_HOME = orch;
+    writeState({ lastLevel: "warn" });
+    assert.deepEqual(JSON.parse(fs.readFileSync(target, "utf8")), { lastLevel: "warn" });
+    assert.equal(fs.readFileSync(fallback, "utf8"), sentinel);
+
+    measure(procRoot([]), () => T);
+    const measured = JSON.parse(fs.readFileSync(target, "utf8"));
+    assert.equal(measured.lastLevel, "warn");
+    assert.deepEqual(measured.cpuTime, {});
+    assert.equal(fs.readFileSync(fallback, "utf8"), sentinel);
+  });
+});
+
+// Keep even a regressed relative write inside the fixture. Omit homeDir so both
+// writers exercise the same fallback as desk-check.
+test("writeState + measure: invalid ORCH_HOME falls back to HOME without a relative write", () => {
+  const h = home();
+  const cwd = process.cwd();
+  const stateFile = path.join(h, ".config", "orchestrator", "session-pressure.json");
+  withHome(h, () => {
+    process.env.ORCH_HOME = "undefined";
+    try {
+      process.chdir(h);
+      writeState({ lastLevel: "warn" });
+      assert.ok(fs.existsSync(stateFile), "state written under temp home");
+      fs.unlinkSync(stateFile);
+      measure(procRoot([]), () => T);
+      assert.ok(fs.existsSync(stateFile), "measure wrote under temp home");
+      assert.ok(!fs.existsSync(path.join(h, "undefined")), "no relative state directory");
+    } finally {
+      process.chdir(cwd);
+    }
+  });
 });
