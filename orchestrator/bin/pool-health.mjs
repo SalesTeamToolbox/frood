@@ -71,11 +71,18 @@ function writeHealth(h) {
   fs.renameSync(tmp, p); // atomic replace; last writer wins, entries are idempotent facts
 }
 
-/** Classify a run's errors: "quota" | "unavailable" | "absent" | "rate-limit" | null, with a suggested outage length.
+/** Classify a run's errors: "quota" | "unavailable" | "absent" | "rate-limit" | "auth" | null, with a suggested outage length.
  *  Pass the model that was called: Nvidia's 429 body names no model, so the error text alone cannot tell it apart. */
 export function classify(errors = [], model = null) {
   const text = errors.join("\n");
   const retry = text.match(/"retryAfterMs"\s*:\s*(\d+)/);
+  // An expired / invalid login (Claude Code: "OAuth token has expired", "Please run /login", "Invalid API key",
+  // authentication_error). Not a usage limit: it never resets on a timer and the owner fixes it by logging in, so it is
+  // a short model-scoped hold, never a group mark. Checked BEFORE every limit/quota branch: these texts often carry a
+  // trailing "rate limit" hint that must not book the cc group as quota.
+  if (/OAuth token (has )?(expired|revoked)|token has expired|please run \/login|invalid api key|authentication_error|invalid authentication credentials/i.test(text)) {
+    return { reason: "auth", ms: 10 * 60_000, scope: "model" };
+  }
   // The plan does not include the model (e.g. CommandCode GOAT: Claude Opus, GPT-6 Sol). Not a quota:
   // it will not come back on its own, so hold it down for a week and let router-health re-check.
   if (/MODEL_NOT_IN_PLAN|not in (your )?plan|available in \w+ and above plans/i.test(text)) {

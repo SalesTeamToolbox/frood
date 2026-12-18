@@ -581,3 +581,55 @@ test("classify: the Go weekly-limit text is a provider-scoped quota until the na
   assert.equal(c.scope, "provider");
   assert.ok(Math.abs(c.ms - (Date.parse(resetAt) - Date.now())) < 60_000, `uses the named reset, got ${c.ms} ms`);
 });
+
+const AUTH_FORMS = [
+  "OAuth token has expired",
+  "Please run /login",
+  "Invalid API key",
+  "authentication_error",
+  'API Error: 401 {"type":"error","error":{"type":"authentication_error","message":"x"}}',
+];
+const CC_LIMITS = [
+  "Claude AI usage limit reached|1900000000",
+  "You've hit your limit · resets 3pm",
+  "5-hour limit reached",
+  "weekly limit reached",
+];
+
+test("classify: every Claude Code auth-failure form is `auth` (short, model scope), also for a cc pool", () => {
+  for (const f of AUTH_FORMS) {
+    for (const model of [null, "cc-worker", "x/m"]) {
+      const c = classify([f], model);
+      assert.equal(c.reason, "auth", `${f} / ${model}`);
+      assert.equal(c.scope, "model");
+      assert.ok(c.ms <= 10 * 60_000);
+    }
+  }
+});
+
+test("classify: an auth form with a trailing limit hint is `auth`, not `quota`", () => {
+  for (const f of AUTH_FORMS) {
+    for (const hint of ["rate limit exceeded", "usage limit reached", "limit"]) {
+      for (const model of [null, "cc-worker"]) {
+        assert.equal(classify([`${f} (${hint})`], model).reason, "auth", `${f} + ${hint}`);
+      }
+    }
+  }
+});
+
+test("classify: real Claude usage-limit texts are still `quota`", () => {
+  for (const t of CC_LIMITS) assert.equal(classify([t], "cc-worker").reason, "quota", t);
+  assert.equal(classify(["Claude AI usage limit reached|1900000000"]).reason, "quota");
+});
+
+test("a cc `auth` mark holds only its own key: the other cc agents are not down", () => {
+  process.env.ORCH_HOME = home();
+  try {
+    const c = classify(["OAuth token has expired · Please run /login (rate limit)"], "cc-worker");
+    markDown("cc-worker", { ...c, detail: "x" });
+    assert.equal(isDown("cc-worker").reason, "auth");
+    for (const k of ["cc-worker-strong", "cc-critic", "cc-senior"]) assert.equal(isDown(k), null, k);
+  } finally {
+    delete process.env.ORCH_HOME;
+  }
+});
