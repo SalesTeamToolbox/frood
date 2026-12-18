@@ -838,7 +838,7 @@ trap: systemd-oomd kills the app scope by swap use (app.slice ManagedOOMSwap=kil
 
 ### which orchestrator tests a diff runs
 handler: orchestrator/bin/affected-tests.mjs (selector + --run); Makefile check (ORCH_NODE=1, the one full node run)
-decides: changed files vs merge-base(origin/main) -> tests that reference a changed bin module (transitively through importing bin modules), a changed test, or a changed path; FULL for package.json / no-window.mjs / unmapped helpers or ops files / >= 60% of test files / missing origin/main; review rounds run the selection, make check runs the full suite once
+decides: changed files vs merge-base(origin/main) -> tests that reference a changed bin module (transitively through importing bin modules), a changed test, or a changed path; FULL for package.json / no-window.mjs / unmapped helpers or ops files / >= 60% of test files / missing origin/main; review rounds run the selection, make check runs the full suite once. --run defaults to 1200s for full runs and selections covering at least half the test files, 600s for smaller selections. --timeout overrides either default
 sibling traps: box-wide suite lock
 
 ### Test-run temp dirs (run-tmp)
