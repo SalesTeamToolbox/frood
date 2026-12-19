@@ -44,7 +44,7 @@ Roughly 10-20 tokens/s, 64k context, FREE (no passing critic bake-off yet, so an
 - `scout`: second, behind the Zen free scout (unlimited free stays first), keeping vision available for screenshot questions.
 - `critic`: fourth, behind both Go slots and `critic-free` (10/13), ahead of `critic-nvidia` (2/13). Qwen4 has probe results only and remains advisory.
 
-**Vision contract (closed — qwen4-vision-list ticket).** `nvidia/qwen/qwen4-35b-a3b` is in the static `VISION_CAPABLE_MODELS` lists in `bin/oc-worker.mjs` and `bin/router-health.mjs`, so a `--vision` run keeps `worker-qwen4-free`, `critic-qwen4-free` and `scout-qwen4-free` in the filtered chain (all three agent frontmatter files set `vision: true`) and router-health prints the 👁 marker for them. The `ef73b6bb` gap statement is superseded: CHAINS, the rule text and both lists now agree, and `check-routing` stays green.
+**Vision contract (closed — qwen4-vision-list ticket).** `nvidia/qwen/qwen4-35b-a3b` is in the static `VISION_CAPABLE_MODELS` lists in `bin/oc-worker.mjs` and `bin/router-health.mjs`, so a `--vision` run keeps `worker-qwen4-free`, `critic-qwen4-free` and `scout-qwen4-free` in the filtered chain (all three agent frontmatter files set `vision: true`) and router-health prints the 👁 marker for them.
 
 ## Critic sign-off
 
