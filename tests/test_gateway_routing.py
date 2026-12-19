@@ -1781,3 +1781,53 @@ def test_nvidia_picker_alias_routes_to_nvidia_upstream(monkeypatch):
     assert resp.headers["x-frood-route"] == f"nvidia:{NV_UPSTREAM}"
     assert len(seen) == 1
     assert json.loads(seen[0].content.decode())["model"] == NV_UPSTREAM
+
+
+# -- tool passthrough (/llm/chat/completions) routes via provider_for_model -----
+
+
+def _passthrough_post(monkeypatch, model, **client_kw):
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    client = _client_for(monkeypatch, _settings(), handler, **client_kw)
+    body = {
+        "model": model,
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {"name": "f", "parameters": {}}}],
+    }
+    resp = client.post("/llm/chat/completions", json=body, headers=AUTH)
+    return resp, seen
+
+
+def test_passthrough_opencode_go_slash_id_hits_go(monkeypatch):
+    resp, seen = _passthrough_post(monkeypatch, "opencode-go/kimi-k3", nvidia_key=NVIDIA_KEY)
+    assert resp.status_code == 200
+    assert len(seen) == 1
+    assert str(seen[0].url) == "https://opencode.ai/zen/go/v1/chat/completions"
+    assert seen[0].headers["authorization"] == f"Bearer {GO_KEY}"
+    assert json.loads(seen[0].content)["model"] == "kimi-k3"
+
+
+def test_passthrough_opencode_go_without_key_is_unroutable(monkeypatch, tmp_path):
+    resp, seen = _passthrough_post(
+        monkeypatch,
+        "opencode-go/kimi-k3",
+        go_key=None,
+        db_path=tmp_path / "missing.db",
+        nvidia_key=NVIDIA_KEY,
+    )
+    assert "error" in resp.json()
+    assert seen == []
+
+
+def test_passthrough_nvidia_slash_id_still_hits_nvidia(monkeypatch):
+    resp, seen = _passthrough_post(monkeypatch, NV_UPSTREAM, nvidia_key=NVIDIA_KEY)
+    assert resp.status_code == 200
+    assert len(seen) == 1
+    assert str(seen[0].url) == "https://integrate.api.nvidia.com/v1/chat/completions"
+    assert seen[0].headers["authorization"] == f"Bearer {NVIDIA_KEY}"
+    assert json.loads(seen[0].content)["model"] == NV_UPSTREAM

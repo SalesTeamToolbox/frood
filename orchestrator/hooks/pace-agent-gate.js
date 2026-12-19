@@ -37,7 +37,9 @@
  *
  * Appends one line per decision (deny or override, not plain allows) to
  * <ORCH_HOME or ~>/.config/orchestrator/pace-gate.log: iso time, session_id, subagent_type, model, decision.
- * Never logs the prompt.
+ * The log is capped at 1 MiB (LOG_CAP_BYTES, :51): once it is at/over the cap it rotates pace-gate.log to
+ * pace-gate.log.1 (replacing any old .1) before appending, so a busy desk never grows the log without bound.
+ * A rotation failure never changes the decision — fail open. Never logs the prompt.
  *
  * Env: ORCH_HOME, ORCH_PACE_BIN, PACE_GATE_TIMEOUT_MS.
  */

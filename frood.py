@@ -226,10 +226,12 @@ class Frood:
             self.reward_system = None
 
         # ── Security scanner ─────────────────────────────────────────────
+        scan_interval_secs = settings.get_security_scan_interval_seconds()
+        self._security_scan_interval_secs = scan_interval_secs
         self.security_scanner = ScheduledSecurityScanner(
             workspace_path=str(workspace),
             github_issues_enabled=settings.security_scan_github_issues,
-            interval_seconds=settings.get_security_scan_interval_seconds(),
+            interval_seconds=scan_interval_secs,
             min_severity=settings.security_scan_min_severity,
         )
 
@@ -274,7 +276,9 @@ class Frood:
         # Scheduled security scanning
         if settings.security_scan_enabled:
             tasks_to_run.append(self.security_scanner.start())
-            logger.info(f"  Security scanning: enabled (every {settings.security_scan_interval})")
+            logger.info(
+                f"  Security scanning: enabled (every {self._security_scan_interval_secs / 3600:g}h)"
+            )
 
         if not self.headless:
             app_manager = AppManager(

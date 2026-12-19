@@ -1155,3 +1155,20 @@ class TestGatewayRoutes:
             assert resp_on.status_code == resp_off.status_code, (
                 f"flag ON {resp_on.status_code} != flag OFF {resp_off.status_code} for {env}"
             )
+
+
+class TestMimeCarriedWithEntry:
+    async def test_skipped_remote_image_does_not_shift_mime(self, monkeypatch):
+        remote = {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}
+        handler = _Handler(
+            httpx.Response(200, json={"choices": [{"message": {"content": "desc"}}]})
+        )
+        _install(monkeypatch, handler)
+        settings = _delegate_settings()
+        out = await analyze_images_with_vision_model(
+            [remote, ANTHROPIC_IMG_BLOCK], NON_VISION_MODEL, settings, "nvidia"
+        )
+        assert out == "desc"
+        sent = handler.last_json["messages"][0]["content"]
+        urls = [b["image_url"]["url"] for b in sent if b.get("type") == "image_url"]
+        assert urls == ["data:image/png;base64,aGVsbG8="]
