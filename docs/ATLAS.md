@@ -844,12 +844,12 @@ trap: systemd-oomd kills the app scope by swap use (app.slice ManagedOOMSwap=kil
 
 ### which orchestrator tests a diff runs
 handler: orchestrator/bin/affected-tests.mjs (selector + --run); Makefile check (ORCH_NODE=1, the one full node run)
-decides: changed files vs merge-base(origin/main) -> tests that reference a changed bin module (transitively through importing bin modules), a changed test, or a changed path; FULL for package.json / no-window.mjs / unmapped helpers or ops files / >= 60% of test files / missing origin/main; review rounds run the selection, make check runs the full suite once. --run defaults to 1200s for full runs and selections covering at least half the test files, 600s for smaller selections. --timeout overrides either default
+decides: changed files vs merge-base(origin/main) -> tests that reference a changed bin module (transitively through importing bin modules), a changed test, or a changed path; FULL for package.json / no-window.mjs / unmapped helpers or ops files / >= 60% of test files / missing origin/main; review rounds run the selection, make check runs the full suite once. With --head the test list comes from `git ls-tree -r --name-only <head> orchestrator/tests` (the head tree) rather than disk; without --head the on-disk list is unchanged. --run defaults to 1200s for full runs and selections covering at least half the test files, 600s for smaller selections. --timeout overrides either default
 sibling traps: box-wide suite lock
 
 ### Test-run temp dirs (run-tmp)
 handler: orchestrator/tests/support/run-tmp.mjs (preloaded by orchestrator/package.json `test`), tests/conftest.py `_sweep` / `_RUN_TMP`, ops/train.sh `train_tmp` (private TMPDIR for the pytest and node --test children, removed on every exit path)
-decides: every orchestrator `npm test` run and every pytest session writes its temp dirs under one private root (TMPDIR) that is removed at exit; a root older than 6 h left by a killed run is swept at the next start
+decides: every orchestrator `npm test` run and every pytest session writes its temp dirs under one private root (TMPDIR) that is removed at exit; when ORCH_HOME is unset it also pins a private scratch ORCH_HOME for the whole run (under the same TMPDIR root) so no test can reach the real home through `ORCH_HOME || os.homedir()` (the m6a leak class); a root older than 6 h left by a killed run is swept at the next start
 trap: a bare `node --test <file>` outside the train (targeted worker runs) and worktrees on pre-b1bb3217 branches still write to the real /tmp; the hourly frood-tmp-sweep timer removes their leftovers after 6 h
 
 ### /tmp sweep (frood-tmp-sweep)
