@@ -44,7 +44,7 @@ Roughly 10-20 tokens/s, 64k context, FREE (no passing critic bake-off yet, so an
 - `scout`: second, behind the Zen free scout (unlimited free stays first), keeping vision available for screenshot questions.
 - `critic`: fourth, behind both Go slots and `critic-free` (10/13), ahead of `critic-nvidia` (2/13). Qwen4 has probe results only and remains advisory.
 
-**Vision gap (follow-up).** The model is vision-capable and all three agent files set `vision: true`, but `nvidia/qwen/qwen4-35b-a3b` is not yet in the static `VISION_CAPABLE_MODELS` lists (`bin/oc-worker.mjs`, `bin/router-health.mjs`). The dispatch contract needs both, so today a `--vision` run skips these agents and router-health prints no vision marker for them; one line in each list closes it. Not fixed here (`router-health.mjs` was outside this ticket's scope).
+**Vision contract (closed — qwen4-vision-list ticket).** `nvidia/qwen/qwen4-35b-a3b` is in the static `VISION_CAPABLE_MODELS` lists in `bin/oc-worker.mjs` and `bin/router-health.mjs`, so a `--vision` run keeps `worker-qwen4-free`, `critic-qwen4-free` and `scout-qwen4-free` in the filtered chain (all three agent frontmatter files set `vision: true`) and router-health prints the 👁 marker for them. The `ef73b6bb` gap statement is superseded: CHAINS, the rule text and both lists now agree, and `check-routing` stays green.
 
 ## Critic sign-off
 
@@ -93,7 +93,7 @@ upstream model with different capabilities.
 
 When `oc-worker --vision` is set, the worker chain is filtered to agents where **BOTH** conditions hold:
 1. Agent's frontmatter has `vision: true` (or inherits default `false` if missing)
-2. The router recognizes the pinned model through its static list (Nemotron 3.5 VL, Muse) or the provider catalog.
+2. The router recognizes the pinned model through its static list (Nemotron 3.5 VL, Qwen4 35B A3B, Muse) or the provider catalog.
 
 If no agent in the chain satisfies both, `oc-worker` falls back to the first healthy agent in the chain (non-vision) and emits a warning in the receipt: `VISION_FALLBACK: no vision-capable agent available, using <agent>`.
 

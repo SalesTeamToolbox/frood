@@ -251,6 +251,7 @@ export function isWriterWorkerAgent(agent, role) {
 // Static list of known vision-capable models (must match router-health.mjs VISION_CAPABLE_MODELS)
 const VISION_CAPABLE_MODELS = new Set([
   "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "nvidia/qwen/qwen4-35b-a3b",
   "opencode-go/muse-spark-1.3-contributor",
   "opencode-go/muse-spark-1.2-contributor",
 ]);
