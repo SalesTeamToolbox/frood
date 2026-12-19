@@ -65,8 +65,8 @@ def patch_paths(patch_text: str, cwd: str) -> list[str]:
 def edited_paths(event: dict) -> list[str]:
     """Return the absolute paths edited by a hook event.
 
-    - Write / Edit: ``tool_input.file_path`` (resolved against ``cwd`` when
-      relative).
+    - Write / Edit / write / edit: ``tool_input.file_path`` (resolved against
+      ``cwd`` when relative).
     - apply_patch: every path named by the patch headers.
     - Bash and anything else: ``[]``.
 
@@ -75,7 +75,7 @@ def edited_paths(event: dict) -> list[str]:
     tool_name = event.get("tool_name", "")
     tool_input = event.get("tool_input", {}) or {}
 
-    if tool_name in ("Write", "Edit"):
+    if tool_name in ("Write", "Edit", "write", "edit"):
         file_path = tool_input.get("file_path", "")
         if not file_path:
             return []

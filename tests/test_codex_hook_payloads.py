@@ -193,6 +193,31 @@ class TestSecurityGateCodex:
         assert "BLOCKED" in err
         assert "core/sandbox.py" in err
 
+    def test_lowercase_write_security_file_blocked(self):
+        """Lowercase 'write' (declared in the gate) must still block security files."""
+        code, err = _run(
+            self.gate,
+            {"tool_name": "write", "tool_input": {"file_path": "/proj/core/sandbox.py"}},
+        )
+        assert code == 2
+        assert "BLOCKED" in err
+
+    def test_lowercase_edit_security_file_blocked(self):
+        """Lowercase 'edit' (declared in the gate) must still block security files."""
+        code, err = _run(
+            self.gate,
+            {"tool_name": "edit", "tool_input": {"file_path": "/proj/dashboard/auth.py"}},
+        )
+        assert code == 2
+        assert "BLOCKED" in err
+
+    def test_lowercase_write_ordinary_file_allowed(self):
+        code, _ = _run(
+            self.gate,
+            {"tool_name": "write", "tool_input": {"file_path": "/proj/tools/normal.py"}},
+        )
+        assert code == 0
+
     def test_write_ordinary_file_allowed(self):
         code, _ = _run(
             self.gate,
@@ -278,43 +303,39 @@ class TestSecurityGateCodex:
 
 
 class TestFormatOnWriteCodex:
-    def setup_method(self):
-        self.fmt = _load("format-on-write")
-        self.tmp = Path("/tmp/frood-codex-fmt-test")
-        self.tmp.mkdir(exist_ok=True)
-        self.py_file = self.tmp / "new_module.py"
-        self.py_file.write_text("x=1\n")
+    def _load_fmt(self):
+        return _load("format-on-write")
 
-    def teardown_method(self):
-        if self.py_file.exists():
-            self.py_file.unlink()
-
-    def _event(self, command: str) -> dict:
+    def _event(self, tmp: Path, command: str) -> dict:
         return {
             "tool_name": "apply_patch",
             "tool_input": {"command": command},
-            "cwd": str(self.tmp),
+            "cwd": str(tmp),
         }
 
-    def test_apply_patch_runs_ruff_on_named_py(self):
-        patch_text = f"*** Begin Patch\n*** Add File: {self.py_file.name}\n+x = 1\n*** End Patch\n"
+    def test_apply_patch_runs_ruff_on_named_py(self, tmp_path):
+        fmt = self._load_fmt()
+        py_file = tmp_path / "new_module.py"
+        py_file.write_text("x=1\n")
+        patch_text = f"*** Begin Patch\n*** Add File: {py_file.name}\n+x = 1\n*** End Patch\n"
         with (
-            patch.object(self.fmt, "find_ruff", return_value="/fake/ruff"),
-            patch.object(self.fmt, "run_ruff", return_value=(0, "", "")) as mock_run,
+            patch.object(fmt, "find_ruff", return_value="/fake/ruff"),
+            patch.object(fmt, "run_ruff", return_value=(0, "", "")) as mock_run,
         ):
-            code, _ = _run(self.fmt, self._event(patch_text))
+            code, _ = _run(fmt, self._event(tmp_path, patch_text))
         assert code == 0
         # ruff format must have been invoked on the absolute path of the .py
         args = mock_run.call_args_list[0]
-        assert args.args[1] == ["format", str(self.py_file)]
+        assert args.args[1] == ["format", str(py_file)]
 
-    def test_apply_patch_skips_non_py(self):
+    def test_apply_patch_skips_non_py(self, tmp_path):
+        fmt = self._load_fmt()
         patch_text = "*** Begin Patch\n*** Add File: notes.txt\n+hi\n*** End Patch\n"
         with (
-            patch.object(self.fmt, "find_ruff", return_value="/fake/ruff"),
-            patch.object(self.fmt, "run_ruff", return_value=(0, "", "")) as mock_run,
+            patch.object(fmt, "find_ruff", return_value="/fake/ruff"),
+            patch.object(fmt, "run_ruff", return_value=(0, "", "")) as mock_run,
         ):
-            code, _ = _run(self.fmt, self._event(patch_text))
+            code, _ = _run(fmt, self._event(tmp_path, patch_text))
         assert code == 0
         mock_run.assert_not_called()
 
