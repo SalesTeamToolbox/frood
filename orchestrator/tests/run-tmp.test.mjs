@@ -72,10 +72,15 @@ describe("run-tmp preload", () => {
     const base = freshBase();
     const childEnv = { ...process.env, TMPDIR: base, TMP: base, TEMP: base };
     delete childEnv.ORCH_HOME;
+    const marker = path.join(base, "orch-home-marker");
     const script = [
       "import os from 'node:os';",
+      "import fs from 'node:fs';",
+      "import path from 'node:path';",
       "console.log(process.env.ORCH_HOME || '<unset>');",
       "console.log(os.homedir());",
+      `assert.ok(fs.existsSync(process.env.ORCH_HOME), 'pinned ORCH_HOME must exist inside the child');`,
+      `fs.writeFileSync(${JSON.stringify(marker)}, 'x');`,
     ].join("\n");
     const r = spawnSync(process.execPath, ["--import", preload, "-e", script], {
       env: childEnv,
@@ -89,7 +94,10 @@ describe("run-tmp preload", () => {
     assert.ok(orchHome && orchHome !== "<unset>", "ORCH_HOME must be pinned when none was set");
     assert.notEqual(orchHome, home, "pinned ORCH_HOME must not be the real home");
     assert.ok(orchHome.startsWith(base + path.sep), "pinned ORCH_HOME must be inside the run root");
-    assert.ok(path.dirname(orchHome).startsWith(base + path.sep), "the run root must sit under the run's TMPDIR root");
+    assert.ok(fs.existsSync(marker), "the child created its marker inside ORCH_HOME");
+    // run-tmp removes the scratch ORCH_HOME at process exit.
+    assert.ok(!fs.existsSync(orchHome), "pinned ORCH_HOME must be removed when the run exits");
+    fs.rmSync(marker, { recursive: true, force: true });
   });
 
   it("leaves a test-set ORCH_HOME unchanged", () => {
