@@ -279,14 +279,22 @@ class ScheduledSecurityScanner:
             # host — a different repo than the one checked.
             raw_name = data.get("nameWithOwner")
             raw_url = data.get("url")
+            port_rejected = False
             if (
                 isinstance(raw_name, str)
                 and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", raw_name)
                 and isinstance(raw_url, str)
             ):
                 parts = urllib.parse.urlsplit(raw_url)
+                # An explicit port is unsupported: hostname drops it, so the slug
+                # would name a different host. Check the netloc (after userinfo)
+                # rather than parts.port, which raises ValueError on e.g. :99999.
+                has_port = ":" in parts.netloc.rpartition("@")[2]
+                if has_port:
+                    port_rejected = True
                 if (
-                    parts.scheme == "https"
+                    not has_port
+                    and parts.scheme == "https"
                     and isinstance(parts.hostname, str)
                     and re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?", parts.hostname)
                     and parts.path.rstrip("/").lower() == "/" + raw_name.lower()
@@ -295,7 +303,11 @@ class ScheduledSecurityScanner:
             if self._repo_visibility in ("PRIVATE", "INTERNAL"):
                 # Fail closed: a private repo with no usable name cannot be pinned.
                 if self._repo_slug is None:
-                    self._repo_unavailable_reason = "no repo name"
+                    self._repo_unavailable_reason = (
+                        "explicit port in repo url (unsupported)"
+                        if port_rejected
+                        else "no repo name"
+                    )
                     return False
                 return True
             return False

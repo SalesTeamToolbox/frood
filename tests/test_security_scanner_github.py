@@ -617,6 +617,21 @@ class TestRepoPin:
             assert cmd[3:5] == ["--repo", "github.com/owner/name"], cmd
 
     @pytest.mark.asyncio
+    async def test_url_userinfo_still_pins_slug(self, monkeypatch):
+        """Userinfo in the url (no port) still pins host/owner/name."""
+        mocker = SubprocessMocker()
+        mocker.responses["repo_view"] = (
+            0,
+            b'{"visibility": "PRIVATE", "nameWithOwner": "owner/name", "url": "https://user:x@github.com/owner/name"}',
+            b"",
+        )
+        _patch_subprocess(monkeypatch, mocker)
+
+        scanner = ScheduledSecurityScanner(workspace_path="/tmp/wt")
+        assert await scanner._repo_is_private() is True
+        assert scanner._repo_slug == "github.com/owner/name"
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "payload,label",
         [
@@ -640,6 +655,24 @@ class TestRepoPin:
                 },
                 "path names another repo",
             ),
+            # explicit port: hostname would drop it, so fail closed.
+            (
+                {
+                    "visibility": "PRIVATE",
+                    "nameWithOwner": "owner/name",
+                    "url": "https://github.com:8443/owner/name",
+                },
+                "explicit port",
+            ),
+            # malformed port: parts.port would raise ValueError.
+            (
+                {
+                    "visibility": "PRIVATE",
+                    "nameWithOwner": "owner/name",
+                    "url": "https://github.com:99999/owner/name",
+                },
+                "malformed port",
+            ),
         ],
     )
     async def test_private_invalid_url_writes_nothing(self, monkeypatch, caplog, payload, label):
@@ -655,7 +688,9 @@ class TestRepoPin:
 
         assert mocker.issue_calls() == [], f"wrote without usable slug ({label})"
         warns = _warning_messages(caplog)
-        assert any("skipped" in w and "no repo name" in w for w in warns), warns
+        assert any(
+            "skipped" in w and ("no repo name" in w or "explicit port" in w) for w in warns
+        ), warns
         # Direct write methods also spawn nothing without a slug.
         assert await scanner._create_issue("t", "b", ["security-scan"]) is False
         assert mocker.issue_calls() == []
