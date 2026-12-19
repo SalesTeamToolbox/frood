@@ -762,3 +762,78 @@ test("real prior references still resolve under the recap rule", () => {
     assert.equal(r.resolved.length, 1, `one resolved: ${l}`);
   }
 });
+
+// ---------------- verdict-gate-parsing ticket gaps (this ticket) ----------------
+
+test("gap 1: prose 'Blast radius:' before the real BLAST RADIUS heading no longer shadows it", () => {
+  const d = `VERDICT: APPROVED\nTESTS: ok\nBlast radius: this touches only the launcher\nBLAST RADIUS:\n- a.py:1 — unchanged\nTOKEN SURFACE:\n- ok — token-check: A +0 tok/session\n1. [minor] a.py:1 — nit\nSENIOR_REVIEW: not-needed — small`;
+  const r = gate(d);
+  assert.equal(r.effective, "APPROVED", "prose above the heading must not gate INVALID");
+  assert.equal(r.overridden, false);
+  assert.deepEqual(r.reasons, []);
+});
+
+test("gap 1 negative: prose 'Blast radius:' with no uppercase heading stays INVALID", () => {
+  const d = `VERDICT: APPROVED\nTESTS: ok\nBlast radius: this touches only the launcher\nTOKEN SURFACE:\n- ok — token-check: A +0 tok/session\n1. [minor] a.py:1 — nit\nSENIOR_REVIEW: not-needed — small`;
+  const r = gate(d);
+  assert.equal(r.effective, "INVALID", "prose alone is not a heading");
+  assert.equal(r.reasons[0], "no BLAST RADIUS entries (caller trace is mandatory)");
+});
+
+test("gap 2: emphasized/bullet/paren [major]/[blocker] forms count as open majors", () => {
+  const forms = [
+    "1. **[major]** ledger.py:247 — wildcard guard",
+    "- [major] ledger.py:247 — wildcard guard",
+    "1) [major] ledger.py:247 — wildcard guard",
+    "1. **[blocker]** ledger.py:247 — wildcard guard",
+    "- [blocker] ledger.py:247 — wildcard guard",
+    "1) [blocker] ledger.py:247 — wildcard guard",
+  ];
+  for (const f of forms) {
+    const r = gate(doc("APPROVED", "- a.py:1 — unchanged", f));
+    assert.equal(r.effective, "CHANGES_REQUESTED", f);
+    assert.equal(r.majors.length, 1, f);
+    assert.match(r.majors[0], /ledger\.py:247/, f);
+  }
+});
+
+test("gap 2 negative: new major forms still resolve when fixed-marked; plain 1. [major] unchanged", () => {
+  const resolved = [
+    "1. **[major]** ledger.py:247 — fixed: guard added",
+    "- [major] ledger.py:247 — fixed: guard added",
+    "1) [major] ledger.py:247 — fixed: guard added",
+  ];
+  for (const f of resolved) {
+    const r = gate(doc("APPROVED", "- a.py:1 — unchanged", f));
+    assert.equal(r.effective, "APPROVED", f);
+    assert.deepEqual(r.majors, [], f);
+    assert.equal(r.resolved.length, 1, f);
+    assert.match(r.resolved[0], /ledger\.py:247/, f);
+  }
+  const r = gate(doc("APPROVED", "- a.py:1 — unchanged", "1. [major] ledger.py:247 — wildcard guard"));
+  assert.equal(r.effective, "CHANGES_REQUESTED");
+  assert.equal(r.majors.length, 1);
+});
+
+test("gap 3: missing/untouched/remains/incomplete after a fixed marker keep the finding open", () => {
+  const forms = [
+    "1. [major] ledger.py:247 — fixed. The guard is still missing",
+    "1. [major] ledger.py:247 — fixed. The path is untouched",
+    "1. [major] ledger.py:247 — fixed. The crash remains",
+    "1. [major] ledger.py:247 — fixed. The fix is incomplete",
+  ];
+  for (const f of forms) {
+    const r = gate(doc("APPROVED", "- a.py:1 — unchanged", f));
+    assert.equal(r.effective, "CHANGES_REQUESTED", f);
+    assert.equal(r.majors.length, 1, f);
+    assert.deepEqual(r.resolved, [], f);
+  }
+});
+
+test("gap 3 negative: fixed with a clean tail still resolves", () => {
+  const r = gate(doc("APPROVED", "- a.py:1 — unchanged", "1. [major] ledger.py:247 — fixed. The guard is now in place"));
+  assert.equal(r.effective, "APPROVED");
+  assert.deepEqual(r.majors, []);
+  assert.equal(r.resolved.length, 1);
+  assert.match(r.resolved[0], /ledger\.py:247/);
+});
