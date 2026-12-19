@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { summarize, acquireSlot, slotDir, prio, args, FOOTER, sleepGapMs, sleepExtensionMs, resumableReason, resumeMessage, READONLY_AGENT_RE } from "../bin/oc-worker.mjs";
+import { summarize, acquireSlot, slotDir, prio, args, FOOTER, sleepGapMs, sleepExtensionMs, resumableReason, resumeMessage, READONLY_AGENT_RE, filterVisionChain } from "../bin/oc-worker.mjs";
 import { workerOutcome } from "../bin/outcome.mjs";
 import { CHAINS } from "../bin/chains.mjs";
 import { installFixtureGuard, fixtureChildren, reapFixtureChildren } from "./fixtures/fixture-guard.mjs";
@@ -389,6 +389,33 @@ test("--role worker-strong expands to worker-strong first (unchanged chain)", ()
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.equal(receiptOf(r).agent, "worker-strong");
   assert.deepEqual(CHAINS["worker-strong"], ["worker-strong", "worker-nvidia", "worker-free"]);
+});
+
+test("--vision keeps all three qwen4 agents in their chains (vision contract: nvidia/qwen/qwen4-35b-a3b is vision-capable)", () => {
+  const dir = tmp();
+  CLEAN.push(dir);
+  const savedHome = process.env.ORCH_HOME;
+  process.env.ORCH_HOME = dir;
+  try {
+    const agentsDir = path.join(dir, ".config", "opencode", "agents");
+    fs.mkdirSync(agentsDir, { recursive: true });
+    // All three qwen4 agents pin nvidia/qwen/qwen4-35b-a3b and declare vision: true frontmatter.
+    for (const agent of ["worker-qwen4-free", "critic-qwen4-free", "scout-qwen4-free"]) {
+      fs.writeFileSync(path.join(agentsDir, `${agent}.md`), "---\nmode: subagent\nmodel: nvidia/qwen/qwen4-35b-a3b\nvision: true\n---\n");
+    }
+    const chains = [CHAINS.worker, CHAINS.critic, CHAINS.scout];
+    for (const chain of chains) {
+      const q4 = chain.find((a) => a.endsWith("-qwen4-free"));
+      assert.ok(q4, `chain ${JSON.stringify(chain)} has a qwen4 agent`);
+      const { chain: kept, fallback } = filterVisionChain(chain, { vision: true });
+      assert.equal(fallback, false, `${q4}: --vision must not fall back to the full chain`);
+      assert.ok(kept.includes(q4), `${q4}: survives the --vision filter`);
+      assert.equal(kept.filter((a) => a.endsWith("-qwen4-free")).length, 1, `${q4}: exactly one qwen4 agent kept`);
+    }
+  } finally {
+    if (savedHome === undefined) delete process.env.ORCH_HOME;
+    else process.env.ORCH_HOME = savedHome;
+  }
 });
 
 test("--role with --agent is refused (usage exit 2)", () => {

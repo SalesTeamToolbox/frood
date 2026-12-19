@@ -148,6 +148,8 @@ function hasTrainsOnData(model) {
 const VISION_CAPABLE_MODELS = new Set([
   // Nvidia Nemotron 3.5 Super VL - vision capable, rate-limited (free pool)
   "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b",
+  // Nvidia Qwen4 35B A3B - vision capable, $0 free pool (qwen4-vision-list ticket)
+  "nvidia/qwen/qwen4-35b-a3b",
   // Muse on Go - vision capable (per plan constraint #4)
   "opencode-go/muse-spark-1.3-contributor",
   "opencode-go/muse-spark-1.2-contributor",
