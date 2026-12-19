@@ -67,4 +67,43 @@ describe("run-tmp preload", () => {
     assert.ok(fs.existsSync(freshMatch), "fresh matching root must survive");
     assert.ok(fs.existsSync(oldKeep), "non-matching name must survive");
   });
+
+  it("pins a scratch ORCH_HOME under the run root when none is set", () => {
+    const base = freshBase();
+    const childEnv = { ...process.env, TMPDIR: base, TMP: base, TEMP: base };
+    delete childEnv.ORCH_HOME;
+    const script = [
+      "import os from 'node:os';",
+      "console.log(process.env.ORCH_HOME || '<unset>');",
+      "console.log(os.homedir());",
+    ].join("\n");
+    const r = spawnSync(process.execPath, ["--import", preload, "-e", script], {
+      env: childEnv,
+      encoding: "utf8",
+      timeout: 60000,
+    });
+    assert.equal(r.status, 0, r.stderr);
+    const lines = r.stdout.trim().split("\n");
+    assert.equal(lines.length, 2);
+    const [orchHome, home] = lines;
+    assert.ok(orchHome && orchHome !== "<unset>", "ORCH_HOME must be pinned when none was set");
+    assert.notEqual(orchHome, home, "pinned ORCH_HOME must not be the real home");
+    assert.ok(orchHome.startsWith(base + path.sep), "pinned ORCH_HOME must be inside the run root");
+    assert.ok(path.dirname(orchHome).startsWith(base + path.sep), "the run root must sit under the run's TMPDIR root");
+  });
+
+  it("leaves a test-set ORCH_HOME unchanged", () => {
+    const base = freshBase();
+    const wanted = fs.mkdtempSync(path.join(base, "my-home-"));
+    const childEnv = { ...process.env, TMPDIR: base, TMP: base, TEMP: base, ORCH_HOME: wanted };
+    const script = ["console.log(process.env.ORCH_HOME);"].join("\n");
+    const r = spawnSync(process.execPath, ["--import", preload, "-e", script], {
+      env: childEnv,
+      encoding: "utf8",
+      timeout: 60000,
+    });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trim(), wanted, "a test-set ORCH_HOME must not be overridden");
+    fs.rmSync(wanted, { recursive: true, force: true });
+  });
 });
