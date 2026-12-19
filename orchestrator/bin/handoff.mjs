@@ -504,9 +504,14 @@ function boardTicketBusy(repo, id, session, nowMs) {
   const workedBy = owner || ticketSession;
   const worker = assignment.worker;
   const pidAlive = worker && Number.isInteger(worker.pid) && worker.pid > 0 && alive(worker.pid);
-  const fresh = staleMinutes !== undefined && ticketAge(ticket, nowMs) < staleMinutes * 60_000;
+  // `ticketAge` returns null for a missing/unparseable `updated`; null coerces
+  // to 0 under `<`, which made such a ticket look fresh ("updated 0s ago").
+  // Unknown age is not live: it only counts as fresh when a real age is under
+  // the staleness window (a live worker pid still marks the ticket busy).
+  const ageMs = ticketAge(ticket, nowMs);
+  const fresh = staleMinutes !== undefined && ageMs !== null && ageMs < staleMinutes * 60_000;
   if (!pidAlive && !fresh) return { busy: false };
-  return { busy: true, session: workedBy, id: ticket.id ?? id, ageMs: ticketAge(ticket, nowMs) };
+  return { busy: true, session: workedBy, id: ticket.id ?? id, ageMs };
 }
 
 // NAME  STATE  AGE  NEXT, with the stale hint on its own line under the table.
