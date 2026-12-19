@@ -49,10 +49,24 @@ process.env.TMPDIR = RUN_TMP;
 process.env.TMP = RUN_TMP;
 process.env.TEMP = RUN_TMP;
 
+// Pin a scratch ORCH_HOME for the whole run when none is set. handoff.mjs
+// (orchRoot: ORCH_HOME || os.homedir()) and the settings store fall back to the
+// real home, so with --test-isolation=none one test's ORCH_HOME change could
+// leak into another test and reach ~/.config/orchestrator (the m6a leak class,
+// 2026-12-03). Tests that set their own ORCH_HOME are left unchanged.
+let orchHomePin;
+if (!process.env.ORCH_HOME) {
+  orchHomePin = fs.mkdtempSync(path.join(RUN_TMP, "orch-home-"));
+  process.env.ORCH_HOME = orchHomePin;
+}
+
 // Do NOT install SIGINT/SIGTERM handlers (they would change the test
 // runner's signal behaviour); a killed run leaves one dir, which the next
 // run's sweep removes after 6 h.
 process.on("exit", () => {
+  try {
+    if (orchHomePin) fs.rmSync(orchHomePin, { recursive: true, force: true });
+  } catch {}
   try {
     fs.rmSync(RUN_TMP, { recursive: true, force: true });
   } catch {}

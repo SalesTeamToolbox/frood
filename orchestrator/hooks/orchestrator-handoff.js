@@ -36,6 +36,16 @@ async function loadHandoff() {
   }
 }
 
+// `repo_scoped_streams` lives in settings.mjs (handoff.mjs imports it but does not re-export SCOPED), so load it
+// separately to decide whether leases are repo-scoped. Missing/corrupt settings -> default on.
+async function loadSettings() {
+  try {
+    return await import(pathToFileURL(path.join(REPO, "bin", "settings.mjs")).href);
+  } catch {
+    return null;
+  }
+}
+
 // Fallback when the module cannot be imported: the pointers alone, read-only, no migration and no events.
 function readPointers() {
   const out = [];
@@ -58,8 +68,14 @@ function readPointers() {
   return out;
 }
 
-// Lease lines: read the pointer files only (no handoff.mjs, no migrate, no events). Newest first, at most 6.
-function leaseLines() {
+// Lease lines: read the pointer files only (no handoff.mjs, no migrate, no events).
+// When repo_scoped_streams is on and the cwd's repo can be determined, only leases of
+// streams in that repo are emitted (the same streamInScope rule as handoff.mjs). With
+// the scoping off, or when the repo cannot be determined (cwd not in a git repo), every
+// repo's leases are listed — the hook never hides a lease it cannot place. This is a deliberate
+// fail-open divergence from handoff.mjs (which fail-closes when the cwd is not a git repo): the
+// hook is advisory context for a session start, not a gate. Newest first, at most 6.
+async function leaseLines(cwd) {
   const found = [];
   let files = [];
   try {
@@ -67,12 +83,23 @@ function leaseLines() {
   } catch {
     return [];
   }
+  const [mod, settings] = await Promise.all([loadHandoff(), loadSettings()]);
+  const scoped = settings ? settings.getSetting("repo_scoped_streams") !== false : true;
+  let currentRepo = null;
+  if (scoped && mod) {
+    try {
+      currentRepo = mod.repoScope(cwd);
+    } catch {
+      currentRepo = null;
+    }
+  }
   for (const file of files) {
     const m = /^(.*)\.json$/.exec(file);
     if (!m || !NAME_RE.test(m[1])) continue;
     try {
       const s = JSON.parse(fs.readFileSync(path.join(streamsDir(), file), "utf8"));
       if (!s || s.status !== "active") continue;
+      if (currentRepo !== null && !mod.streamInScope(s, currentRepo)) continue;
       const when = Date.parse(s.held_at || s.written_at);
       const at = Number.isFinite(when) ? when : 0;
       if (s.held_by === "oc") {
@@ -159,7 +186,7 @@ async function main(raw) {
   const input = JSON.parse(raw || "{}");
   if (input.hook_event_name === "UserPromptSubmit") {
     const title = await sessionTitle(input);
-    const lines = leaseLines();
+    const lines = await leaseLines(input.cwd);
     if (!title && !lines.length) return;
     const out = { hookEventName: "UserPromptSubmit" };
     if (lines.length) out.additionalContext = lines.join("\n");
@@ -167,7 +194,7 @@ async function main(raw) {
     return JSON.stringify({ hookSpecificOutput: out });
   }
   const source = input.source || "";
-  const lease = leaseLines();
+  const lease = await leaseLines(input.cwd);
   const emit = (text) => JSON.stringify({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: text } });
   // same conversation continues: no handoff context, but a lost or returned stream is still worth saying
   if (source === "resume" || source === "compact") return lease.length ? emit(lease.join("\n")) : undefined;

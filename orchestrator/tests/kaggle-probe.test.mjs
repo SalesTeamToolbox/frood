@@ -143,29 +143,49 @@ test("withKaggleAgent: worker head, critic second, down/other roles untouched", 
 });
 
 test("ensureKaggleUp: queued version is waited on, not re-pushed", async () => {
-  const calls = [];
-  let probes = 0;
-  const r = await ensureKaggleUp({
-    slot: "qwen", pollMs: 1, timeoutMs: 5000,
-    probeImpl: async () => (++probes >= 3 ? { up: true, why: "health ok", base: "http://kaggle-qwen:8080" } : { up: false, why: "down", base: "http://kaggle-qwen:8080" }),
-    execImpl: async (cmd, a) => { calls.push(a); return { code: 0, out: 'kaggle-qwen has status "KernelWorkerStatus.QUEUED"' }; },
-  });
-  assert.equal(r.up, true);
-  assert.equal(r.started, false);
-  assert.deepEqual(calls, [["status", "qwen"]], "no kq start while queued");
+  // Hermetic kqPath under the test's own temp dir: the scratch ORCH_HOME pinned
+  // by run-tmp.mjs has no projects/kaggle/bin/kq, so the default kaggleKqPath()
+  // would report "kq not found". Create a scratch kq file and pass it explicitly.
+  const kqDir = fs.mkdtempSync(path.join(os.tmpdir(), "kaggle-probe-kq-"));
+  const kqPath = path.join(kqDir, "kq");
+  fs.writeFileSync(kqPath, "");
+  try {
+    const calls = [];
+    let probes = 0;
+    const r = await ensureKaggleUp({
+      slot: "qwen", pollMs: 1, timeoutMs: 5000, kqPath,
+      probeImpl: async () => (++probes >= 3 ? { up: true, why: "health ok", base: "http://kaggle-qwen:8080" } : { up: false, why: "down", base: "http://kaggle-qwen:8080" }),
+      execImpl: async (cmd, a) => { calls.push(a); return { code: 0, out: 'kaggle-qwen has status "KernelWorkerStatus.QUEUED"' }; },
+    });
+    assert.equal(r.up, true);
+    assert.equal(r.started, false);
+    assert.deepEqual(calls, [["status", "qwen"]], "no kq start while queued");
+  } finally {
+    fs.rmSync(kqDir, { recursive: true, force: true });
+  }
 });
 
 test("ensureKaggleUp: terminal status pushes kq start <slot> <model>, then waits for health", async () => {
-  const calls = [];
-  let probes = 0;
-  const r = await ensureKaggleUp({
-    slot: undefined, model: "kaggle/qwen3.8-27b", pollMs: 1, timeoutMs: 5000, env: {},
-    probeImpl: async () => (++probes >= 2 ? { up: true, why: "health ok", base: "http://kaggle-qwen:8080" } : { up: false, why: "down", base: "http://kaggle-qwen:8080" }),
-    execImpl: async (cmd, a) => { calls.push(a); return { code: 0, out: a[0] === "status" ? 'KernelWorkerStatus.COMPLETE' : "Pushed" }; },
-  });
-  assert.equal(r.up, true);
-  assert.equal(r.started, true);
-  assert.deepEqual(calls, [["status", "qwen"], ["start", "qwen", "qwen3.8-27b"]], "default slot qwen, provider stripped from the model");
+  // Hermetic kqPath under the test's own temp dir: the scratch ORCH_HOME pinned
+  // by run-tmp.mjs has no projects/kaggle/bin/kq, so the default kaggleKqPath()
+  // would report "kq not found". Create a scratch kq file and pass it explicitly.
+  const kqDir = fs.mkdtempSync(path.join(os.tmpdir(), "kaggle-probe-kq-"));
+  const kqPath = path.join(kqDir, "kq");
+  fs.writeFileSync(kqPath, "");
+  try {
+    const calls = [];
+    let probes = 0;
+    const r = await ensureKaggleUp({
+      slot: undefined, model: "kaggle/qwen3.8-27b", pollMs: 1, timeoutMs: 5000, env: {}, kqPath,
+      probeImpl: async () => (++probes >= 2 ? { up: true, why: "health ok", base: "http://kaggle-qwen:8080" } : { up: false, why: "down", base: "http://kaggle-qwen:8080" }),
+      execImpl: async (cmd, a) => { calls.push(a); return { code: 0, out: a[0] === "status" ? 'KernelWorkerStatus.COMPLETE' : "Pushed" }; },
+    });
+    assert.equal(r.up, true);
+    assert.equal(r.started, true);
+    assert.deepEqual(calls, [["status", "qwen"], ["start", "qwen", "qwen3.8-27b"]], "default slot qwen, provider stripped from the model");
+  } finally {
+    fs.rmSync(kqDir, { recursive: true, force: true });
+  }
 });
 
 test("ensureKaggleUp: missing kq is a down result, never a throw", async () => {

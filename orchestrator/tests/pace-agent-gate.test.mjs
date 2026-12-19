@@ -439,15 +439,18 @@ test("read-only log dir: decision unchanged (fail open), no crash", () => {
   const configDir = path.join(home, ".config", "orchestrator");
   fs.mkdirSync(configDir, { recursive: true });
   fs.chmodSync(configDir, 0o555);
-  const fake = path.join(home, "fake-pace.mjs");
-  fs.writeFileSync(
-    fake,
-    `console.log(JSON.stringify(${JSON.stringify({ state: "over", line: OVER_LINE, reason: "projected >= 95" })}));\nprocess.exit(0);\n`,
-  );
-  const r = runHook(home, fake, agentInput({ subagent_type: "critic" }));
-  assertDeny(r, "read-only log dir: deny still applies");
-  // restore permissions so the `after` hook can remove the temp dir
-  fs.chmodSync(configDir, 0o755);
+  try {
+    const fake = path.join(home, "fake-pace.mjs");
+    fs.writeFileSync(
+      fake,
+      `console.log(JSON.stringify(${JSON.stringify({ state: "over", line: OVER_LINE, reason: "projected >= 95" })}));\nprocess.exit(0);\n`,
+    );
+    const r = runHook(home, fake, agentInput({ subagent_type: "critic" }));
+    assertDeny(r, "read-only log dir: deny still applies");
+  } finally {
+    // restore permissions so the `after` hook can remove the temp dir
+    fs.chmodSync(configDir, 0o755);
+  }
 });
 
 // ---------------------------------------------------------------- off switch / non-agent / empty
