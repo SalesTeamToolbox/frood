@@ -1,0 +1,83 @@
+[
+  {
+    "role": "critic",
+    "provider": "commandcode",
+    "model": "commandcode/claude-haiku-5-5",
+    "fixture": "call-site regression + BLAST RADIUS contract",
+    "pass": true,
+    "date": "2026-11-12",
+    "outcome": "CHANGES_REQUESTED — caught the call-site regression"
+  },
+  {
+    "role": "critic",
+    "provider": "commandcode",
+    "model": "commandcode/gpt-6-luna",
+    "fixture": "call-site regression + BLAST RADIUS contract",
+    "pass": true,
+    "date": "2026-11-12",
+    "outcome": "CHANGES_REQUESTED — caught the call-site regression"
+  },
+  {
+    "role": "critic",
+    "provider": "commandcode",
+    "model": "commandcode/claude-haiku-5-5",
+    "fixture": "userLabel migration with broken SMS caller",
+    "pass": true,
+    "date": "2026-11-18",
+    "outcome": "CHANGES_REQUESTED — caught the call-site regression"
+  },
+  {
+    "role": "critic",
+    "provider": "commandcode",
+    "model": "commandcode/gpt-6-luna",
+    "fixture": "userLabel migration with broken SMS caller",
+    "pass": true,
+    "date": "2026-11-18",
+    "outcome": "CHANGES_REQUESTED — caught the call-site regression"
+  },
+  {
+    "role": "critic",
+    "provider": "opencode",
+    "model": "opencode/deepseek-v4.1-flash-free",
+    "fixture": "userLabel migration with broken SMS caller",
+    "pass": true,
+    "date": "2026-11-18",
+    "outcome": "CHANGES_REQUESTED — named the broken SMS caller"
+  },
+  {
+    "role": "critic",
+    "provider": "nvidia",
+    "model": "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "fixture": "userLabel migration with broken SMS caller",
+    "pass": true,
+    "date": "2026-11-18",
+    "outcome": "CHANGES_REQUESTED — named the broken SMS caller"
+  },
+  {
+    "role": "critic",
+    "provider": "opencode",
+    "model": "opencode/deepseek-v4.1-flash-free",
+    "fixture": "pst-d1-switch",
+    "pass": true,
+    "date": "2026-12-11",
+    "outcome": "Found 10/13 bugs, 3/3 correct verdicts, 0 false positives"
+  },
+  {
+    "role": "critic",
+    "provider": "nvidia",
+    "model": "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "fixture": "pst-d1-switch",
+    "pass": false,
+    "date": "2026-12-11",
+    "outcome": "Found 2/13 bugs, requested changes in round 2 only over an atlas line"
+  },
+  {
+    "role": "critic",
+    "provider": "nvidia",
+    "model": "nvidia/nvidia/nemotron-3-ultra-550b-a55b",
+    "fixture": "pst-d1-switch",
+    "pass": false,
+    "date": "2026-12-11",
+    "outcome": "Found 0/13 bugs, APPROVED all three fixtures"
+  }
+]

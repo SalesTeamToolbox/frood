@@ -434,6 +434,78 @@ function criticFree(agent, rawModel) {
   const free = (model.startsWith("opencode/") && model.endsWith("-free")) || isPolicyFree(model); // owner-allowlisted free-only provider model
   return { free, model, free_source: `model:${model}` };
 }
+// A completed receipt records a provider-qualified model. Resolved defaults,
+// aliases and Codex thread metadata are useful for reporting only.
+function exactProvider(model) {
+  return isStr(model) && /^[a-z0-9][a-z0-9.-]*\/[^\s/]+(?:\/[^\s/]+)*$/.test(model) ? model.split("/")[0] : null;
+}
+
+function receiptProvider(cr) {
+  const provider = exactProvider(cr.model);
+  if (!provider || cr.exit !== 0 || cr.partial !== false || !isStr(cr.session) || !cr.session.trim() ||
+      !isStr(cr.agent) || !AGENT_RE.test(cr.agent) || !/^critic(?:-|$)/.test(cr.agent) ||
+      (Object.hasOwn(cr, "role") && cr.role !== "critic") ||
+      (Object.hasOwn(cr, "harness") && cr.harness !== "opencode") ||
+      !isArr(cr.errors) || cr.errors.length || cr.readonly_violation || (Object.hasOwn(cr, "status") && cr.status !== 0) ||
+      cr.verdict !== "VERDICT: APPROVED" || cr.first_line !== cr.verdict) return null;
+  // sessionTree records the root at depth zero. Children can use other models.
+  const identities = [cr];
+  if (cr.tree != null) {
+    const sessions = cr.tree.sessions;
+    if (!isArr(sessions)) return null;
+    if (sessions.length) {
+      const roots = sessions.filter(s => s?.depth === 0 || s?.id === cr.session);
+      if (roots.length !== 1) return null;
+      const [root] = roots;
+      if (root.depth !== 0 || root.id !== cr.session || (root.model != null && root.model !== cr.model)) return null;
+      identities.push(root);
+    }
+  }
+  const id = cr.model.slice(provider.length + 1);
+  for (const identity of identities) {
+    for (const key of ["provider", "providerID", "providerId", "provider_id"]) {
+      if (Object.hasOwn(identity, key) && identity[key] !== provider) return null;
+    }
+    for (const key of ["modelID", "modelId", "model_id"]) {
+      if (Object.hasOwn(identity, key) && identity[key] !== id && identity[key] !== cr.model) return null;
+    }
+  }
+  return provider;
+}
+
+// The registry ships with the board. Never select it via caller environment.
+// Reject malformed rows and duplicate observations instead of picking by order.
+function hasCriticEvidence(t, sig) {
+  const round = t.rounds.findLast(r => r.counted === true);
+  const review = round?.critic;
+  if (review?.source !== "receipt" || typeof sig.free !== "boolean" ||
+      !review.receipt_sha256 || review.receipt_sha256 !== sig.receipt_sha256 ||
+      round.reviewed_sha !== sig.reviewed_sha || review.model !== sig.model || review.provider !== sig.provider ||
+      review.free !== sig.free || review.critic_verdict !== "APPROVED" ||
+      review.effective !== (sig.free ? "APPROVED_FREE" : "APPROVED")) return false;
+  // A receipt proves one review. Even a scope-fenced round consumed its receipt.
+  // Idempotent re-recording leaves only one counted round.
+  if (t.rounds.some(r => r !== round && r.counted && r.critic?.receipt_sha256 === review.receipt_sha256)) return false;
+  if (!sig.provider || exactProvider(sig.model) !== sig.provider) return false;
+  try {
+    const records = JSON.parse(fs.readFileSync(new URL("../bakeoffs.json", import.meta.url), "utf8"));
+    if (!isArr(records)) return false;
+    let latest;
+    const seen = new Set();
+    for (const e of records) {
+      if (!e || Object.keys(e).length !== 7 || e.role !== "critic" || !e.provider || exactProvider(e.model) !== e.provider ||
+          typeof e.pass !== "boolean" || ![e.fixture, e.outcome, e.date].every(v => isStr(v) && v.trim()) ||
+          !/^\d{4}-\d{2}-\d{2}$/.test(e.date) || new Date(e.date).toISOString().slice(0, 10) !== e.date) return false;
+      const key = e.model + " " + e.date;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      if (e.provider === sig.provider && e.model === sig.model && (!latest || e.date > latest.date)) latest = e;
+    }
+    return latest?.pass === true;
+  } catch {
+    return false;
+  }
+}
 function blockTicket(t, reason, note) {
   t.stage = "blocked";
   t.blocked = { reason, note: note ? String(note).trim().slice(0, 200) : null, at: now() };
@@ -1182,6 +1254,7 @@ function doneRoundCritic(o, findingsText) {
       source: "receipt",
       alias: isStr(cr.agent) ? cr.agent : null,
       model: f.model,
+      provider: receiptProvider(cr),
       free: f.free,
       free_source: f.free_source,
       critic_verdict: g.critic,
@@ -1388,7 +1461,7 @@ function seniorSignoff(o) {
 // The ticket's recorded senior passes. Tickets from before `senior_passes` existed count their senior signoffs.
 function seniorPasses(t) {
   if (isArr(t.senior_passes)) return t.senior_passes;
-  return t.signoffs.filter((s) => s.by === "senior" && !s.free).map((s) => ({ verdict: "APPROVED", model: s.model, reviewed_sha: s.reviewed_sha, reasons: [], at: s.at }));
+  return t.signoffs.filter((s) => s.by === "senior" && s.free === false).map((s) => ({ verdict: "APPROVED", model: s.model, reviewed_sha: s.reviewed_sha, reasons: [], at: s.at }));
 }
 function cmdSignoff(ctx, id) {
   const o = ctx.o;
@@ -1412,7 +1485,14 @@ function cmdSignoff(ctx, id) {
       if (!r) throw new Refuse("signoff --by critic needs a counted round");
       const verdict = String(r.critic?.effective ?? "MISSING");
       if (!verdict.startsWith("APPROVED")) throw new Refuse(`the latest counted round is ${verdict}, not APPROVED`);
-      s = { model: r.critic.model, free: r.critic.free, free_source: r.critic.free_source, reviewed_sha: r.reviewed_sha };
+      s = {
+        model: r.critic.model,
+        provider: r.critic.source === "receipt" ? r.critic.provider ?? null : null,
+        receipt_sha256: r.critic.receipt_sha256,
+        free: r.critic.free,
+        free_source: r.critic.free_source,
+        reviewed_sha: r.reviewed_sha,
+      };
     } else if (by === "senior") {
       // One senior pass per ticket (owner rule 2026-12-11): re-running the senior after fix rounds is what drained
       // the Fable budget. The critic verifies the fixes; `ready` carries the pass.
@@ -1645,15 +1725,20 @@ function cmdReady(ctx, id) {
         throw new Refuse(`signed-off sha leaves the ticket scope — ${reasons.join("; ")}`);
       }
     }
-    const humanSameSha = live.some((s) => s.by === "human" && s.reviewed_sha === sig.reviewed_sha);
-    if (sig.free && !humanSameSha) {
-      throw new Refuse(`the signoff is free (${sig.free_source ?? "free"}) — a paid critic, senior or human must sign this sha`);
-    }
-    // A senior signoff must itself be a paid review (a human is non-free by definition), so the answer cannot
-    // depend on the order the two signoffs arrived in: a free senior never satisfies the requirement.
+    const humanSameSha = live.some((s) => s.by === "human" && s.free === false && s.reviewed_sha === sig.reviewed_sha);
     const seniorSameSha = live.some(
-      (s) => (s.by === "senior" || s.by === "human") && !s.free && s.reviewed_sha === sig.reviewed_sha,
+      (s) => (s.by === "senior" || s.by === "human") && s.free === false && s.reviewed_sha === sig.reviewed_sha,
     );
+    if (sig.by === "critic" && !seniorSameSha && !hasCriticEvidence(t, sig)) {
+      throw new Refuse(
+        `the signoff has no bake-off evidence for ${sig.model ?? "(unknown)"} with this provider — a qualified critic, paid senior or human must sign this sha`,
+      );
+    }
+    // A free senior as the newest signoff is still refused (a senior signoff must be paid;
+    // new free seniors are refused at `signoff --by senior`, this guards legacy ones).
+    if (sig.by === "senior" && sig.free !== false && !humanSameSha) {
+      throw new Refuse(`the signoff is free (${sig.free_source ?? "free"}) — a paid senior or a human must sign this sha`);
+    }
     // One senior pass per ticket: after the senior ran, the fixes are verified by a paid critic, never by a
     // second senior. The pass carries when the newest live signoff is a paid critic signed after it, and every
     // guarded path the diff touches now was already a reason when the senior looked.
@@ -1661,7 +1746,11 @@ function cmdReady(ctx, id) {
     if (t.senior.required && !seniorSameSha) {
       const passes = seniorPasses(t);
       const pass = passes[passes.length - 1];
-      if (pass && sig.by === "critic" && !sig.free && String(sig.at) > String(pass.at)) {
+      // Re-signing an old round does not verify a senior's requested fixes.
+      const review = t.rounds.findLast(r => r.counted === true);
+      const fixesReviewed = pass?.verdict !== "CHANGES_REQUESTED" ||
+        (review && pass.reviewed_sha && review.reviewed_sha !== pass.reviewed_sha && Date.parse(review.at) > Date.parse(pass.at));
+      if (pass && fixesReviewed && sig.by === "critic" && sig.free === false && String(sig.at) > String(pass.at)) {
         const covered = new Set(isArr(pass.reasons) ? pass.reasons : []);
         const uncovered = t.senior.reasons.filter((r) => r.startsWith("guarded path:") && !covered.has(r));
         if (!uncovered.length && isArr(pass.reasons)) carried = { pass_at: pass.at, verdict: pass.verdict, sha: sig.reviewed_sha, at: now() };
