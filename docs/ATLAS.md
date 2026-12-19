@@ -726,15 +726,15 @@ decides: AHP 1.1.0 negotiation over ws (Unix socket or TCP) behind the official 
 
 ### vscode-ahp-runner.mjs rolePolicy
 handler: orchestrator/bin/vscode-ahp-runner.mjs rolePolicy(role)
-decides: the per-role session/config rules sent at createSession (isolating "folder", mode "interactive", autoApprove "default"; critic deny Edit/WebFetch/Mcp ask Shell; worker deny WebFetch/Mcp ask Edit/Shell). Critic's allow-local-commit is forced false. Recorded exactly in the receipt so the live smoke and tests share one policy. Sibling trap: vscode-ahp-host.mjs selectHost.
+decides: worker requests folder isolation and asks before edits or shell commands. Critic requires worktree isolation in a private copy of clean HEAD, denies Edit/Write and asks before Shell. Both deny WebFetch/Mcp. Missing capabilities return policy-unavailable/8 before session creation.
 
 ### vscode-ahp-runner.mjs evaluateToolCall
 handler: orchestrator/bin/vscode-ahp-runner.mjs evaluateToolCall(toolCall, {worktreeDir, role, allowLocalCommit, allowedCommands})
-decides: each client-side tool confirmation against default-deny role policy. bash allowed only as an exact `timeout <positive-int> ` Allowed-commands line (plus git add/git commit for worker when allow-local-commit); apply_patch/edit-style denied always for critic, else path-checked inside --dir (denial:outside-worktree / denial:unobservable-path); view/list_bash inside --dir; task and anything else denial:unknown-tool. A host auto-approved informational ready our policy denies sets error class policy-bypassed → receipt error/5.
+decides: deny unknown tools, unobservable writes, critic edits, out-of-root paths and unapproved commands. Decode inline JSON read paths for critics only and check them against the private copy. Worker writes still require an observable path from a structured input or raw patch. Informational ready gets no answer. The consent request gets one. tool_lifecycle records the call alias, phase and observed outcome separately from tool_use. A generic failure cannot prove a host denial.
 
 ### vscode-ahp-runner.mjs exit mapping
 handler: orchestrator/bin/vscode-ahp-runner.mjs cmdAgents/cmdRun/cmdResume/cmdCancel + failRun/terminalize
-decides: the terminal receipt status/exit for every condition per §2: done/0, no-final-message/3, error/5 (also policy-bypassed), detached-unknown/5, timeout/4 (idle/deadline/SIGTERM→143, SIGINT→130, SIGHUP→129), not-allowed/8 (model-not-allowlisted / policy-unavailable / config-insecure / config-invalid), no_pool/6 (host-absent/host-ambiguous/auth-required/protocol-mismatch), attach-refused/7 (session-unknown/session-mismatch). Usage text (USAGE) ≤150 tokens.
+decides: done/0, usage/2, no-final-message/3, timeout/4, error or detached-unknown/5, no_pool/6, attach-refused/7, not-allowed/8. Critic sessions are single-use. A forbidden edit that succeeds triggers policy-bypassed. Persist the detached fence before final output. Output failures preserve detachment and policy failures, and prevent a successful exit if the final text cannot be written. releaseResources removes only the generated snapshot parent after safe disposal and reports retainedPath when cleanup is uncertain.
 
 ### Verdict gate (verdict-gate)
 handler: orchestrator/bin/verdict-gate.mjs gate() (CLI `<findings.md> [--free]`; imported by board.mjs, desk.mjs, oc-worker.mjs)
@@ -838,7 +838,7 @@ trap: systemd-oomd kills the app scope by swap use (app.slice ManagedOOMSwap=kil
 
 ### which orchestrator tests a diff runs
 handler: orchestrator/bin/affected-tests.mjs (selector + --run); Makefile check (ORCH_NODE=1, the one full node run)
-decides: changed files vs merge-base(origin/main) -> tests that reference a changed bin module (transitively through importing bin modules), a changed test, or a changed path; FULL for package.json / no-window.mjs / unmapped helpers or ops files / >= 60% of test files / missing origin/main; review rounds run the selection, make check runs the full suite once
+decides: changed files vs merge-base(origin/main) -> tests that reference a changed bin module (transitively through importing bin modules), a changed test, or a changed path; FULL for package.json / no-window.mjs / unmapped helpers or ops files / >= 60% of test files / missing origin/main; review rounds run the selection, make check runs the full suite once. --run defaults to 1200s for full runs and selections covering at least half the test files, 600s for smaller selections. --timeout overrides either default
 sibling traps: box-wide suite lock
 
 ### Test-run temp dirs (run-tmp)

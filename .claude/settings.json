@@ -110,16 +110,6 @@
             "timeout": 15
           }
         ]
-      },
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "cd \"$CLAUDE_PROJECT_DIR\" && python .claude/hooks/cleanup-orphans.py",
-            "timeout": 10
-          }
-        ],
-        "matcher": "*"
       }
     ],
     "PostCompact": [
@@ -142,18 +132,6 @@
             "timeout": 15
           }
         ]
-      }
-    ],
-    "PostCompact|Stop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "cd \"$CLAUDE_PROJECT_DIR\" && python .claude/hooks/memory-repair.py",
-            "timeout": 5
-          }
-        ],
-        "matcher": "*"
       }
     ]
   }

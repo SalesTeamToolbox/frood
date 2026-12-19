@@ -43,8 +43,18 @@ function envNum(name, def) {
   return Number.isFinite(v) ? v : def;
 }
 
-function resolveHome(homeDir) {
-  return homeDir ?? process.env.ORCH_HOME ?? os.homedir();
+// Resolve the home used for the state file. An empty, "undefined" (the string a
+// test stores when it assigns `process.env.ORCH_HOME = <undefinedVar>`), or
+// relative home must never be joined into the state path: that would write state
+// relative to the cwd (e.g. orchestrator/undefined/.config/orchestrator/), leaking
+// it outside any configured home. Refuse such a home and fall back to os.homedir().
+// Absolute ORCH_HOME and the default home are unchanged.
+export function resolveHome(homeDir) {
+  const home = homeDir ?? process.env.ORCH_HOME ?? os.homedir();
+  if (typeof home !== "string" || home === "" || home === "undefined" || !path.isAbsolute(home)) {
+    return os.homedir();
+  }
+  return home;
 }
 
 function statePath(homeDir) {
