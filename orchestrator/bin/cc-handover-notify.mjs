@@ -20,8 +20,8 @@
 //
 // State lives in `<orchDir()>/cc-handover-notify.json` as
 // `{ "<weekly_resets_at rounded to the minute>": { "<threshold>": <iso> } }`
-// (same minute-rounding cc-pace uses: sub-second snapshot jitter must not
-// re-arm the window), written atomically
+// (rounding the instant to the minute keeps sub-second snapshot jitter from
+// re-arming the window), written atomically
 // (temp + rename) BEFORE the launch, so a failed launch can never re-fire
 // every 5 minutes. Only the current window's key and the one before it are
 // kept. ORCH_NO_NOTIFY=1 disables the tick (no state, no launch).
@@ -96,9 +96,9 @@ export function formatResets(iso) {
 
 /**
  * Window key: `weekly_resets_at` rounded to the minute, as an ISO string —
- * the same normalisation cc-pace uses (`roundMin`), because snapshots of one
- * weekly window carry sub-second jitter (…15:59:59.800Z vs …16:00:00.100Z).
- * NaN when the instant does not parse.
+ * minute rounding absorbs the sub-second jitter between snapshots of one
+ * weekly window (…15:59:59.800Z vs …16:00:00.100Z), so the state key is
+ * stable across snapshots of the same window. NaN when the instant does not parse.
  */
 export function windowKey(resets) {
   const t = Date.parse(resets);

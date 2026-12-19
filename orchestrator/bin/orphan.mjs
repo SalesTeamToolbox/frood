@@ -8,10 +8,11 @@
 // Liveness of a holder session = the newest of its peer-mail `peers.last_seen`, its OpenCode session `time_updated`
 // (OpenCode sessions live in opencode's db, not in `peers`), the stream's session claim `at` for that session and,
 // once the session is known to a store, the stream's own activity.
-// peers.last_seen is refreshed only by peer-mail tool use (peer_register / send / authenticated read), NOT by tool
-// use in general, so on its own it under-reports a busy Claude Code session; the claim `at` (refreshed by
-// /frood-next steps 3 and 5) and the stream's activity cover that. A session found in neither store is judged by
-// the stream's activity, like a held stream with no session id.
+// peers.last_seen is refreshed by hooks/peer-mail-session-id.js at SessionStart (upserting the peers row) and on
+// each UserPromptSubmit — not only by peer-mail tool use (peer_register / send / authenticated read) — so on its
+// own it under-reports a busy Claude Code session; the claim `at` (refreshed by /frood-next steps 3 and 5) and
+// the stream's activity cover that. A session found in neither store is judged by the stream's activity, like a
+// held stream with no session id.
 import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
