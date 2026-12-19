@@ -41,6 +41,10 @@ Write `<repo>/.opencode/reports/<id>/mandate.md` — the same shape `/frood-orch
   Never `pkill`, `killall` or `kill $(pgrep -f …)`: a name pattern also matches oc-worker and the worker's own
   shell (2026-11-24: a worker's `pkill -f fake-opencode` killed its own run). Kill one pid read from `ps`, and only
   a process this run started.
+- **Long runs** — Put this in the worker prompt. Some Nvidia sessions were interrupted after roughly
+  five silent minutes, even during reasoning. Work in small, verified steps. Run long commands in the
+  background with a timeout and a private temporary log. Poll the log and process every 45–60 seconds,
+  capture the final exit status and checkpoint progress. See /frood-next for interruption recovery.
 - **Installer rule** (copy into every Mandate verbatim) — Never run an installer (`orchestrator/bin/install.mjs`, `ops/install.mjs`, or any other install script) from a worktree unless `ORCH_HOME` points at a scratch directory: without it the installer writes to the real home. Installing is the orchestrator's job, from main, after ship.
 - **Commit rule** (copy into every Mandate verbatim) — Commit each coherent piece on the ticket branch as soon as its tests pass — do not hold every edit for one commit at the end: a run that times out keeps its commits, and a resumed run continues from them.
 
