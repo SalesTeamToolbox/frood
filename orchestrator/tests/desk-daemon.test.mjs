@@ -1190,6 +1190,109 @@ test("pendingEscalations drops a closed/shipped board ticket's escalation", () =
   assert.match(r2.stdout, /run:t9\/worker-r1:done blocked/);
 });
 
+// ---------------------------------------------------------------- verdict grace: merge-needs-board waits out the grace
+
+test("grace: APPROVED verdict + board ready within grace -> no escalation record; past grace -> exactly one escalation, one peer send; board ready resolves it", async () => {
+  const h = home();
+  mkStream(h);
+  // A real git repo: main behind feat/t1 by one commit, plus an adapter and a board ticket t1 (stage "working").
+  // The branch is created only inside the worktree (never checked out in `repo`), so `git worktree add` works.
+  const groot = path.join(h, "trepo");
+  const repo = path.join(groot, "repo");
+  const wt = path.join(groot, "wt");
+  fs.mkdirSync(repo, { recursive: true });
+  const g = (...args) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8", timeout: 30000 }).trim();
+  const gw = (...args) => execFileSync("git", ["-C", wt, ...args], { encoding: "utf8", timeout: 30000 }).trim();
+  g("init", "-b", "main");
+  g("config", "user.email", "grace@example.test");
+  g("config", "user.name", "grace");
+  fs.writeFileSync(path.join(repo, "a.txt"), "a\n");
+  g("add", "a.txt");
+  g("commit", "-q", "-m", "base");
+  const baseSha = g("rev-parse", "HEAD");
+  execFileSync("git", ["-C", repo, "worktree", "add", wt, "-b", "feat/t1"], { encoding: "utf8", timeout: 30000 });
+  fs.appendFileSync(path.join(wt, "a.txt"), "work\n");
+  gw("add", "a.txt");
+  gw("commit", "-q", "-m", "ticket work");
+  const featSha = gw("rev-parse", "HEAD");
+  fs.mkdirSync(path.join(repo, ".opencode", "board", "tickets"), { recursive: true });
+  fs.writeFileSync(path.join(repo, ".opencode", "board", "adapter.json"), JSON.stringify({ base: "main", guarded_paths: [], egm_paths: [] }));
+  fs.writeFileSync(path.join(repo, ".opencode", "board", "tickets", "t1.json"), JSON.stringify({ id: "t1", stage: "working", base_sha: baseSha, assignment: { owner: "s1" } }));
+  const boardRepo = repo;
+  const sp = path.join(sdir(h), "m6a.json");
+  fs.writeFileSync(sp, JSON.stringify({ ...JSON.parse(fs.readFileSync(sp, "utf8")), repo: boardRepo, held_by: "oc", held_session: "ses_holder", held_at: new Date().toISOString() }));
+  const mailbox = mkMailbox(h);
+  mkPeers2(h, { "ses_holder": 2 }); // holder is live: not orphaned, so dpage mails instead of orphan-paging
+  // ticket + an APPROVED verdict run
+  const runDir = path.join(h, "reports", "t1");
+  fs.mkdirSync(runDir, { recursive: true });
+  fs.writeFileSync(path.join(runDir, "ticket.json"), JSON.stringify({ ticket: "t1", worktree: wt, branch: "feat/t1", base: "main", mandate: path.join(runDir, "mandate.md"), report: path.join(runDir, "report.md"), repo: boardRepo, merge: "ff" }));
+  fs.writeFileSync(path.join(runDir, "mandate.md"), "mandate\n");
+  fs.writeFileSync(path.join(runDir, "report.md"), "report\n");
+  const out = path.join(runDir, "worker-r1.md");
+  fs.writeFileSync(out, "done\n");
+  const findings = path.join(runDir, "findings-r1.md");
+  fs.writeFileSync(findings, "VERDICT: APPROVED\nTESTS: ok\n");
+  const T0 = Date.UTC(2026, 11, 18, 12, 0, 0);
+  const verdictAt = new Date(T0).toISOString();
+  const key = "verdict:t1/worker-r1";
+  const ticketPath = path.join(runDir, "ticket.json");
+  // Stub board verify so it always fails -> the board gate pages merge-needs-board (guarded check passes).
+  const boardStub = path.join(h, "board-stub.mjs");
+  fs.writeFileSync(boardStub, `process.exit(1);\n`);
+  inHome(h, () => {
+    appendEvent("m6a", { key: "run:t1/worker-r1:queued", kind: "queued", run: "t1/worker-r1", out, agent: "worker", ticket: ticketPath, pid: 1, pid_start: null, at: verdictAt });
+    appendEvent("m6a", { key: "run:t1/worker-r1:done", kind: "run-done", run: "t1/worker-r1", out, agent: "worker", exit: 0, outcome: "done", session: "ses_holder", at: verdictAt });
+    // run-done is decided (critic ACTION already recorded) so only the verdict key is unhandled;
+    // stepping it would otherwise spawn a real critic and race `ORCH_OC_WORKER` set by other test files.
+    appendAck("m6a", "run:t1/worker-r1:done", `ACTION critic ${ticketPath} ${out} ${findings} 1`, { ticket: "t1", resolved: true });
+    appendEvent("m6a", { key, kind: "verdict", run: "t1/worker-r1", effective: "APPROVED", senior: false, findings, reviewed_sha: featSha, guardedCheck: "ok", guarded: null, guardedSigned: false, at: verdictAt });
+  });
+  const saved = { ORCH_NOW_MS: process.env.ORCH_NOW_MS, ORCH_MERGE_GRACE_MIN: process.env.ORCH_MERGE_GRACE_MIN, ORCH_NO_NOTIFY: process.env.ORCH_NO_NOTIFY, ORCH_BOARD_BIN: process.env.ORCH_BOARD_BIN, ORCH_DESK_REPO_ROOT: process.env.ORCH_DESK_REPO_ROOT };
+  process.env.ORCH_NO_NOTIFY = "1";
+  process.env.ORCH_MERGE_GRACE_MIN = "10"; // default grace, 10 min
+  process.env.ORCH_BOARD_BIN = boardStub;
+  process.env.ORCH_DESK_REPO_ROOT = repo;
+  const escRows = (h) => { try { return escLines(h); } catch { return []; } };
+  try {
+    // Within grace: T0 + 5 min -> outcome "waiting", no escalation record, no peer mail.
+    process.env.ORCH_NOW_MS = String(T0 + 5 * 60_000);
+    const first = await inHome(h, () => driveOnce({ lastPoll: null, printed: new Set() }, {}));
+    assert.ok(first.some((r) => r.outcome === "waiting"), `event should wait within grace, got ${JSON.stringify(first)}`);
+    assert.ok(!first.some((r) => r.outcome === "paged"), "no page within grace");
+    assert.equal(escRows(h).length, 0, "no escalation record within grace");
+    assert.deepEqual(mailTo(mailbox, "ses_holder"), [], "no peer mail within grace");
+
+    // Past grace: T0 + 11 min -> exactly one page, one escalation record, one peer send to the held session.
+    process.env.ORCH_NOW_MS = String(T0 + 11 * 60_000);
+    const second = await inHome(h, () => driveOnce({ lastPoll: null, printed: new Set() }, {}));
+    assert.equal(second.filter((r) => r.outcome === "paged").length, 1, "exactly one page after grace");
+    const esc = escLines(h);
+    assert.equal(esc.length, 1, "exactly one escalation record after grace");
+    assert.match(esc[0], /merge-needs-board/, "the escalation is merge-needs-board");
+    const mail = mailTo(mailbox, "ses_holder");
+    assert.equal(mail.length, 1, "exactly one peer send to the held session");
+    assert.match(mail[0].subject, /^desk: /);
+
+    // Replay at the same time: once-only, no second escalation record and no second mail.
+    await inHome(h, () => driveOnce({ lastPoll: null, printed: new Set() }, {}));
+    assert.equal(escRows(h).length, 1, "no second escalation record on replay");
+    assert.deepEqual(mailTo(mailbox, "ses_holder"), [mail[0]], "no second peer send");
+
+    // Auto-resolve: flip the board ticket to "ready" -> sweepMergeBoardReady resolves the key.
+    fs.writeFileSync(path.join(boardRepo, ".opencode", "board", "tickets", "t1.json"), JSON.stringify({ id: "t1", stage: "ready", base_sha: baseSha, assignment: { owner: "s1" } }));
+    await inHome(h, () => driveOnce({ lastPoll: null, printed: new Set() }, {}));
+    const acks = inHome(h, () => readAckLines("m6a"));
+    assert.ok(acks.some((l) => l.key === key && l.resolved), "the escalation key is resolved-acked when the board reaches ready");
+    assert.equal(escRows(h).length, 1, "the escalation record stays (resolved, not removed)");
+  } finally {
+    for (const k of ["ORCH_NOW_MS", "ORCH_MERGE_GRACE_MIN", "ORCH_NO_NOTIFY", "ORCH_BOARD_BIN", "ORCH_DESK_REPO_ROOT"]) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  }
+});
+
 // ---------------------------------------------------------------- session-driven guard (desk-live-guard)
 
 const mkBoardTicket = (h, slug, over = {}) => {
