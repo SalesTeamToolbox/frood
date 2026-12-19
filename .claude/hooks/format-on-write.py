@@ -20,6 +20,12 @@ import shutil
 import subprocess
 import sys
 
+# Make sibling hook modules (e.g. hook_compat) importable when this hook is
+# run standalone by the harness, mirroring security-gate.py.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from hook_compat import edited_paths
+
 
 def find_ruff(project_dir: str) -> str | None:
     """Locate the ruff executable, preferring the project venv."""
@@ -57,50 +63,45 @@ def main():
         sys.exit(0)
 
     tool_name = event.get("tool_name", "")
-    if tool_name not in ("Write", "Edit"):
+    if tool_name not in ("Write", "Edit", "apply_patch"):
         sys.exit(0)
 
-    tool_input = event.get("tool_input", {})
-    file_path = tool_input.get("file_path", "")
+    paths = edited_paths(event)
 
-    # Only process Python files
-    if not file_path.endswith(".py"):
+    # Only process existing Python files
+    py_files = [p for p in paths if p.endswith(".py") and os.path.isfile(p)]
+    if not py_files:
         sys.exit(0)
 
-    if not os.path.isfile(file_path):
-        sys.exit(0)
-
-    project_dir = event.get("project_dir", os.path.dirname(file_path))
+    project_dir = event.get("cwd") or event.get("project_dir") or os.getcwd()
 
     ruff = find_ruff(project_dir)
     if not ruff:
         print("[format-on-write] ruff not found — skipping auto-format", file=sys.stderr)
         sys.exit(0)
 
-    # Auto-format the file
-    fmt_code, _, fmt_err = run_ruff(ruff, ["format", file_path], project_dir)
-    if fmt_code != 0:
-        print(f"[format-on-write] ruff format error: {fmt_err.strip()}", file=sys.stderr)
+    for file_path in py_files:
+        # Auto-format the file
+        fmt_code, _, fmt_err = run_ruff(ruff, ["format", file_path], project_dir)
+        if fmt_code != 0:
+            print(f"[format-on-write] ruff format error: {fmt_err.strip()}", file=sys.stderr)
 
-    # Auto-fix lint issues
-    fix_code, fix_out, fix_err = run_ruff(
-        ruff, ["check", "--fix", "--exit-zero", file_path], project_dir
-    )
+        # Auto-fix lint issues
+        run_ruff(ruff, ["check", "--fix", "--exit-zero", file_path], project_dir)
 
-    # Report unfixable lint issues (ruff check without --fix to get remaining)
-    lint_code, lint_out, _ = run_ruff(ruff, ["check", file_path], project_dir)
-    if lint_code != 0 and lint_out.strip():
+        # Report unfixable lint issues (ruff check without --fix to get remaining)
+        lint_code, lint_out, _ = run_ruff(ruff, ["check", file_path], project_dir)
         rel = os.path.relpath(file_path, project_dir)
-        print(f"[format-on-write] Lint issues in {rel}:", file=sys.stderr)
-        for line in lint_out.strip().splitlines()[:10]:
-            print(f"  {line}", file=sys.stderr)
-        print(
-            "  Fix these before committing (`ruff check --fix .`)",
-            file=sys.stderr,
-        )
-    else:
-        rel = os.path.relpath(file_path, project_dir)
-        print(f"[format-on-write] {rel} formatted and lint-clean", file=sys.stderr)
+        if lint_code != 0 and lint_out.strip():
+            print(f"[format-on-write] Lint issues in {rel}:", file=sys.stderr)
+            for line in lint_out.strip().splitlines()[:10]:
+                print(f"  {line}", file=sys.stderr)
+            print(
+                "  Fix these before committing (`ruff check --fix .`)",
+                file=sys.stderr,
+            )
+        else:
+            print(f"[format-on-write] {rel} formatted and lint-clean", file=sys.stderr)
 
     sys.exit(0)
 
