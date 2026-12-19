@@ -29,6 +29,22 @@ export function readStreamEscalations(streamName) {
     .filter((e) => e && e.stream === streamName);
 }
 
+// Keys this stream has resolved (resolved: true lines in its acks file).
+export function readResolvedAckKeys(streamName) {
+  const p = path.join(orchRoot(), "streams", `${streamName}.acks.jsonl`);
+  if (!fs.existsSync(p)) return new Set();
+  const resolved = new Set();
+  try {
+    fs.readFileSync(p, "utf8").split("\n").forEach((l) => {
+      if (!l.trim()) return;
+      let e;
+      try { e = JSON.parse(l); } catch { return; }
+      if (e && e.resolved === true && typeof e.key === "string") resolved.add(e.key);
+    });
+  } catch {}
+  return resolved;
+}
+
 // Time-window sweep over the desk daemon log and per-stream acks.
 // Yields Event rows per the plan schema:
 //   {at, source:"desk", session, harness:"desk", repo:null, stream, kind, data, ref:{file, line}}
