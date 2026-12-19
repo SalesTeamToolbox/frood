@@ -291,6 +291,32 @@ test("uncommitted and untracked changes are seen without --head; renames count b
   assert.equal(o2.head, headSha);
 });
 
+test("--head reads the test list from the head tree, excluding disk-only tests", () => {
+  const d = mkrepo({
+    "orchestrator/bin/a.mjs": "export const a = 1;\n",
+    "orchestrator/tests/t-a.test.mjs": '// exercises a.mjs\n',
+    "orchestrator/tests/t-b.test.mjs": "// unrelated b\n",
+  });
+  git(d, ["update-ref", "refs/remotes/origin/main", "HEAD"]); // base = C1
+  // commit C2 on top with a bin change
+  append(d, "orchestrator/bin/a.mjs", "// touch\n");
+  git(d, ["add", "-A"]);
+  git(d, ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "c2"]);
+  const headSha = git(d, ["rev-parse", "--verify", "HEAD"]).stdout.trim();
+  // disk-only test file, never committed, so it is not in the head tree
+  fs.writeFileSync(path.join(d, "orchestrator", "tests", "t-extra.test.mjs"), "// disk only\n");
+
+  const oHead = cliJson(d, ["--head", headSha]);
+  assert.equal(oHead.mode, "selected");
+  assert.deepEqual(oHead.files, ["tests/t-a.test.mjs"]);
+  assert.equal(oHead.total, 2, "head tree counts only committed tests, not the disk-only one");
+  assert.ok(oHead.changed.includes("orchestrator/bin/a.mjs"), JSON.stringify(oHead.changed));
+
+  // without --head the on-disk walk counts the disk-only test too (3 committed + disk-only)
+  const oDisk = cliJson(d, []);
+  assert.equal(oDisk.total, 3, "on-disk walk must count the disk-only test");
+});
+
 test("missing origin/main falls back to full with the reason", () => {
   const d = mkrepo(
     {
@@ -407,4 +433,30 @@ PATH="$ORIGINAL_PATH" exec timeout "$@"
   const json = cli(d, [...args, "--json"], held);
   assert.equal(json.status, 124, json.stderr);
   assert.doesNotMatch(json.stderr, /affected-tests: exit 124/);
+});
+
+test("--json --run: JSON goes to stderr, stdout carries only the run's own output", () => {
+  const d = mkrepo({
+    "orchestrator/bin/no-window.mjs": fs.readFileSync(REAL_NOWINDOW, "utf8"),
+    "orchestrator/ops/workstation/suite-lock.sh": fs.readFileSync(REAL_LOCK, "utf8"),
+    "orchestrator/bin/moda.mjs": "export const moda = 1;\n",
+    "orchestrator/tests/smoke.test.mjs":
+      'import test from "node:test";\nimport assert from "node:assert/strict";\nimport "../bin/moda.mjs";\ntest("smoke", () => assert.equal(1, 1));\n',
+    "orchestrator/tests/other.test.mjs": "// unrelated\n",
+  });
+  append(d, "orchestrator/bin/moda.mjs", "// touch\n");
+  const root = lockRoot();
+  const r = cli(d, ["--run", "--json", "--timeout", "60"], {
+    timeout: 110_000,
+    extraEnv: { SUITE_LOCK_ROOT: root },
+  });
+  assert.equal(r.status, 0, `expected exit 0: ${r.stderr}`);
+  assert.equal(fs.existsSync(path.join(root, "held")), false, "the lock is released after --run");
+  const jsonLines = r.stderr.split("\n").filter((l) => l.trim().startsWith("{"));
+  assert.equal(jsonLines.length, 1, `stderr must carry exactly one JSON object, got: ${jsonLines.length}`);
+  const json = JSON.parse(jsonLines[0]);
+  assert.equal(json.mode, "selected");
+  assert.ok(Array.isArray(json.files));
+  assert.ok(!r.stdout.includes(`"base"`), "stdout must not carry the JSON object");
+  assert.ok(r.stdout.includes("smoke"), `stdout must carry the test run's own output, got: ${r.stdout}`);
 });
