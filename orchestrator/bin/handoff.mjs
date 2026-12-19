@@ -833,7 +833,8 @@ export function consumeStream(name, { session, takeover = false } = {}) {
       // Board-ticket liveness guard: a `working` ticket owned by another live session must not be silently consumed.
       const b = boardTicketBusy(cur.repo, name, session, Date.now());
       if (b.busy) {
-        if (!takeover) return { code: 6, msg: `stream ${name} ticket ${b.id} is worked by session ${b.session} (board, updated ${fmtAge(b.ageMs ?? 0)} ago); re-run with --takeover to take it over` };
+        const ageText = b.ageMs === null ? "unknown" : `${fmtAge(b.ageMs)} ago`;
+        if (!takeover) return { code: 6, msg: `stream ${name} ticket ${b.id} is worked by session ${b.session} (board, updated ${ageText}); re-run with --takeover to take it over` };
         const takeAt = new Date().toISOString();
         fs.appendFileSync(leaseFile(name), JSON.stringify({
           key: `takeover:${takeAt}`, kind: "takeover", from: "board", from_session: b.session, to: null, to_session: session ?? null, at: takeAt
@@ -898,7 +899,8 @@ export function claimStream(name, by, { session, takeover = false, parent } = {}
       // Board-ticket liveness guard: a `working` ticket owned by another live session must not be silently claimed.
       const b = boardTicketBusy(cur.repo, name, session, Date.now());
       if (b.busy) {
-        if (!takeover) return { code: 6, msg: `stream ${name} ticket ${b.id} is worked by session ${b.session} (board, updated ${fmtAge(b.ageMs ?? 0)} ago); re-run with --takeover to take it over` };
+          const ageText = b.ageMs === null ? "unknown" : `${fmtAge(b.ageMs)} ago`;
+        if (!takeover) return { code: 6, msg: `stream ${name} ticket ${b.id} is worked by session ${b.session} (board, updated ${ageText}); re-run with --takeover to take it over` };
         fs.appendFileSync(leaseFile(name), JSON.stringify({
           key: `takeover:${now}`, kind: "takeover", from: "board", from_session: b.session, to: by ?? null, to_session: session ?? null, at: now
         }) + "\n");
