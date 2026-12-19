@@ -153,6 +153,12 @@ export const drivenOrphanMin = () => {
   const n = Number(process.env.ORCH_DRIVEN_ORPHAN_MIN);
   return Number.isFinite(n) && n >= 0 ? n : 30;
 };
+// How long the board phase gets after an APPROVED verdict before the desk
+// escalates `merge-needs-board`. Read at use time so tests can move the clock.
+export const mergeGraceMin = () => {
+  const n = Number(process.env.ORCH_MERGE_GRACE_MIN);
+  return Number.isFinite(n) && n >= 0 ? n : 10;
+};
 
 // Only the daemon queues (EGM F): `daemonRun` flips this on, and the interactive
 // `/frood-desk` step/verdict paths (flag off) mail digest-class reasons at once exactly as
@@ -511,9 +517,12 @@ function notifyHeldSession(stream, key, reason, cls = mailClass(reason), out = {
     return false;
   }
   const by = s.held_by === "cc" ? "cc" : "oc";
+  // `singleRecipient` (verdict `merge-needs-board`): mail only the stream's held_session, not its
+  // nested parent too — one recipient per escalation.
+  const singleRecipient = !!(out && out.singleRecipient);
   // A nested claim: wake the parent alongside the child (same body, nested subject). The parent id is
   // resolved at use time — never stored mapped — so a `local_…` host id still tracks its session.
-  const rawParent = typeof s?.held_parent === "string" && s.held_parent ? s.held_parent : null;
+  const rawParent = singleRecipient ? null : (typeof s?.held_parent === "string" && s.held_parent ? s.held_parent : null);
   const parent = rawParent ? resolvePeerSession(rawParent) : null;
   const overrideSubject = extra && typeof extra.subject === "string" ? extra.subject : null;
   const overrideBody = extra && typeof extra.body === "string" ? extra.body : null;
@@ -630,6 +639,68 @@ export function runsOf(events) {
     runs.set(run, r);
   }
   return [...runs.values()];
+}
+
+// Ticket slug from an event key prefix: `verdict:<slug>/...` or `run:<slug>/...`.
+// Legacy bare ids (`verdict:worker-r1`) yield the whole id; a missing board ticket
+// simply never resolves, which is the safe direction.
+const KEY_SLUG = /^(?:verdict|run):([a-z0-9][a-z0-9-]*)\//;
+function slugOfKey(key) {
+  const m = KEY_SLUG.exec(String(key ?? ""));
+  return m ? m[1] : null;
+}
+
+// The mtime of the APPROVED verdict event for this key, or null when there is no
+// usable timestamp (grace can't be measured -> escalate immediately, today's behavior).
+function verdictEventTime(stream, key) {
+  try {
+    const ev = eventsOf(stream).get(key);
+    if (ev && typeof ev.at === "string") {
+      const t = Date.parse(ev.at);
+      if (Number.isFinite(t)) return t;
+    }
+  } catch {}
+  return null;
+}
+
+// True while the APPROVED verdict for `key` is inside the board grace window: the verdict's
+// board ticket is readable, its stage is not `ready`/`shipped`, the verdict is not guarded
+// or senior-triggered (those page immediately as today), and less than mergeGraceMin()
+// has elapsed since the verdict event. The event stays unhandled (no ack, no page, no mail)
+// and is retried on the next tick. Returns false for non-verdict events, non-APPROVED verdicts,
+// guarded/senior verdicts, missing/unreadable boards, ready/shipped boards, or once the grace
+// has elapsed.
+export function inMergeGrace(stream, key, events) {
+  const ev = events.get(key);
+  if (!ev || ev.kind !== "verdict" || ev.effective !== "APPROVED") return false;
+  const run = ev.run || runOfKey(key);
+  const queued = events.get(`run:${run}:queued`);
+  const ticketPath = queued?.ticket ?? null;
+  const ticket = ticketPath ? readTicket(ticketPath) : null;
+  const slug = typeof ticket?.ticket === "string" ? ticket.ticket : null;
+  if (!slug) return false;
+  const s = readStream(stream);
+  const repo = s && typeof s.repo === "string" && s.repo ? s.repo : "";
+  if (!repo) return false;
+  const stage = boardStage(repo, slug);
+  if (stage === "ready" || stage === "shipped") return false; // board done: no grace needed
+  // Only verdicts that would reach `ESCALATE merge` are deferred. Guarded/senior verdicts
+  // page immediately as today (decideStep reaches `ESCALATE senior` for them).
+  if (ev.guardedCheck !== "ok") return false;
+  if (ev.guarded && !ev.guardedSigned) return false;
+  let senior = ev.senior || ticket.senior_trigger;
+  if (!senior) {
+    const board = ticket && typeof ticket.repo === "string" ? boardRounds(ticket, slug) : null;
+    if (board) senior = board.counted + (board.has(String(ev.reviewed_sha ?? "")) ? 0 : 1) > 2;
+    else {
+      const lines = readAckLines(stream);
+      senior = roundOf(lines, slug) > 2;
+    }
+  }
+  if (senior) return false;
+  const verdictAt = verdictEventTime(stream, key);
+  if (verdictAt === null) return false; // can't measure: don't defer
+  return nowMs() - verdictAt < mergeGraceMin() * 60_000;
 }
 
 const wordOf = (e) => (e.kind === "run-done" ? e.outcome : e.kind === "verdict" ? e.effective : "-") ?? "-";
@@ -1635,7 +1706,9 @@ export function dpage(stream, key, reason) {
   console.log(text);
   // Notify the responsible orchestration session (stream holder) via peer-mail. A digest-class reason
   // is queued for the daemon to flush instead of mailed now; `queued` counts as mailed (EGM G).
-  const info = {};
+  // `merge-needs-board` (a verdict escalation) mails only the stream's current held_session: one
+  // recipient, not the holder plus its nested parent.
+  const info = { singleRecipient: String(reason ?? "").startsWith("merge-needs-board") };
   const mailed = notifyHeldSession(stream, key, reason, mailClass(reason), info);
   // The one desktop path: a stream nobody live is working (unheld, or its holder gone quiet) gets the
   // once-per-stream notice with a "Resolve in new session" action. A live holder keeps peer-mail only.
@@ -1864,6 +1937,47 @@ export function sweepOrphans() {
   }
   pruneOrphanLedger();
   return paged;
+}
+
+// Resolve open `ESCALATE merge` / `merge-needs-board` keys whose board ticket has
+// reached `ready` or `shipped`: the board phase is done for that ticket, so the
+// escalation no longer blocks and the holder is not left with a stale open key.
+// Runs once per daemon tick; idempotent (an existing resolved ack wins).
+export function sweepMergeBoardReady() {
+  const now = Date.now();
+  for (const s of listStreams(now)) {
+    if (s.status !== "active") continue;
+    const repo = typeof s.repo === "string" && s.repo ? s.repo : "";
+    if (!repo) continue;
+    let escalations;
+    try {
+      escalations = openEscalations(s.name);
+    } catch {
+      continue;
+    }
+    const resolvedKeys = new Set();
+    try {
+      resolvedKeys = new Set(readAckLines(s.name).filter((l) => l.resolved).map((l) => l.key));
+    } catch {}
+    for (const e of escalations) {
+      const reason = String(e.reason ?? "");
+      const isMerge = /^(?:merge-needs-board|merge) /.test(reason); // `merge-needs-board ...` (dpage) or `merge <ticket> <sha>` (cmdStep ack)
+      if (!isMerge) continue;
+      if (resolvedKeys.has(e.key)) continue;
+      const slug = slugOfKey(e.key);
+      if (!slug) continue;
+      let stage;
+      try {
+        stage = boardStage(repo, slug);
+      } catch {
+        continue;
+      }
+      if (stage !== "ready" && stage !== "shipped") continue;
+      try {
+        appendAck(s.name, e.key, `RESOLVED auto: board ${stage}`, { resolved: true, ticket: slug });
+      } catch {}
+    }
+  }
 }
 
 // ---------------------------------------------------------------- start queue sweep
@@ -3572,6 +3686,11 @@ export async function handleEvent(stream, key, by) {
   // A finished critic run (critic*, cc-critic) is not stepped (step would ESCALATE agent-critic): it is verdicted,
   // like a session does.
   if (ev?.kind === "run-done" && isCriticAgent(ev.agent)) return await verdictFlow(stream, key, state);
+  // Board grace window (merge-needs-board only): an APPROVED verdict whose board ticket is not yet ready or
+  // shipped stays unhandled and is retried on the next tick until the board completes or the grace elapses.
+  // No step runs, so nothing is acked, paged or mailed inside the window. Other escalations (merge-guarded,
+  // merge-train, senior, ...) page immediately as today.
+  if (inMergeGrace(stream, key, events)) return { stream, key, line: "", outcome: "waiting" };
   const r = sub(["step", stream, key, ...(by ? ["--by", by] : [])]);
   const line = r.out.split(/\r?\n/).filter(Boolean)[0] ?? "";
   if (r.status !== 0 || !line) {
@@ -4464,6 +4583,7 @@ export async function driveOnce(ctx, opts = {}) {
       sweepDriven();
     } catch {}
     sweepOrphans();
+    try { sweepMergeBoardReady(); } catch {} // resolve verdict keys whose board is ready/shipped
     try { await sweepStartQueue(ctx); } catch {} // never throws out of the tick
     sweepZombies(ctx); // throttled; never throws
     try { sweepForeignErrors(opts.by); } catch {}

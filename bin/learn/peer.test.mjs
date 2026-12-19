@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 
-import { peers, readPeerMailMessages, events } from "./peer.mjs";
+import { peers, readPeerMailMessages, peerLatencyAndInbox, events } from "./peer.mjs";
 
 function makeTmpHome() {
   return mkdtempSync(path.join(tmpdir(), "learn-peer-test-"));
@@ -128,6 +128,28 @@ test("peer events() window filter, unmapped harness kept as-is, missing source",
     try { assert.deepEqual(withEnv("HOME", gone, () => Array.from(events())), []); }
     finally { rmSync(gone, { recursive: true, force: true }); }
   } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("peerLatencyAndInbox: reports inbox counts; latency cannot be derived without an ack timestamp", () => {
+  const msgs = [
+    { ts: 1000, status: "acked" },
+    { ts: 2000, status: "acked" },
+    { ts: 3000, status: "unread" },
+    { ts: 4000, status: "read" },
+  ];
+  const { latencies, unread, readUnacked, acked } = peerLatencyAndInbox(msgs);
+  assert.deepEqual(latencies, []); // no ack timestamp source: nothing derivable yet
+  assert.equal(unread, 1);
+  assert.equal(readUnacked, 1);
+  assert.equal(acked, 2);
+});
+
+test("peerLatencyAndInbox: empty input yields empty latencies and zero counts", () => {
+  const { latencies, unread, readUnacked, acked } = peerLatencyAndInbox([]);
+  assert.deepEqual(latencies, []);
+  assert.equal(unread, 0);
+  assert.equal(readUnacked, 0);
+  assert.equal(acked, 0);
 });
 
 test("peer events() skips the mailbox before querying it (skip predicate)", () => {

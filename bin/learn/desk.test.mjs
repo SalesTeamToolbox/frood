@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { readDeskDaemonLogs, readStreamEscalations, events } from "./desk.mjs";
+import { readDeskDaemonLogs, readStreamEscalations, events, readResolvedAckKeys } from "./desk.mjs";
 
 function makeTmpHome() {
   return mkdtempSync(path.join(tmpdir(), "learn-desk-test-"));
@@ -166,5 +166,24 @@ test("desk events() skips only the escalations read: acks still run", () => {
       assert.ok(!opened.includes(esc), `skipped escalations was opened: ${opened.join(",")}`);
       assert.ok(opened.includes(acks), `acks file was not opened: ${opened.join(",")}`);
     } finally { fs.readFileSync = realReadFileSync; }
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("readResolvedAckKeys returns resolved keys only, ignores missing file", () => {
+  const home = makeTmpHome();
+  try {
+    const streamsDir = path.join(home, ".config", "orchestrator", "streams");
+    fs.mkdirSync(streamsDir, { recursive: true });
+    const acks = path.join(streamsDir, "fx.acks.jsonl");
+    fs.writeFileSync(acks, [
+      JSON.stringify({ at: "2026-01-01T00:02:00Z", key: "k1", resolved: true }),
+      JSON.stringify({ at: "2026-01-01T00:03:00Z", key: "k2", resolved: false }),
+      JSON.stringify({ at: "2026-01-01T00:04:00Z", key: "k3", resolved: true }),
+      "{bad",
+    ].join("\n") + "\n", "utf8");
+    const got = withEnv("HOME", home, () => readResolvedAckKeys("fx"));
+    assert.deepEqual([...got].sort(), ["k1", "k3"]);
+    // missing acks file -> empty set, no throw
+    assert.deepEqual(withEnv("HOME", home, () => readResolvedAckKeys("nope")), new Set());
   } finally { rmSync(home, { recursive: true, force: true }); }
 });

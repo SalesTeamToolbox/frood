@@ -50,6 +50,22 @@ FROM messages m LEFT JOIN peers p ON p.session_id = m.from_session`;
   return out;
 }
 
+// Latency from send->ack timestamps plus inbox state for a set of messages.
+// Today's mailbox schema carries one `ts` per message (the send) and no separate
+// ack time, so send->ack latency cannot be derived; latencies stays empty and the
+// caller falls back to reporting unread/read-not-acked/acked counts instead.
+export function peerLatencyAndInbox(messages = []) {
+  let unread = 0, readUnacked = 0, acked = 0;
+  for (const m of messages) {
+    switch (m.status) {
+      case "unread": unread++; break;
+      case "read": readUnacked++; break;
+      case "acked": acked++; break;
+    }
+  }
+  return { latencies: [], unread, readUnacked, acked };
+}
+
 // Time-window sweep over the peer-mail mailbox. messages rows with ts in the
 // window -> peer_send rows:
 //   {at, source:"peer", session, harness, repo:null, stream:null, kind:"peer_send",
