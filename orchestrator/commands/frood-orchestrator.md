@@ -777,5 +777,5 @@ launched by `oc-worker` need no peer-mail: the orchestrator reads their report f
 
 Taking a stream from the other harness is `/frood-next <n>` plus the owner's yes; giving it back is `/frood-handback <n>`.
 
-If Claude Code is unavailable, run this same command from OpenCode: Go Muse
+If Claude Code is unavailable, run this same command from OpenCode: Go MiMo
 orchestrates, OpenCode `worker`/`critic`/`senior` agents fill every role.

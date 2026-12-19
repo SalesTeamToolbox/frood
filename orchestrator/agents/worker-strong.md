@@ -1,5 +1,5 @@
 ---
-description: Strong code worker (same contract as worker) on Go Muse — for harder tickets that need high-allowance strength.
+description: Strong worker role on Go MiMo. Uses the same model and contract as worker.
 mode: subagent  # oc-only
 permission:  # oc-only
   question: deny  # oc-only
@@ -12,8 +12,8 @@ permission:  # oc-only
     "*clean -f*": deny  # oc-only
     "git worktree remove*": deny  # oc-only
     "git checkout main*": deny  # oc-only
-model: opencode-go/muse-spark-1.3-contributor  # oc-only
-vision: true  # oc-only
+model: opencode-go/mimo-v2.6-flash  # oc-only
+vision: false  # oc-only
 ---
 
 <!-- accident guard, not a barrier: `make test` (Makefile:27-37) names neither deny pattern, so it is not

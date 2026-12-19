@@ -19,11 +19,11 @@ Dispatch also checks the model against the router catalog or static list. See th
 |---|---|---|---|
 | Scout — grep/read/ls, file:line answers, no edits | `scout` (`haiku`) | `scout` (`opencode/mimo-v2.6-flash-free`, $0) → `scout-qwen4-free` (`nvidia/qwen/qwen4-35b-a3b`, $0) → `worker-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`) → `critic-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`) | scout-qwen4-free ✓, worker-nvidia ✓, critic-nvidia ✓ |
 | Worker — routine code from a Mandate | `worker` (`sonnet`) | `worker-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`) → `worker-qwen4-free` (`nvidia/qwen/qwen4-35b-a3b`, $0) → `worker` (`opencode-go/mimo-v2.6-flash`) → `worker-free` (`opencode/deepseek-v4.1-flash-free`) | worker-nvidia ✓, worker-qwen4-free ✓ |
-| Worker strong — high-allowance strength for harder tickets | — | `worker-strong` (`opencode-go/muse-spark-1.3-contributor`) → `worker-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`) → `worker-free` (`opencode/deepseek-v4.1-flash-free`) | worker-strong ✓, worker-nvidia ✓ |
+| Worker strong — same Go model as worker | — | `worker-strong` (`opencode-go/mimo-v2.6-flash`) → `worker-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`) → `worker-free` (`opencode/deepseek-v4.1-flash-free`) | worker-nvidia ✓ |
 | Critic — 1 review pass: verdict + findings, no edits | `critic` (`sonnet`) | `critic` (`opencode-go/deepseek-v4.1-flash`) → `critic-go` (`opencode-go/deepseek-v4.1-flash`) → `critic-free` (`opencode/deepseek-v4.1-flash-free`) → `critic-qwen4-free` (`nvidia/qwen/qwen4-35b-a3b`, $0) → `critic-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`) | critic-qwen4-free ✓, critic-nvidia ✓ |
 | Critic go — second Go critic (advisory until measured) | — | `critic-go` (see its agent file) | no |
 | Senior — final sign-off only, when triggered; ONE pass per ticket | `senior` (`opus`, effort medium) for guarded paths / money / tenancy, once per ticket; otherwise the orchestrator itself | `senior` (`opencode-go/deepseek-v4-pro`) → `senior-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`) → `senior-free` (`opencode/deepseek-v4.1-flash-free`) | senior ✓ |
-| Orchestrator (OpenCode) | — | `orchestrator` (`opencode-go/muse-spark-1.3-contributor`) → `orchestrator-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`) → `orchestrator-free` (`opencode/deepseek-v4.1-flash-free`) | orchestrator ✓, orchestrator-nvidia ✓ |
+| Orchestrator (OpenCode) | — | `orchestrator` (`opencode-go/mimo-v2.6-flash`) → `orchestrator-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`) → `orchestrator-free` (`opencode/deepseek-v4.1-flash-free`) | orchestrator-nvidia ✓ |
 | Free tier (last resort) | — | `worker-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`), `worker-qwen4-free` (`nvidia/qwen/qwen4-35b-a3b`, $0, probe-parity 2026-12-16), `worker-free` (`opencode/deepseek-v4.1-flash-free`), `critic-free` (`opencode/deepseek-v4.1-flash-free`, bake-off 2026-11-18 pass), `critic-qwen4-free` (`nvidia/qwen/qwen4-35b-a3b`, $0, probe-parity 2026-12-16; no critic bake-off yet, advisory only), `critic-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`, bake-off 2026-11-18 pass, advisory only) | worker-nvidia ✓, worker-qwen4-free ✓, critic-qwen4-free ✓, critic-nvidia ✓ |
 
 Claude Code `Agent`/`Task` takes `subagent_type: "<agent>"`. If a raw `model` is ever passed it must be an alias — `haiku`, `sonnet`, `opus`, `fable` — never a full ID like `claude-sonnet-4-5` (invalid there). OpenCode `subagent({ agent: "<agent>" })` uses the pinned model; pass `model:` only to override deliberately (and say why in the receipt).
@@ -117,11 +117,11 @@ Orchestrator writes the ticket + Mandate → **worker** codes in the ticket work
   - **A model missing from `opencode models` is skipped before a spawn** (`oc-worker` reads the list, cached 10 min; reason `absent`) and costs no attempt against the 3-attempt cap. A run that fails with `provider.no-route` / `Model unavailable` marks that one model down 24 h (`absent`). If the listing itself fails, nothing is filtered.
 - **Self-correcting availability.** `oc-worker --fallback` walks the chain; a run that dies on quota / not-in-plan / model-unavailable before any output marks that model down in `~/.config/orchestrator/pool-health.json` (until the provider's retry-after; not-in-plan 7 days; missing model 24 h) and moves on — later runs skip known-down models without calling them. `bin/router-health.mjs --if-stale 24 --probe` (run by `/frood-orchestrator` at start) checks every pinned model still exists, probes the cheap roles, and prints the agent to use per role. **Chains (updated 2026-12-16: Qwen4 agents added to worker, critic and scout; every existing member and its relative order kept):**
   - `worker`: `worker-nvidia` (Nvidia Nemotron 3.5 Super) → `worker-qwen4-free` (Nvidia Qwen4 35B A3B, $0) → `worker` (Go MiMo) → `worker-free` (Zen DeepSeek)
-  - `worker-strong`: `worker-strong` (Go Muse) → `worker-nvidia` (Nvidia Nemotron 3.5 Super) → `worker-free` (Zen DeepSeek)
+  - `worker-strong`: `worker-strong` (Go MiMo) → `worker-nvidia` (Nvidia Nemotron 3.5 Super) → `worker-free` (Zen DeepSeek)
   - `critic`: `critic` (Go DeepSeek v4.1 Flash) → `critic-go` (Go DeepSeek) → `critic-free` (Zen DeepSeek) → `critic-qwen4-free` (Nvidia Qwen4 35B A3B, $0; probe-parity only, no bake-off yet) → `critic-nvidia` (Nvidia Nemotron 3.5 Super, 2/13 on real bugs — last, advisory only)
   - `scout`: `scout` (Zen MiMo) → `scout-qwen4-free` (Nvidia Qwen4 35B A3B, $0, vision) → `worker-nvidia` (Nvidia Nemotron 3.5 Super) → `critic-nvidia` (Nvidia Nemotron 3.5 Super)
   - `senior`: `senior` (Go DeepSeek Pro) → `senior-nvidia` (Nvidia Nemotron 3.5 Super) → `senior-free` (Zen DeepSeek)
-  - `orchestrator`: `orchestrator` (Go Muse) → `orchestrator-nvidia` (Nvidia Nemotron 3.5 Super) → `orchestrator-free` (Zen DeepSeek)
+  - `orchestrator`: `orchestrator` (Go MiMo) → `orchestrator-nvidia` (Nvidia Nemotron 3.5 Super) → `orchestrator-free` (Zen DeepSeek)
 
   Two worker chains, chosen by difficulty (not file count), from the single source `bin/chains.mjs`:
   - routine (`worker`): `worker-nvidia` → `worker-qwen4-free` → `worker` → `worker-free`
@@ -190,9 +190,9 @@ Orchestrator writes the ticket + Mandate → **worker** codes in the ticket work
 
   **Nvidia rate-limit handling (2026-11-21):** Nvidia models (`nvidia/*`) have no monthly quota — they enforce per-minute rate limits (HTTP 429). When a 429 is hit, `pool-health.mjs` classifies it as `rate-limit` (not `quota`) with a short retry window (1–30 min from `retryAfterMs`, default 5 min). The model is marked down briefly, `oc-worker` treats it as resumable (`resumableReason` includes `rate-limit`), and the same agent session can be nudged after the cooldown. Router-health probes Nvidia models before skipping them. This prevents false "quota exhausted" marks that would permanently skip a healthy free model.
 
-- **Orchestrator (OpenCode):** `opencode-go/muse-spark-1.3-contributor` — $0.10/$0.20/$0.002 per 1M, $60/mo cap → ~45,300 req/5hr. Fallback `opencode-go/muse-spark-1.2-contributor` if region-limited. Its bucket is separate from the workers'; don't run bulk workers on Muse unless the ticket needs `worker-strong`.
+- **Orchestrator (OpenCode):** The orchestrator, worker and worker-strong Go pins share the MiMo model and its allowance. Nvidia Nemotron and Zen DeepSeek remain the orchestrator and worker-strong fallbacks.
 - **Scout (free):** `opencode/mimo-v2.6-flash-free`; alternates `opencode/nemotron-3.5-lightning-free`, `opencode/deepseek-v4.1-flash-free`. Avoid `opencode/iceman-free` for proprietary code (trains on data). `opencode-go/longcat-2.5` (paid; the free variant is gone as of 2026-11-24) is region-limited. The former Zen GLM Flash and Beam free variants are retired and no longer listed. Go's limited-time contributor/free inventory changes; verify current IDs with `opencode models` before routing.
-- **Worker pool prices:** `opencode-go/mimo-v2.6-flash` ($0.14/$0.28, $60 → ~30,100 req/5hr). Alternates on Go: `opencode-go/deepseek-v4.1-flash` ($100 → ~43,330 req/5hr off-peak; peak 01–04 and 06–10 UTC Mon–Fri costs 2×) or `opencode-go/glm-5.3-flash` ($60 → ~6,320). Not Muse.
+- **Worker pool prices:** `opencode-go/mimo-v2.6-flash` ($0.14/$0.28, $60 → ~30,100 req/5hr). Alternates on Go: `opencode-go/deepseek-v4.1-flash` ($100 → ~43,330 req/5hr off-peak; peak 01–04 and 06–10 UTC Mon–Fri costs 2×) or `opencode-go/glm-5.3-flash` ($60 → ~6,320).
 - **Qwen-only tasks:** `opencode-go/qwen3.8-flash` ($30 → ~5,400 req/5hr).
 - **Critic:** `opencode-go/deepseek-v4.1-flash` (~43,330 req/5hr off-peak, 2× at peak); alternate `opencode-go/gpt-6-luna` (~4,230). No Claude models through Go (owner, 2026-11-26): Claude Code covers them on its own subscription, and Go Haiku drained the Go allowance fastest.
 - **Placement is capability-based, never price-based.** A model is never kept out of (or kept in) a chain position for being free or cheap — chain order follows demonstrated merit: probe health, the bake-off fixture for the role, and intel scores, with cost as the tiebreaker. Chain position does not confer sign-off authority.
@@ -210,7 +210,7 @@ Only completed measurements with verified provider and model IDs enter `bakeoffs
 
 | Role | Go | Note |
 |---|---|---|
-| Orchestrator | `opencode-go/muse-spark-1.3-contributor` → 45,300 | |
+| Orchestrator | Go MiMo, shared with workers | |
 | Worker | `opencode-go/mimo-v2.6-flash` → 30,100 | |
 | Worker, Go DeepSeek | `opencode-go/deepseek-v4.1-flash` → 43,330 (off-peak) | |
 | Worker, Go GLM | `opencode-go/glm-5.3-flash` → 6,320 | |
