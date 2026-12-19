@@ -11,6 +11,11 @@
 // package.json / package-lock.json / no-window.mjs, unmapped helpers or ops
 // files, >= 60% of test files, or a missing base ref.
 //
+// With --head the test file list is taken from `git ls-tree -r --name-only
+// <head> orchestrator/tests` (the head tree) rather than the on-disk walk;
+// test *text* is still read from the worktree, so --head assumes a checked-out
+// commit whose tests exist on disk. Without --head the on-disk walk is unchanged.
+//
 // Plain output: files to run, one per line, relative to orchestrator/,
 // sorted (`tests/**/*.test.mjs` for full, nothing for none). Reasons go to
 // stderr, one per line, prefixed `affected-tests: `. --json prints exactly
@@ -105,7 +110,7 @@ function mustGit(dir, args) {
 function listTestFiles(repoDir, head) {
   if (head) {
     const out = mustGit(repoDir, ["ls-tree", "-r", "--name-only", head, "--", "orchestrator/tests"]);
-    return out.split("\n").map((p) => p.trim()).filter(Boolean).sort();
+    return out.split("\n").map((p) => p.trim()).filter(Boolean).filter((p) => p.endsWith(".test.mjs")).sort();
   }
   const out = [];
   const walk = (d) => {
@@ -371,7 +376,7 @@ function runSelection({ repoDir, mode, files, timeoutS, verbose }) {
     process.exit(typeof code === "number" ? code : 1);
   }
 
-  const nodeArgs = ["--import", "./bin/no-window.mjs", "--test", "--test-isolation=none", ...files];
+  const nodeArgs = ["--import", "./bin/no-window.mjs", "--import", "./tests/support/run-tmp.mjs", "--test", "--test-isolation=none", ...files];
   if (process.env.FROOD_SUITE_LOCK_HELD === "1") {
     const r = spawnSync("timeout", [String(timeoutS), "node", ...nodeArgs], {
       cwd: orchDir,
@@ -401,7 +406,7 @@ function runSelection({ repoDir, mode, files, timeoutS, verbose }) {
     "  kill -KILL $pid 2>/dev/null; wait $pid 2>/dev/null; fi;",
     "  suite_lock_release; exit 130; };",
     "trap cleanup_term TERM; trap cleanup_int INT;",
-    `FROOD_SUITE_LOCK_HELD=1 timeout ${timeoutS} node --import ./bin/no-window.mjs --test --test-isolation=none ${filesQ} & pid=$!;`,
+    `FROOD_SUITE_LOCK_HELD=1 timeout ${timeoutS} node --import ./bin/no-window.mjs --import ./tests/support/run-tmp.mjs --test --test-isolation=none ${filesQ} & pid=$!;`,
     "wait $pid; rc=$?;",
     "trap - TERM INT;",
     "suite_lock_release; exit $rc",
@@ -480,7 +485,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     changed = [];
     mode = "full";
     reasons = [cc.reason];
-    total = listTestFiles(repoDir).length;
+    total = listTestFiles(repoDir, opts.head ? head : undefined).length;
     files = ["tests/**/*.test.mjs"];
   } else {
     base = cc.base;

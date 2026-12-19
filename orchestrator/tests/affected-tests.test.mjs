@@ -17,6 +17,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CLI = path.join(HERE, "..", "bin", "affected-tests.mjs");
 const REAL_LOCK = path.join(HERE, "..", "ops", "workstation", "suite-lock.sh");
 const REAL_NOWINDOW = path.join(HERE, "..", "bin", "no-window.mjs");
+const REAL_RUNTMP = path.join(HERE, "..", "tests", "support", "run-tmp.mjs");
 
 const CLEAN = [];
 after(() => {
@@ -296,6 +297,7 @@ test("--head reads the test list from the head tree, excluding disk-only tests",
     "orchestrator/bin/a.mjs": "export const a = 1;\n",
     "orchestrator/tests/t-a.test.mjs": '// exercises a.mjs\n',
     "orchestrator/tests/t-b.test.mjs": "// unrelated b\n",
+    "orchestrator/tests/fixture.md": "# a committed non-test file\n",
   });
   git(d, ["update-ref", "refs/remotes/origin/main", "HEAD"]); // base = C1
   // commit C2 on top with a bin change
@@ -309,7 +311,10 @@ test("--head reads the test list from the head tree, excluding disk-only tests",
   const oHead = cliJson(d, ["--head", headSha]);
   assert.equal(oHead.mode, "selected");
   assert.deepEqual(oHead.files, ["tests/t-a.test.mjs"]);
-  assert.equal(oHead.total, 2, "head tree counts only committed tests, not the disk-only one");
+  // head tree counts only committed *.test.mjs: the committed fixture.md and the disk-only
+  // t-extra.test.mjs are both excluded from total and from selection.
+  assert.equal(oHead.total, 2, "head tree counts only committed test.mjs files");
+  assert.ok(!oHead.files.includes("tests/fixture.md"), "committed non-test file must not be selected");
   assert.ok(oHead.changed.includes("orchestrator/bin/a.mjs"), JSON.stringify(oHead.changed));
 
   // without --head the on-disk walk counts the disk-only test too (3 committed + disk-only)
@@ -336,6 +341,7 @@ test("--run executes the selection under the lock and returns its exit code", { 
     "orchestrator/bin/moda.mjs": "export const moda = 1;\n",
     "orchestrator/bin/no-window.mjs": fs.readFileSync(REAL_NOWINDOW, "utf8"),
     "orchestrator/ops/workstation/suite-lock.sh": fs.readFileSync(REAL_LOCK, "utf8"),
+    "orchestrator/tests/support/run-tmp.mjs": fs.readFileSync(REAL_RUNTMP, "utf8"),
     "orchestrator/tests/smoke.test.mjs":
       'import test from "node:test";\nimport assert from "node:assert/strict";\n' +
       'import "../bin/moda.mjs";\ntest("smoke", () => assert.equal(1, 2));\n',
@@ -377,6 +383,7 @@ test("--run executes the selection under the lock and returns its exit code", { 
 test("--run uses the full timeout from half the files without expanding the selection", () => {
   const d = mkrepo({
     "orchestrator/bin/no-window.mjs": fs.readFileSync(REAL_NOWINDOW, "utf8"),
+    "orchestrator/tests/support/run-tmp.mjs": fs.readFileSync(REAL_RUNTMP, "utf8"),
     "orchestrator/tests/a.test.mjs": "",
     "orchestrator/tests/b.test.mjs": "",
     "orchestrator/tests/c.test.mjs": "",
@@ -402,6 +409,7 @@ test("--run reports a possible timeout, returns 124 and releases the lock", () =
   const d = mkrepo({
     "orchestrator/bin/no-window.mjs": fs.readFileSync(REAL_NOWINDOW, "utf8"),
     "orchestrator/ops/workstation/suite-lock.sh": fs.readFileSync(REAL_LOCK, "utf8"),
+    "orchestrator/tests/support/run-tmp.mjs": fs.readFileSync(REAL_RUNTMP, "utf8"),
     "orchestrator/tests/slow.test.mjs":
       'import test from "node:test";\ntest("slow", () => new Promise(resolve => setTimeout(resolve, 5000)));\n',
   });
@@ -439,6 +447,7 @@ test("--json --run: JSON goes to stderr, stdout carries only the run's own outpu
   const d = mkrepo({
     "orchestrator/bin/no-window.mjs": fs.readFileSync(REAL_NOWINDOW, "utf8"),
     "orchestrator/ops/workstation/suite-lock.sh": fs.readFileSync(REAL_LOCK, "utf8"),
+    "orchestrator/tests/support/run-tmp.mjs": fs.readFileSync(REAL_RUNTMP, "utf8"),
     "orchestrator/bin/moda.mjs": "export const moda = 1;\n",
     "orchestrator/tests/smoke.test.mjs":
       'import test from "node:test";\nimport assert from "node:assert/strict";\nimport "../bin/moda.mjs";\ntest("smoke", () => assert.equal(1, 1));\n',
