@@ -16,6 +16,7 @@ from typing import Any
 
 import httpx
 
+from core.config import NVIDIA_DEFAULT_MODEL
 from core.rate_limiter import PerModelRateLimiter
 
 logger = logging.getLogger("frood.providers.nvidia")
@@ -32,7 +33,7 @@ _DEFAULT_FREE_MODELS = [
     "meta/llama-3.2-3b-instruct",
     "meta/llama-3.2-1b-instruct",
     "qwen/qwen3.5-397b-a17b",
-    "minimaxai/minimax-m3.1-flash",
+    NVIDIA_DEFAULT_MODEL,
     "qwen/qwq-32b",
     "deepseek-ai/deepseek-v3.2",
     "writer/palmyra-creative-122b",

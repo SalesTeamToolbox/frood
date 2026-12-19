@@ -128,7 +128,7 @@ topic: docs/atlas/routes.md
 
 ### /llm/chat/completions
 handler: dashboard.server.create_app.llm_chat_completions
-decides: chat completion text (capability-ranked provider routing / passthrough) (gateway token required: 401 without a valid bearer or x-api-key, 503 when FROOD_GATEWAY_TOKEN is empty)
+decides: chat completion text (capability-ranked provider routing / passthrough; the tools passthrough sends `opencode-go/*` ids to the Go base URL via provider_for_model and other slash ids to NVIDIA; the NVIDIA default model id is core.config.NVIDIA_DEFAULT_MODEL) (gateway token required: 401 without a valid bearer or x-api-key, 503 when FROOD_GATEWAY_TOKEN is empty)
 sibling traps: /llm/v1/messages, /v1/messages, /llm/models, /llm/config
 topic: docs/atlas/routes.md
 

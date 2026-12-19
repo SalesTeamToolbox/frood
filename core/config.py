@@ -37,6 +37,11 @@ _INSECURE_JWT_SECRETS = {
 }
 
 
+# Single definition of the NVIDIA default model id (imported everywhere else).
+# Lives here because core.model_capabilities imports this module, not vice versa.
+NVIDIA_DEFAULT_MODEL = "minimaxai/minimax-m3.1-flash"
+
+
 @dataclass(frozen=True)
 class Settings:
     """Immutable application settings derived from environment variables."""
@@ -365,7 +370,7 @@ class Settings:
     gateway_upstream_timeout_s: float = 600
     gateway_nvidia_base_url: str = "https://integrate.api.nvidia.com/v1"
     gateway_nvidia_models: str = (
-        "minimaxai/minimax-m3.1-flash,nvidia/nemotron-3.5-lightning-30b-a3b,"
+        f"{NVIDIA_DEFAULT_MODEL},nvidia/nemotron-3.5-lightning-30b-a3b,"
         "nvidia/nemotron-3.5-super-vl-120b-a12b"
     )
     gateway_go_pace_max_pct: float = 90
@@ -721,7 +726,7 @@ class Settings:
             ),
             gateway_nvidia_models=os.getenv(
                 "GATEWAY_NVIDIA_MODELS",
-                "minimaxai/minimax-m3.1-flash,nvidia/nemotron-3.5-lightning-30b-a3b,"
+                f"{NVIDIA_DEFAULT_MODEL},nvidia/nemotron-3.5-lightning-30b-a3b,"
                 "nvidia/nemotron-3.5-super-vl-120b-a12b",
             ),
             gateway_zen_base_url=os.getenv("GATEWAY_ZEN_BASE_URL", "https://opencode.ai/zen/v1"),

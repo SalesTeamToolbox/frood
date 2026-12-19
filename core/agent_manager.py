@@ -24,7 +24,7 @@ _background_tasks: set[asyncio.Task] = set()
 # Module-level settings reference — used by _get_tier_semaphore() and get_effective_limits().
 # Monkeypatched in tests via monkeypatch.setattr("core.agent_manager.settings", ...).
 # Deferred import avoids circular-import risk at module load time.
-from core.config import settings
+from core.config import NVIDIA_DEFAULT_MODEL, settings
 
 # ── Model mapping per provider ────────────────────────────────────────────
 # Each agent task type maps to the best model per provider.
@@ -54,7 +54,7 @@ PROVIDER_MODELS = {
         "fast": "meta/llama-3.2-3b-instruct",
         "general": "qwen/qwen3.5-397b-a17b",
         "reasoning": "qwen/qwq-32b",
-        "coding": "minimaxai/minimax-m3.1-flash",
+        "coding": NVIDIA_DEFAULT_MODEL,
         "content": "writer/palmyra-creative-122b",
         "research": "deepseek-ai/deepseek-v3.2",
         "monitoring": "meta/llama-3.2-1b-instruct",
