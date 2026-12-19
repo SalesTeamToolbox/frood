@@ -72,8 +72,9 @@ function readPointers() {
 // When repo_scoped_streams is on and the cwd's repo can be determined, only leases of
 // streams in that repo are emitted (the same streamInScope rule as handoff.mjs). With
 // the scoping off, or when the repo cannot be determined (cwd not in a git repo), every
-// repo's leases are listed — the hook never hides a lease it cannot place. Newest first,
-// at most 6.
+// repo's leases are listed — the hook never hides a lease it cannot place. This is a deliberate
+// fail-open divergence from handoff.mjs (which fail-closes when the cwd is not a git repo): the
+// hook is advisory context for a session start, not a gate. Newest first, at most 6.
 async function leaseLines(cwd) {
   const found = [];
   let files = [];
