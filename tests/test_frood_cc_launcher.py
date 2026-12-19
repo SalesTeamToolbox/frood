@@ -114,7 +114,7 @@ def test_build_env_go():
     assert env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "go-claude/deepseek-v4.1-flash"
     assert env["ANTHROPIC_DEFAULT_OPUS_MODEL_NAME"] == "Go kimi-k3"
     assert env["ANTHROPIC_DEFAULT_OPUS_MODEL_SUPPORTED_CAPABILITIES"] == ""
-    assert env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "128000"
+    assert "CLAUDE_CODE_MAX_CONTEXT_TOKENS" not in env
     assert env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "100000"
     assert env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"
     assert env["CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"] == "1"

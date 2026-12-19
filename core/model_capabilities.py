@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from core.config import settings
+from core.config import NVIDIA_DEFAULT_MODEL, settings
 
 
 @dataclass(frozen=True)
@@ -73,8 +73,8 @@ _KNOWN_CAPABILITIES: dict[str, ModelCapabilities] = {
         tool_calling=True,
         provider="nvidia",
     ),
-    "minimaxai/minimax-m3.1-flash": ModelCapabilities(
-        model_id="minimaxai/minimax-m3.1-flash",
+    NVIDIA_DEFAULT_MODEL: ModelCapabilities(
+        model_id=NVIDIA_DEFAULT_MODEL,
         vision=False,
         tool_calling=True,
         provider="nvidia",

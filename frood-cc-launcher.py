@@ -74,6 +74,7 @@ GO_HAIKU_DEFAULT = "go-claude/deepseek-v4.1-flash"
 ZEN_OPUS_DEFAULT = "zen-claude/nemotron-3-super-free"
 ZEN_SONNET_DEFAULT = "zen-claude/qwen3.6-plus-free"
 ZEN_HAIKU_DEFAULT = "zen-claude/minimax-m2.5-free"
+# Standalone script (no repo imports): the id literal mirrors core.config.NVIDIA_DEFAULT_MODEL.
 NV_OPUS_DEFAULT = "nv-claude/minimaxai/minimax-m3.1-flash"
 NV_SONNET_DEFAULT = "nv-claude/minimaxai/minimax-m3.1-flash"
 NV_HAIKU_DEFAULT = "nv-claude/nvidia/nemotron-3.5-lightning-30b-a3b"
@@ -103,9 +104,7 @@ def _display_id(tier_id: str) -> str:
     return tier_id
 
 
-CONTEXT_TOKENS_DEFAULT = 128000
 COMPACT_WINDOW_DEFAULT = 100000
-CONTEXT_TOKENS_ENV = "FROOD_CC_CONTEXT_TOKENS"
 COMPACT_WINDOW_ENV = "FROOD_CC_COMPACT_WINDOW"
 
 # Env var allowlist copied into the child (exact matches, plus LC_* and XDG_*).
@@ -422,9 +421,9 @@ def build_env(
             env["CLAUDE_CODE_SUBAGENT_MODEL"] = subagent_model
         else:
             env.pop("CLAUDE_CODE_SUBAGENT_MODEL", None)
-        env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(
-            _int_env(CONTEXT_TOKENS_ENV, CONTEXT_TOKENS_DEFAULT)
-        )
+        # CLAUDE_CODE_MAX_CONTEXT_TOKENS is only read with DISABLE_COMPACT;
+        # CLAUDE_CODE_AUTO_COMPACT_WINDOW below does the capping.
+        env.pop("CLAUDE_CODE_MAX_CONTEXT_TOKENS", None)
         env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(
             _int_env(COMPACT_WINDOW_ENV, COMPACT_WINDOW_DEFAULT)
         )
