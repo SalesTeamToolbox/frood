@@ -597,6 +597,9 @@ const CC_LIMITS = [
 ];
 
 test("classify: every Claude Code auth-failure form is `auth` (short, model scope), also for a cc pool", () => {
+  // The Mandate's blast radius is "for a cc pool or any model": `auth` is global, not cc-only, so a
+  // non-cc model (`x/m`) with `Invalid API key` also gets `auth`, model-scoped, never a group mark.
+  // That is deliberate — keep it even though it widens the old behaviour (r1 finding #1).
   for (const f of AUTH_FORMS) {
     for (const model of [null, "cc-worker", "x/m"]) {
       const c = classify([f], model);
@@ -620,6 +623,17 @@ test("classify: an auth form with a trailing limit hint is `auth`, not `quota`",
 test("classify: real Claude usage-limit texts are still `quota`", () => {
   for (const t of CC_LIMITS) assert.equal(classify([t], "cc-worker").reason, "quota", t);
   assert.equal(classify(["Claude AI usage limit reached|1900000000"]).reason, "quota");
+});
+
+test("classify: an unrelated 'authentication' word in a JSON field does not turn a real limit into `auth`", () => {
+  // The Mandate's auth forms (`OAuth token has expired`, `Please run /login`, `Invalid API key`,
+  // `authentication_error`, `401` + authentication_error) are intentionally not narrowed; an unrelated
+  // JSON field that merely contains the word "authentication" is not one of them. A real Claude
+  // usage-limit text stays `quota` even when the body also carries an unrelated "authentication" word
+  // (r1 finding #3).
+  assert.equal(classify(['Claude AI usage limit reached|1900000000 {"detail":"authentication note: retry later"}'], "cc-worker").reason, "quota");
+  assert.equal(classify(["You've hit your limit · resets 3pm", '{"field":"authentication"}']).reason, "quota");
+  assert.equal(classify(["5-hour limit reached", '{"code":"authentication"}']).reason, "quota");
 });
 
 test("a cc `auth` mark holds only its own key: the other cc agents are not down", () => {
