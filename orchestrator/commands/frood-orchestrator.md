@@ -516,8 +516,10 @@ inspection via `show --all-repos` is allowed; `list`/`list --json` keep the glob
   (progress write) must pass `--session <id>` with the same id as the claim; a different id or no `--session`
   releases the claim (the stream reads pending again). Exit 3 (another harness took the stream over) or exit 4
   (another live session holds it) → stop at once with a **NEEDS YOU** card naming the holder. Never act on it,
-  never take it back silently. Exit 7 means the stream belongs to another repo — cross-repo work goes to
-  `/frood-ticket <repo> <task>`, then stop. Repo scope is on by default (`repo_scoped_streams`); the off switch is
+  never take it back silently. Exit 6 means the stream's board ticket is worked by another live session (its
+  `working` ticket's owner/session is live, only with `--session`): stop with a **NEEDS YOU** card naming the
+  holder — `handoff.mjs claim --stream <n> --takeover` takes it over, or leave it to the holder and stop. Exit 7
+  means the stream belongs to another repo — cross-repo work goes to `/frood-ticket <repo> <task>`, then stop. Repo scope is on by default (`repo_scoped_streams`); the off switch is
   `node {{ORCH_REPO}}/bin/settings.mjs set repo_scoped_streams false`, which restores today's global behaviour.
 <!-- cc-only -->
 - **One level only** (desktop app): if `get_session self` shows `parentSessionId`, this session was started by a
