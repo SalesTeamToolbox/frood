@@ -81,6 +81,30 @@ test("lease lines: newest first, at most 6", () => {
   assert.match(lines[5], /stream s5 /);
 });
 
+test("lease lines: filtered to the cwd's repo when repo_scoped_streams is on; all repos when off", () => {
+  const repoA = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "orch-hk-repoA-")));
+  const repoB = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "orch-hk-repoB-")));
+  spawnSync("git", ["init", "-q"], { cwd: repoA, stdio: "ignore" });
+  spawnSync("git", ["init", "-q"], { cwd: repoB, stdio: "ignore" });
+  const { h, e } = env();
+  put(h, "s-a", { ...HELD, repo: repoA });
+  put(h, "s-b", { ...HELD, repo: repoB });
+  const scoped = (cwd) => out(run(e, { hook_event_name: "UserPromptSubmit", prompt: "hi", cwd })).additionalContext;
+  // cwd in repo A: only s-a's lease line is listed
+  const a = scoped(repoA);
+  assert.match(a, /stream s-a is held by OpenCode/);
+  assert.doesNotMatch(a, /stream s-b /);
+  // cwd in repo B: only s-b's lease line is listed
+  const b = scoped(repoB);
+  assert.match(b, /stream s-b is held by OpenCode/);
+  assert.doesNotMatch(b, /stream s-a /);
+  // off switch: both repos listed again
+  fs.writeFileSync(path.join(h, ".config", "orchestrator", "settings.json"), JSON.stringify({ repo_scoped_streams: false }));
+  const both = scoped(repoA);
+  assert.match(both, /stream s-a is held by OpenCode/);
+  assert.match(both, /stream s-b is held by OpenCode/);
+});
+
 test("SessionStart resume/compact: only lease lines", () => {
   const { h, e } = env();
   put(h, "m2", { next: "other" });
