@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { driveOnce, handleEvent, sweepOrphans } from "../bin/desk.mjs";
+import { driveOnce, handleEvent, sweepOrphans, sweepZombies, sweepForeignErrors } from "../bin/desk.mjs";
 import { appendAck, appendEvent, orchRoot, readAckLines, readEvents, unhandled } from "../bin/handoff.mjs";
 import { processStart } from "../bin/proc-tree.mjs";
 
@@ -1662,5 +1662,121 @@ test("doCritic on a ready ticket is board-final", async () => {
     assert.ok(!fs.existsSync(path.join(h, ".config", "orchestrator", "desk-daemon", "escalations.jsonl")), "no page");
   } finally {
     restoreEnv(saved, keys);
+  }
+});
+
+// ---------------------------------------------------------------- daemon tick: throttled zombie sweep (bar b)
+
+test("daemon tick: throttled zombie sweep runs at most once per ORCH_SWEEP_EVERY_S across driveOnce ticks", async () => {
+  const h = home();
+  const repo = path.join(h, "boardrepo");
+  fs.mkdirSync(path.join(repo, ".opencode", "board", "tickets"), { recursive: true });
+  fs.writeFileSync(path.join(repo, ".opencode", "board", "tickets", "z1.json"), JSON.stringify({ id: "z1", stage: "working", rounds: [], signoffs: [], reopens: [] }));
+  const tf = path.join(repo, ".opencode", "board", "tickets", "z1.json");
+  mkStream(h, "s1");
+  fs.writeFileSync(path.join(sdir(h), "s1.json"), JSON.stringify({
+    name: "s1", repo, plan: "", status: "active", held_by: null, held_session: null,
+    held_at: null, written_at: new Date().toISOString(), written_by: "",
+  }));
+  const log = path.join(h, "board-argv.log");
+  const env = { ORCH_BOARD_BIN: path.join(HERE, "fixtures", "stub-board-watch.mjs"), STUB_BOARD_LOG: log, STUB_BOARD_BLOCK: tf, ORCH_SWEEP_EVERY_S: "1" };
+  const saved = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
+  Object.assign(process.env, env);
+  try {
+    const ctx = { lastPoll: null, printed: new Set() };
+    await inHome(h, () => driveOnce(ctx, {})); // first tick: sweep runs, board watch once, z1 blocked
+    let calls = fs.readFileSync(log, "utf8").split("\n").filter(Boolean).length;
+    assert.equal(calls, 1, "first tick runs board watch exactly once");
+    await inHome(h, () => driveOnce(ctx, {})); // second tick inside the 1s window: throttled, no board call
+    calls = fs.readFileSync(log, "utf8").split("\n").filter(Boolean).length;
+    assert.equal(calls, 1, "second tick within the window does not re-sweep");
+    assert.equal(JSON.parse(fs.readFileSync(tf, "utf8")).stage, "blocked", "z1 went working -> blocked");
+  } finally {
+    for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
+});
+
+test("errored run-done on a desk-held stream escalates and pages the holder once (decideStep path)", async () => {
+  const h = home();
+  mkStream(h, "s1");
+  fs.writeFileSync(path.join(sdir(h), "s1.json"), JSON.stringify({
+    name: "s1", repo: "", plan: "", status: "active", held_by: "cc", held_session: "ses_holder",
+    held_at: new Date().toISOString(), written_at: new Date().toISOString(), written_by: "",
+  }));
+  const mailbox = mkMailbox(h);
+  const runDir = path.join(h, "reports", "t1");
+  fs.mkdirSync(runDir, { recursive: true });
+  const out = path.join(runDir, "worker-r1.md");
+  fs.writeFileSync(out, "no commit, no report\n");
+  const tp = path.join(runDir, "ticket.json");
+  const mandate = path.join(runDir, "mandate.md");
+  const report = path.join(runDir, "report.md");
+  fs.writeFileSync(mandate, "mandate\n");
+  fs.writeFileSync(report, "report\n");
+  fs.writeFileSync(tp, JSON.stringify({ ticket: "t1", worktree: "", branch: "feat/t1", base: "HEAD", mandate, report, max_rounds: 3, senior_trigger: null, repo: "", merge: "ff" }));
+  inHome(h, () => {
+    appendEvent("s1", evQ("t1/worker-r1", out, tp));
+    appendEvent("s1", evDone("t1/worker-r1", out, "worker", { outcome: "error", exit: 1 }));
+  });
+  const saved = { ...process.env };
+  Object.assign(process.env, { ORCH_NO_NOTIFY: "1" });
+  try {
+    const ctx = { lastPoll: null, printed: new Set() };
+    const first = await inHome(h, () => driveOnce(ctx, {}, { by: "cc" }));
+    assert.equal(first.length, 1, "one event handled", JSON.stringify(first));
+    assert.equal(first[0].outcome, "paged", "errored run-done is paged, not silent");
+    assert.equal(escLines(h).length, 1, "one escalation row");
+    assert.match(escLines(h)[0], /worker-error/);
+    const mails = mailTo(mailbox, "ses_holder");
+    assert.equal(mails.length, 1, "holder paged exactly once");
+    assert.match(mails[0].subject, /worker-error/);
+    const second = await inHome(h, () => driveOnce(ctx, {}, { by: "cc" })); // same ctx: printed set suppresses the replay
+    assert.equal(second.length, 0, "no re-handling on the second tick");
+    assert.equal(escLines(h).length, 1, "escalation once across ticks");
+    assert.equal(mailTo(mailbox, "ses_holder").length, 1, "page once across ticks");
+  } finally {
+    for (const k of Object.keys(saved)) {
+      if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k];
+    }
+  }
+});
+
+test("foreign-held errored run-done pages its holder once per run across daemon ticks (sweepForeignErrors)", async () => {
+  const h = home();
+  mkStream(h, "s1");
+  fs.writeFileSync(path.join(sdir(h), "s1.json"), JSON.stringify({
+    name: "s1", repo: "", plan: "", status: "active", held_by: "oc", held_session: "ses_holder",
+    held_at: new Date().toISOString(), written_at: new Date().toISOString(), written_by: "",
+  }));
+  const mailbox = mkMailbox(h);
+  const runDir = path.join(h, "reports", "t1");
+  fs.mkdirSync(runDir, { recursive: true });
+  const out = path.join(runDir, "worker-r1.md");
+  fs.writeFileSync(out, "no commit, no report\n");
+  const tp = path.join(runDir, "ticket.json");
+  fs.writeFileSync(tp, JSON.stringify({ ticket: "t1", worktree: "", branch: "feat/t1", base: "HEAD", mandate: path.join(runDir, "mandate.md"), report: path.join(runDir, "report.md"), max_rounds: 3, senior_trigger: null, repo: "", merge: "ff" }));
+  fs.writeFileSync(path.join(runDir, "mandate.md"), "mandate\n");
+  fs.writeFileSync(path.join(runDir, "report.md"), "report\n");
+  inHome(h, () => {
+    appendEvent("s1", evQ("t1/worker-r1", out, tp));
+    appendEvent("s1", evDone("t1/worker-r1", out, "worker", { outcome: "error", out: "/x/o" }));
+  });
+  const saved = { ...process.env };
+  Object.assign(process.env, { ORCH_NO_NOTIFY: "1" });
+  try {
+    const ctx = { lastPoll: null, printed: new Set() };
+    await inHome(h, () => driveOnce(ctx, {}, { by: "cc" })); // tick 1: sweepForeignErrors pages the holder once
+    await inHome(h, () => driveOnce(ctx, {}, { by: "cc" })); // tick 2: same event still unhandled, must not re-page
+    const mails = mailTo(mailbox, "ses_holder");
+    assert.equal(mails.length, 1, "foreign holder paged once per run, not every tick");
+    assert.match(mails[0].subject, /worker-error/);
+    const esc = escLines(h).filter((l) => /worker-error/.test(l));
+    assert.equal(esc.length, 1, "one escalation row");
+    // the daemon's own harness (by=oc) leaves a stream held by oc to the normal loop
+    assert.equal(inHome(h, () => sweepForeignErrors("oc")).length, 0);
+  } finally {
+    for (const k of Object.keys(saved)) {
+      if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k];
+    }
   }
 });

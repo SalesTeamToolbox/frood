@@ -1352,6 +1352,10 @@ const START_LOCK_WAIT_MS = 5_000;
 const START_LOCK_POLL_MS = 50;
 // Cadence, timeout and staleness are read at use time so tests can move the clock with ORCH_* env.
 const startEveryS = () => { const n = Number(process.env.ORCH_START_EVERY_S); return Number.isFinite(n) && n > 0 ? n : 120; };
+// A HELD row backs off: the n-th consecutive hold waits startEveryS * 2^n, capped (default 4 h). Reaching the cap
+// escalates the row once (escalateRow), so a human sees it instead of it being retried forever at the queue head.
+const startBackoffCapS = () => { const n = Number(process.env.ORCH_START_BACKOFF_CAP_S); return Number.isFinite(n) && n > 0 ? n : 14400; };
+const startBackoffS = (fails) => Math.min(startBackoffCapS(), startEveryS() * 2 ** Math.min(fails, 30));
 const startTimeoutS = () => { const n = Number(process.env.ORCH_START_TIMEOUT_S); return Number.isFinite(n) && n > 0 ? n : 450; };
 const startStaleH = () => { const n = Number(process.env.ORCH_START_STALE_H); return Number.isFinite(n) && n > 0 ? n : 24; };
 const TICKET_START = () => process.env.ORCH_TICKET_START_BIN || path.join(REPO_ROOT, "bin", "ticket-start.mjs");
@@ -2034,8 +2038,16 @@ function handleStartResult(attempt, code, signal, stdout, stderr, rowSnapshot) {
       row.state = "waiting";
       row.hold = errLine || String(stderr ?? "").trim();
       row.last_try_at = now;
+      // Additive optional fields: `fails` (consecutive holds) and `next_try_at` (ms). Old code ignores them.
+      row.fails = (Number.isInteger(row.fails) ? row.fails : 0) + 1;
+      const waitS = startBackoffS(row.fails);
+      row.next_try_at = now + waitS * 1000;
       row.pid = null;
       row.attempt = null;
+      if (startEveryS() * 2 ** Math.min(row.fails, 30) >= startBackoffCapS()) {
+        const h = row.enqueued_at != null ? Math.floor((now - row.enqueued_at) / 3600000) : 0;
+        escalateRow(q, row, `queued ${h} h, still held after ${row.fails} tries: ${row.hold ?? ""}`);
+      }
       writeStartQueue(q);
       return;
     }
@@ -2078,8 +2090,11 @@ export async function sweepStartQueue(ctx) {
     if (q.rows.some((r) => r.state === "starting")) return;
     // 3. Pick the oldest waiting row due for a start.
     const now = nowMs();
-    const due = q.rows.filter((r) => r.state === "waiting" && (r.last_try_at === null || now - r.last_try_at >= startEveryS() * 1000));
-    due.sort((a, b) => (a.enqueued_at ?? 0) - (b.enqueued_at ?? 0));
+    const dueAt = (r) => (typeof r.next_try_at === "number" ? now >= r.next_try_at : (r.last_try_at === null || now - r.last_try_at >= startEveryS() * 1000));
+    const due = q.rows.filter((r) => r.state === "waiting" && dueAt(r));
+    // Rows that never failed keep oldest-first priority; a row that has been held sorts behind them.
+    const failed = (r) => (Number.isInteger(r.fails) && r.fails > 0 ? 1 : 0);
+    due.sort((a, b) => failed(a) - failed(b) || (a.enqueued_at ?? 0) - (b.enqueued_at ?? 0));
     const row = due[0];
     if (!row) return;
     // Check the board file again (missing → failed + escalate, stop).
@@ -2149,6 +2164,96 @@ export async function sweepStartQueue(ctx) {
   } catch (e) {
     console.error(`daemon: start queue sweep failed: ${e.message}`);
   }
+}
+
+// ---------------------------------------------------------------- zombie sweep + foreign errored runs
+
+const sweepEveryS = () => { const n = Number(process.env.ORCH_SWEEP_EVERY_S); return Number.isFinite(n) && n >= 0 ? n : 300; };
+
+// Ids of a repo's board tickets in stage `working`.
+function workingTickets(repo) {
+  const dir = path.join(repo, ".opencode", "board", "tickets");
+  const out = [];
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch { return out; }
+  for (const f of names) {
+    if (!f.endsWith(".json")) continue;
+    try {
+      const t = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"));
+      if (t?.stage === "working") out.push(f.slice(0, -5));
+    } catch {}
+  }
+  return out;
+}
+
+// The stream a ticket slug belongs to: a start-queue row first, then a stream of that repo whose queued event names it.
+function streamForTicket(repo, slug, rows) {
+  const row = rows.find((r) => r.ticket === slug && r.repo === repo);
+  if (row?.stream) return row.stream;
+  for (const s of listStreams(Date.now())) {
+    if (s.status !== "active" || s.repo !== repo) continue;
+    try {
+      for (const e of readEvents(s.name)) {
+        if (e.kind === "queued" && typeof e.ticket === "string" && e.ticket.split(/[\\/]/).includes(slug)) return s.name;
+      }
+    } catch {}
+  }
+  return null;
+}
+
+// Throttled liveness sweep: `board.mjs watch` per repo with active streams or live queue rows (two sweeps in a row
+// block a dead run's ticket). A ticket that went working -> blocked pages its stream's holder (and the row's notify)
+// once. The page is `worker-*`, so it rides the digest class. Never throws out of the tick.
+export function sweepZombies(ctx, now = Date.now()) {
+  try {
+    const every = sweepEveryS() * 1000;
+    if (ctx.lastZombieSweep != null && now - ctx.lastZombieSweep < every) return [];
+    ctx.lastZombieSweep = now;
+    if (DAEMON_DRY()) return [];
+    const q = readStartQueue();
+    const rows = q.rows.filter((r) => r.state === "waiting" || r.state === "starting" || r.state === "started");
+    const repos = new Set(rows.map((r) => r.repo).filter((r) => isStr(r) && r));
+    for (const s of listStreams(now)) if (s.status === "active" && isStr(s.repo) && s.repo) repos.add(s.repo);
+    const boardBin = process.env.ORCH_BOARD_BIN || path.join(REPO_ROOT, "bin", "board.mjs");
+    const blockedNow = [];
+    for (const repo of repos) {
+      const before = workingTickets(repo);
+      if (!before.length) continue;
+      spawnSync(process.execPath, [boardBin, "watch", "--repo", repo], { encoding: "utf8", timeout: 60000, cwd: repo });
+      for (const slug of before) {
+        let t = null;
+        try { t = JSON.parse(fs.readFileSync(path.join(repo, ".opencode", "board", "tickets", `${slug}.json`), "utf8")); } catch {}
+        if (t?.stage !== "blocked") continue;
+        const stream = streamForTicket(repo, slug, rows);
+        const note = t.blocked?.note ?? t.blocked?.reason ?? "no live worker";
+        blockedNow.push({ repo, ticket: slug, stream, note });
+        if (!stream) { console.log(`desk daemon: zombie ticket ${slug} blocked in ${repo}: ${note} (no stream to page)`); continue; }
+        dpage(stream, `zombie-${slug}-${t.blocked?.at ?? "blocked"}`, `worker-zombie ${slug} blocked: ${note}`);
+      }
+    }
+    return blockedNow;
+  } catch (e) {
+    console.error(`daemon: zombie sweep failed: ${e.message}`);
+    return [];
+  }
+}
+
+// A stream the OTHER harness holds is not this desk's to drive (poll skips it), so its errored worker run-done used
+// to sit unhandled forever. Never act as that holder: page it once per run (worker-* = digest class).
+export function sweepForeignErrors(by) {
+  const paged = [];
+  if (!by) return paged;
+  for (const s of listStreams(Date.now())) {
+    if (s.status !== "active" || !s.held_by || s.held_by === by) continue;
+    try {
+      for (const e of unhandled(s.name)) {
+        if (e.kind !== "run-done" || isCriticAgent(e.agent) || !e.outcome || e.outcome === "done") continue;
+        dpage(s.name, e.key, `worker-${e.outcome} ${e.out ?? ""} (held by ${s.held_by}; the ${by} desk does not drive it)`);
+        paged.push(`${s.name}/${e.key}`);
+      }
+    } catch {}
+  }
+  return paged;
 }
 
 // ORCH_BOARD_BIN: the board.mjs the desk records critic verdicts through. Tests point it at a stub
@@ -4360,6 +4465,8 @@ export async function driveOnce(ctx, opts = {}) {
     } catch {}
     sweepOrphans();
     try { await sweepStartQueue(ctx); } catch {} // never throws out of the tick
+    sweepZombies(ctx); // throttled; never throws
+    try { sweepForeignErrors(opts.by); } catch {}
     return handled;
   } finally {
     if (digestEnabled) {

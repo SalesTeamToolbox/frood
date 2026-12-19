@@ -24,6 +24,8 @@ const {
   writeStartQueue,
   handleEvent,
   dpage,
+  sweepZombies,
+  sweepForeignErrors,
 } = await import("../bin/desk.mjs");
 if (SAVED_OC_WORKER === undefined) delete process.env.ORCH_OC_WORKER;
 else process.env.ORCH_OC_WORKER = SAVED_OC_WORKER;
@@ -388,7 +390,7 @@ test("held -> go starts exactly once across two ticks", async () => {
   assert.equal(argvCalls(h).length, 1, "one spawn on held tick");
   assert.equal(qread(h).rows[0].state, "waiting");
   // tick 2: go (advance past the cadence)
-  advance(121000);
+  advance(241000); // a held row backs off: startEveryS * 2 = 240 s before its next try
   setStart(h, { exit: 0, stdout: startJson(runDir) });
   const c2 = ctx();
   await inHome(h, () => sweepStartQueue(c2));
@@ -1213,4 +1215,109 @@ test("contract: real ticket-start, temp repo EGM pending -> exit 3 HELD on stder
   } finally {
     if (saved) process.env.ORCH_TICKET_START_BIN = saved; else delete process.env.ORCH_TICKET_START_BIN;
   }
+});
+
+// ----------------------------------------------------------------------- backoff, zombie sweep, foreign errored runs
+
+test("backoff: a younger row is attempted while an older HELD row is in backoff", async () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1", { stage: "queued" });
+  mkBoardTicket(r.dir, "t2", { stage: "queued" });
+  mkStream(h, "s1");
+  setStart(h, { exit: 3, stderr: "HELD held by dispatch" });
+  const c1 = ctx();
+  await inHome(h, () => {
+    cliLines(h, ["enqueue", "t1", "--stream", "s1", "--repo", r.dir]);
+    advance(0);
+    return sweepStartQueue(c1);
+  });
+  await awaitStart(c1);
+  // enqueue t2 after t1 so it is the younger row
+  await inHome(h, () => cliLines(h, ["enqueue", "t2", "--stream", "s1", "--repo", r.dir]));
+  advance(121000); // past the old fixed 120 s cadence, inside t1's 240 s backoff
+  const c2 = ctx();
+  await inHome(h, () => sweepStartQueue(c2));
+  await awaitStart(c2);
+  const tickets = argvCalls(h).map((a) => a[0]);
+  assert.deepEqual(tickets, ["t1", "t2"], "t2 got its turn while t1 was backing off");
+  const rows = qread(h).rows;
+  assert.equal(rows.find((x) => x.ticket === "t1").fails, 1);
+  assert.ok(rows.find((x) => x.ticket === "t1").next_try_at > Number(process.env.ORCH_NOW_MS));
+});
+
+test("backoff: a HELD row escalates once when its backoff reaches the cap", async () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1", { stage: "queued" });
+  mkStream(h, "s1");
+  setStart(h, { exit: 3, stderr: "HELD held by dispatch" });
+  process.env.ORCH_START_BACKOFF_CAP_S = "500"; // 120 -> 240 -> 480 -> cap
+  try {
+    await inHome(h, () => cliLines(h, ["enqueue", "t1", "--stream", "s1", "--repo", r.dir]));
+    for (let i = 0; i < 4; i++) {
+      advance(600000);
+      const c = ctx();
+      await inHome(h, () => sweepStartQueue(c));
+      await awaitStart(c);
+    }
+  } finally { delete process.env.ORCH_START_BACKOFF_CAP_S; }
+  const row = qread(h).rows[0];
+  assert.equal(row.state, "waiting", "never dropped");
+  assert.equal(row.fails, 4);
+  const esc = escLines(h).filter((l) => /still held after/.test(l));
+  assert.equal(esc.length, 1, "escalated exactly once");
+});
+
+test("zombie sweep: throttled board watch blocks a dead run and pages the holder once", async () => {
+  const h = home();
+  const r = gitRepo();
+  const tf = mkBoardTicket(r.dir, "z1", { stage: "working" }) && path.join(r.dir, ".opencode", "board", "tickets", "z1.json");
+  mkStream(h, "s1");
+  const mailbox = mkMailbox(h);
+  fs.writeFileSync(path.join(sdir(h), "s1.json"), JSON.stringify({
+    name: "s1", repo: r.dir, plan: "", status: "active", held_by: "oc", held_session: "ses_holder",
+    held_at: new Date().toISOString(), written_at: new Date().toISOString(), written_by: "",
+  }));
+  fs.writeFileSync(path.join(sdir(h), "s1.events.jsonl"), JSON.stringify({ key: "run:worker-r1:queued", kind: "queued", run: "worker-r1", ticket: path.join(h, "reports", "z1", "ticket.json"), out: "/x/o" }) + "\n");
+  const log = path.join(h, "board-argv.log");
+  const env = { ORCH_BOARD_BIN: path.join(HERE, "fixtures", "stub-board-watch.mjs"), STUB_BOARD_LOG: log, STUB_BOARD_BLOCK: tf, ORCH_SWEEP_EVERY_S: "300" };
+  const saved = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
+  Object.assign(process.env, env);
+  try {
+    const c = ctx();
+    const first = inHome(h, () => sweepZombies(c, 1_000_000));
+    assert.equal(first.length, 1);
+    assert.equal(first[0].ticket, "z1");
+    const again = inHome(h, () => sweepZombies(c, 1_000_000 + 10_000)); // inside the throttle: no board call
+    assert.equal(again.length, 0);
+    inHome(h, () => sweepZombies(c, 1_000_000 + 400_000)); // past the throttle: nothing working, nothing paged
+  } finally {
+    for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
+  const calls = fs.readFileSync(log, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  assert.equal(calls.length, 1, "one watch call (second tick throttled, third had no working ticket)");
+  assert.equal(calls[0][0], "watch");
+  assert.equal(JSON.parse(fs.readFileSync(tf, "utf8")).stage, "blocked");
+  const mails = mailTo(mailbox, "ses_holder");
+  assert.equal(mails.length, 1, "holder paged exactly once");
+  assert.match(mails[0].subject, /worker-zombie z1 blocked/);
+});
+
+test("foreign-held errored run-done pages its holder once, never acts as it", async () => {
+  const h = home();
+  mkStream(h, "s1");
+  const mailbox = mkMailbox(h);
+  fs.writeFileSync(path.join(sdir(h), "s1.json"), JSON.stringify({
+    name: "s1", repo: "", plan: "", status: "active", held_by: "oc", held_session: "ses_holder",
+    held_at: new Date().toISOString(), written_at: new Date().toISOString(), written_by: "",
+  }));
+  const ev = (o) => JSON.stringify(o) + "\n";
+  fs.writeFileSync(path.join(sdir(h), "s1.events.jsonl"),
+    ev({ key: "run:worker-r1:queued", kind: "queued", run: "worker-r1", out: "/x/o", agent: "worker" }) +
+    ev({ key: "run:worker-r1:done", kind: "run-done", run: "worker-r1", agent: "worker", outcome: "error", out: "/x/o" }));
+  const paged = inHome(h, () => [...sweepForeignErrors("cc"), ...sweepForeignErrors("cc")]);
+  assert.deepEqual(paged, ["s1/run:worker-r1:done", "s1/run:worker-r1:done"].slice(0, paged.length));
+  assert.equal(mailTo(mailbox, "ses_holder").length, 1, "holder mailed once (second sweep deduped)");
+  assert.equal(inHome(h, () => sweepForeignErrors("oc")).length, 0, "own harness: left to the normal loop");
 });
