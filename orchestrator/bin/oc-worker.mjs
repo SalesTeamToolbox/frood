@@ -1541,9 +1541,9 @@ function gitTimed(dir, argv, timeoutMs, env) {
 }
 
 // Fresh-tree preflight for a fresh (non--session) worker run with --stream.
-// Refuses a stale or dirty tree before the `queued` event and before any slot is taken.
+// Refuses a stale or (for non-Codex workers) dirty tree before the `queued` event and before any slot is taken.
 // ticket.json's `base` names the commit the worktree must be built on.
-function freshTreeCheck(dir, base) {
+function freshTreeCheck(dir, base, codexWriter) {
   if (!base) {
     console.error(`oc-worker: ticket.json has no "base": skipping fresh-tree check`);
     return;
@@ -1601,6 +1601,8 @@ function freshTreeCheck(dir, base) {
       10,
     );
   }
+  // Codex writers use the stricter status check at launch, with a blocked receipt.
+  if (codexWriter) return;
   // 4. Tree must be clean (.gitignore honoured). A git-status failure refuses rather than
   //    reading as clean; untracked symlinks/junctions are not counted as dirt.
   let status;
@@ -1654,10 +1656,10 @@ function streamPreflight(a) {
   // `git log --oneline <base>..HEAD` without re-reading ticket.json. Undefined without --stream;
   // runWorker falls back to `git merge-base HEAD origin/main` then. Never re-reads the file.
   a.base = ticket.base;
-  // Fresh-worker freshness check: refuse a stale or dirty tree before the `queued` event and before any
+  // Fresh-worker freshness check: refuse a stale or (for non-Codex workers) dirty tree before the `queued` event and before any
   // slot is taken. Revision rounds (--session), critics, scouts and seniors are never checked.
   if (!a.session && a.stream && /^((?:cc|codex)-)?worker/.test(a.agent)) {
-    freshTreeCheck(path.resolve(a.dir), ticket.base);
+    freshTreeCheck(path.resolve(a.dir), ticket.base, isCodexAgent(a.agent) && isWriterWorkerAgent(a.agent, a.role));
   }
   // With --stream the agent writes the report itself (cwd = --dir), so a relative --report would
   // land in the worktree, not the caller's run dir. Require an absolute run-dir path.
@@ -1826,7 +1828,7 @@ async function runChain(a) {
     }
     // `attempts` counts chain hops (agents tried), not respawns: a resumed Nvidia run uses more than
     // one spawn but is still one chain hop, and retryable Nvidia failure never falls back here.
-    if (r.exit === "killed") break; // the owner stopped this run: no fallback hop, no pool-health change
+    if (r.exit === "killed" || r.exit === "blocked") break; // local refusal or stop: no fallback or pool-health change
     const anyCls = classify(r.classifyErrors ?? r.errors, poolKey);
     // A pool that died mid-run (output already produced) is still down for the next run.
     // A cc usage / rate limit is the subscription's: every cc.models key goes down with the same reset. Any other
@@ -2180,7 +2182,21 @@ export async function runWorker(a) {
   let scratchDir = null; // D1: in runWorker scope so the `finally` can remove the scratch dir even if setup throws
   let contractFile = null; // a cc reader's <out>.contract.md: kept for every resume, removed in the `finally`
   try {
-  // D1: the run's try starts right after both slots are held; startInhibitor is its first statement so a
+  // Check after the slot wait, before opening any launcher output. This also covers
+  // standalone, --session, and fallback hops that never had a Codex stream preflight.
+  let codexReportDir;
+  if (codex && isWriterWorkerAgent(a.agent, a.role)) {
+    const dirty = codexDirtyReason(dir);
+    if (dirty) return codexBlocked(a, dirty);
+    if (a.report) {
+      try {
+        codexReportDir = codexExtraDir(dir, path.dirname(path.resolve(a.report)));
+      } catch {
+        return codexBlocked(a, "report dir overlaps git metadata");
+      }
+    }
+  }
+  // D1: the run's try starts right after both slots are held so a
   // throw in the setup gap (fs.createWriteStream, mkdirSync, atomicWrite, findMain, gitStatusZ, ...)
   // still runs release() in the finally below.
   startInhibitor();
@@ -2277,8 +2293,7 @@ export async function runWorker(a) {
       const workspace = ["-C", dir, "-s", readOnly ? "read-only" : "workspace-write"];
       // workspace-write covers only -C: a report dir outside the worktree (the main checkout's .opencode/reports)
       // must be added, or the writer cannot save its report. Never .git: oc-worker commits for codex writers.
-      const rel = reportDir ? path.relative(dir, reportDir) : "";
-      if (!readOnly && reportDir && (rel.startsWith("..") || path.isAbsolute(rel))) workspace.push("--add-dir", reportDir);
+      if (codexReportDir) workspace.push("--add-dir", codexReportDir);
       const options = ["--json", "--skip-git-repo-check"];
       const pin = model === "codex-default" ? [] : ["-m", model];
       // resume accepts the session and prompt, but -C and -s belong to exec.
@@ -2914,6 +2929,58 @@ function fileSha(p) {
 function installedState(d) {
   if (process.env.ORCH_TEST_GUARD_FAULT) throw new Error("injected guard fault"); // test hook: simulate install.diff() failing
   return new Map(d.changes.map((c) => [c.target, fileSha(c.target)]));
+}
+
+function codexBlocked(a, reason) {
+  const verdict = `RESULT: BLOCKED: ${reason}`;
+  const receipt = {
+    agent: a.agent, harness: "codex", model: modelFor(a.agent, a, a.model), session: a.session ?? null,
+    exit: "blocked", verdict, first_line: verdict, seconds: 0, tokens: null, cost: 0, attempts: 0,
+    out: null, partial: false, errors: [reason], pool_profile: a.poolProfile, cc_pace: a.ccPace, go_pace: a.goPace,
+  };
+  atomicWrite(path.resolve(a.out) + ".receipt.json", JSON.stringify(receipt, null, 2) + "\n");
+  return { ...receipt, status: 5 };
+}
+
+function codexDirtyReason(dir) {
+  try {
+    const status = gitTimed(dir, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], 10000);
+    if (!status) return;
+    const paths = [...parseStatusZ(status).keys()].slice(0, 5).map(p => p.replace(/[\r\n]/g, " "));
+    return `worktree not clean before codex run: ${paths.join(", ")}`;
+  } catch (e) {
+    // Plain scratch directories have no index and commitCodexWork skips them.
+    if (!fs.existsSync(path.join(dir, ".git")) && /not a git repository/i.test(e.stderr)) return;
+    return "worktree not clean before codex run: git status failed";
+  }
+}
+
+// Resolve missing report directories from their nearest existing ancestor. A dangling
+// symlink is not a missing directory: its eventual target cannot be verified.
+function canonicalReportDir(dir) {
+  const missing = [];
+  while (!fs.lstatSync(dir, { throwIfNoEntry: false })) {
+    missing.unshift(path.basename(dir));
+    dir = path.dirname(dir);
+  }
+  return path.join(fs.realpathSync(dir), ...missing);
+}
+
+function codexExtraDir(dir, reportDir) {
+  const canonical = canonicalReportDir(reportDir);
+  const contains = (parent, child) => {
+    const rel = path.relative(parent, child);
+    return rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel);
+  };
+  const gitDirs = gitTimed(dir, ["rev-parse", "--absolute-git-dir", "--git-common-dir"], 10000).split("\n");
+  if (gitDirs.length !== 2 || [reportDir, canonical].some(p => p.split(path.sep).includes(".git"))) {
+    throw new Error("unsafe report directory");
+  }
+  for (const entry of gitDirs) {
+    const metadata = fs.realpathSync(path.resolve(dir, entry));
+    if (contains(canonical, metadata) || contains(metadata, canonical)) throw new Error("unsafe report directory");
+  }
+  return contains(fs.realpathSync(dir), canonical) ? undefined : canonical;
 }
 
 // Run in the supervisor, with normal Git hooks and inherited author identity.

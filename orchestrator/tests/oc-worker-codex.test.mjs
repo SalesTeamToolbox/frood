@@ -9,7 +9,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-function run(t, flags, extra = {}, { repo = false, refuse = false, status = 0 } = {}) {
+function run(t, flags, extra = {}, { repo = false, refuse = false, status = 0, prepare } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "codex-test-"));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const config = path.join(home, ".config", "orchestrator");
@@ -34,10 +34,13 @@ function run(t, flags, extra = {}, { repo = false, refuse = false, status = 0 } 
     fs.writeFileSync(path.join(home, "ticket.json"), JSON.stringify({ ticket: "sample" }));
     if (refuse) fs.writeFileSync(path.join(home, "base/.git/hooks/pre-commit"), "#!/bin/sh\necho 'fixture refused' >&2\nexit 1\n", { mode: 0o755 });
   }
-  const r = spawnSync(process.execPath, [path.join(here, "../bin/oc-worker.mjs"), ...flags, "--no-detach", "--dir", dir, "--prompt", prompt, "--out", out],
+  const more = prepare?.({ home, dir, config, before, wt }) ?? [];
+  const r = spawnSync(process.execPath, [path.join(here, "../bin/oc-worker.mjs"), ...flags, ...more, "--no-detach", "--dir", dir, "--prompt", prompt, "--out", out],
     { env, timeout: 30000, encoding: "utf8" });
   assert.equal(r.status, status, r.stderr + r.stdout);
-  return { before, wt, receipt: JSON.parse(r.stdout), args: JSON.parse(fs.readFileSync(env.FAKE_CODEX_ARGS)), home, config, out };
+  const argsFile = env.FAKE_CODEX_ARGS;
+  const args = fs.existsSync(argsFile) ? JSON.parse(fs.readFileSync(argsFile)) : null;
+  return { before, wt, receipt: JSON.parse(r.stdout), args, argsFile, home, config, out };
 }
 
 test("Codex workspace, default model, final message, usage and thread", t => {
@@ -98,6 +101,7 @@ for (const timeout of [false, true]) {
       { repo: true, status: timeout ? 4 : 0 });
     const head = wt("rev-parse", "HEAD");
     assert.notEqual(head, before);
+    assert.equal(wt("diff", "--name-only", before, head), "edit.txt");
     assert.equal(wt("log", "-1", "--format=%s"), "sample: codex-worker r2");
     assert.equal(wt("show", "HEAD:edit.txt"), "fake edit");
     assert.equal(wt("status", "--porcelain"), "");
@@ -154,4 +158,85 @@ test("a blocked Codex writer leaves its edits uncommitted", t => {
   assert.equal(workerOutcome(receipt), "blocked");
   assert.equal(wt("rev-parse", "HEAD"), before);
   assert.equal(wt("status", "--porcelain"), "?? edit.txt");
+});
+
+function blockedWriter(t, prepare, reason) {
+  const result = run(t, ["--agent", "codex-worker", "--fallback", "cc-worker"], {},
+    { repo: true, status: 5, prepare });
+  const { argsFile, receipt, out, wt, before } = result;
+  assert.equal(fs.existsSync(argsFile), false);
+  assert.equal(receipt.agent, "codex-worker");
+  assert.equal(receipt.exit, "blocked");
+  assert.equal(receipt.verdict, "RESULT: BLOCKED: " + reason);
+  assert.equal(workerOutcome(receipt), "blocked");
+  const saved = JSON.parse(fs.readFileSync(out + ".receipt.json"));
+  assert.equal(saved.exit, "blocked");
+  assert.equal(saved.verdict, receipt.verdict);
+  assert.equal(wt("rev-parse", "HEAD"), before);
+  return result;
+}
+
+test("standalone Codex writer refuses untracked work without a fallback", t => {
+  const { wt } = blockedWriter(t, ({ dir }) => {
+    fs.writeFileSync(path.join(dir, "local work"), "mine");
+  }, "worktree not clean before codex run: local work");
+  assert.equal(wt("status", "--porcelain"), '?? "local work"');
+});
+
+test("resumed Codex writer leaves staged work intact", t => {
+  const { wt } = blockedWriter(t, ({ dir, wt }) => {
+    fs.writeFileSync(path.join(dir, "staged.txt"), "mine");
+    wt("add", "staged.txt");
+    return ["--session", "my-thread"];
+  }, "worktree not clean before codex run: staged.txt");
+  assert.equal(wt("show", ":staged.txt"), "mine");
+});
+
+test("fresh stream Codex writer refuses untracked symlinks", t => {
+  blockedWriter(t, ({ home, config, before, dir }) => {
+    fs.mkdirSync(path.join(config, "streams"), { recursive: true });
+    fs.writeFileSync(path.join(config, "streams/sample.json"), JSON.stringify({ name: "sample", status: "active" }));
+    fs.writeFileSync(path.join(home, "ticket.json"), JSON.stringify({ ticket: "sample", base: before }));
+    fs.symlinkSync(home, path.join(dir, "link"), "dir");
+    return ["--stream", "sample"];
+  }, "worktree not clean before codex run: link");
+});
+
+for (const [name, target] of [
+  ["inside the main checkout's git directory", "base/.git/missing"],
+  ["containing the common git directory", "base"],
+  ["with a .git segment outside the checkout", "other/.git/reports"],
+  ["symlinked to git metadata", "alias"],
+]) {
+  test("Codex writer refuses a report directory " + name, t => {
+    blockedWriter(t, ({ home }) => {
+      if (target === "alias") fs.symlinkSync(path.join(home, "base/.git"), path.join(home, target), "dir");
+      return ["--report", path.join(home, target, "worker.md")];
+    }, "report dir overlaps git metadata");
+  });
+}
+
+test("Codex grants the canonical external report directory with missing descendants", t => {
+  const { args, home } = run(t, ["--agent", "codex-worker"], { FAKE_CODEX_WRITE: "edit.txt" }, {
+    repo: true,
+    prepare({ home }) {
+      fs.mkdirSync(path.join(home, "reports"));
+      fs.symlinkSync(path.join(home, "reports"), path.join(home, "alias"), "dir");
+      return ["--report", path.join(home, "alias/missing/sub/worker.md")];
+    },
+  });
+  const i = args.indexOf("--add-dir");
+  assert.ok(i > 0);
+  assert.equal(args[i + 1], path.join(fs.realpathSync(home), "reports/missing/sub"));
+});
+
+test("Codex critic still runs on a dirty tree and leaves it alone", t => {
+  const { args, wt, before, receipt } = run(t, ["--agent", "codex-critic"], { FAKE_CODEX_TEXT: "VERDICT: CHANGES_REQUESTED" }, {
+    repo: true,
+    prepare({ dir }) { fs.writeFileSync(path.join(dir, "pending"), "mine"); },
+  });
+  assert.equal(args[args.indexOf("-s") + 1], "read-only");
+  assert.equal(wt("rev-parse", "HEAD"), before);
+  assert.equal(wt("status", "--porcelain"), "?? pending");
+  assert.equal(receipt.committed_by, undefined);
 });
