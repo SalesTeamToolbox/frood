@@ -1541,9 +1541,9 @@ function gitTimed(dir, argv, timeoutMs, env) {
 }
 
 // Fresh-tree preflight for a fresh (non--session) worker run with --stream.
-// Refuses a stale or (for non-Codex workers) dirty tree before the `queued` event and before any slot is taken.
+// Refuses a stale or dirty tree before the `queued` event and before any slot is taken.
 // ticket.json's `base` names the commit the worktree must be built on.
-function freshTreeCheck(dir, base, codexWriter) {
+function freshTreeCheck(dir, base) {
   if (!base) {
     console.error(`oc-worker: ticket.json has no "base": skipping fresh-tree check`);
     return;
@@ -1601,8 +1601,6 @@ function freshTreeCheck(dir, base, codexWriter) {
       10,
     );
   }
-  // Codex writers use the stricter status check at launch, with a blocked receipt.
-  if (codexWriter) return;
   // 4. Tree must be clean (.gitignore honoured). A git-status failure refuses rather than
   //    reading as clean; untracked symlinks/junctions are not counted as dirt.
   let status;
@@ -1656,10 +1654,10 @@ function streamPreflight(a) {
   // `git log --oneline <base>..HEAD` without re-reading ticket.json. Undefined without --stream;
   // runWorker falls back to `git merge-base HEAD origin/main` then. Never re-reads the file.
   a.base = ticket.base;
-  // Fresh-worker freshness check: refuse a stale or (for non-Codex workers) dirty tree before the `queued` event and before any
+  // Fresh-worker freshness check: refuse a stale or dirty tree before the `queued` event and before any
   // slot is taken. Revision rounds (--session), critics, scouts and seniors are never checked.
   if (!a.session && a.stream && /^((?:cc|codex)-)?worker/.test(a.agent)) {
-    freshTreeCheck(path.resolve(a.dir), ticket.base, isCodexAgent(a.agent) && isWriterWorkerAgent(a.agent, a.role));
+    freshTreeCheck(path.resolve(a.dir), ticket.base);
   }
   // With --stream the agent writes the report itself (cwd = --dir), so a relative --report would
   // land in the worktree, not the caller's run dir. Require an absolute run-dir path.
@@ -2963,11 +2961,31 @@ function canonicalReportDir(dir) {
     missing.unshift(path.basename(dir));
     dir = path.dirname(dir);
   }
-  return path.join(fs.realpathSync(dir), ...missing);
+  const ancestor = fs.realpathSync(dir);
+  return { canonical: path.join(ancestor, ...missing), ancestor };
+}
+
+// Check the actual grant, including nested repositories. Stream entries to bound
+// the work even for a single huge directory. Never descend through symlinks.
+function checkReportSubtree(root) {
+  const pending = [root];
+  let remaining = 2000;
+  while (pending.length) {
+    const current = pending.pop();
+    const handle = fs.opendirSync(current);
+    try {
+      for (let entry; (entry = handle.readSync()); ) {
+        if (--remaining === 0 || entry.name === ".git") throw new Error("unsafe report directory");
+        if (entry.isDirectory()) pending.push(path.join(current, entry.name));
+      }
+    } finally {
+      handle.closeSync();
+    }
+  }
 }
 
 function codexExtraDir(dir, reportDir) {
-  const canonical = canonicalReportDir(reportDir);
+  const { canonical, ancestor } = canonicalReportDir(reportDir);
   const contains = (parent, child) => {
     const rel = path.relative(parent, child);
     return rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel);
@@ -2980,7 +2998,25 @@ function codexExtraDir(dir, reportDir) {
     const metadata = fs.realpathSync(path.resolve(dir, entry));
     if (contains(canonical, metadata) || contains(metadata, canonical)) throw new Error("unsafe report directory");
   }
-  return contains(fs.realpathSync(dir), canonical) ? undefined : canonical;
+  if (contains(fs.realpathSync(dir), canonical)) return;
+
+  // A missing report path still inherits its nearest existing parent's checkout.
+  let top;
+  try {
+    top = gitTimed(ancestor, ["rev-parse", "--show-toplevel"], 10000);
+  } catch (e) {
+    if (!/not a git repository/i.test(e.stderr)) throw e;
+  }
+  if (top) {
+    // Git lists the main checkout first. A sibling worktree or a foreign
+    // checkout pointing at the same metadata must not inherit this exception.
+    const first = gitTimed(dir, ["worktree", "list", "--porcelain", "-z"], 10000).split("\0", 1)[0];
+    if (!first.startsWith("worktree ") || fs.realpathSync(top) !== fs.realpathSync(first.slice("worktree ".length))) {
+      throw new Error("unsafe report directory");
+    }
+  }
+  if (canonical === ancestor) checkReportSubtree(canonical);
+  return canonical;
 }
 
 // Run in the supervisor, with normal Git hooks and inherited author identity.
@@ -2990,10 +3026,12 @@ function commitCodexWork(dir, out, a) {
   const git = (...args) => execFileSync("git", args, {
     cwd: dir, encoding: "utf8", timeout: 120000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
   }).trim();
+  const root = fs.realpathSync(dir);
   const paths = ["."];
   for (const file of [out, out + ".events.jsonl", out + ".receipt.json", out + ".detached.log", out + ".detached.out", a.report]) {
     if (!file) continue;
-    const rel = path.relative(dir, path.resolve(file));
+    const { canonical } = canonicalReportDir(path.dirname(path.resolve(file)));
+    const rel = path.relative(root, path.join(canonical, path.basename(file)));
     if (rel && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel)) paths.push(`:(exclude,literal)${rel}`);
   }
   if (!git("status", "--porcelain", "--untracked-files=normal", "--", ...paths)) return;

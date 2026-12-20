@@ -34,10 +34,11 @@ function run(t, flags, extra = {}, { repo = false, refuse = false, status = 0, p
     fs.writeFileSync(path.join(home, "ticket.json"), JSON.stringify({ ticket: "sample" }));
     if (refuse) fs.writeFileSync(path.join(home, "base/.git/hooks/pre-commit"), "#!/bin/sh\necho 'fixture refused' >&2\nexit 1\n", { mode: 0o755 });
   }
-  const more = prepare?.({ home, dir, config, before, wt }) ?? [];
+  const more = prepare?.({ home, dir, config, before, wt, git, env }) ?? [];
   const r = spawnSync(process.execPath, [path.join(here, "../bin/oc-worker.mjs"), ...flags, ...more, "--no-detach", "--dir", dir, "--prompt", prompt, "--out", out],
     { env, timeout: 30000, encoding: "utf8" });
   assert.equal(r.status, status, r.stderr + r.stdout);
+  if (status === 10) return { stderr: r.stderr, env };
   const argsFile = env.FAKE_CODEX_ARGS;
   const args = fs.existsSync(argsFile) ? JSON.parse(fs.readFileSync(argsFile)) : null;
   return { before, wt, receipt: JSON.parse(r.stdout), args, argsFile, home, config, out };
@@ -192,11 +193,33 @@ test("resumed Codex writer leaves staged work intact", t => {
   assert.equal(wt("show", ":staged.txt"), "mine");
 });
 
+function prepareStream({ home, config, before }) {
+  fs.mkdirSync(path.join(config, "streams"), { recursive: true });
+  fs.writeFileSync(path.join(config, "streams/sample.json"), JSON.stringify({ name: "sample", status: "active" }));
+  fs.writeFileSync(path.join(home, "ticket.json"), JSON.stringify({ ticket: "sample", base: before }));
+}
+
+test("dirty fresh stream refuses the fallback writer when the Codex pool is down", t => {
+  const { stderr, env } = run(t, ["--agent", "codex-worker", "--fallback", "cc-worker", "--stream", "sample"], {}, {
+    repo: true, status: 10,
+    prepare(ctx) {
+      prepareStream(ctx);
+      ctx.env.FAKE_CC_ARGS_FILE = path.join(ctx.home, "claude-args.json");
+      fs.writeFileSync(path.join(ctx.config, "pool-health.json"), JSON.stringify({
+        "codex-worker": { reason: "quota", since: new Date().toISOString(), until: new Date(Date.now() + 3600e3).toISOString() },
+      }));
+      fs.writeFileSync(path.join(ctx.dir, "pending"), "mine");
+    },
+  });
+  assert.match(stderr, /dirty tree: .*pending/);
+  assert.equal(fs.existsSync(env.FAKE_CODEX_ARGS), false);
+  assert.equal(fs.existsSync(env.FAKE_CC_ARGS_FILE), false);
+});
+
 test("fresh stream Codex writer refuses untracked symlinks", t => {
-  blockedWriter(t, ({ home, config, before, dir }) => {
-    fs.mkdirSync(path.join(config, "streams"), { recursive: true });
-    fs.writeFileSync(path.join(config, "streams/sample.json"), JSON.stringify({ name: "sample", status: "active" }));
-    fs.writeFileSync(path.join(home, "ticket.json"), JSON.stringify({ ticket: "sample", base: before }));
+  blockedWriter(t, ctx => {
+    prepareStream(ctx);
+    const { home, dir } = ctx;
     fs.symlinkSync(home, path.join(dir, "link"), "dir");
     return ["--stream", "sample"];
   }, "worktree not clean before codex run: link");
@@ -239,4 +262,60 @@ test("Codex critic still runs on a dirty tree and leaves it alone", t => {
   assert.equal(wt("rev-parse", "HEAD"), before);
   assert.equal(wt("status", "--porcelain"), "?? pending");
   assert.equal(receipt.committed_by, undefined);
+});
+
+for (const [name, repo, report] of [
+  ["another checkout root", "other", "other"],
+  ["inside another checkout", "other", "other/reports"],
+  ["missing inside another checkout", "other", "other/missing"],
+  ["containing a nested checkout", "reports/a/b", "reports"],
+]) {
+  test("Codex refuses a report grant " + name, t => {
+    blockedWriter(t, ({ home, git }) => {
+      git("init", "-q", "-b", "main", repo);
+      if (report === "other/reports") fs.mkdirSync(path.join(home, report));
+      return ["--report", path.join(home, report, "worker.md")];
+    }, "report dir overlaps git metadata");
+  });
+}
+
+test("Codex refuses a report subtree at the inspection limit", t => {
+  blockedWriter(t, ({ home }) => {
+    const reports = path.join(home, "reports");
+    fs.mkdirSync(reports);
+    for (let i = 0; i < 2000; i++) fs.writeFileSync(path.join(reports, String(i)), "");
+    return ["--report", path.join(reports, "worker.md")];
+  }, "report dir overlaps git metadata");
+});
+
+test("Codex allows a report under this repo's main checkout", t => {
+  const { args, home } = run(t, ["--agent", "codex-worker"], { FAKE_CODEX_WRITE: "edit.txt" }, {
+    repo: true,
+    prepare({ home }) { return ["--report", path.join(home, "base/.opencode/reports/sample/worker.md")]; },
+  });
+  assert.ok(args.includes("--add-dir"));
+  assert.equal(args[args.indexOf("--add-dir") + 1], path.join(fs.realpathSync(home), "base/.opencode/reports/sample"));
+});
+
+test("Codex excludes a report symlinked back into the worktree from the commit", t => {
+  const { args, wt, before, receipt } = run(t, ["--agent", "codex-worker"], { FAKE_CODEX_WRITE: "edit.txt" }, {
+    repo: true,
+    prepare({ home, dir, env }) {
+      fs.symlinkSync(dir, path.join(home, "alias"), "dir");
+      env.FAKE_CODEX_REPORT = path.join(home, "alias/worker.md");
+      return ["--report", env.FAKE_CODEX_REPORT];
+    },
+  });
+  assert.equal(args.includes("--add-dir"), false);
+  assert.equal(receipt.commit_sha, wt("rev-parse", "HEAD"));
+  assert.equal(wt("diff", "--name-only", before, "HEAD"), "edit.txt");
+  assert.equal(wt("status", "--porcelain"), "?? worker.md");
+});
+
+test("Codex refuses reports in a sibling linked worktree of the same repository", t => {
+  blockedWriter(t, ({ home, wt }) => {
+    const sibling = path.join(home, "sibling");
+    wt("worktree", "add", "--detach", sibling);
+    return ["--report", path.join(sibling, "reports/worker.md")];
+  }, "report dir overlaps git metadata");
 });

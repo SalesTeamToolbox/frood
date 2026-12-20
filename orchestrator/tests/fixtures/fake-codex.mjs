@@ -8,6 +8,7 @@ if (resume >= 0 && args.slice(resume + 1).some(arg => arg === "-C" || arg === "-
 }
 send({ type: "thread.started", thread_id: resume >= 0 ? args.at(-2) : "thread-1" });
 if (process.env.FAKE_CODEX_WRITE) fs.writeFileSync(process.env.FAKE_CODEX_WRITE, "fake edit\n");
+if (process.env.FAKE_CODEX_REPORT) fs.writeFileSync(process.env.FAKE_CODEX_REPORT, "RESULT: DONE\n");
 if (process.env.FAKE_CODEX_HANG) await new Promise(resolve => setTimeout(resolve, 15000));
 if (process.env.FAKE_CODEX_ERROR) {
   send({ type: "turn.failed", error: { message: process.env.FAKE_CODEX_ERROR } });
