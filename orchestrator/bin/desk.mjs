@@ -3785,6 +3785,7 @@ async function actOn(stream, key, events, line) {
 const COMPLETION_RE = /^ESCALATE (?:merge|senior|owner-signoff)\b/;
 const wokenThisProcess = new Set(); // dry run only: this process's already-woken wakeIds
 const wokenDrivenThisProcess = new Set(); // dry run only: this process's already-woken driven wakeIds
+const wokenDrivenNudgeThisProcess = new Set(); // dry run only: this process's already-nudged driven wakeIds
 
 // Exported as the unit-test seam for the live/dry branches (like handleEvent/driveOnce): it takes no lock
 // and sleeps nowhere, so a test can assert the ledger decision without driving a whole merge.
@@ -3911,7 +3912,6 @@ export function wakeDrivenHolder(stream, key, line, events) {
   if (!dry) {
     const state = readDaemonState();
     if (wasPaged(state, stream, key)) return false; // already woke the holder for this event
-    const { subject, body } = drivenMail(stream, key, line, events);
     try {
       markPaged(state, stream, key, id);
       state.driven[id] = { wake: nowMs(), nudge: null, orphan: null };
@@ -4062,7 +4062,12 @@ export function sweepDriven(now = nowMs()) {
         const ageMin = Math.max(0, Math.floor((now - entry.wake) / 60000));
         const { subject, body } = drivenMail(s.name, c.key, c.action, events, `still waiting: ${run} on ${s.name} is still open (${ageMin}m since the run finished).`);
         console.log(`daemon: nudging the holder: still waiting on ${run} (${s.name} ${c.key})`);
-        notifyHeldSession(s.name, c.key, c.action, "now", {}, { subject, body });
+        // A rehearsal persists no stamp, so it nudges once per wake per process instead.
+        const nudgeId = `${id}@${entry.wake}`; // per wake: a later wake of the same key nudges again
+        if (!dry || !wokenDrivenNudgeThisProcess.has(nudgeId)) {
+          notifyHeldSession(s.name, c.key, c.action, "now", {}, { subject, body });
+          wokenDrivenNudgeThisProcess.add(nudgeId);
+        }
         entry.nudge = now;
         if (!dry) dirty = true;
       }
@@ -4080,6 +4085,8 @@ export function sweepDriven(now = nowMs()) {
           touched = false;
         }
         if (!holder || !holder.alive || !touched) {
+          // At most one driven-stall row per wake: the outer guard (entry.orphan == null) plus the
+          // unconditional live stamp below hold even when pageOrphanOrParent returns false.
           // A stream with no stream file under the current orchRoot() streams dir gets no
           // escalation row: refuse it and log one line instead (test-leak backstop).
           if (!streamHasFile(s.name)) {
@@ -4106,11 +4113,12 @@ export function sweepDriven(now = nowMs()) {
             console.error(`daemon: cannot record driven stall: ${e.message}`);
           }
           console.log(`daemon: driven stall open ${idle} — ${s.name}/${run}: run /frood-next ${s.name}`);
-          const paged = pageOrphanOrParent(s.name);
+          pageOrphanOrParent(s.name);
           // pageOrphanOrParent wrote the orphan ledger through its own read: re-read so our
           // final write keeps its entry instead of clobbering it with this stale state, then
-          // re-apply this tick's driven marks on the live object. Stamp orphan only when the
-          // page returned true (a dry run never pages).
+          // re-apply this tick's driven marks on the live object. Stamp orphan on the live
+          // object once the page decision is made (live runs only; a dry run never pages and
+          // writes nothing durable).
           try {
             state = readDaemonState();
           } catch {}
@@ -4118,9 +4126,9 @@ export function sweepDriven(now = nowMs()) {
           const kept = state.driven[id];
           if (kept && typeof kept === "object" && !Array.isArray(kept)) {
             kept.nudge = entry.nudge; // this tick's nudge stamp survives the re-read
-            if (paged && !dry) kept.orphan = now;
+            if (!dry) kept.orphan = now;
           } else {
-            state.driven[id] = { wake: entry.wake, nudge: entry.nudge ?? null, orphan: paged && !dry ? now : null };
+            state.driven[id] = { wake: entry.wake, nudge: entry.nudge ?? null, orphan: !dry ? now : null };
           }
           entry = state.driven[id];
           if (!dry) dirty = true;
