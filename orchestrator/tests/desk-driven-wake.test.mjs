@@ -340,33 +340,37 @@ test("driven wake: a session-driven ESCALATE merge still wakes once via COMPLETI
 
 test("driven wake: a dry-run rehearsal writes no durable pagedIds/driven, armed run unchanged", async () => {
   // ORCH_DAEMON_DRY_RUN=1: wakeDrivenHolder uses an in-process once-only set and writes no
-  // durable pagedIds/driven, so the armed run's first wake is not swallowed.
+  // durable pagedIds/driven, so the armed run's first wake is not swallowed. A unique stream
+  // name keeps this test's wakeId out of the module-level `wokenDrivenThisProcess` set that any
+  // earlier test in the same process may have filled.
   const h = home();
   const T0 = Date.now() + 5 * 60_000;
-  mkStream(h, "m6a", { held_by: "oc", held_session: HOLDER, held_at: at(T0 - 60_000) });
-  const t = mkTicket(h, "t1", { driver: "session" });
-  const out = path.join(h, "reports", "t1", "worker-r1.md");
+  const stream = "m6a-dry";
+  const run = "t1-dry/worker-r1";
+  mkStream(h, stream, { held_by: "oc", held_session: HOLDER, held_at: at(T0 - 60_000) });
+  const t = mkTicket(h, "t1-dry", { driver: "session" });
+  const out = path.join(h, "reports", "t1-dry", "worker-r1.md");
   fs.writeFileSync(out, "did the thing\nRESULT: DONE\n");
   const mailbox = mkMailbox(h);
   inHome(h, T0, () => {
-    appendEvent("m6a", evQ("t1/worker-r1", out, path.join(h, "reports", "t1", "ticket.json"), T0));
-    appendEvent("m6a", evDone("t1/worker-r1", out, T0));
+    appendEvent(stream, evQ(run, out, path.join(h, "reports", "t1-dry", "ticket.json"), T0));
+    appendEvent(stream, evDone(run, out, T0));
   });
-  const id = "m6a\0run:t1/worker-r1:done";
+  const id = `${stream}\0run:${run}:done`;
   const saved = { ...process.env };
   Object.assign(process.env, { ORCH_DAEMON_DRY_RUN: "1" });
   try {
-    const r = await inHome(h, T0, () => handleEvent("m6a", "run:t1/worker-r1:done", undefined));
+    const r = await inHome(h, T0, () => handleEvent(stream, `run:${run}:done`, undefined));
     assert.equal(r.outcome, "session-driven", JSON.stringify(r));
     assert.equal(mailTo(mailbox, HOLDER).length, 1, "the rehearsal still mails the holder once");
     const st = inHome(h, T0, () => readDaemonState());
     assert.equal(st.pagedIds.length, 0, "no durable pagedIds mark from a rehearsal");
     assert.deepEqual(st.driven ?? {}, {}, "no durable driven timer from a rehearsal");
-    const r2 = await inHome(h, T0, () => handleEvent("m6a", "run:t1/worker-r1:done", undefined));
+    const r2 = await inHome(h, T0, () => handleEvent(stream, `run:${run}:done`, undefined));
     assert.equal(mailTo(mailbox, HOLDER).length, 1, "once-only in the rehearsal process: no second mail");
     // Armed run (live): wasPaged is false because the rehearsal wrote no ledger — the first wake fires.
     delete process.env.ORCH_DAEMON_DRY_RUN;
-    const r3 = await inHome(h, T0, () => handleEvent("m6a", "run:t1/worker-r1:done", undefined));
+    const r3 = await inHome(h, T0, () => handleEvent(stream, `run:${run}:done`, undefined));
     assert.equal(r3.outcome, "session-driven", JSON.stringify(r3));
     assert.equal(mailTo(mailbox, HOLDER).length, 2, "the armed run's first wake fires, not swallowed");
     const st3 = inHome(h, T0, () => readDaemonState());
