@@ -2344,6 +2344,64 @@ test("branch switch: writer run that switches branch then times out is not lande
   assert.equal(branchAfter, "feat/switch-test", "branch left switched: " + branchAfter);
 });
 
+// Two-hop fallback fake: hop 1 (counter file = 1) emits a pool-classifiable stderr line and misbehaves per
+// FAKE_HOP1 ("switch" = new branch + commit, then hang; "nocommit" = leave HEAD unchanged, exit 0); hop 2 commits and is DONE.
+function fenceFallbackFake(dir, counter) {
+  const fake = path.join(dir, "fake-fence-fallback-oc.mjs");
+  fs.writeFileSync(fake, `#!/usr/bin/env node
+import fs from "node:fs";
+import { spawnSync } from "node:child_process";
+const argv = process.argv.slice(2);
+const counter = ${JSON.stringify(counter)};
+const n = (fs.existsSync(counter) ? Number(fs.readFileSync(counter, "utf8")) : 0) + 1;
+fs.writeFileSync(counter, String(n));
+const session = argv[argv.indexOf("--session") + 1] || "ses_fence";
+const ev = (type, part) => process.stdout.write(JSON.stringify({ type, sessionID: session, part: { sessionID: session, messageID: "m", ...part } }) + "\\n");
+const git = (...a) => spawnSync("git", ["-C", process.cwd(), ...a], { stdio: "pipe", encoding: "utf8", timeout: 10000 });
+const commit = () => { fs.writeFileSync(process.cwd() + "/hop" + n + ".txt", "x\\n"); git("add", "hop" + n + ".txt"); git("commit", "-m", "hop " + n); };
+const report = process.env.FAKE_OC_REPORT;
+if (n === 1) {
+  if (process.env.FAKE_HOP1 === "switch") { git("checkout", "-b", "feat/switch-test"); commit(); }
+  process.stderr.write(process.env.FAKE_HOP1_ERR + "\\n");
+  if (report) fs.writeFileSync(report, "RESULT: DONE\\nhop 1\\n");
+  if (process.env.FAKE_HOP1 === "switch") setInterval(() => {}, 1000); // hang -> oc-worker times out
+  else { ev("step_finish", { type: "step-finish", cost: 0.001 }); process.exit(0); } // clean exit, DONE only in --report
+} else {
+  commit();
+  ev("text", { type: "text", text: "RESULT: DONE\\nhop 2 ran\\n" });
+  ev("step_finish", { type: "step-finish", cost: 0.001 });
+  process.exit(0);
+}
+`);
+  return fake;
+}
+
+for (const [label, hop1, err, expectExit] of [
+  ["branch-switched", "switch", "OAuth token has expired", "branch-switched"],
+  ["done-no-commit", "nocommit", "429 Too Many Requests - quota exceeded", "done-no-commit"],
+]) {
+  test(`--fallback: a ${label} fence exit with a pool-classifiable stderr is not re-pooled to hop 2`, () => {
+    const repo = tmp(); const artDir = tmp(); CLEAN.push(repo, artDir);
+    gitRepo(repo);
+    const mandate = path.join(artDir, "mandate.md");
+    fs.writeFileSync(mandate, "Do the work.");
+    const report = path.join(artDir, "report.md");
+    const out = path.join(artDir, "out", "worker-r1.md");
+    const counter = path.join(artDir, "counter");
+    const fake = fenceFallbackFake(artDir, counter);
+    const r = spawnSync(process.execPath, [BIN, "--agent", "worker", "--fallback", "worker-free", "--dir", repo, "--prompt", mandate, "--out", out, "--report", report, "--timeout-min", "0.02", "--grace-min", "0", "--resume", "0"], {
+      env: { ...process.env, OPENCODE_BIN: fake, ORCH_NO_PROCTREE: "1", ORCH_HOME: artDir, FAKE_OC_REPORT: report, FAKE_HOP1: hop1, FAKE_HOP1_ERR: err },
+      encoding: "utf8",
+      timeout: 60000,
+    });
+    assert.equal(r.status, 5, "fence exit status 5: " + r.stdout + r.stderr);
+    const receipt = JSON.parse(r.stdout.trim());
+    assert.equal(receipt.exit, expectExit, "hop 1 fence receipt returned: " + r.stdout);
+    assert.equal(workerOutcome(receipt), "error", "workerOutcome error: " + r.stdout);
+    assert.equal(fs.readFileSync(counter, "utf8"), "1", "hop 2 never ran");
+  });
+}
+
 // ── grace (worker-done-detection) ──────────────────────────────────────────
 
 test("grace: output in the last 5 minutes extends the deadline once and the run finishes", () => {

@@ -1763,6 +1763,9 @@ async function runChain(a) {
     // `attempts` counts chain hops (agents tried), not respawns: a resumed Nvidia run uses more than
     // one spawn but is still one chain hop, and retryable Nvidia failure never falls back here.
     if (r.exit === "killed") break; // the owner stopped this run: no fallback hop, no pool-health change
+    // The writer fence exits are a verdict on the worktree, not on the pool: a next hop would start on the
+    // wrong branch (or on unlanded work) and its DONE receipt would replace the fence result.
+    if (r.exit === "branch-switched" || r.exit === "done-uncommitted" || r.exit === "done-no-commit") break;
     const anyCls = classify(r.classifyErrors ?? r.errors, poolKey);
     // A pool that died mid-run (output already produced) is still down for the next run.
     // A cc usage / rate limit is the subscription's: every cc.models key goes down with the same reset. Any other
