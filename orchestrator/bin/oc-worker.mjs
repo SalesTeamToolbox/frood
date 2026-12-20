@@ -2273,7 +2273,12 @@ export async function runWorker(a) {
   const base = promptText + reportLine + FOOTER + readonlyFooter + visionFooter + fenceFooter + smallEditFooter;
   const cliFor = (session, message) => {
     if (codex) {
-      const workspace = ["-C", dir, "-s", READONLY_AGENT_RE.test(a.agent) ? "read-only" : "workspace-write"];
+      const readOnly = READONLY_AGENT_RE.test(a.agent);
+      const workspace = ["-C", dir, "-s", readOnly ? "read-only" : "workspace-write"];
+      // workspace-write covers only -C: a report dir outside the worktree (the main checkout's .opencode/reports)
+      // must be added, or the writer cannot save its report. Never .git: oc-worker commits for codex writers.
+      const rel = reportDir ? path.relative(dir, reportDir) : "";
+      if (!readOnly && reportDir && (rel.startsWith("..") || path.isAbsolute(rel))) workspace.push("--add-dir", reportDir);
       const options = ["--json", "--skip-git-repo-check"];
       const pin = model === "codex-default" ? [] : ["-m", model];
       // resume accepts the session and prompt, but -C and -s belong to exec.

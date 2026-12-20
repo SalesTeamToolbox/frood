@@ -52,6 +52,17 @@ test("Codex workspace, default model, final message, usage and thread", t => {
   assert.equal(usage.rate_limits.primary.used_percent, 35);
   assert.equal(usage.token_count.count, 12);
 });
+test("Codex writer may write a report dir outside the worktree; a critic may not", t => {
+  const reports = fs.mkdtempSync(path.join(os.tmpdir(), "codex-reports-"));
+  t.after(() => fs.rmSync(reports, { recursive: true, force: true }));
+  const report = path.join(reports, "worker-r1.md");
+  const w = run(t, ["--agent", "codex-worker", "--report", report], { FAKE_CODEX_WRITE: "edit.txt" }, { repo: true });
+  const i = w.args.indexOf("--add-dir");
+  assert.ok(i > 0 && w.args[i + 1] === reports, JSON.stringify(w.args));
+  assert.ok(!w.args.some(arg => /\.git(\/|$)/.test(arg)), "never adds .git");
+  const c = run(t, ["--agent", "codex-critic", "--report", report]);
+  assert.equal(c.args.includes("--add-dir"), false);
+});
 test("Codex resumes its thread and honors a model pin", t => {
   const { args, receipt } = run(t, ["--agent", "codex-worker-strong", "--session", "my-thread"]);
   assert.deepEqual(args.slice(0, 8), ["exec", "-C", path.dirname(receipt.out), "-s", "workspace-write", "resume", "--json", "--skip-git-repo-check"]);
