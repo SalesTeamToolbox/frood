@@ -17,14 +17,8 @@
 // It never edits agents or rules and never promotes a model outside the chains below: choosing a NEW
 // model stays a human decision via /frood-model-router-refresh (bake-off evidence first).
 // --if-stale N: exit 0 immediately when the last check is younger than N hours.
-// Pace (cc-pacing M4): every run except --decide reads `cc-pace.mjs status --json` once, before the --if-stale
-//   early return, and in text mode prints `pace: <cc-pace status line>` as the first stdout line (both paths).
-//   OVER adds `pace: OVER — conserve: ...` right after it, then `pace: OVER — critic and senior via oc-worker --role,
-//   not Agent(critic|senior) unless guarded (enforced by hooks/pace-agent-gate.js once registered)`. UNDER (cc-pacing-v2 A4) changes only the worker, worker-strong, critic
-//   and senior lines to `use cc-<role> (pace UNDER), fallback <agent>` (PACE_POLICY in pace-read.mjs), except when
-//   that cc agent is down in pool-health (isDown) or, for senior, while Fable is over: then the line is today's.
-//   The paced senior line ends ` (not for guarded paths)`: a guarded-path senior review stays the in-session Fable senior.
-//   --json adds a top-level `pace` key; the stamp never holds it.
+// Auto reports Claude and Codex pace, then the effective launch order. Keep live pace out of the probe
+// stamp. The rollback switch restores the original Claude-only prefix and Go pacing output.
 // --free: prints a FREE INVENTORY section after the role lines (also included in default output)
 // --probe-free: probes every unused, allowed free model (max 12, serial), writes free-inventory.json, never marks down/up
 // Exit: 0 every role has a healthy agent, 1 some role has none, 2 usage error.
@@ -38,7 +32,8 @@ import { fileURLToPath } from "node:url";
 import { agentModel, providerOf, readProviders, SEED_PROVIDERS, classify, isDown, markDown, markUp, readHealth, providerPolicy, modelAllowed, policyReason } from "./pool-health.mjs";
 import { collectUsage, poolHeadroom, loadLimits, LOW_HEADROOM_PCT_DEFAULT } from "./usage.mjs";
 import { opencodeBin } from "./oc-worker.mjs";
-import { CHAINS, KAGGLE_AGENTS, withKaggleAgent } from "./chains.mjs";
+import { readCodexPace, statusLine as codexStatusLine } from "./codex-pace.mjs";
+import { CHAINS, PROFILES, subscriptionFirst, KAGGLE_AGENTS, withKaggleAgent } from "./chains.mjs";
 import { readPace, readGoPace, PACE_POLICY, pacedChain } from "./pace-read.mjs";
 import { statusLine as paceStatusLine } from "./cc-pace.mjs";
 import { collectSessions, buildReport, lineText, projectsDir as ccBurnProjectsDir } from "./cc-burn.mjs";
@@ -426,7 +421,7 @@ export async function check({ probeModels = false, probeAll = false, models = un
   // days away (a monthly cap), and a renewed or topped-up plan never tells us. One re-test per mark key per run, so a
   // provider-wide mark that is still real costs one call, not one per model on that provider.
   const retested = new Set();
-  for (const [role, staticChain] of Object.entries(CHAINS)) {
+  for (const [role, staticChain] of Object.entries(subscriptionFirst() ? CHAINS : PROFILES.opencode)) {
     const chain = withKaggleAgent(role, staticChain, Boolean(kaggleProbe?.up));
     const rows = [];
     for (const agent of chain) {
@@ -491,13 +486,29 @@ export async function check({ probeModels = false, probeAll = false, models = un
   if (kaggleProbe) {
     report.kaggle = { up: kaggleProbe.up, why: kaggleProbe.why, base: kaggleProbe.base, routed: kaggleProbe.up ? { ...KAGGLE_AGENTS } : {} };
     report.notes.push(kaggleProbe.up
-      ? `kaggle box: up (${kaggleProbe.base}); routed dynamically — worker-kaggle heads worker, critic-kaggle second in critic (add --kaggle on a dispatch to wake a cold box)`
+      ? `kaggle box: up (${kaggleProbe.base}); routed dynamically — Kaggle follows subscription heads (add --kaggle on a dispatch to wake a cold box)`
       : `kaggle box: down (${kaggleProbe.why}); chains unchanged until it answers`);
   }
   report.usage = usage.pools ? { floor_pct: Math.round(floor * 100), ...usage } : usage;
   fs.mkdirSync(path.dirname(stampPath()), { recursive: true });
   fs.writeFileSync(stampPath(), JSON.stringify({ ...report, pool_health: readHealth() }, null, 2) + "\n");
   return report;
+}
+
+// Keep the cached OpenCode probe separate from live subscription availability. Subscription
+// agents have no OpenCode model pin and must never be probed through that harness.
+function effectiveRoles(report, cc, codex) {
+  for (const [role, row] of Object.entries(report.roles)) {
+    const byName = new Map(row.chain.map(r => [r.agent, r]));
+    const route = pacedChain(role, CHAINS[role], { cc, codex });
+    const names = withKaggleAgent(role, route.chain, report.kaggle?.up);
+    row.chain = names.map(agent => {
+      if (!/^(cc|codex)-/.test(agent)) return byName.get(agent) ?? { agent, state: "not-installed" };
+      const down = isDown(agent);
+      return down ? { agent, state: "down", detail: down.reason } : { agent, state: "healthy" };
+    });
+    row.use = row.chain.find(r => r.state === "healthy")?.agent ?? null;
+  }
 }
 
 /** The `under` pace prefix of a role line: `cc-<role> (pace UNDER), fallback ` for a PACE_POLICY role whose cc agent
@@ -539,8 +550,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   }
   // Pace first: before the --if-stale early return, so a fresh skip still shows it.
   const pace = readPace();
+  const codex = readCodexPace();
   if (!flag("--json")) {
     console.log(`pace: ${paceStatusLine(pace)}`);
+    if (subscriptionFirst()) console.log(`codex pace: ${codexStatusLine(codex)}`);
     if (pace.state === "over") {
       console.log("pace: OVER — conserve: no Fable senior unless guarded; scouts haiku");
       console.log("pace: OVER — critic and senior via oc-worker --role, not Agent(critic|senior) unless guarded (enforced by hooks/pace-agent-gate.js once registered)");
@@ -595,7 +608,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     } catch {}
   }
   const report = await check({ probeModels: flag("--probe") || flag("--probe-all"), probeAll: flag("--probe-all"), models: live, newProviders: detected.providers, free: flag("--free"), probeFree: flag("--probe-free"), authFile: val("--auth-file") });
-  if (flag("--json")) console.log(JSON.stringify({ ...report, pace, go_pace: goPace }, null, 2));
+  if (subscriptionFirst()) effectiveRoles(report, pace, codex);
+  if (flag("--json")) console.log(JSON.stringify({ ...report, pace, codex_pace: codex, go_pace: goPace }, null, 2));
   else {
     // Go pace (G5b): role-line reorder for worker/worker-strong. Mode `shadow` keeps today's lines and records
     // `would_chain` (printed below as `would use` lines). Mode `on` rewrites the role line when the reordered
@@ -609,19 +623,26 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     const shadowWouldUse = [];
     for (const [role, r] of Object.entries(report.roles)) {
       const why = r.chain.filter((c) => c.state !== "healthy").map((c) => `${c.agent}: ${c.state}${c.detail ? ` (${c.detail})` : ""}`);
+      if (subscriptionFirst()) {
+        const skipped = why.length ? `   [skipped ${why.join("; ")}]` : "";
+        const vision = r.chain.find(c => c.agent === r.use)?.vision ? " 👁" : "";
+        console.log(`${role.padEnd(14)} use ${r.use || "NONE — no healthy agent in chain"}${vision}${skipped}`);
+        console.log(`  chain: ${r.chain.map(c => c.agent).join(" → ")}`);
+        continue;
+      }
       const pacePrefix = pacePrefixFor(role, pace);
       const paceSuffix = pacePrefix && role === "senior" ? " (not for guarded paths)" : ""; // guarded senior stays in-session Fable
       const rUse = r.use || null;
       const visionInfo = rUse ? (r.chain.find((c) => c.agent === rUse)?.vision ? " 👁" : "") : "";
       let line = `${role.padEnd(14)} use ${pacePrefix}${rUse || "NONE — no healthy agent in chain"}${visionInfo}${paceSuffix}${why.length ? `   [skipped ${why.join("; ")}]` : ""}`;
       if (role === "worker" || role === "worker-strong") {
-        const route = pacedChain(role, report.kaggle?.up ? withKaggleAgent(role, CHAINS[role], true) : CHAINS[role], { cc: pace, go: goPace });
+        const route = pacedChain(role, report.kaggle?.up ? withKaggleAgent(role, PROFILES.opencode[role], true) : PROFILES.opencode[role], { cc: pace, go: goPace });
         const healthy = new Set(r.chain.filter((c) => c.state === "healthy").map((c) => c.agent));
         const resolvedHead = route.chain.find((a) => healthy.has(a));
-        const isCcHead = typeof route.chain[0] === "string" && route.chain[0].startsWith("cc-");
+        const isSubscriptionHead = typeof route.chain[0] === "string" && /^(cc|codex)-/.test(route.chain[0]);
         // Mode `on`: rewrite the role line when the resolved reordered head differs from today's `r.use`.
         // A `cc-*` head (Go never moves cc heads) or an unchanged head keeps today's line.
-        if (goMode === "on" && resolvedHead && !isCcHead && resolvedHead !== rUse) {
+        if (goMode === "on" && resolvedHead && !isSubscriptionHead && resolvedHead !== rUse) {
           const headRow = r.chain.find((c) => c.agent === resolvedHead);
           const visionInfo = headRow ? (headRow.vision ? " 👁" : "") : "";
           if (goPace.state === "under") {
@@ -635,8 +656,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
         // matching what `on` would do (no `would use` printed).
         if (goMode === "shadow" && route.would_chain) {
           const resolvedWouldHead = route.would_chain.find((a) => healthy.has(a));
-          const isCcHead = typeof route.would_chain[0] === "string" && route.would_chain[0].startsWith("cc-");
-          if (resolvedWouldHead && !isCcHead && resolvedWouldHead !== rUse) {
+          const isSubscriptionHead = typeof route.would_chain[0] === "string" && /^(cc|codex)-/.test(route.would_chain[0]);
+          if (resolvedWouldHead && !isSubscriptionHead && resolvedWouldHead !== rUse) {
             shadowWouldUse.push(`go pace (shadow): would use ${resolvedWouldHead} for ${role}`);
           }
         }

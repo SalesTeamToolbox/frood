@@ -363,7 +363,7 @@ function spawnRole(dir, ...flags) {
   const argsFile = path.join(dir, "args.json");
   const out = path.join(dir, "out", "worker-r1.md");
   const r = spawnSync(process.execPath, [BIN, "--dir", dir, "--prompt", prompt, "--out", out, ...flags], {
-    env: { ...process.env, OPENCODE_BIN: FAKE, ORCH_NO_PROCTREE: "1", ORCH_HOME: dir, FAKE_OC_ARGS_FILE: argsFile },
+    env: { ...process.env, ORCH_POOL_PROFILE: "opencode", OPENCODE_BIN: FAKE, ORCH_NO_PROCTREE: "1", ORCH_HOME: dir, FAKE_OC_ARGS_FILE: argsFile },
     encoding: "utf8",
   });
   return { ...r, dir, argsFile, out };
@@ -373,14 +373,14 @@ function receiptOf(r) {
   return JSON.parse(r.stdout.trim());
 }
 
-test("--role worker expands to worker-nvidia first (one chain source)", () => {
+test("OpenCode-only --role worker expands to worker-nvidia first (one chain source)", () => {
   const dir = tmp();
   const r = spawnRole(dir, "--role", "worker");
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.equal(receiptOf(r).agent, "worker-nvidia");
   // --role reads CHAINS directly, so this literal pin is what guards the expanded order (the fake
   // opencode harness does not record the --fallback tail).
-  assert.deepEqual(CHAINS.worker, ["worker-nvidia", "worker-qwen4-free", "worker", "worker-free"]);
+  assert.deepEqual(CHAINS.worker, ["worker", "worker-free", "worker-nvidia", "worker-qwen4-free"]);
 });
 
 test("--role worker-strong expands to worker-strong first (unchanged chain)", () => {
@@ -388,7 +388,7 @@ test("--role worker-strong expands to worker-strong first (unchanged chain)", ()
   const r = spawnRole(dir, "--role", "worker-strong");
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.equal(receiptOf(r).agent, "worker-strong");
-  assert.deepEqual(CHAINS["worker-strong"], ["worker-strong", "worker-nvidia", "worker-free"]);
+  assert.deepEqual(CHAINS["worker-strong"], ["worker-strong", "worker-free", "worker-nvidia"]);
 });
 
 test("--vision keeps all three qwen4 agents in their chains (vision contract: nvidia/qwen/qwen4-35b-a3b is vision-capable)", () => {
@@ -1657,7 +1657,7 @@ test("--role worker expansion runs on a clean tree (agent worker-nvidia)", () =>
   const out = path.join(runDir, "worker-r1.md");
   const argsFile = path.join(workdir, "args.json");
   const r = spawnSync(process.execPath, [BIN, "--role", "worker", "--dir", workdir, "--prompt", prompt, "--out", out, "--stream", "m6a"], {
-    env: { ...process.env, OPENCODE_BIN: FAKE, ORCH_NO_PROCTREE: "1", ORCH_HOME: h, FAKE_OC_ARGS_FILE: argsFile },
+    env: { ...process.env, ORCH_POOL_PROFILE: "opencode", OPENCODE_BIN: FAKE, ORCH_NO_PROCTREE: "1", ORCH_HOME: h, FAKE_OC_ARGS_FILE: argsFile },
     encoding: "utf8",
   });
   assert.equal(r.status, 0, r.stdout + r.stderr);
@@ -1829,9 +1829,10 @@ test("origin/-x base: option-like ref refused with exit 10 before any git call",
   assert.deepEqual(eventsOf(sd), [], "no queued event appended");
 });
 
-test("O4: both receipt writes go through atomicWrite", () => {
+test("O4: every receipt write goes through atomicWrite", () => {
   const src = fs.readFileSync(BIN, "utf8");
-  assert.equal((src.match(/atomicWrite\([^\n]*receipt\.json/g) || []).length, 2);
+  // The run receipt, the chain receipt and the codex blocked-before-launch receipt.
+  assert.equal((src.match(/atomicWrite\([^\n]*receipt\.json/g) || []).length, 3);
   assert.ok(!/writeFileSync\([^\n]*receipt\.json/.test(src), "no plain writeFileSync of a receipt");
 });
 

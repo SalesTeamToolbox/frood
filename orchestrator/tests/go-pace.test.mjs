@@ -756,3 +756,14 @@ test("constants and roles are frozen", () => {
   assert.deepEqual([...DEFAULT_ROLES], ["worker", "worker-strong"]);
   assert.ok(Object.isFrozen(DEFAULT_ROLES));
 });
+
+test("goTail leaves a Codex subscription head in place without a model lookup", () => {
+  const lookedUp = new Set();
+  const agentModel = name => {
+    lookedUp.add(name);
+    return name === "worker" ? "opencode-go/x" : "opencode/x-free";
+  };
+  const result = goTail("worker", ["codex-worker", "cc-worker", "worker-free", "worker"], "under", "on", { agentModel });
+  assert.deepEqual(result.chain, ["codex-worker", "cc-worker", "worker", "worker-free"]);
+  assert.equal(lookedUp.has("codex-worker"), false);
+});

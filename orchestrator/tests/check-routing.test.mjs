@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { checkRouting } from "../bin/check-routing.mjs";
+import { checkRouting, KNOWN_NON_CHAIN_AGENTS } from "../bin/check-routing.mjs";
 
 const MODELS = new Set([
   "opencode/mimo-v2.6-flash-free",
@@ -79,7 +79,7 @@ test("worker --agent/--fallback chain that disagrees with CHAINS is flagged with
 });
 
 test("worker-strong --agent/--fallback chain matching CHAINS still suggests --role", () => {
-  const r = run({ "commands/w.md": "run node bin/oc-worker.mjs --agent worker-strong --fallback worker-nvidia,worker-free" });
+  const r = run({ "commands/w.md": "run node bin/oc-worker.mjs --agent worker-strong --fallback worker-free,worker-nvidia" });
   assert.ok(r.problems.some((p) => /should use `--role worker-strong`/.test(p)));
 });
 
@@ -228,5 +228,12 @@ test("check-routing: --role worker/critic chains are not flagged", () => {
   for (const role of ["worker", "worker-strong", "critic", "senior", "scout", "orchestrator"]) {
     const r = run({ "commands/w.md": `run node bin/oc-worker.mjs --role ${role} --dir wt --prompt p --out o` });
     assert.deepEqual(r.problems, [], `role ${role}`);
+  }
+});
+
+test("subscription agents are known outside the OpenCode catalog", () => {
+  for (const agent of ["codex-worker", "codex-worker-strong", "codex-critic", "cc-critic"]) {
+    assert.ok(KNOWN_NON_CHAIN_AGENTS.has(agent));
+    assert.deepEqual(run({ "commands/w.md": `node bin/oc-worker.mjs --agent ${agent}` }).problems, []);
   }
 });
