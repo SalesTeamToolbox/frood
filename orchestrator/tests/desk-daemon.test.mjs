@@ -670,9 +670,11 @@ test("doCritic and the critic retry spawn oc-worker with --stream <stream>", { s
     appendEvent("m6a", evQ("t1/worker-r1", out, path.join(runDir, "ticket.json")));
     appendEvent("m6a", evDone("t1/worker-r1", out));
   });
-  const keys = ["ORCH_NO_NOTIFY", "ORCH_AWAIT_QUEUED_MS", "ORCH_OC_WORKER"];
+  // These assert the OpenCode retry chain, so they run under the rollback switch. The subscription-first critic
+  // dispatch (cc-critic / codex-critic heads, --writer) is covered in desk-cc-critic.test.mjs.
+  const keys = ["ORCH_NO_NOTIFY", "ORCH_AWAIT_QUEUED_MS", "ORCH_OC_WORKER", "ORCH_SUBSCRIPTION_FIRST"];
   const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
-  Object.assign(process.env, { ORCH_NO_NOTIFY: "1", ORCH_AWAIT_QUEUED_MS: "300", ORCH_OC_WORKER: stub });
+  Object.assign(process.env, { ORCH_NO_NOTIFY: "1", ORCH_AWAIT_QUEUED_MS: "300", ORCH_OC_WORKER: stub, ORCH_SUBSCRIPTION_FIRST: "0" });
   const desk = await import(`../bin/desk.mjs?stub=${Date.now()}`); // re-read OC_WORKER with the stub in place
   const waitArgv = async (n) => {
     for (let i = 0; i < 50; i++) {
@@ -738,9 +740,11 @@ test("critic retry after a failed critic-nvidia run spawns critic first", { skip
   const argvLog = path.join(h, "argv.log");
   const stub = path.join(h, "stub-oc-worker.mjs");
   fs.writeFileSync(stub, `import fs from "node:fs"; fs.appendFileSync(${JSON.stringify(argvLog)}, JSON.stringify(process.argv.slice(2)) + "\\n");\n`);
-  const keys = ["ORCH_NO_NOTIFY", "ORCH_AWAIT_QUEUED_MS", "ORCH_OC_WORKER"];
+  // These assert the OpenCode retry chain, so they run under the rollback switch. The subscription-first critic
+  // dispatch (cc-critic / codex-critic heads, --writer) is covered in desk-cc-critic.test.mjs.
+  const keys = ["ORCH_NO_NOTIFY", "ORCH_AWAIT_QUEUED_MS", "ORCH_OC_WORKER", "ORCH_SUBSCRIPTION_FIRST"];
   const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
-  Object.assign(process.env, { ORCH_NO_NOTIFY: "1", ORCH_AWAIT_QUEUED_MS: "300", ORCH_OC_WORKER: stub });
+  Object.assign(process.env, { ORCH_NO_NOTIFY: "1", ORCH_AWAIT_QUEUED_MS: "300", ORCH_OC_WORKER: stub, ORCH_SUBSCRIPTION_FIRST: "0" });
   const desk = await import(`../bin/desk.mjs?nvidia=${Date.now()}`);
   const waitArgv = async (n) => {
     for (let i = 0; i < 50; i++) {
