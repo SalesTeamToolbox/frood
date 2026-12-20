@@ -1829,9 +1829,10 @@ test("origin/-x base: option-like ref refused with exit 10 before any git call",
   assert.deepEqual(eventsOf(sd), [], "no queued event appended");
 });
 
-test("O4: both receipt writes go through atomicWrite", () => {
+test("O4: every receipt write goes through atomicWrite", () => {
   const src = fs.readFileSync(BIN, "utf8");
-  assert.equal((src.match(/atomicWrite\([^\n]*receipt\.json/g) || []).length, 2);
+  // The run receipt, the chain receipt and the codex blocked-before-launch receipt.
+  assert.equal((src.match(/atomicWrite\([^\n]*receipt\.json/g) || []).length, 3);
   assert.ok(!/writeFileSync\([^\n]*receipt\.json/.test(src), "no plain writeFileSync of a receipt");
 });
 
