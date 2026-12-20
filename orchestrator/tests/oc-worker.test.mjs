@@ -2224,7 +2224,7 @@ test("done-no-commit (guard): worker ending RESULT: BLOCKED, no commit -> exit u
   assert.equal(receipt.stall, undefined, "no stall on BLOCKED: " + r.stdout);
 });
 
-test("done-no-commit (guard): worker DONE, HEAD unchanged, dirty tree -> exit unchanged, no stall", () => {
+test("done-no-commit (guard): worker DONE, HEAD unchanged, dirty tree -> done-uncommitted, status 5, no critic", () => {
   const repo = tmp(); const artDir = tmp(); CLEAN.push(repo, artDir);
   const head = gitRepo(repo);
   const headBefore = head();
@@ -2240,10 +2240,59 @@ test("done-no-commit (guard): worker DONE, HEAD unchanged, dirty tree -> exit un
     encoding: "utf8",
     timeout: 30000,
   });
-  assert.equal(r.status, 0, "dirty tree clean finish 0: " + r.stdout + r.stderr);
+  assert.equal(r.status, 5, "dirty tree done-with-uncommitted exits 5: " + r.stdout + r.stderr);
   const receipt = JSON.parse(r.stdout.trim());
-  assert.equal(receipt.exit, 0, "exit unchanged on dirty tree: " + r.stdout);
-  assert.equal(receipt.stall, undefined, "no stall on dirty tree: " + r.stdout);
+  assert.equal(receipt.exit, "done-uncommitted", "exit done-uncommitted on dirty tree: " + r.stdout);
+  assert.equal(receipt.stall, "done-uncommitted", "stall done-uncommitted on dirty tree: " + r.stdout);
+  assert.ok(receipt.errors.some((e) => /^done-uncommitted:/.test(e)), "error line names it: " + JSON.stringify(receipt.errors));
+  assert.equal(workerOutcome(receipt), "error", "workerOutcome error: " + r.stdout);
+});
+
+// A fake opencode that creates and switches to its own branch (the worker-nvidia bug) before finishing DONE.
+// `branch` defaults to "feat/switch-test".
+function branchSwitchFake(dir, { branch = "feat/switch-test" } = {}) {
+  const fake = path.join(dir, "fake-branch-switch-oc.mjs");
+  fs.writeFileSync(fake, `#!/usr/bin/env node
+import fs from "node:fs";
+import { spawnSync } from "node:child_process";
+const argv = process.argv.slice(2);
+if (process.env.FAKE_OC_ARGS_FILE) fs.writeFileSync(process.env.FAKE_OC_ARGS_FILE, JSON.stringify({ argv, cwd: process.cwd() }));
+const session = argv[argv.indexOf("--session") + 1] || "ses_branch";
+const ev = (type, part) => process.stdout.write(JSON.stringify({ type, sessionID: session, part: { sessionID: session, messageID: "m", ...part } }) + "\\n");
+// Simulate the bug: the worker creates and switches to its own branch instead of the worktree branch.
+try { spawnSync("git", ["-C", process.cwd(), "checkout", "-b", ${JSON.stringify(branch)}], { stdio: "pipe", encoding: "utf8", timeout: 10000 }); } catch {}
+ev("text", { type: "text", text: ${JSON.stringify("RESULT: DONE\\nswitched branch\n")} });
+ev("step_finish", { type: "step-finish", cost: 0.001 });
+process.exit(0);
+`);
+  return fake;
+}
+
+test("branch switch: writer worker finishes on a different branch than it started -> branch-switched, status 5", () => {
+  const repo = tmp(); const artDir = tmp(); CLEAN.push(repo, artDir);
+  const head = gitRepo(repo);
+  const headBefore = head();
+  const branchBefore = spawnSync("git", ["-C", repo, "rev-parse", "--abbrev-ref", "HEAD"], { encoding: "utf8" }).stdout.trim();
+  const mandate = path.join(artDir, "mandate.md");
+  fs.writeFileSync(mandate, "Do the work.");
+  const out = path.join(artDir, "out", "worker-r1.md");
+  const argsFile = path.join(artDir, "args.json");
+  const fake = branchSwitchFake(artDir);
+  const r = spawnSync(process.execPath, [BIN, "--agent", "worker", "--dir", repo, "--prompt", mandate, "--out", out], {
+    env: { ...process.env, OPENCODE_BIN: fake, ORCH_NO_PROCTREE: "1", ORCH_HOME: artDir, FAKE_OC_ARGS_FILE: argsFile },
+    encoding: "utf8",
+    timeout: 30000,
+  });
+  assert.equal(r.status, 5, "branch switch exits 5: " + r.stdout + r.stderr);
+  const receipt = JSON.parse(r.stdout.trim());
+  assert.equal(receipt.exit, "branch-switched", "exit branch-switched: " + r.stdout);
+  assert.equal(receipt.stall, "branch-switched", "stall branch-switched: " + r.stdout);
+  assert.ok(receipt.errors.some((e) => /^branch-switched:/.test(e)), "error line names it: " + JSON.stringify(receipt.errors));
+  assert.ok(receipt.errors.some((e) => e.includes(branchBefore) && e.includes("feat/switch-test")), "error names both branches: " + JSON.stringify(receipt.errors));
+  assert.equal(workerOutcome(receipt), "error", "workerOutcome error: " + r.stdout);
+  // oc-worker never switches it back: the branch stays feat/switch-test
+  const branchAfter = spawnSync("git", ["-C", repo, "rev-parse", "--abbrev-ref", "HEAD"], { encoding: "utf8" }).stdout.trim();
+  assert.equal(branchAfter, "feat/switch-test", "oc-worker did not switch the branch back: " + branchAfter);
 });
 
 // ── grace (worker-done-detection) ──────────────────────────────────────────
