@@ -654,6 +654,65 @@ test("doCritic pages critic-spawn-failed when the spawn never queues (and retrie
   }
 });
 
+// Subscription-first (the default): the -alt retry heads with the subscription critic of the OTHER family than
+// the writer, and never repeats the agent that just failed.
+for (const [writer, head] of [["cc-worker", "codex-critic"], ["codex-worker", "cc-critic"]]) {
+  test(`subscription-first critic -alt retry after a ${writer} writer heads with ${head}`, { skip: process.platform === "win32" ? "POSIX stub" : false }, async () => {
+    const h = home();
+    mkStream(h);
+    mkTicket(h);
+    const runDir = path.join(h, "reports", "t1");
+    const out = path.join(runDir, "worker-r1.md");
+    fs.writeFileSync(out, "done\n");
+    const argvLog = path.join(h, "argv.log");
+    const stub = path.join(h, "stub-oc-worker.mjs");
+    fs.writeFileSync(stub, `import fs from "node:fs"; fs.appendFileSync(${JSON.stringify(argvLog)}, JSON.stringify(process.argv.slice(2)) + "\\n");\n`);
+    inHome(h, () => {
+      appendEvent("m6a", evQ("t1/worker-r1", out, path.join(runDir, "ticket.json"), writer));
+      appendEvent("m6a", evDone("t1/worker-r1", out, writer));
+    });
+    const keys = ["ORCH_NO_NOTIFY", "ORCH_AWAIT_QUEUED_MS", "ORCH_OC_WORKER", "ORCH_SUBSCRIPTION_FIRST"];
+    const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+    Object.assign(process.env, { ORCH_NO_NOTIFY: "1", ORCH_AWAIT_QUEUED_MS: "300", ORCH_OC_WORKER: stub, ORCH_SUBSCRIPTION_FIRST: "1" });
+    const desk = await import(`../bin/desk.mjs?subfirst=${writer}-${Date.now()}`);
+    const waitArgv = async (n) => {
+      for (let i = 0; i < 50; i++) {
+        try {
+          const lines = fs.readFileSync(argvLog, "utf8").trim().split("\n");
+          if (lines.length >= n) return lines.map((l) => JSON.parse(l));
+        } catch {}
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      return [];
+    };
+    try {
+      await inHome(h, async () => await desk.handleEvent("m6a", "run:t1/worker-r1:done", undefined));
+      const [critic] = await waitArgv(1);
+      assert.equal(critic[critic.indexOf("--writer") + 1], writer, JSON.stringify(critic));
+      // The critic (the cross-family head) ran and failed with no verdict.
+      const findings = path.join(runDir, "findings-r1.md");
+      fs.writeFileSync(findings, "no verdict here\n");
+      inHome(h, () => {
+        appendEvent("m6a", evQ("t1/findings-r1", findings, path.join(runDir, "ticket.json"), head));
+        appendEvent("m6a", evDone("t1/findings-r1", findings, head));
+      });
+      await inHome(h, async () => await desk.handleEvent("m6a", "run:t1/findings-r1:done", undefined));
+      const alt = (await waitArgv(2))[1];
+      assert.ok(alt, "the critic retry was spawned");
+      const chain = [alt[alt.indexOf("--agent") + 1], ...alt[alt.indexOf("--fallback") + 1].split(",")];
+      assert.ok(!chain.includes(head), `the failed ${head} is not retried: ${chain}`);
+      const other = head === "cc-critic" ? "codex-critic" : "cc-critic";
+      assert.equal(chain[0], other, `the other subscription critic heads the retry: ${chain}`);
+      assert.equal(alt[alt.indexOf("--out") + 1], path.join(runDir, "findings-r1-alt.md"));
+    } finally {
+      for (const k of keys) {
+        if (saved[k] === undefined) delete process.env[k];
+        else process.env[k] = saved[k];
+      }
+    }
+  });
+}
+
 // The daemon's critic spawns must carry --stream, or oc-worker writes no queued/run-done event and the desk pages
 // critic-spawn-failed for a running critic and never sees its verdict (findings 7, plan-desk-daemon-errors).
 test("doCritic and the critic retry spawn oc-worker with --stream <stream>", { skip: process.platform === "win32" ? "POSIX stub" : false }, async () => {
@@ -671,7 +730,7 @@ test("doCritic and the critic retry spawn oc-worker with --stream <stream>", { s
     appendEvent("m6a", evDone("t1/worker-r1", out));
   });
   // These assert the OpenCode retry chain, so they run under the rollback switch. The subscription-first critic
-  // dispatch (cc-critic / codex-critic heads, --writer) is covered in desk-cc-critic.test.mjs.
+  // dispatch is in desk-cc-critic.test.mjs, and the subscription-first -alt retry in the test after these.
   const keys = ["ORCH_NO_NOTIFY", "ORCH_AWAIT_QUEUED_MS", "ORCH_OC_WORKER", "ORCH_SUBSCRIPTION_FIRST"];
   const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
   Object.assign(process.env, { ORCH_NO_NOTIFY: "1", ORCH_AWAIT_QUEUED_MS: "300", ORCH_OC_WORKER: stub, ORCH_SUBSCRIPTION_FIRST: "0" });
@@ -741,7 +800,7 @@ test("critic retry after a failed critic-nvidia run spawns critic first", { skip
   const stub = path.join(h, "stub-oc-worker.mjs");
   fs.writeFileSync(stub, `import fs from "node:fs"; fs.appendFileSync(${JSON.stringify(argvLog)}, JSON.stringify(process.argv.slice(2)) + "\\n");\n`);
   // These assert the OpenCode retry chain, so they run under the rollback switch. The subscription-first critic
-  // dispatch (cc-critic / codex-critic heads, --writer) is covered in desk-cc-critic.test.mjs.
+  // dispatch is in desk-cc-critic.test.mjs, and the subscription-first -alt retry in the test after these.
   const keys = ["ORCH_NO_NOTIFY", "ORCH_AWAIT_QUEUED_MS", "ORCH_OC_WORKER", "ORCH_SUBSCRIPTION_FIRST"];
   const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
   Object.assign(process.env, { ORCH_NO_NOTIFY: "1", ORCH_AWAIT_QUEUED_MS: "300", ORCH_OC_WORKER: stub, ORCH_SUBSCRIPTION_FIRST: "0" });
