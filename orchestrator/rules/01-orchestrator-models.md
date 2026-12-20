@@ -167,7 +167,7 @@ Orchestrator writes the ticket + Mandate → **worker** codes in the ticket work
      adds it to ~/.claude/settings.json.
      Resume a subscription thread with `--agent <receipt agent> --session <id>`. The desk excludes a failed reviewer when retrying.
 
-   **Go pace** remains a forecast for subscription-first auto. The OpenCode-only profile and rollback mode retain the optional Go tail reorder for worker and worker-strong. Subscription heads stay in place.
+   **Go pacing** is shadow-only for auto role launches under subscription-first, even when Go mode is set to `on`. The OpenCode-only profile and rollback mode retain the optional Go tail reorder for worker and worker-strong. Subscription heads stay in place.
 
   5. **Revision rounds stay on the same agent and session (`--session`).** Switch to the next stronger
      pool only after 2 rounds on one model. This replaces "round 2+ goes paid".

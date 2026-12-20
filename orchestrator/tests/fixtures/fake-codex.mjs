@@ -2,7 +2,13 @@ import fs from "node:fs";
 const args = process.argv.slice(2);
 const send = event => console.log(JSON.stringify(event));
 if (process.env.FAKE_CODEX_ARGS) fs.writeFileSync(process.env.FAKE_CODEX_ARGS, JSON.stringify(args));
-send({ type: "thread.started", thread_id: args[1] === "resume" ? args[2] : "thread-1" });
+const resume = args.indexOf("resume");
+if (resume >= 0 && args.slice(resume + 1).some(arg => arg === "-C" || arg === "-s")) {
+  throw new Error("-C and -s belong before resume");
+}
+send({ type: "thread.started", thread_id: resume >= 0 ? args.at(-2) : "thread-1" });
+if (process.env.FAKE_CODEX_WRITE) fs.writeFileSync(process.env.FAKE_CODEX_WRITE, "fake edit\n");
+if (process.env.FAKE_CODEX_HANG) await new Promise(resolve => setTimeout(resolve, 15000));
 if (process.env.FAKE_CODEX_ERROR) {
   send({ type: "turn.failed", error: { message: process.env.FAKE_CODEX_ERROR } });
   process.exitCode = 1;

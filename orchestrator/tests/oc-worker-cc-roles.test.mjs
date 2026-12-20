@@ -539,3 +539,17 @@ test("a responding Kaggle box stays behind subscription heads", async () => {
     assert.deepEqual(withKaggleAgent(role, chain, true), [...chain.slice(0, 2), role + "-kaggle", ...CHAINS[role]]);
   }
 });
+
+test("rollback with Kaggle up restores the original worker and critic positions", async t => {
+  const { withKaggleAgent, chainFor } = await import("../bin/chains.mjs");
+  const { paceChain } = await import("../bin/pace-read.mjs");
+  const prior = process.env.ORCH_SUBSCRIPTION_FIRST;
+  t.after(() => {
+    if (prior == null) delete process.env.ORCH_SUBSCRIPTION_FIRST;
+    else process.env.ORCH_SUBSCRIPTION_FIRST = prior;
+  });
+  process.env.ORCH_SUBSCRIPTION_FIRST = "0";
+  const up = role => withKaggleAgent(role, paceChain(role, chainFor(role), { state: "under" }), true);
+  assert.deepEqual(up("worker"), ["worker-kaggle", "cc-worker", "worker-nvidia", "worker-qwen4-free", "worker", "worker-free"]);
+  assert.deepEqual(up("critic"), ["cc-critic", "critic-kaggle", ...chainFor("critic")]);
+});

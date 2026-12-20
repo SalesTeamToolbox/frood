@@ -72,6 +72,10 @@ export function withKaggleAgent(role, chain, up) {
   const agent = KAGGLE_AGENTS[role];
   if (!up || !agent) return base;
   const rest = base.filter((a) => a !== agent);
+  if (!subscriptionFirst()) {
+    rest.splice(role === "worker" ? 0 : 1, 0, agent);
+    return rest;
+  }
   const firstOpen = rest.findIndex(a => !/^(cc|codex)-/.test(a));
   const index = firstOpen < 0 ? rest.length : Math.max(firstOpen, role === "critic" ? 1 : 0);
   rest.splice(index, 0, agent);

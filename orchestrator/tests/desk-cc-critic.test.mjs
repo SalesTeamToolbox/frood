@@ -53,10 +53,10 @@ async function withEnv(vars, fn) {
 
 function gitRepo() {
   const dir = tmp("orch-ccc-git-");
-  const g = (...args) => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", timeout: 20000 }).trim();
+  const env = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid",
+    GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" };
+  const g = (...args) => execFileSync("git", ["-C", dir, ...args], { env, encoding: "utf8", timeout: 20000, stdio: ["ignore", "pipe", "pipe"] }).trim();
   g("init", "-q", "-b", "main");
-  g("config", "user.email", "t@example.invalid");
-  g("config", "user.name", "t");
   fs.writeFileSync(path.join(dir, "a.txt"), "a\n");
   g("add", "a.txt");
   g("commit", "-q", "-m", "base");
@@ -171,4 +171,36 @@ for (const [label, model] of [["empty", ""], ["agent-default", "(agent default)"
 test("desk free-ness: a *-free OpenCode critic is still free; an unknown agent with no model is still free", async () => {
   assert.equal((await verdictWithReceipt("oc-free", { agent: "critic-free", model: "" })).effective, "APPROVED_FREE");
   assert.equal((await verdictWithReceipt("oc-unknown", { agent: "critic-nopin", model: "(agent default)" })).effective, "APPROVED_FREE");
+});
+
+test("desk verdict treats a Codex receipt as paid before model lookup", async () => {
+  const v = await verdictWithReceipt("codex", { agent: "codex-critic", model: "(agent default)" });
+  assert.equal(v.effective, "APPROVED");
+});
+
+test("desk spawns a critic with --writer from the finished receipt", { timeout: 20000 }, async () => {
+  const s = setup("codex-writer");
+  const out = path.join(s.runDir, "worker-r1.md");
+  const run = "t1/worker-r1";
+  fs.writeFileSync(out + ".receipt.json", JSON.stringify({ agent: "codex-worker-strong" }));
+  await inHome(s.h, () => {
+    appendEvent(s.name, evQ(run, out, s.ticket, "cc-worker"));
+    appendEvent(s.name, evDone(run, out, "cc-worker"));
+  });
+  const stub = path.join(s.h, "record-critic.mjs");
+  const log = path.join(s.h, "argv.json");
+  fs.writeFileSync(stub, `import fs from "node:fs";
+import { appendEvent } from ${JSON.stringify(new URL("../bin/handoff.mjs", import.meta.url).href)};
+const args = process.argv.slice(2);
+fs.writeFileSync(${JSON.stringify(log)}, JSON.stringify(args));
+const run = "t1/findings-r1";
+appendEvent(args[args.indexOf("--stream") + 1], { kind: "queued", key: "run:" + run + ":queued", run,
+  out: args[args.indexOf("--out") + 1], agent: "cc-critic", pid: process.pid, ticket: ${JSON.stringify(s.ticket)} });
+`);
+  await withEnv({ HOME: s.h, ORCH_NO_NOTIFY: "1", ORCH_AWAIT_QUEUED_MS: "5000", ORCH_OC_WORKER: stub }, async () => {
+    const desk = await import("../bin/desk.mjs?writer-test");
+    const result = await inHome(s.h, () => desk.handleEvent(s.name, "run:" + run + ":done"));
+    assert.equal(result.outcome, "critic", JSON.stringify(result));
+    assert.deepEqual(JSON.parse(fs.readFileSync(log)).slice(0, 4), ["--role", "critic", "--writer", "codex-worker-strong"]);
+  });
 });

@@ -3,25 +3,41 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { workerOutcome } from "../bin/outcome.mjs";
+import { capReader } from "../bin/oc-worker.mjs";
+import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-function run(t, flags, extra = {}) {
+function run(t, flags, extra = {}, { repo = false, refuse = false, status = 0 } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "codex-test-"));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const config = path.join(home, ".config", "orchestrator");
   fs.mkdirSync(config, { recursive: true });
   fs.writeFileSync(path.join(config, "usage-limits.json"), JSON.stringify({ codex: { models: { "codex-worker-strong": "custom" } } }));
-  const prompt = path.join(home, "prompt.md"), out = path.join(home, "out.md");
+  const prompt = path.join(home, "prompt.md"), out = path.join(home, "worker-r2.md");
   fs.writeFileSync(prompt, "Test work");
   const env = { ...process.env, HOME: home, ORCH_HOME: home, ORCH_NO_PROCTREE: "1", ORCH_NO_KAGGLE: "1",
+    GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.test",
+    GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.test",
     ORCH_CODEX_BIN: path.join(here, "fixtures/fake-codex.mjs"), FAKE_CODEX_ARGS: path.join(home, "args.json"),
     ORCH_CLAUDE_BIN: path.join(here, "fixtures/fake-claude.mjs"), OPENCODE_BIN: path.join(here, "fixtures/fake-opencode.mjs"), ...extra };
-  const r = spawnSync(process.execPath, [path.join(here, "../bin/oc-worker.mjs"), ...flags, "--no-detach", "--dir", home, "--prompt", prompt, "--out", out],
+  const dir = repo ? path.join(home, "wt") : home;
+  const git = (...args) => execFileSync("git", args, { env, cwd: home, encoding: "utf8", timeout: 15000, stdio: ["ignore", "pipe", "pipe"] }).trim();
+  const wt = (...args) => git("-C", dir, ...args);
+  let before;
+  if (repo) {
+    git("init", "-q", "-b", "main", "base");
+    git("-C", "base", "commit", "--allow-empty", "-m", "initial");
+    git("-C", "base", "worktree", "add", "-b", "ticket", dir);
+    before = wt("rev-parse", "HEAD");
+    fs.writeFileSync(path.join(home, "ticket.json"), JSON.stringify({ ticket: "sample" }));
+    if (refuse) fs.writeFileSync(path.join(home, "base/.git/hooks/pre-commit"), "#!/bin/sh\necho 'fixture refused' >&2\nexit 1\n", { mode: 0o755 });
+  }
+  const r = spawnSync(process.execPath, [path.join(here, "../bin/oc-worker.mjs"), ...flags, "--no-detach", "--dir", dir, "--prompt", prompt, "--out", out],
     { env, timeout: 30000, encoding: "utf8" });
-  assert.equal(r.status, 0, r.stderr + r.stdout);
-  return { receipt: JSON.parse(r.stdout), args: JSON.parse(fs.readFileSync(env.FAKE_CODEX_ARGS)), home, config, out };
+  assert.equal(r.status, status, r.stderr + r.stdout);
+  return { before, wt, receipt: JSON.parse(r.stdout), args: JSON.parse(fs.readFileSync(env.FAKE_CODEX_ARGS)), home, config, out };
 }
 
 test("Codex workspace, default model, final message, usage and thread", t => {
@@ -38,7 +54,9 @@ test("Codex workspace, default model, final message, usage and thread", t => {
 });
 test("Codex resumes its thread and honors a model pin", t => {
   const { args, receipt } = run(t, ["--agent", "codex-worker-strong", "--session", "my-thread"]);
-  assert.deepEqual(args.slice(0, 3), ["exec", "resume", "my-thread"]);
+  assert.deepEqual(args.slice(0, 8), ["exec", "-C", path.dirname(receipt.out), "-s", "workspace-write", "resume", "--json", "--skip-git-repo-check"]);
+  assert.equal(args.at(-2), "my-thread");
+  assert.equal(receipt.session, "my-thread");
   assert.equal(args[args.indexOf("-m") + 1], "custom");
   assert.equal(receipt.model, "custom");
 });
@@ -60,4 +78,69 @@ for (const failure of [{ FAKE_CODEX_ERROR: "You've hit your usage limit" }, { FA
 test("the critic CLI accepts a Claude writer hint and selects Codex", t => {
   const { receipt } = run(t, ["--role", "critic", "--writer", "cc-worker"]);
   assert.equal(receipt.agent, "codex-critic");
+});
+
+for (const timeout of [false, true]) {
+  test(`Codex writer commits scratch worktree on ${timeout ? "timeout" : "DONE"}`, t => {
+    const flags = timeout ? ["--agent", "codex-worker-strong", "--timeout-min", "0.03", "--grace-min", "0", "--resume", "0"] : ["--agent", "codex-worker"];
+    const { before, wt, receipt, out } = run(t, flags, { FAKE_CODEX_WRITE: "edit.txt", FAKE_CODEX_HANG: timeout ? "1" : "" },
+      { repo: true, status: timeout ? 4 : 0 });
+    const head = wt("rev-parse", "HEAD");
+    assert.notEqual(head, before);
+    assert.equal(wt("log", "-1", "--format=%s"), "sample: codex-worker r2");
+    assert.equal(wt("show", "HEAD:edit.txt"), "fake edit");
+    assert.equal(wt("status", "--porcelain"), "");
+    assert.equal(receipt.committed_by, "oc-worker");
+    assert.equal(receipt.commit_sha, head);
+    assert.equal(JSON.parse(fs.readFileSync(out + ".receipt.json")).commit_sha, head);
+    assert.equal(workerOutcome(receipt), timeout ? "timeout" : "done");
+  });
+}
+
+test("Codex critic leaves the scratch worktree and HEAD unchanged", t => {
+  const { before, wt, receipt } = run(t, ["--agent", "codex-critic"], { FAKE_CODEX_TEXT: "VERDICT: CHANGES_REQUESTED" }, { repo: true });
+  assert.equal(wt("rev-parse", "HEAD"), before);
+  assert.equal(wt("status", "--porcelain"), "");
+  assert.equal(receipt.committed_by, undefined);
+});
+
+test("normal hook refusal blocks a Codex commit", t => {
+  const { before, wt, receipt } = run(t, ["--agent", "codex-worker"], { FAKE_CODEX_WRITE: "edit.txt" }, { repo: true, refuse: true, status: 5 });
+  assert.equal(wt("rev-parse", "HEAD"), before);
+  assert.equal(receipt.committed_by, undefined);
+  assert.match(receipt.errors.join(" "), /fixture refused/);
+  assert.equal(workerOutcome(receipt), "blocked");
+});
+
+test("Codex slot caps use independent defaults and live settings", t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "codex-slots-"));
+  const previous = process.env.ORCH_HOME;
+  t.after(() => {
+    if (previous === undefined) delete process.env.ORCH_HOME; else process.env.ORCH_HOME = previous;
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  process.env.ORCH_HOME = home;
+  const config = path.join(home, ".config/orchestrator");
+  fs.mkdirSync(config, { recursive: true });
+  const write = codex => fs.writeFileSync(path.join(config, "usage-limits.json"), JSON.stringify({ cc: { max_workers: 7, max_readers: 8 }, codex }));
+  const workers = capReader("max_workers", 1, "codex"), readers = capReader("max_readers", 1, "codex");
+  write({});
+  assert.deepEqual([workers(), readers()], [1, 1]);
+  write({ max_workers: 3, max_readers: 2 });
+  assert.deepEqual([workers(), readers()], [3, 2]);
+});
+
+test("a Codex DONE without edits still trips done-no-commit", t => {
+  const { before, wt, receipt } = run(t, ["--agent", "codex-worker"], {}, { repo: true, status: 5 });
+  assert.equal(receipt.exit, "done-no-commit");
+  assert.equal(wt("rev-parse", "HEAD"), before);
+  assert.equal(receipt.commit_sha, undefined);
+});
+
+test("a blocked Codex writer leaves its edits uncommitted", t => {
+  const { before, wt, receipt } = run(t, ["--agent", "codex-worker"],
+    { FAKE_CODEX_WRITE: "edit.txt", FAKE_CODEX_TEXT: "RESULT: BLOCKED: missing input" }, { repo: true });
+  assert.equal(workerOutcome(receipt), "blocked");
+  assert.equal(wt("rev-parse", "HEAD"), before);
+  assert.equal(wt("status", "--porcelain"), "?? edit.txt");
 });

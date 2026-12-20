@@ -128,6 +128,8 @@
 // - codex-worker, codex-worker-strong and codex-critic run ORCH_CODEX_BIN (default codex) exec --json.
 //   codex.models in usage-limits.json defaults to null per role (CLI default). Writers use workspace-write,
 //   critics read-only. Thread IDs resume on the same agent. Only usage metadata goes to codex-usage.jsonl.
+//   codex.max_workers and codex.max_readers each default to one independently of Claude. After DONE or
+//   timeout the supervisor commits a writer's changes with normal hooks and records committed_by and commit_sha.
 // - --agent cc-worker | cc-worker-strong | cc-critic | cc-senior (any key of `cc.models`): the backend is headless
 //   Claude Code, not OpenCode. The cc agents are the keys of `cc.models` in usage-limits.json merged over the default
 //   {"cc-worker":"sonnet","cc-worker-strong":"sonnet","cc-critic":"sonnet","cc-senior":"opus"} (only "cc-" keys count;
@@ -655,7 +657,7 @@ let loadLimitsFn = null, orchDir;
 try {
   ({ loadLimits: loadLimitsFn, orchDir } = await import("./usage.mjs"));
 } catch {}
-const ccLimit = (key, section = "cc") => {
+const subscriptionLimit = (key, section = "cc") => {
   try {
     const l = loadLimitsFn ? loadLimitsFn() : null;
     return l?.[section]?.[key] ?? l?.[`${section}.${key}`];
@@ -669,7 +671,7 @@ const isCodexAgent = agent => Object.hasOwn(CODEX_MODELS_DEFAULT, agent);
 function modelFor(agent, a, override) {
   if (override) return override;
   if (isCodexAgent(agent)) {
-    const configured = ccLimit("models", "codex")?.[agent];
+    const configured = subscriptionLimit("models", "codex")?.[agent];
     return (typeof configured === "string" && configured.trim()) || "codex-default";
   }
   return isCcAgent(agent) ? ccModelFor(agent, a) : agentModel(agent);
@@ -687,7 +689,7 @@ function codexBin() {
 export const CC_MODELS_DEFAULT = Object.freeze({ "cc-worker": "sonnet", "cc-worker-strong": "sonnet", "cc-critic": "sonnet", "cc-senior": "opus" });
 export function ccModels() {
   const merged = { ...CC_MODELS_DEFAULT };
-  const m = ccLimit("models");
+  const m = subscriptionLimit("models");
   if (m && typeof m === "object" && !Array.isArray(m)) {
     for (const [k, v] of Object.entries(m)) if (isCcPool(k) && typeof v === "string" && v.trim()) merged[k] = v.trim();
   }
@@ -720,17 +722,17 @@ export function claudeBin() {
   return { cmd: env || "claude", shell: false };
 }
 
-// `cc.<key>` from usage-limits.json (e.g. max_workers, max_readers): a positive integer, else `dflt`.
+// `cc.<key>` or `codex.<key>` from usage-limits.json (e.g. max_workers, max_readers): a positive integer, else `dflt`.
 // Returns a synchronous cap reader (acquireProviderSlot asks it at every poll, so an edited file takes effect).
-export function capReader(key, dflt = 1) {
+export function capReader(key, dflt = 1, section = "cc") {
   return () => {
-    const n = Number(ccLimit(key));
+    const n = Number(subscriptionLimit(key, section));
     return Number.isInteger(n) && n >= 1 ? n : dflt;
   };
 }
 // `cc.reader_wait_min` (default 10): how long a cc reader waits for `ccread` before its chain moves on.
-export function ccReaderWaitMin() {
-  const n = Number(ccLimit("reader_wait_min"));
+export function ccReaderWaitMin(section = "cc") {
+  const n = Number(subscriptionLimit("reader_wait_min", section));
   return Number.isFinite(n) && n > 0 ? n : 10;
 }
 // A cc reader gave up waiting for its `ccread` slot: runChain skips to the next agent (no attempt used).
@@ -2142,10 +2144,11 @@ export async function runWorker(a) {
     if (isCc || codex) {
       const reader = READONLY_AGENT_RE.test(a.agent);
       const slot = codex ? (reader ? "codexread" : "codex") : ccSlotKey(a.agent);
-      const waitMin = reader ? ccReaderWaitMin() : null;
+      const section = codex ? "codex" : "cc";
+      const waitMin = reader ? ccReaderWaitMin(section) : null;
       const deadline = reader ? Date.now() + waitMin * 60000 : Infinity;
       try {
-        providerSlot = await acquireProviderSlot(slot, reader ? capReader("max_readers", 1) : capReader("max_workers", 1), {
+        providerSlot = await acquireProviderSlot(slot, capReader(reader ? "max_readers" : "max_workers", 1, section), {
           pollMs: Number(process.env.ORCH_CC_POLL_MS) || 3000,
           deadline,
           pid: process.pid,
@@ -2153,7 +2156,7 @@ export async function runWorker(a) {
           onWait: announceWait,
         });
       } catch (e) {
-        if (reader && Date.now() > deadline) throw new CcSlotTimeout(`cc-slot-timeout: ${a.agent} waited ${waitMin} min for a ccread slot`);
+        if (reader && Date.now() > deadline) throw new CcSlotTimeout(`cc-slot-timeout: ${a.agent} waited ${waitMin} min for a ${slot} slot`);
         throw e;
       }
       queuedMs += providerSlot.waitedSince != null ? Date.now() - providerSlot.waitedSince : 0;
@@ -2270,10 +2273,12 @@ export async function runWorker(a) {
   const base = promptText + reportLine + FOOTER + readonlyFooter + visionFooter + fenceFooter + smallEditFooter;
   const cliFor = (session, message) => {
     if (codex) {
-      const resume = session ? ["resume", session] : [];
+      const workspace = ["-C", dir, "-s", READONLY_AGENT_RE.test(a.agent) ? "read-only" : "workspace-write"];
+      const options = ["--json", "--skip-git-repo-check"];
       const pin = model === "codex-default" ? [] : ["-m", model];
-      return ["exec", ...resume, "--json", "--skip-git-repo-check", "-C", dir,
-        "-s", READONLY_AGENT_RE.test(a.agent) ? "read-only" : "workspace-write", ...pin, safe(message)];
+      // resume accepts the session and prompt, but -C and -s belong to exec.
+      if (session) return ["exec", ...workspace, "resume", ...options, ...pin, session, safe(message)];
+      return ["exec", ...options, ...workspace, ...pin, safe(message)];
     }
     if (isCc) {
       // The prompt comes right after -p: --tools and --allowedTools are variadic and would swallow a later positional.
@@ -2783,28 +2788,34 @@ export async function runWorker(a) {
       }
     }
     errors.push(...guardErrors);
-    // done-no-commit: a writer worker's clean RESULT: DONE that left HEAD unchanged and the tree clean.
-    // runChain breaks on a clean finish (no fallback hop, no pool-health down-mark); workerOutcome maps it to
-    // "error", so desk.mjs escalates it as `worker-error` — never resumed, never sent to a critic.
-    if (!receiptExitOverride && !killReason && code === 0 && isWriterWorkerAgent(a.agent, a.role)) {
-      const finalText = sum.final || "";
-      const firstLine = (finalText.split("\n").find((l) => l.trim()) || "").slice(0, 200);
-      let verdictText = statusLine(finalText);
-      if (!verdictText && a.report) verdictText = statusLine(readText(path.resolve(dir, a.report)));
-      verdictText = String(verdictText || "").trim();
-      // workerStatusLine rules: the verdict wins when it starts RESULT:, else first_line.
-      const doneLine = /^RESULT:/.test(verdictText) ? verdictText : firstLine;
-      if (doneLine.startsWith("RESULT: DONE")) {
-        const headAfter = gitOut(dir, ["rev-parse", "HEAD"]);
-        const tree = gitOut(dir, ["status", "--porcelain"]);
-        const clean = tree === "" || tree === "(clean)";
-        const headReal = wtHeadBefore != null && wtHeadBefore !== "(git unavailable)";
-        const headSame = headReal && headAfter !== "(git unavailable)" && headAfter === wtHeadBefore;
-        if (headReal && headSame && clean) {
-          receiptExitOverride = "done-no-commit";
-          stall = "done-no-commit";
-          errors.push(`done-no-commit: RESULT: DONE but HEAD unchanged (${headAfter}) and tree clean`);
-        }
+    const writer = isWriterWorkerAgent(a.agent, a.role);
+    const firstLine = (sum.final.split("\n").find(l => l.trim()) || "").slice(0, 200);
+    let verdict = statusLine(sum.final) || (a.report ? statusLine(readText(path.resolve(a.report))) : "") || null;
+    const done = !killReason && code === 0 && (/^RESULT:/.test(verdict) ? verdict : firstLine).startsWith("RESULT: DONE");
+    // The Codex sandbox cannot update the worktree index. Checkpoint timeouts without
+    // promoting partial work to landed, and never retry or re-pool a rejected commit.
+    let commitSha;
+    if (!receiptExitOverride && codex && writer && (done || killReason === "timeout")) {
+      try {
+        commitSha = commitCodexWork(dir, out, a);
+      } catch (e) {
+        receiptExitOverride = "blocked";
+        verdict = "RESULT: BLOCKED: oc-worker could not commit Codex work";
+        errors.push(String(e.stderr || e.message).trim());
+        classifyErrors = [];
+      }
+    }
+    // A done writer with the same HEAD and a clean tree has nothing to review.
+    if (!receiptExitOverride && writer && done) {
+      const headAfter = gitOut(dir, ["rev-parse", "HEAD"]);
+      const tree = gitOut(dir, ["status", "--porcelain"]);
+      const clean = tree === "" || tree === "(clean)";
+      const headReal = wtHeadBefore != null && wtHeadBefore !== "(git unavailable)";
+      const headSame = headReal && headAfter !== "(git unavailable)" && headAfter === wtHeadBefore;
+      if (headReal && headSame && clean) {
+        receiptExitOverride = "done-no-commit";
+        stall = "done-no-commit";
+        errors.push(`done-no-commit: RESULT: DONE but HEAD unchanged (${headAfter}) and tree clean`);
       }
     }
     const readonlyViolation = tampered.length > 0 || worktreeChanged !== null;
@@ -2821,9 +2832,9 @@ export async function runWorker(a) {
       seconds: Math.round((Date.now() - started) / 1000),
       tokens,
       cost: Number(cost.toFixed(6)),
-      first_line: (sum.final.split("\n").find((l) => l.trim()) || "").slice(0, 200),
-      // The verdict, wherever the agent put it: final message first, then the --report file.
-      verdict: statusLine(sum.final) || (a.report ? statusLine(readText(path.resolve(a.report))) : "") || null,
+      first_line: receiptExitOverride === "blocked" ? verdict : firstLine,
+      verdict,
+      ...(commitSha ? { committed_by: "oc-worker", commit_sha: commitSha } : {}),
       out: sum.final || (killReason && all.trim()) ? out : null,
       partial: Boolean(killReason && all.trim()),
       errors,
@@ -2866,11 +2877,11 @@ export async function runWorker(a) {
     receipt.status = killedBySignal ? sig.code : killReason ? 4 : code ? 5 : sum.final ? 0 : 3;
     // A run with at least one completed escaped write is a failed run (non-zero
     // exit) so the desk escalates instead of sending it to a critic. Status 5 is
-    // set only when the receipt exit is escaped-worktree (a completed write);
+    // set for escaped-worktree (a completed write), blocked and done-no-commit;
     // an attempted-only escape (path recorded, no completed write) leaves exit
     // and status unchanged — it is a warning, not a failure.
     if (receipt.exit === "escaped-worktree" && !killedBySignal) receipt.status = 5;
-    if (receipt.exit === "done-no-commit" && !killedBySignal) receipt.status = 5;
+    if ((receipt.exit === "done-no-commit" || receipt.exit === "blocked") && !killedBySignal) receipt.status = 5;
     return receipt;
   } finally {
     clearInterval(kickTimer);
@@ -2898,6 +2909,26 @@ function fileSha(p) {
 function installedState(d) {
   if (process.env.ORCH_TEST_GUARD_FAULT) throw new Error("injected guard fault"); // test hook: simulate install.diff() failing
   return new Map(d.changes.map((c) => [c.target, fileSha(c.target)]));
+}
+
+// Run in the supervisor, with normal Git hooks and inherited author identity.
+// Do not stage the launcher’s output or report when they live inside the worktree.
+function commitCodexWork(dir, out, a) {
+  if (!fs.existsSync(path.join(dir, ".git"))) return; // scratch, non-repository launch
+  const git = (...args) => execFileSync("git", args, {
+    cwd: dir, encoding: "utf8", timeout: 120000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+  const paths = ["."];
+  for (const file of [out, out + ".events.jsonl", out + ".receipt.json", out + ".detached.log", out + ".detached.out", a.report]) {
+    if (!file) continue;
+    const rel = path.relative(dir, path.resolve(file));
+    if (rel && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel)) paths.push(`:(exclude,literal)${rel}`);
+  }
+  if (!git("status", "--porcelain", "--untracked-files=normal", "--", ...paths)) return;
+  const round = path.basename(out).match(/-r(\d+)\b/)?.[1] ?? "1";
+  git("add", "-A", "--", ...paths);
+  git("commit", "-m", `${a.ticket || ticketIdOf(out)}: codex-worker r${round}`);
+  return git("rev-parse", "HEAD");
 }
 
 function gitOut(dir, argv) {

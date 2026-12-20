@@ -55,12 +55,12 @@ export function readCodexPace(now = Date.now()) {
     if (!sample) return unknown("no rate limits");
     const { at, limits } = sample;
     if (now - at > 6 * HOUR) return unknown("stale rate limits");
-    const primary = limits.primary?.used_percent;
+    const primary = millis(limits.primary?.resets_at) <= now ? null : limits.primary?.used_percent;
     const weekly = limits.secondary?.used_percent;
     const reset = millis(limits.secondary?.resets_at);
     const window = (limits.secondary?.window_minutes ?? 10080) * 60000;
     const elapsed = window - (reset - at);
-    const projected = Number.isFinite(weekly) && elapsed > 0 && elapsed <= window ? weekly * window / elapsed : null;
+    const projected = Number.isFinite(weekly) && window > 0 && elapsed >= window * 0.05 && elapsed <= window ? weekly * window / elapsed : null;
     if (!Number.isFinite(primary) && projected === null) return unknown("missing windows");
     const state = primary >= 90 || projected > 100 ? "over" : "under";
     return { state, primary: primary ?? null, weekly: weekly ?? null, projected, at: new Date(at).toISOString() };

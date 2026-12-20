@@ -55,3 +55,26 @@ test("newer rollout beats capture, ignoring null payloads and incomplete lines",
     else assert.match(r.stdout.trim(), /^UNDER .+$/);
   }
 });
+
+test("expired primary no longer suppresses Codex while the sample is fresh", t => {
+  const { file } = fixture(t);
+  const primary = { used_percent: 95, resets_at: (now - hour) / 1000 };
+  const record = secondary => fs.writeFileSync(file, JSON.stringify({ at: now - 2 * hour, rate_limits: { primary, secondary } }));
+  record();
+  assert.equal(readCodexPace(now).state, "unknown");
+  record({ used_percent: 20, resets_at: (now + 82 * hour) / 1000 });
+  assert.equal(readCodexPace(now).state, "under");
+  assert.equal(readCodexPace(now).primary, null);
+});
+
+test("weekly projection starts at five percent elapsed", t => {
+  const { file } = fixture(t);
+  const sample = elapsed => {
+    const secondary = { used_percent: 6, resets_at: (now + 168 * hour - elapsed) / 1000 };
+    fs.writeFileSync(file, JSON.stringify({ at: now, rate_limits: { primary: { used_percent: 5 }, secondary } }));
+    return readCodexPace(now);
+  };
+  assert.equal(sample(hour).state, "under");
+  assert.equal(sample(168 * hour * 0.05 - 1000).projected, null);
+  assert.equal(sample(168 * hour * 0.05).state, "over");
+});

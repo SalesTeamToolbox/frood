@@ -616,7 +616,7 @@ function runProbe(h, env) {
   const log = path.join(h, "probes.log");
   const r = spawnSync(process.execPath, [BIN, "--models-file", (fs.writeFileSync(path.join(h, "models.txt"), Object.values(ALL).join("\n")), path.join(h, "models.txt")),
     "--auth-file", (fs.writeFileSync(path.join(h, "empty-auth.txt"), ""), path.join(h, "empty-auth.txt")), "--probe"], {
-    env: { ...process.env, ORCH_SUBSCRIPTION_FIRST: "0", ORCH_HOME: h, OPENCODE_DB: path.join(h, "oc.db"), OPENCODE_BIN: path.join(HERE, "fixtures", "fake-probe.mjs"), FAKE_PROBE_LOG: log, ...env }, encoding: "utf8",
+    env: { ...process.env, ORCH_SUBSCRIPTION_FIRST: "0", HOME: h, ORCH_HOME: h, OPENCODE_DB: path.join(h, "oc.db"), OPENCODE_BIN: path.join(HERE, "fixtures", "fake-probe.mjs"), FAKE_PROBE_LOG: log, ...env }, encoding: "utf8", timeout: 60000,
   });
   const probes = fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").filter(Boolean) : [];
   return { r, probes };
