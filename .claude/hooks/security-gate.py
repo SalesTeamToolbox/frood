@@ -26,6 +26,7 @@ import sys
 # security_config even when the cwd is the project root.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from hook_compat import edited_paths
 from security_config import SECURITY_FILES, is_security_file
 
 
@@ -60,19 +61,16 @@ def main():
     tool_name = event.get("tool_name", "")
     tool_input = event.get("tool_input", {})
 
-    # --- Write / Edit tools ---
-    if tool_name in ("Write", "Edit", "write", "edit"):
-        file_path = tool_input.get("file_path", "")
-        if not file_path:
-            sys.exit(0)
-
-        is_match, matched_path, description = is_security_file(file_path)
-        if is_match:
-            print(
-                f"[security-gate] BLOCKED: {file_path} ({description}) -- approve to continue",
-                file=sys.stderr,
-            )
-            sys.exit(2)
+    # --- Write / Edit / apply_patch tools ---
+    if tool_name in ("Write", "Edit", "write", "edit", "apply_patch"):
+        for path in edited_paths(event):
+            is_match, matched_path, description = is_security_file(path)
+            if is_match:
+                print(
+                    f"[security-gate] BLOCKED: {path} ({description}) -- approve to continue",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
 
         sys.exit(0)
 

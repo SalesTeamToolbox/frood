@@ -17,9 +17,16 @@ Hook protocol:
 """
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
+
+# Make sibling hook modules (e.g. hook_compat) importable when this hook is
+# run standalone by the harness, mirroring security-gate.py.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from hook_compat import edited_paths
 
 
 def is_cc_memory_file(file_path: str) -> bool:
@@ -73,13 +80,11 @@ def main():
         sys.exit(0)
 
     tool_name = event.get("tool_name", "")
-    if tool_name not in ("Write", "Edit"):
-        sys.exit(0)
-
-    tool_input = event.get("tool_input", {})
-    file_path = tool_input.get("file_path", "")
-
-    if not file_path or not is_cc_memory_file(file_path):
+    if tool_name in ("Write", "Edit"):
+        paths = [event.get("tool_input", {}).get("file_path", "") or ""]
+    elif tool_name == "apply_patch":
+        paths = edited_paths(event)
+    else:
         sys.exit(0)
 
     # Resolve worker path relative to this hook file
@@ -87,25 +92,31 @@ def main():
     if not worker.exists():
         sys.exit(0)
 
-    filename = Path(file_path).name
-
     # Spawn detached subprocess so CC Write tool is never blocked
     creation_flags = 0
     if sys.platform == "win32":
         creation_flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
 
-    try:
-        subprocess.Popen(
-            [sys.executable, str(worker), file_path],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            close_fds=(sys.platform != "win32"),
-            creationflags=creation_flags,
-        )
-        print(f"[frood-memory] Sync: embedding {filename} to Qdrant (background)", file=sys.stderr)
-    except Exception:
-        print(f"[frood-memory] Sync: failed to spawn worker for {filename}", file=sys.stderr)
+    for file_path in paths:
+        if not file_path or not is_cc_memory_file(file_path):
+            continue
+
+        filename = Path(file_path).name
+
+        try:
+            subprocess.Popen(
+                [sys.executable, str(worker), file_path],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=(sys.platform != "win32"),
+                creationflags=creation_flags,
+            )
+            print(
+                f"[frood-memory] Sync: embedding {filename} to Qdrant (background)", file=sys.stderr
+            )
+        except Exception:
+            print(f"[frood-memory] Sync: failed to spawn worker for {filename}", file=sys.stderr)
 
     sys.exit(0)
 

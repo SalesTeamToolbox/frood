@@ -1020,9 +1020,12 @@ def register_hooks(project_dir: str) -> None:
             matcher = reg["matcher"]
             timeout = reg["timeout"]
 
-            # Build the command string (Linux forward-slash convention)
+            # Build the command string (Linux forward-slash convention).
+            # Use a portable prefix so the hook also runs under harnesses
+            # (e.g. Codex) that do not set CLAUDE_PROJECT_DIR: cd falls back
+            # to the session cwd (".") when the variable is unset or empty.
             hook_rel = f".claude/hooks/{filename}"
-            command_str = f"cd {project_dir} && python {hook_rel}"
+            command_str = f'cd "${{CLAUDE_PROJECT_DIR:-.}}" && python {hook_rel}'
 
             pending.setdefault(event, {}).setdefault(matcher, []).append(
                 {"type": "command", "command": command_str, "timeout": timeout}
