@@ -541,6 +541,7 @@ sibling traps: oc-worker cc-worker backend (headless Claude Code), oc-worker --r
 
 ### oc-worker idle exemption (suite lock / live test)
 handler: orchestrator/bin/suite-lock-state.mjs suiteLockState (re-exported by orchestrator/bin/oc-worker.mjs), liveTestChild, the watchdog stall branch; orchestrator/tests/oc-worker-lock-idle.test.mjs
+trap: orchestrator/bin/oc-worker.mjs sets `ORCH_HEADLESS_OPENCODE=1` only for standalone OpenCode children. In plugins/frood-session-supervisor/supervisor.ts, createSupervisor skips its six-minute Nvidia idle watchdog for those children so oc-worker can honor suite-lock waits. Interactive sessions keep the watchdog. Retry hooks and the Fable gate stay active in both modes.
 decides: held/queued pid in the run's tree or CPU-active test child → no idle kill, one `waiting on suite lock (holder: …)` / `test run still working (…)` line per idle window, --timeout-min still applies; trap: the ticket pid is the `$$` of the sourcing shell, a descendant of opencode; a hung test with no CPU still gets the hung-tool kill
 sibling traps: oc-worker live progress, oc-worker: visible slot waits, earlier nudges, hung tool calls, oc-worker: timed-out worker whose work landed counts done
 

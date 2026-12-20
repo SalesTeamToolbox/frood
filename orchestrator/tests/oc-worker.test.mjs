@@ -169,6 +169,18 @@ test("happy path: saves final message, receipt, events; passes agent, cwd, foote
   assert.match(argv[argv.length - 1], /Review the diff\.[\s\S]*RESULT: BLOCKED: question/);
 });
 
+for (const [agent, command, marker] of [["critic", "run", "1"], ["cc-worker", "-p", undefined], ["codex-critic", "exec", undefined]]) {
+  test(`headless OpenCode marker is scoped to standalone launches: ${agent}`, () => {
+    // Use the same recorder for all three CLIs. Only the launch environment matters here.
+    const r = run({ ORCH_HEADLESS_OPENCODE: undefined, ORCH_CLAUDE_BIN: FAKE, ORCH_CODEX_BIN: FAKE },
+      "--agent", agent, "--no-detach", "--resume", "0");
+    const { argv, headless } = JSON.parse(fs.readFileSync(r.argsFile, "utf8"));
+    assert.equal(argv[0], command);
+    assert.equal(argv.includes("--standalone"), command === "run");
+    assert.equal(headless, marker);
+  });
+}
+
 test("--session resumes the same session (revision rounds)", () => {
   const r = run({}, "--session", "ses_round1");
   assert.equal(JSON.parse(r.stdout.trim()).session, "ses_round1");
