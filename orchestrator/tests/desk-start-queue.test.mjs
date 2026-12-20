@@ -39,12 +39,42 @@ const require = createRequire(import.meta.url);
 const CLEAN = [];
 after(() => {
   for (const d of CLEAN) fs.rmSync(d, { recursive: true, force: true, maxRetries: 10 });
+  let realQueueAfter = null;
+  try {
+    const q = JSON.parse(fs.readFileSync(REAL_QUEUE, "utf8"));
+    realQueueAfter = (q.rows || []).map(stableRow);
+  } catch {}
+  // No test pollution: no row whose repo lives under /tmp (all legitimate desk rows are the real repo).
+  assert.ok(
+    realQueueBefore === null || !realQueueAfter.some((r) => String(r.repo || "").startsWith("/tmp/")),
+    "real home queue gained /tmp test-repo rows; a test leaked a start to the real home",
+  );
+  // Stable identity unchanged (daemon may only nudge last_try_at/fails/next_try_at).
+  assert.deepEqual(
+    realQueueAfter, realQueueBefore,
+    "real home desk-daemon start-queue.json identity changed by tests; every start must be awaited inside inHome",
+  );
 });
 const REAL_HOME = os.homedir();
 // The npm suite runs every file in one process (--test-isolation=none), so env set here must not
 // outlive the test that set it. A start's result is written when its child exits, after the
 // inHome() that spawned it returned: inHome() therefore leaves ORCH_HOME on h, every test awaits its
 // starts, and this wrapper restores ORCH_HOME / ORCH_NO_NOTIFY / ORCH_NOW_MS when the test ends.
+// Guard: the real home desk-daemon start-queue.json must never be written by these tests.
+// Snapshot the stable identity of each row before any test runs; asserted unchanged in after()
+// below. The desk daemon may update last_try_at/fails/next_try_at on its own ticks, so those
+// daemon-mutable fields are excluded; state/hold/error/repo are what a leaked test write would
+// change. It is read only; never write the real home.
+const REAL_QUEUE = path.join(REAL_HOME, ".config", "orchestrator", "desk-daemon", "start-queue.json");
+const stableRow = (r) => ({
+  ticket: r.ticket, repo: r.repo, stream: r.stream, role: r.role, merge: r.merge,
+  notify: r.notify, state: r.state, hold: r.hold, error: r.error,
+});
+let realQueueBefore = null;
+try {
+  const q = JSON.parse(fs.readFileSync(REAL_QUEUE, "utf8"));
+  realQueueBefore = (q.rows || []).map(stableRow);
+} catch {}
 const PINNED = ["ORCH_HOME", "ORCH_NO_NOTIFY", "ORCH_NOW_MS"];
 const test = (name, fn) => nodeTest(name, async (t) => {
   const saved = Object.fromEntries(PINNED.map((k) => [k, process.env[k]]));
@@ -528,11 +558,11 @@ test("least-recently-tried first: a never-tried newer row starts ahead of held o
     t5: { exit: 0, stdout: startJson(runDir5, "t5") },
   } });
   const c = ctx();
-  await inHome(h, () => {
+  await inHome(h, async () => {
     writeStartQueue({ schema: 1, rows });
-    return sweepStartQueue(c);
+    await sweepStartQueue(c);
+    await c.pendingStart; // child writes the queue while ORCH_HOME is still h
   }, now);
-  await c.pendingStart;
   assert.equal(argvCalls(h).length, 1, "exactly one start on the first tick");
   assert.equal(argvCalls(h)[0][0], "t5", "never-tried newer row attempted first");
   const state = (t) => qread(h).rows.find((r2) => r2.ticket === t).state;
@@ -559,11 +589,11 @@ test("all held: least-recently-tried rotates, no row retried before all due rows
   for (let tick = 0; tick < 6; tick++) {
     process.env.ORCH_NOW_MS = String(now); // pin for sweep and for handleStartResult's last_try_at
     const c = ctx();
-    await inHome(h, () => {
+    await inHome(h, async () => {
       if (tick === 0) writeStartQueue({ schema: 1, rows });
-      return sweepStartQueue(c);
+      await sweepStartQueue(c);
+      await c.pendingStart; // child writes the queue while ORCH_HOME is still h
     }, now);
-    await c.pendingStart;
     order.push(...argvCalls(h).slice(seen).map((a) => a[0]));
     seen = argvCalls(h).length;
     now += 121000;
@@ -588,11 +618,11 @@ test("two never-tried free rows: older enqueued_at starts first", async () => {
   ];
   setStart(h, { exit: 0, stdout: startJson(runDir1, "t1") });
   const c = ctx();
-  await inHome(h, () => {
+  await inHome(h, async () => {
     writeStartQueue({ schema: 1, rows });
-    return sweepStartQueue(c);
+    await sweepStartQueue(c);
+    await c.pendingStart; // child writes the queue while ORCH_HOME is still h
   }, now);
-  await c.pendingStart;
   assert.equal(argvCalls(h).length, 1, "one start per tick");
   assert.equal(argvCalls(h)[0][0], "t1", "older enqueued_at starts first among never-tried equals");
   assert.equal(qread(h).rows.find((r2) => r2.ticket === "t1").state, "started");
@@ -613,11 +643,11 @@ test("a row tried within startEveryS is skipped (not due); never-tried row start
   ];
   setStart(h, { exit: 0, stdout: startJson(runDir2, "t2") });
   const c = ctx();
-  await inHome(h, () => {
+  await inHome(h, async () => {
     writeStartQueue({ schema: 1, rows });
-    return sweepStartQueue(c);
+    await sweepStartQueue(c);
+    await c.pendingStart; // child writes the queue while ORCH_HOME is still h
   }, now);
-  await c.pendingStart;
   assert.equal(argvCalls(h).length, 1, "one start per tick");
   assert.equal(argvCalls(h)[0][0], "t2", "never-tried row starts; recently-tried row skipped");
   assert.equal(qread(h).rows.find((r2) => r2.ticket === "t2").state, "started");
