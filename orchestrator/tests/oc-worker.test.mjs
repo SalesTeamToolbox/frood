@@ -2268,6 +2268,29 @@ process.exit(0);
   return fake;
 }
 
+// A fake opencode that switches to its own branch, commits (moves HEAD), writes a DONE report,
+// then hangs — a timed-out/ stalled writer run whose commit landed on the wrong branch.
+function branchSwitchHangFake(dir, { branch = "feat/switch-test" } = {}) {
+  const fake = path.join(dir, "fake-branch-switch-hang-oc.mjs");
+  fs.writeFileSync(fake, `#!/usr/bin/env node
+import fs from "node:fs";
+import { spawnSync } from "node:child_process";
+const argv = process.argv.slice(2);
+if (process.env.FAKE_OC_ARGS_FILE) fs.writeFileSync(process.env.FAKE_OC_ARGS_FILE, JSON.stringify({ argv, cwd: process.cwd() }));
+const session = argv[argv.indexOf("--session") + 1] || "ses_branch";
+const ev = (type, part) => process.stdout.write(JSON.stringify({ type, sessionID: session, part: { sessionID: session, messageID: "m", ...part } }) + "\\n");
+// Simulate the worker-nvidia bug: switch to its own branch, commit, write a DONE report, then hang.
+try { spawnSync("git", ["-C", process.cwd(), "checkout", "-b", ${JSON.stringify(branch)}], { stdio: "pipe", encoding: "utf8", timeout: 10000 }); } catch {}
+try { fs.writeFileSync(process.cwd() + "/done-work.txt", "done\\n"); spawnSync("git", ["-C", process.cwd(), "add", "done-work.txt"], { stdio: "pipe", encoding: "utf8", timeout: 10000 }); spawnSync("git", ["-C", process.cwd(), "commit", "-m", "work by fake"], { stdio: "pipe", encoding: "utf8", timeout: 10000 }); } catch {}
+const report = process.env.FAKE_OC_REPORT;
+if (report && !fs.existsSync(report)) { try { fs.writeFileSync(report, "RESULT: DONE\\nwork landed\\n"); } catch {} }
+ev("text", { type: "text", text: ${JSON.stringify("RESULT: DONE\\nswitched branch\n")} });
+ev("step_finish", { type: "step-finish", cost: 0.001 });
+setInterval(() => {}, 1000); // hang -> oc-worker times out
+`);
+  return fake;
+}
+
 test("branch switch: writer worker finishes on a different branch than it started -> branch-switched, status 5", () => {
   const repo = tmp(); const artDir = tmp(); CLEAN.push(repo, artDir);
   const head = gitRepo(repo);
@@ -2293,6 +2316,32 @@ test("branch switch: writer worker finishes on a different branch than it starte
   // oc-worker never switches it back: the branch stays feat/switch-test
   const branchAfter = spawnSync("git", ["-C", repo, "rev-parse", "--abbrev-ref", "HEAD"], { encoding: "utf8" }).stdout.trim();
   assert.equal(branchAfter, "feat/switch-test", "oc-worker did not switch the branch back: " + branchAfter);
+});
+
+test("branch switch: writer run that switches branch then times out is not landed -> branch-switched", () => {
+  const repo = tmp(); const artDir = tmp(); CLEAN.push(repo, artDir);
+  const head = gitRepo(repo);
+  const branchBefore = spawnSync("git", ["-C", repo, "rev-parse", "--abbrev-ref", "HEAD"], { encoding: "utf8" }).stdout.trim();
+  const mandate = path.join(artDir, "mandate.md");
+  fs.writeFileSync(mandate, "Do the work.");
+  const report = path.join(artDir, "report.md");
+  const out = path.join(artDir, "out", "worker-r1.md");
+  const argsFile = path.join(artDir, "args.json");
+  const fake = branchSwitchHangFake(artDir);
+  const r = spawnSync(process.execPath, [BIN, "--agent", "worker", "--dir", repo, "--prompt", mandate, "--out", out, "--report", report, "--timeout-min", "0.02", "--grace-min", "0", "--resume", "0"], {
+    env: { ...process.env, OPENCODE_BIN: fake, ORCH_NO_PROCTREE: "1", ORCH_HOME: artDir, FAKE_OC_ARGS_FILE: argsFile, FAKE_OC_REPORT: report },
+    encoding: "utf8",
+    timeout: 30000,
+  });
+  assert.equal(r.status, 5, "branch-switch timeout exits 5 (branch-switched): " + r.stdout + r.stderr);
+  const receipt = JSON.parse(r.stdout.trim());
+  assert.equal(receipt.exit, "branch-switched", "exit branch-switched on timed-out branch switch: " + r.stdout);
+  assert.equal(receipt.stall, "branch-switched", "stall branch-switched on timed-out branch switch: " + r.stdout);
+  assert.equal(receipt.landed, undefined, "landed cleared when branch switched: " + r.stdout);
+  assert.equal(workerOutcome(receipt), "error", "workerOutcome error not done: " + r.stdout);
+  // oc-worker never switches it back: the branch stays feat/switch-test
+  const branchAfter = spawnSync("git", ["-C", repo, "rev-parse", "--abbrev-ref", "HEAD"], { encoding: "utf8" }).stdout.trim();
+  assert.equal(branchAfter, "feat/switch-test", "branch left switched: " + branchAfter);
 });
 
 // ── grace (worker-done-detection) ──────────────────────────────────────────

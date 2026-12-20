@@ -2712,14 +2712,18 @@ export async function runWorker(a) {
     // switched to its own branch instead of the worktree's branch (e.g. worker-nvidia's own
     // feat/<ticket> instead of worktree/<ticket>) is a failed run — receipt exit `branch-switched`,
     // error line naming both branches; oc-worker never switches it back automatically.
-    if (!receiptExitOverride && !killReason && code === 0 && isWriterWorkerAgent(a.agent, a.role)) {
+    // The check runs for clean finishes (below) and for timed-out / stalled / killed writer runs:
+    // when the branch differs, `landed` is cleared so a timed-out run whose commit landed on the
+    // wrong branch is not honoured as `done` and sent to the critic.
+    if (isWriterWorkerAgent(a.agent, a.role)) {
       const branchAfter = gitOut(dir, ["rev-parse", "--abbrev-ref", "HEAD"]);
       const branchReal = wtBranchBefore != null && wtBranchBefore !== "(git unavailable)";
       const branchChanged = branchReal && branchAfter !== "(git unavailable)" && branchAfter !== wtBranchBefore;
-      if (branchChanged) {
+      if (branchChanged && !receiptExitOverride) {
         receiptExitOverride = "branch-switched";
         stall = "branch-switched";
         errors.push(`branch-switched: worker started on ${wtBranchBefore} but finished on ${branchAfter}`);
+        landed = null;
       }
     }
     // done-no-commit / done-uncommitted: a writer worker's clean RESULT: DONE that left HEAD unchanged.
