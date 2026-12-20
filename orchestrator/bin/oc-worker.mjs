@@ -66,7 +66,9 @@
 // - Writes <out> (the agent's final text), <out>.events.jsonl (raw events), <out>.receipt.json
 //   ({agent, model, session, exit, seconds, tokens, cost, first_line, queued_s, stall, …}); model is the pinned model
 //   of the agent when --model was not given. Prints the receipt JSON. `stall` is "done-no-commit" when a writer
-//   worker's clean RESULT: DONE left HEAD unchanged and the tree clean (receipt exit "done-no-commit", status 5).
+//   worker's clean RESULT: DONE left HEAD unchanged and the tree clean (receipt exit "done-no-commit", status 5),
+//   "done-uncommitted" when HEAD is unchanged but the tree is dirty (receipt exit "done-uncommitted", status 5),
+//   or "branch-switched" when the worktree's branch changed during the run (receipt exit "branch-switched", status 5).
 // - --idle-min <n> (default 20, 0 disables): kills a run whose stdout has been silent for n minutes (a sleeping host
 //   never counts). For agents whose name ends `-nvidia` (worker-nvidia, critic-nvidia) the default is 6 instead
 //   of 20; explicit --idle-min always wins. Receipt exit "stalled", status 4, partial output kept like a timeout.
@@ -1761,6 +1763,9 @@ async function runChain(a) {
     // `attempts` counts chain hops (agents tried), not respawns: a resumed Nvidia run uses more than
     // one spawn but is still one chain hop, and retryable Nvidia failure never falls back here.
     if (r.exit === "killed") break; // the owner stopped this run: no fallback hop, no pool-health change
+    // The writer fence exits are a verdict on the worktree, not on the pool: a next hop would start on the
+    // wrong branch (or on unlanded work) and its DONE receipt would replace the fence result.
+    if (r.exit === "branch-switched" || r.exit === "done-uncommitted" || r.exit === "done-no-commit") break;
     const anyCls = classify(r.classifyErrors ?? r.errors, poolKey);
     // A pool that died mid-run (output already produced) is still down for the next run.
     // A cc usage / rate limit is the subscription's: every cc.models key goes down with the same reset. Any other
@@ -2139,6 +2144,11 @@ export async function runWorker(a) {
   // times out or stalls — a commit after the start HEAD means work landed even though the run was killed.
   let wtHeadBefore = null;
   try { wtHeadBefore = gitOut(dir, ["rev-parse", "HEAD"]); } catch {}
+  // The branch the worktree was on when the run started, captured for every agent: a writer worker that
+  // finishes on a different branch than it started on (e.g. its own feat/<ticket> instead of the claimed
+  // worktree/<ticket>) is a failed run, not a normal done. Read-only roles are excluded from the check.
+  let wtBranchBefore = null;
+  try { wtBranchBefore = gitOut(dir, ["rev-parse", "--abbrev-ref", "HEAD"]); } catch {}
   const events = fs.createWriteStream(out + ".events.jsonl"); // appended across attempts
   const idleMin = a.idleMin ?? 20;
   const resumeMax = a.resume ?? 1;
@@ -2701,9 +2711,27 @@ export async function runWorker(a) {
       }
     }
     errors.push(...guardErrors);
-    // done-no-commit: a writer worker's clean RESULT: DONE that left HEAD unchanged and the tree clean.
-    // runChain breaks on a clean finish (no fallback hop, no pool-health down-mark); workerOutcome maps it to
-    // "error", so desk.mjs escalates it as `worker-error` — never resumed, never sent to a critic.
+    // Branch fence: a writer worker must finish on the branch it started on. A worker that created or
+    // switched to its own branch instead of the worktree's branch (e.g. worker-nvidia's own
+    // feat/<ticket> instead of worktree/<ticket>) is a failed run — receipt exit `branch-switched`,
+    // error line naming both branches; oc-worker never switches it back automatically.
+    // The check runs for clean finishes (below) and for timed-out / stalled / killed writer runs:
+    // when the branch differs, `landed` is cleared so a timed-out run whose commit landed on the
+    // wrong branch is not honoured as `done` and sent to the critic.
+    if (isWriterWorkerAgent(a.agent, a.role)) {
+      const branchAfter = gitOut(dir, ["rev-parse", "--abbrev-ref", "HEAD"]);
+      const branchReal = wtBranchBefore != null && wtBranchBefore !== "(git unavailable)";
+      const branchChanged = branchReal && branchAfter !== "(git unavailable)" && branchAfter !== wtBranchBefore;
+      if (branchChanged && !receiptExitOverride) {
+        receiptExitOverride = "branch-switched";
+        stall = "branch-switched";
+        errors.push(`branch-switched: worker started on ${wtBranchBefore} but finished on ${branchAfter}`);
+        landed = null;
+      }
+    }
+    // done-no-commit / done-uncommitted: a writer worker's clean RESULT: DONE that left HEAD unchanged.
+    // runChain breaks on a clean finish (no fallback hop, no pool-health down-mark); workerOutcome maps
+    // both to "error", so desk.mjs escalates them as `worker-error` — never resumed, never sent to a critic.
     if (!receiptExitOverride && !killReason && code === 0 && isWriterWorkerAgent(a.agent, a.role)) {
       const finalText = sum.final || "";
       const firstLine = (finalText.split("\n").find((l) => l.trim()) || "").slice(0, 200);
@@ -2718,10 +2746,16 @@ export async function runWorker(a) {
         const clean = tree === "" || tree === "(clean)";
         const headReal = wtHeadBefore != null && wtHeadBefore !== "(git unavailable)";
         const headSame = headReal && headAfter !== "(git unavailable)" && headAfter === wtHeadBefore;
-        if (headReal && headSame && clean) {
-          receiptExitOverride = "done-no-commit";
-          stall = "done-no-commit";
-          errors.push(`done-no-commit: RESULT: DONE but HEAD unchanged (${headAfter}) and tree clean`);
+        if (headReal && headSame) {
+          if (clean) {
+            receiptExitOverride = "done-no-commit";
+            stall = "done-no-commit";
+            errors.push(`done-no-commit: RESULT: DONE but HEAD unchanged (${headAfter}) and tree clean`);
+          } else {
+            receiptExitOverride = "done-uncommitted";
+            stall = "done-uncommitted";
+            errors.push(`done-uncommitted: RESULT: DONE but HEAD unchanged (${headAfter}) and tree dirty`);
+          }
         }
       }
     }
@@ -2788,6 +2822,8 @@ export async function runWorker(a) {
     // and status unchanged — it is a warning, not a failure.
     if (receipt.exit === "escaped-worktree" && !killedBySignal) receipt.status = 5;
     if (receipt.exit === "done-no-commit" && !killedBySignal) receipt.status = 5;
+    if (receipt.exit === "done-uncommitted" && !killedBySignal) receipt.status = 5;
+    if (receipt.exit === "branch-switched" && !killedBySignal) receipt.status = 5;
     return receipt;
   } finally {
     clearInterval(kickTimer);
