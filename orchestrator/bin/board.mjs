@@ -422,9 +422,9 @@ function resolvedModel(agent, raw) {
 }
 function criticFree(agent, rawModel) {
   const a = isStr(agent) ? agent : "";
-  // A cc-* agent (headless Claude Code) is paid before any lookup: it has no OpenCode pin, so an empty or
+  // A subscription agent is paid before any lookup: it has no OpenCode pin, so an empty or
   // "(agent default)" model would resolve to nothing and count as free.
-  if (/^cc-/.test(a)) {
+  if (/^(cc|codex)-/.test(a)) {
     const m = isStr(rawModel) && rawModel && rawModel !== "(agent default)" ? rawModel : null;
     return { free: false, model: m, free_source: `agent:${a}` };
   }

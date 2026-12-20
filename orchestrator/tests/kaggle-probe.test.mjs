@@ -208,7 +208,7 @@ function fixtureHome() {
 }
 const runWorker = (h, extra, env) => new Promise((resolve) => {
   const child = spawn(process.execPath, [BIN, "--dir", h, "--prompt", path.join(h, "mandate.md"), "--out", path.join(h, "out", "r.md"), ...extra], {
-    env: { ...process.env, OPENCODE_BIN: FAKE, ORCH_NO_PROCTREE: "1", ORCH_HOME: h, ...env }, stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, OPENCODE_BIN: FAKE, ORCH_NO_PROCTREE: "1", HOME: h, ORCH_HOME: h, ORCH_POOL_PROFILE: "opencode", ...env }, stdio: ["ignore", "pipe", "pipe"],
   });
   let out = "", err = "";
   child.stdout.on("data", (d) => (out += d)); child.stderr.on("data", (d) => (err += d));
@@ -257,7 +257,7 @@ test("oc-worker: box up -> the kaggle agent runs with the named model", async ()
   } finally { srv.close(); fs.rmSync(h, { recursive: true, force: true }); }
 });
 
-test("oc-worker: --role worker routes to kaggle first when the box probes up", async () => {
+test("oc-worker: OpenCode-only --role worker routes to kaggle first when the box probes up", async () => {
   const h = fixtureHome();
   const { srv, url } = await serve((q, r) => { r.statusCode = 200; r.end("{}"); });
   try {
@@ -270,7 +270,7 @@ test("oc-worker: --role worker routes to kaggle first when the box probes up", a
   } finally { srv.close(); fs.rmSync(h, { recursive: true, force: true }); }
 });
 
-test("oc-worker: --role worker with the box down keeps today's chain", async () => {
+test("oc-worker: OpenCode-only --role worker with the box down keeps today's chain", async () => {
   const h = fixtureHome();
   const port = await closedPort();
   try {
@@ -330,7 +330,7 @@ test("router-health: lists the kaggle box as down (note + json), roles untouched
   } finally { fs.rmSync(h, { recursive: true, force: true }); }
 });
 
-test("router-health: box up -> worker heads kaggle, critic gets kaggle second, routed reported", async () => {
+test("router-health: box up -> subscriptions precede kaggle, routed reported", async () => {
   const h = fs.mkdtempSync(path.join(os.tmpdir(), "kaggle-rh-up-"));
   const { srv, url } = await serve((q, r) => { r.statusCode = 200; r.end("{}"); });
   try {
@@ -345,7 +345,7 @@ test("router-health: box up -> worker heads kaggle, critic gets kaggle second, r
     fs.writeFileSync(af, "");
     const out = await new Promise((resolve, reject) => {
       const child = spawn(process.execPath, [path.join(HERE, "..", "bin", "router-health.mjs"), "--models-file", mf, "--auth-file", af, "--json"], {
-        env: { ...process.env, ORCH_HOME: h, OPENCODE_DB: path.join(h, "oc.db"), ORCH_KAGGLE_URL: url, ORCH_KAGGLE_PROBE_MS: "1000" }, stdio: ["ignore", "pipe", "pipe"],
+        env: { ...process.env, HOME: h, ORCH_HOME: h, OPENCODE_DB: path.join(h, "oc.db"), ORCH_KAGGLE_URL: url, ORCH_KAGGLE_PROBE_MS: "1000" }, stdio: ["ignore", "pipe", "pipe"],
       });
       let stdout = "", stderr = "";
       child.stdout.on("data", (d) => (stdout += d)); child.stderr.on("data", (d) => (stderr += d));
@@ -357,9 +357,9 @@ test("router-health: box up -> worker heads kaggle, critic gets kaggle second, r
     assert.equal(rep.kaggle.up, true);
     assert.equal(rep.kaggle.routed.worker, "worker-kaggle");
     assert.equal(rep.kaggle.routed.critic, "critic-kaggle");
-    assert.equal(rep.roles.worker.chain[0].agent, "worker-kaggle");
-    assert.equal(rep.roles.worker.use, "worker-kaggle");
-    assert.equal(rep.roles.critic.chain[1].agent, "critic-kaggle");
+    assert.equal(rep.roles.worker.chain[2].agent, "worker-kaggle");
+    assert.equal(rep.roles.worker.use, "codex-worker");
+    assert.equal(rep.roles.critic.chain[2].agent, "critic-kaggle");
     assert.ok(rep.notes.some((n) => /kaggle box: up/.test(n) && /routed dynamically/.test(n)));
   } finally { srv.close(); fs.rmSync(h, { recursive: true, force: true }); }
 });

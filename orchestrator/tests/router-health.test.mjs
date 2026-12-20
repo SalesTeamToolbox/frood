@@ -28,14 +28,18 @@ const ALL = {
   critic: "opencode-go/deepseek-v4.1-flash", "critic-go": "opencode-go/glm-5.3-flash", "critic-nvidia": "nvidia/minimaxai/minimax-m3.1-flash", "critic-free": "opencode/minimax-m3.1-flash-free",
   scout: "opencode/mimo-v2.6-flash-free", senior: "opencode-go/deepseek-v4-pro", orchestrator: "opencode-go/muse-spark-1.3-contributor",
 };
+// Existing probe vectors isolate the original OpenCode pools under the rollback switch.
 function run(h, models, ...args) {
+  return runProfile(h, models, "0", ...args);
+}
+function runProfile(h, models, first, ...args) {
   const mf = path.join(h, "models.txt");
   fs.writeFileSync(mf, models.join("\n"));
   // Hermetic: never call the real `opencode auth list`. Tests that need auth data pass their own --auth-file.
   const auth = args.includes("--auth-file") ? [] : ["--auth-file", (fs.writeFileSync(path.join(h, "empty-auth.txt"), ""), path.join(h, "empty-auth.txt"))];
   // Hermetic: usage reads a temp db, never the real opencode.db (headroom would leak into use-selection).
   const ocDb = path.join(h, "oc.db");
-  return spawnSync(process.execPath, [BIN, "--models-file", mf, ...auth, ...args], { env: { ...process.env, ORCH_HOME: h, OPENCODE_DB: ocDb }, encoding: "utf8" });
+  return spawnSync(process.execPath, [BIN, "--models-file", mf, ...auth, ...args], { env: { ...process.env, ORCH_SUBSCRIPTION_FIRST: first, HOME: h, ORCH_HOME: h, OPENCODE_DB: ocDb }, timeout: 30000, encoding: "utf8" });
 }
 
 test("all models live: every role uses its first agent, exit 0", () => {
@@ -612,7 +616,7 @@ function runProbe(h, env) {
   const log = path.join(h, "probes.log");
   const r = spawnSync(process.execPath, [BIN, "--models-file", (fs.writeFileSync(path.join(h, "models.txt"), Object.values(ALL).join("\n")), path.join(h, "models.txt")),
     "--auth-file", (fs.writeFileSync(path.join(h, "empty-auth.txt"), ""), path.join(h, "empty-auth.txt")), "--probe"], {
-    env: { ...process.env, ORCH_HOME: h, OPENCODE_DB: path.join(h, "oc.db"), OPENCODE_BIN: path.join(HERE, "fixtures", "fake-probe.mjs"), FAKE_PROBE_LOG: log, ...env }, encoding: "utf8",
+    env: { ...process.env, ORCH_SUBSCRIPTION_FIRST: "0", ORCH_HOME: h, OPENCODE_DB: path.join(h, "oc.db"), OPENCODE_BIN: path.join(HERE, "fixtures", "fake-probe.mjs"), FAKE_PROBE_LOG: log, ...env }, encoding: "utf8",
   });
   const probes = fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").filter(Boolean) : [];
   return { r, probes };
@@ -739,4 +743,18 @@ test("burn line absent when pace is ON", () => {
   const r = runPace(h, Object.values(ALL), "on", 10);
   assert.ok(!r.stdout.includes("burn 60m:"), r.stdout);
   assert.ok(r.stdout.includes("pace: ON"), r.stdout);
+});
+
+test("both paces and effective subscription-first chains appear in text and JSON", () => {
+  const h = home(ALL);
+  const r = runProfile(h, Object.values(ALL), "1");
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^pace: .*\ncodex pace: UNKNOWN/m);
+  assert.match(r.stdout, /^worker\s+use codex-worker\n  chain: codex-worker → cc-worker → worker → worker-free → worker-nvidia → worker-qwen4-free/m);
+  assert.match(r.stdout, /^critic\s+use cc-critic\n  chain: cc-critic → codex-critic → critic → critic-go/m);
+  fs.writeFileSync(path.join(h, ".config/orchestrator/codex-usage.jsonl"), JSON.stringify({ at: new Date(), rate_limits: { primary: { used_percent: 95 } } }));
+  const report = JSON.parse(runProfile(h, Object.values(ALL), "1", "--json").stdout);
+  assert.equal(report.codex_pace.state, "over");
+  assert.equal(report.roles.worker.use, "cc-worker");
+  assert.ok(!report.roles.critic.chain.some(r => r.agent === "codex-critic"));
 });

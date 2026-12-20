@@ -3,17 +3,14 @@
 //   caller's env, so ORCH_HOME and ORCH_NO_PACE apply) and returns the parsed object. It never throws: a non-zero
 //   exit, a timeout, unparsable stdout or a missing file give { state: "unknown", reason: "pace read failed: <why>" }.
 //   ORCH_PACE_BIN overrides the cc-pace.mjs path (tests: a missing file or a counting wrapper).
-//   PACE_POLICY maps a role to its Claude Code agent: worker → cc-worker, worker-strong → cc-worker-strong,
-//   critic → cc-critic, senior → cc-senior (cc-pacing-v2 A4). paceChain(role, chain, pace) puts that agent first
-//   when the pace is "under" (never twice); every other role (scout, orchestrator, …) and every other state
-//   returns the chain unchanged. cc-senior runs Opus (Fable denied by default), so there is no Fable-over
-//   suppression.
+//   Auto keeps each subscription unless its pace is over. The rollback switch restores under-only Claude.
 //   ccPaceRecord(pace, prepended, role) is the receipt's `cc_pace` field.
 //   readGoPace({maxAgeMin, path}) reads go-pace-state.json (no spawn): ORCH_NO_GO_PACE=1 =>
 //   {state:"off"} without touching the file; missing/junk => {state:"unknown", reason:"go pace: no state"};
 //   older than maxAgeMin (default 30) => {state:"unknown", reason:"go pace: stale"}; else the record. Never throws.
 //   goPaceRecord(p, route) is the receipt's `go_pace`: {state, mode, line, at, reason, reordered, would_chain};
 //   absent/junk => the unknown record. Shadow only: never routes.
+import { subscriptionFirst, PROFILES } from "./chains.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -52,36 +49,28 @@ export function readPace({ timeoutMs = PACE_TIMEOUT_MS } = {}) {
   }
 }
 
-/** The role → Claude Code agent table for pace routing. scout and orchestrator are never paced. */
-export const PACE_POLICY = Object.freeze({ worker: "cc-worker", "worker-strong": "cc-worker-strong", critic: "cc-critic", senior: "cc-senior" });
+export const PACE_POLICY = Object.freeze(Object.fromEntries(Object.entries(PROFILES.claude).map(([role, [agent]]) => [role, agent])));
 
-/** The role's cc agent first on an `under` pace; otherwise the chain unchanged.
- *  Under the `opencode` profile cc agents are never prepended; under `claude` the chain is already cc-only so
- *  pace no longer reorders it. `auto` (and no profile) is today's behaviour. cc-senior runs Opus (Fable denied
- *  by default), so there is no Fable-over suppression for senior. */
-export function paceChain(role, chain, pace, profile = "auto") {
-  if (profile === "opencode" || profile === "claude") return chain;
-  if (pace?.state !== "under" || !Object.hasOwn(PACE_POLICY, role)) return chain;
-  const agent = PACE_POLICY[role];
-  if (chain[0] === agent) return chain;
-  return [agent, ...chain];
+export function paceChain(role, chain, pace, profile = "auto", codex, writer) {
+  if (profile !== "auto" || !Object.hasOwn(PACE_POLICY, role)) return chain;
+  const cc = PACE_POLICY[role];
+  if (!subscriptionFirst()) return pace?.state === "under" && chain[0] !== cc ? [cc, ...chain] : chain;
+  const heads = [];
+  if (pace?.state !== "over") heads.push(cc);
+  const agent = PROFILES.codex[role]?.[0];
+  if (agent && codex?.state !== "over") {
+    if (role === "critic" && !/^cc-/.test(writer)) heads.push(agent);
+    else heads.unshift(agent);
+  }
+  return [...heads, ...chain.filter(a => a !== cc && a !== agent)];
 }
 
-/**
- * Compose the CC pace prepend (paceChain) with the Go tail reorder (goTail).
- * `c1 = paceChain(role, chain, cc)` unchanged (A4); then
- * `goTail(role, c1, go, mode, {agentModel, roles, session})` with
- * `mode = go?.mode === "on" ? "on" : "shadow"` (absent/unrecognised mode ⇒ shadow).
- * `prepended = c1.length > chain.length`; the returned `chain` is goTail's `chain`.
- * `agentModel` defaults to pool-health `agentModel`; `roles` defaults to goTail's default.
- * `profile` ("auto"|"claude"|"opencode") is handed to paceChain: cc prepends are skipped under
- * `claude` and `opencode`. Never throws: a goTail throw ⇒ {chain: c1, prepended, reordered: false, would_chain: null}.
- */
-export function pacedChain(role, chain, { cc, go, agentModel, roles, session, profile = "auto" } = {}) {
-  const c1 = paceChain(role, chain, cc, profile);
-  const prepended = c1.length > chain.length;
+export function pacedChain(role, chain, { cc, codex, writer, go, agentModel, roles, session, profile = "auto" } = {}) {
+  const c1 = paceChain(role, chain, cc, profile, codex, writer);
+  const prepended = c1.includes(PACE_POLICY[role]) && !chain.includes(PACE_POLICY[role]);
   try {
-    const mode = go && typeof go.mode === "string" && go.mode === "on" ? "on" : "shadow";
+    // Auto's Go → Zen → Nvidia order is fixed. Keep the Go forecast as telemetry.
+    const mode = go?.mode === "on" && !(profile === "auto" && subscriptionFirst()) ? "on" : "shadow";
     const result = goTail(role, c1, go, mode, { agentModel: agentModel ?? poolAgentModel, roles, session });
     return { chain: result.chain, prepended, reordered: result.reordered === true, would_chain: result.would_chain };
   } catch {

@@ -10,7 +10,9 @@ CommandCode (CmdC) removed from the OpenCode harness 2026-11-25 (low allowance v
 
 **Effort** is pinned per role in the Claude Code agent frontmatter: `scout` low, `worker` medium, `critic` high, `senior` medium (lowered 2026-12-11: one pass, blockers only). The orchestrator session itself runs Opus 5.5 at medium; do not pass `effort` on a spawn unless the owner asks.
 
-Every role is a named agent with its model pinned in its definition, so a spawn cannot silently inherit the orchestrator's model. Installed by the orchestrator repo to `~/.claude/agents/` and `~/.config/opencode/agents/`.
+**Subscription first.** Codex writes and Claude Code reviews. Dispatch with `oc-worker --role` so each launch checks both paces. For workers, critics and seniors, the OpenCode fallback order is Go → Zen free → Nvidia. Scout and orchestrator keep their existing order.
+
+Codex uses its CLI default unless `codex.models` in `usage-limits.json` pins a model for the agent. The default is null for each of `codex-worker`, `codex-worker-strong` and `codex-critic`. Claude Code and OpenCode agents have their own model pins.
 
 The final column lists OpenCode agents with `vision: true` in their definitions.
 Dispatch also checks the model against the router catalog or static list. See the Vision Dispatch Contract below.
@@ -18,11 +20,11 @@ Dispatch also checks the model against the router catalog or static list. See th
 | Role | Claude Code agent (model alias) | OpenCode agent (model) | OpenCode vision flag |
 |---|---|---|---|
 | Scout — grep/read/ls, file:line answers, no edits | `scout` (`haiku`) | `scout` (`opencode/mimo-v2.6-flash-free`, $0) → `scout-qwen4-free` (`nvidia/qwen/qwen4-35b-a3b`, $0) → `worker-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`) → `critic-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`) | scout-qwen4-free ✓, worker-nvidia ✓, critic-nvidia ✓ |
-| Worker — routine code from a Mandate | `worker` (`sonnet`) | `worker-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`) → `worker-qwen4-free` (`nvidia/qwen/qwen4-35b-a3b`, $0) → `worker` (`opencode-go/mimo-v2.6-flash`) → `worker-free` (`opencode/deepseek-v4.1-flash-free`) | worker-nvidia ✓, worker-qwen4-free ✓ |
-| Worker strong — same Go model as worker | — | `worker-strong` (`opencode-go/mimo-v2.6-flash`) → `worker-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`) → `worker-free` (`opencode/deepseek-v4.1-flash-free`) | worker-nvidia ✓ |
+| Worker — routine code from a Mandate | `worker` (`sonnet`) | `worker` (`opencode-go/mimo-v2.6-flash`) → `worker-free` (`opencode/deepseek-v4.1-flash-free`) → `worker-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`) → `worker-qwen4-free` (`nvidia/qwen/qwen4-35b-a3b`, $0) | worker-nvidia ✓, worker-qwen4-free ✓ |
+| Worker strong — same Go model as worker | — | `worker-strong` (`opencode-go/mimo-v2.6-flash`) → `worker-free` (`opencode/deepseek-v4.1-flash-free`) → `worker-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`) | worker-nvidia ✓ |
 | Critic — 1 review pass: verdict + findings, no edits | `critic` (`sonnet`) | `critic` (`opencode-go/deepseek-v4.1-flash`) → `critic-go` (`opencode-go/deepseek-v4.1-flash`) → `critic-free` (`opencode/deepseek-v4.1-flash-free`) → `critic-qwen4-free` (`nvidia/qwen/qwen4-35b-a3b`, $0) → `critic-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`) | critic-qwen4-free ✓, critic-nvidia ✓ |
 | Critic go — second Go critic (advisory until measured) | — | `critic-go` (see its agent file) | no |
-| Senior — final sign-off only, when triggered; ONE pass per ticket | `senior` (`opus`, effort medium) for guarded paths / money / tenancy, once per ticket; otherwise the orchestrator itself | `senior` (`opencode-go/deepseek-v4-pro`) → `senior-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`) → `senior-free` (`opencode/deepseek-v4.1-flash-free`) | senior ✓ |
+| Senior — final sign-off only, when triggered; ONE pass per ticket | `senior` (`opus`, effort medium) for guarded paths / money / tenancy, once per ticket; otherwise the orchestrator itself | `senior` (`opencode-go/deepseek-v4-pro`) → `senior-free` (`opencode/deepseek-v4.1-flash-free`) → `senior-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`) | senior ✓ |
 | Orchestrator (OpenCode) | — | `orchestrator` (`opencode-go/mimo-v2.6-flash`) → `orchestrator-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`) → `orchestrator-free` (`opencode/deepseek-v4.1-flash-free`) | orchestrator-nvidia ✓ |
 | Free tier (last resort) | — | `worker-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`), `worker-qwen4-free` (`nvidia/qwen/qwen4-35b-a3b`, $0, probe-parity 2026-12-16), `worker-free` (`opencode/deepseek-v4.1-flash-free`), `critic-free` (`opencode/deepseek-v4.1-flash-free`, bake-off 2026-11-18 pass), `critic-qwen4-free` (`nvidia/qwen/qwen4-35b-a3b`, $0, probe-parity 2026-12-16; no critic bake-off yet, advisory only), `critic-nvidia` (`nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`, bake-off 2026-11-18 pass, advisory only) | worker-nvidia ✓, worker-qwen4-free ✓, critic-qwen4-free ✓, critic-nvidia ✓ |
 
@@ -30,7 +32,7 @@ Claude Code `Agent`/`Task` takes `subagent_type: "<agent>"`. If a raw `model` is
 
 ## Kaggle box (dynamic routing while up; `--kaggle` wakes a cold box)
 
-`worker-kaggle` and `critic-kaggle` (`kaggle/qwen4-35b-a3b`, Qwen on a Kaggle 2xT4 notebook over the tailnet) are in no static `CHAINS` role (owner decision 2026-12-14). Instead, routing is dynamic: `oc-worker` probes the box (`GET /health`, fallback `/v1/models` with the bearer key; 2.5 s per request) at launch, and when it answers, every `--role worker` launch gets `worker-kaggle` at the head of its chain and every `--role critic` launch gets `critic-kaggle` second, behind the first critic — for all sessions, with no file edits. `router-health` prints the same effective chains (`kaggle box: up|down` in its notes, `report.kaggle.routed` in JSON). While the box is down nothing changes: a `kaggle/*` hop is skipped with no attempt counted and no pool-health mark. Excluded on purpose: `--session` launches (the session pins its agent), the `claude` pool profile, `--vision` runs, and the `worker-strong`/`scout`/`senior`/`orchestrator` roles (no Kaggle agent exists for them). Opt out per launch with `--no-kaggle`, machine-wide with `ORCH_NO_KAGGLE=1`.
+When a Kaggle box answers the launch probe, `worker-kaggle` and `critic-kaggle` (`kaggle/qwen4-35b-a3b`) follow the subscription agents. With no subscription head, the worker goes first and the critic goes second because a free critic cannot sign off. Session resumes, subscription-only profiles and vision runs skip insertion. Use `--no-kaggle` or `ORCH_NO_KAGGLE=1` to opt out.
 
 To use a **cold** box, add `--kaggle` to the dispatch: `oc-worker` runs `~/projects/kaggle/bin/kq start` (unless a version is already queued/running), then waits for health up to `ORCH_KAGGLE_WAKE_TIMEOUT_MIN` (default 240; poll `ORCH_KAGGLE_WAKE_POLL_MS`, default 20 s) before routing — the `/frood-orchestrator --kaggle` option does exactly this on its worker/critic dispatches. A wake that times out or fails leaves today's chain untouched and is recorded on the receipt (`kaggle.wake`). Naming an agent directly (`--agent worker-kaggle`, optionally with `--kaggle`) still works for a one-off. Pick the model per run with `--kaggle-model qwen3.8-27b` (or `--model kaggle/qwen3.8-27b`; the router swaps the loaded model on that request, the first token then takes minutes) and the slot with `--kaggle-slot <slot>` (host `kaggle-<slot>`, default `qwen`).
 
@@ -38,9 +40,9 @@ Roughly 10-20 tokens/s, 64k context, FREE (no passing critic bake-off yet, so an
 
 ## Nvidia Qwen4 — static worker / critic / scout member
 
-`worker-qwen4-free`, `critic-qwen4-free` and `scout-qwen4-free` pin `nvidia/qwen/qwen4-35b-a3b` (Qwen4 35B A3B served by Nvidia), a $0, vision-capable model wired into `CHAINS` on 2026-12-16 at the owner's request (*"I haven't seen any sessions with this model used yet. Seems like a waste of talent."*). Placement follows the owner's 2026-12-16 decision that the slot is a capability call, not a price or a name (evidence: probe-parity grep returned real `file:line` hits; vision; $0/FREE; Nvidia's per-minute-only rate-limit profile):
+`worker-qwen4-free`, `critic-qwen4-free` and `scout-qwen4-free` pin `nvidia/qwen/qwen4-35b-a3b` (Qwen4 35B A3B served by Nvidia), a $0, vision-capable model wired into `CHAINS` on 2026-12-16 at the owner's request (*"I haven't seen any sessions with this model used yet. Seems like a waste of talent."*).
 
-- `worker`: second, right behind `worker-nvidia` — the other model on the same connection, so it runs when Nemotron is marked down at launch or fails non-retryably, and it runs *before* the metered Go worker instead of being buried behind it.
+- `worker` uses Qwen4 after Nemotron, once Go and Zen free are exhausted.
 - `scout`: second, behind the Zen free scout (unlimited free stays first), keeping vision available for screenshot questions.
 - `critic`: fourth, behind both Go slots and `critic-free` (10/13), ahead of `critic-nvidia` (2/13). Qwen4 has probe results only and remains advisory.
 
@@ -52,7 +54,7 @@ Roughly 10-20 tokens/s, 64k context, FREE (no passing critic bake-off yet, so an
 
 `board ready` checks the explicit provider-qualified model in a completed critic receipt against
 `orchestrator/bakeoffs.json`. The latest dated critic result for that exact provider and model must
-pass. Price, agent name, native role and resolved defaults confer no eligibility. Codex reviews are
+pass. A Codex or Claude Code approval is paid at the verdict gate. Codex reviews remain
 advisory. Human approval and the existing paid senior path remain independent.
 
 Zen DeepSeek passed on December 11. Go DeepSeek did not run and cannot inherit that result.
@@ -105,39 +107,35 @@ Nemotron 3.5 VL rate limiting: pool-health retry-after cooldown (not hard-block)
 
 Orchestrator writes the ticket + Mandate → **worker** codes in the ticket worktree → **critic** reviews diff + tests → `CHANGES_REQUESTED` goes back to the same worker with the findings (max 3 rounds) → `APPROVED` → **senior** only if triggered (guarded path, risky diff, or >2 rounds) → board `ready` → train.
 
-- **Claude Code available (cost play):** orchestrator Opus 5.5 in Claude Code; workers are **OpenCode** agents (`worker`/`worker-strong`), launched headless by `bin/oc-worker` — none of the code-writing touches the Claude subscription; critic = Claude Code `critic` (Sonnet); senior = Claude Code `senior` (Fable, effort medium) when the diff touches the repo adapter's `guarded_paths`/`egm_paths` or a money/tenancy trigger — rare, ONE pass per ticket — else the orchestrator.
-- **No Claude Code (fallback):** orchestrator = first healthy of `orchestrator` → `orchestrator-nvidia` → `orchestrator-free`; workers the same; critic = OpenCode `critic` (Go DeepSeek v4.1 Flash); senior = OpenCode `senior` (Go DeepSeek v4 Pro, 1 pass).
+- Dispatch writers with `--role worker` or `--role worker-strong`. The desk passes the receipt agent with `--role critic --writer <agent>`. Claude Code reviews Codex work first. Codex reviews Claude Code work first.
 - Run `bin/verdict-gate.mjs` for every critic verdict (`--free` for free runs). Advisory approvals still need an eligible critic, paid senior or human sign-off.
-- Prefer cross-family between worker and critic (MiMo/DeepSeek worker → Anthropic critic) so the critic pushes back.
+- If the first reviewer is over pace, try the other eligible subscription before OpenCode.
 
 ## Pools, fallbacks, freezes
 
 - **Provider policy (owner decisions, `~/.config/orchestrator/providers.json`; enforced by oc-worker exit 8, check-routing, board free-ness):** Google **free-only** — text Flash/Flash-Lite (`gemini-*-flash`, `-flash-lite`, `-flash-preview`, `-flash-lite-preview`; image/tts/live/audio/embedding always denied); Alibaba **ignored**; Nvidia **routed** — `providers.json` carries `nvidia: { decision: "routed" }` (owner decision 2026-12-09: Kimi K3.1 Pro approved for a one-off Impeccable design task; the default chains were unchanged by that decision). `routed` means any model the Nvidia connection serves is permitted unless providers.json denies it per model; the old 2026-11-12 probed allowlist (Nemotron 3 Ultra 550B, Nemotron 3.5 Super, DeepSeek v4.1 Flash, GPT-OSS 20B) is now history, kept only as probe notes — that probe saw GLM and MiniMax via Nvidia time out, and the 2026-12-11 critic bake-off got no review out of Kimi K3.1 Pro (unmeasured, not rejected). Nvidia models cost $0 and follow the same critic sign-off rule as every other provider. New connections are flagged by router-health (`NEW PROVIDER:`) and need an owner decision (`router-health --decide`).
 
   - **A model missing from `opencode models` is skipped before a spawn** (`oc-worker` reads the list, cached 10 min; reason `absent`) and costs no attempt against the 3-attempt cap. A run that fails with `provider.no-route` / `Model unavailable` marks that one model down 24 h (`absent`). If the listing itself fails, nothing is filtered.
-- **Self-correcting availability.** `oc-worker --fallback` walks the chain; a run that dies on quota / not-in-plan / model-unavailable before any output marks that model down in `~/.config/orchestrator/pool-health.json` (until the provider's retry-after; not-in-plan 7 days; missing model 24 h) and moves on — later runs skip known-down models without calling them. `bin/router-health.mjs --if-stale 24 --probe` (run by `/frood-orchestrator` at start) checks every pinned model still exists, probes the cheap roles, and prints the agent to use per role. **Chains (updated 2026-12-16: Qwen4 agents added to worker, critic and scout; every existing member and its relative order kept):**
-  - `worker`: `worker-nvidia` (Nvidia Nemotron 3.5 Super) → `worker-qwen4-free` (Nvidia Qwen4 35B A3B, $0) → `worker` (Go MiMo) → `worker-free` (Zen DeepSeek)
-  - `worker-strong`: `worker-strong` (Go MiMo) → `worker-nvidia` (Nvidia Nemotron 3.5 Super) → `worker-free` (Zen DeepSeek)
-  - `critic`: `critic` (Go DeepSeek v4.1 Flash) → `critic-go` (Go DeepSeek) → `critic-free` (Zen DeepSeek) → `critic-qwen4-free` (Nvidia Qwen4 35B A3B, $0; probe-parity only, no bake-off yet) → `critic-nvidia` (Nvidia Nemotron 3.5 Super, 2/13 on real bugs — last, advisory only)
+- **Self-correcting availability.** `oc-worker --fallback` walks the chain; a run that dies on quota / not-in-plan / model-unavailable before any output marks that model down in `~/.config/orchestrator/pool-health.json` (until the provider's retry-after; not-in-plan 7 days; missing model 24 h) and moves on — later runs skip known-down models without calling them. `bin/router-health.mjs --if-stale 24 --probe` (run by `/frood-orchestrator` at start) checks every pinned model still exists, probes the cheap roles, and prints the agent to use per role. **Default chains**
+  - `worker` runs `codex-worker` → `cc-worker` → `worker` → `worker-free` → `worker-nvidia` → `worker-qwen4-free`.
+  - `worker-strong` runs `codex-worker-strong` → `cc-worker-strong` → `worker-strong` → `worker-free` → `worker-nvidia`.
+  - `critic` runs `cc-critic` → `codex-critic` → `critic` → `critic-go` → `critic-free` → `critic-qwen4-free` → `critic-nvidia` unless the writer hint reverses the first two.
   - `scout`: `scout` (Zen MiMo) → `scout-qwen4-free` (Nvidia Qwen4 35B A3B, $0, vision) → `worker-nvidia` (Nvidia Nemotron 3.5 Super) → `critic-nvidia` (Nvidia Nemotron 3.5 Super)
-  - `senior`: `senior` (Go DeepSeek Pro) → `senior-nvidia` (Nvidia Nemotron 3.5 Super) → `senior-free` (Zen DeepSeek)
+  - `senior` runs `cc-senior` → `senior` → `senior-free` → `senior-nvidia`.
   - `orchestrator`: `orchestrator` (Go MiMo) → `orchestrator-nvidia` (Nvidia Nemotron 3.5 Super) → `orchestrator-free` (Zen DeepSeek)
 
-  Two worker chains, chosen by difficulty (not file count), from the single source `bin/chains.mjs`:
-  - routine (`worker`): `worker-nvidia` → `worker-qwen4-free` → `worker` → `worker-free`
-  - hard (`worker-strong`): `worker-strong` → `worker-nvidia` → `worker-free`
-
-  ## Pool profiles (auto | claude | opencode)
+## Pool profiles
 
   `bin/chains.mjs` defines `PROFILES` beside `CHAINS`. A stream's `pool_profile` (default `auto`) pins every
   desk-run role to one harness's pools; `oc-worker` reads `ORCH_POOL_PROFILE` (wins), else the `--stream`
   pointer's `pool_profile` field, else `auto`, and records `pool_profile` on receipts:
 
-  - `auto` — today's `CHAINS`; pace may prepend a cc agent on `under` (unchanged; cross-harness hopping).
+  - `auto` uses the default chains above. Set `ORCH_SUBSCRIPTION_FIRST=0` to restore Nvidia-first routine workers and the previous Claude-only prepend on an UNDER pace.
+  - `ORCH_POOL_PROFILE=codex` restricts workers and critics to Codex. Other roles exit 6.
   - `claude` — each role on its cc agent only (worker→cc-worker, …, senior→cc-senior from `PACE_POLICY`);
     scout/orchestrator have no cc twin → empty chain → exit 6 no-healthy-pool. Pace no longer reorders;
     cc pace OVER still stops a launch with a clear message.
-  - `opencode` — today's `CHAINS`; cc agents never prepended; Nvidia rate-limit marks and Go-pace reorder
+  - `opencode` keeps the original OpenCode-only order. Nvidia rate-limit marks and Go-pace reorder
     still apply (a retryable Nvidia failure never hops pools); a run never touches the Claude subscription.
 
   Agent IDs are unchanged, so `check-routing` stays green. `--agent`/`--fallback` launches bypass the
@@ -155,14 +153,9 @@ Orchestrator writes the ticket + Mandate → **worker** codes in the ticket work
      own `--timeout-min` window (no total retry/time budget). `--resume 0` stops the resume loop, but a
      chain-level guard still refuses a fallback hop for any retryable Nvidia result. The per-ticket two-strike
      chain removal is gone: Nvidia stays in the chain no matter how many times it drops.
-  4. **Headless Claude Code agents are never a fallback; preferred first only when pace is UNDER.**
-     The pace role table (`PACE_POLICY`, `bin/pace-read.mjs`): `worker` → `cc-worker`, `worker-strong` →
-     `cc-worker-strong`, `critic` → `cc-critic`, `senior` → `cc-senior`. cc-senior runs Opus (Fable denied
-     by default), so there is no Fable-over suppression. `scout` and `orchestrator` are never paced.
-     `cc-senior` via `--role senior` handles non-guarded reviews; a guarded-path senior review uses the
-     in-session Claude Code `senior` agent (Opus by default, Fable only via explicit `model: fable` plus
-     `PACE_GATE: guarded`). When the `pace:` line reads UNDER, `oc-worker --role <role>` puts that cc agent
-     first by itself. Any other pace state keeps today's chain.
+  4. **Check each subscription independently.** In auto, drop a subscription only on OVER. UNKNOWN keeps it eligible because an actual quota, rate or authentication failure before output advances the chain. `router-health` prints both paces and each role’s chain.
+     `codex-pace.mjs status --json` compares the latest captured rate limits with the newest local rollout. A primary window at 90% or more or a weekly projection above 100% means OVER. Missing observations and observations older than six hours yield UNKNOWN.
+     `cc-senior` uses Opus. Scout and orchestrator have no subscription heads.
      A `--session` never pace-prepends. `--role <role> --session <id>` with an id that does not start with
      `ses_` resumes on the role's cc agent, in any pace state. A `ses_` id keeps today's chain.
      While the pace is OVER, the hooks/pace-agent-gate.js PreToolUse gate refuses Agent(worker|worker-strong|critic|senior)
@@ -172,18 +165,9 @@ Orchestrator writes the ticket + Mandate → **worker** codes in the ticket work
      is denied unless `subagent_type === "senior"` with `PACE_GATE: guarded <reason>`, or any role with
      `FABLE: user-requested <reason>`. The gate fails open and is not registered until the owner
      adds it to ~/.claude/settings.json.
-     A revision round after a cc receipt is `--agent <cc agent> --session <id>`.
-     The desk's critic launch (`--role critic`) gets `cc-critic` by itself on UNDER. Its critic retry uses
-     the unpaced chain, on purpose.
-     Otherwise use the in-session Claude Code `worker` agent only when every OpenCode pool, including Nvidia
-     after its retry, is out. The receipt states that reason, and the orchestrator tells the owner.
+     Resume a subscription thread with `--agent <receipt agent> --session <id>`. The desk excludes a failed reviewer when retrying.
 
-   **Go pace** (shadow until the owner switches it on at G6): quota routing inside the merit-approved chains,
-   worker and worker-strong only (G-D6). Go `under` moves Go agents (`opencode-go/*`, not `-free`) to the front of
-   the chain's tail; Go `over` moves them to the end; `cc-*` agents (the cc-pace head) never move; `--session`
-   never reorders; critic, senior, scout and orchestrator are never reordered. Mode `shadow` keeps every chain
-   byte-identical and records what `on` would do as `would_chain`; live mode is `shadow` until the owner sets
-   `go.pace.mode: "on"` (G6). `ORCH_NO_GO_PACE=1` or `go.pace.enabled: false` turns it off and prints nothing.
+   **Go pace** remains a forecast for subscription-first auto. The OpenCode-only profile and rollback mode retain the optional Go tail reorder for worker and worker-strong. Subscription heads stay in place.
 
   5. **Revision rounds stay on the same agent and session (`--session`).** Switch to the next stronger
      pool only after 2 rounds on one model. This replaces "round 2+ goes paid".

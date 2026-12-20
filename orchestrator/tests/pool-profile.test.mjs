@@ -19,7 +19,7 @@ const OCW = path.join(BIN, "oc-worker.mjs");
 const FAKE_CC = path.join(HERE, "fixtures", "fake-claude.mjs");
 const FAKE_OC = path.join(HERE, "fixtures", "fake-opencode.mjs");
 
-const TODAY = ["worker-nvidia", "worker-qwen4-free", "worker", "worker-free"];
+const TODAY = ["worker", "worker-free", "worker-nvidia", "worker-qwen4-free"];
 
 const CLEAN = [];
 after(() => {
@@ -44,7 +44,7 @@ function gitWt(h, name) {
   return { dir, base };
 }
 function baseEnv(h, extra = {}) {
-  const e = { ...process.env, ORCH_HOME: h, ORCH_NO_PACE: "1", ORCH_NO_GO_PACE: "1", ORCH_NO_PROCTREE: "1", ORCH_CC_POLL_MS: "50", FAKE_CC_MAX_MS: "60000", FAKE_OC_MAX_MS: "60000" };
+  const e = { ...process.env, HOME: h, ORCH_CODEX_BIN: path.join(HERE, "fixtures/fake-codex.mjs"), ORCH_HOME: h, ORCH_NO_PACE: "1", ORCH_NO_GO_PACE: "1", ORCH_NO_PROCTREE: "1", ORCH_CC_POLL_MS: "50", FAKE_CC_MAX_MS: "60000", FAKE_OC_MAX_MS: "60000" };
   delete e.WORKER_SLOTS;
   delete e.ORCH_POOL_PROFILE;
   // extra (e.g. ORCH_POOL_PROFILE) wins over the deletions above
@@ -97,17 +97,17 @@ function ocCalled(h) {
 
 // ---------------------------------------------------------------- PROFILES / chain building
 
-test("PROFILES: auto and opencode mirror CHAINS; claude is cc-only for the four paced roles", () => {
+test("PROFILES: auto mirrors CHAINS, opencode retains the original order; claude is cc-only for the four paced roles", () => {
   for (const role of Object.keys(CHAINS)) {
     assert.deepEqual(PROFILES.auto[role], CHAINS[role], `auto.${role}`);
-    assert.deepEqual(PROFILES.opencode[role], CHAINS[role], `opencode.${role}`);
+    assert.ok(PROFILES.opencode[role].every(a => !/^(cc|codex)-/.test(a)));
   }
   assert.deepEqual(PROFILES.claude, { worker: ["cc-worker"], "worker-strong": ["cc-worker-strong"], critic: ["cc-critic"], senior: ["cc-senior"] });
   assert.deepEqual(Object.keys(PROFILES.claude).sort(), ["critic", "senior", "worker", "worker-strong"]);
   // scout and orchestrator have no cc twin: absent on purpose
   assert.equal(PROFILES.claude.scout, undefined);
   assert.equal(PROFILES.claude.orchestrator, undefined);
-  assert.deepEqual(POOL_PROFILES, ["auto", "claude", "opencode"]);
+  assert.deepEqual(POOL_PROFILES, ["auto", "claude", "codex", "opencode"]);
   // CHAINS itself is untouched
   assert.deepEqual(CHAINS.worker, TODAY);
 });
@@ -135,12 +135,12 @@ test("paceChain: profile claude/opencode never prepends cc; auto still does unde
   const under = { state: "under" };
   assert.deepEqual(paceChain("worker", TODAY, under, "claude"), TODAY, "claude: already cc-only, no reorder");
   assert.deepEqual(paceChain("worker", TODAY, under, "opencode"), TODAY, "opencode: cc never prepended");
-  assert.deepEqual(paceChain("worker", TODAY, under, "auto"), ["cc-worker", ...TODAY], "auto: today's prepend");
-  assert.deepEqual(paceChain("worker", TODAY, { state: "over" }, "auto"), TODAY, "auto: over keeps the chain");
+  assert.deepEqual(paceChain("worker", TODAY, under, "auto"), ["codex-worker", "cc-worker", ...TODAY], "auto: today's prepend");
+  assert.deepEqual(paceChain("worker", TODAY, { state: "over" }, "auto"), ["codex-worker", ...TODAY], "over drops Claude");
   // pacedChain honours the profile too
   assert.deepEqual(pacedChain("worker", TODAY, { cc: under, profile: "claude" }).chain, TODAY);
   assert.deepEqual(pacedChain("worker", TODAY, { cc: under, profile: "opencode" }).chain, TODAY);
-  assert.deepEqual(pacedChain("worker", TODAY, { cc: under, profile: "auto" }).chain, ["cc-worker", ...TODAY]);
+  assert.deepEqual(pacedChain("worker", TODAY, { cc: under, profile: "auto" }).chain, ["codex-worker", "cc-worker", ...TODAY]);
   assert.equal(pacedChain("worker", TODAY, { cc: under, profile: "claude" }).prepended, false);
   assert.equal(pacedChain("worker", TODAY, { cc: under, profile: "opencode" }).prepended, false);
 });
@@ -176,9 +176,9 @@ test("opencode stream: worker runs worker-nvidia, receipt records pool_profile o
 test("missing pool_profile field reads as auto", () => {
   const h = tmp();
   streamFile(h, "s1"); // no pool_profile
-  const r = ocwStream(h, "w", ["--role", "worker"]);
+  const r = ocwStream(h, "w", ["--role", "worker"], { FAKE_CODEX_TEXT: "Test response" });
   assert.equal(r.status, 0, r.stderr + r.stdout);
-  assert.equal(r.receipt.agent, "worker-nvidia", JSON.stringify(r.receipt));
+  assert.equal(r.receipt.agent, "codex-worker", JSON.stringify(r.receipt));
   assert.equal(r.receipt.pool_profile, "auto");
 });
 
@@ -227,4 +227,14 @@ test("claude stream whose cc pool is down exits 6 instead of hopping to OpenCode
     if (saved === undefined) delete process.env.ORCH_HOME;
     else process.env.ORCH_HOME = saved;
   }
+});
+
+
+test("codex profile pins the worker and refuses senior without a fallback", () => {
+  const h = tmp();
+  const env = { ORCH_POOL_PROFILE: "codex" };
+  assert.equal(ocwEnv(h, ["--role", "worker"], env).receipt.agent, "codex-worker");
+  assert.equal(ocwEnv(tmp(), ["--role", "senior"], env).status, 6);
+  assert.deepEqual(profileChain("codex", "critic"), ["codex-critic"]);
+  assert.deepEqual(profileChain("codex", "worker-strong"), ["codex-worker-strong"]);
 });

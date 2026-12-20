@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-// Launch one headless OpenCode agent run (worker, critic, scout, senior, ...) and record what it did.
+// Launch one headless agent run (worker, critic, scout, senior, ...) and record what it did.
 //
 //   node oc-worker.mjs --agent worker --dir <worktree> --prompt <mandate.md>
 //        [--out <final-message.md>] [--session <ses_id>] [--model <provider/model>]
 //        [--ticket <id> --owner <session>]
 //        [--stream <name>] [--title <text>] [--timeout-min 30] [--idle-min 20] [--grace-min 15] [--resume 1] [--slots N]
-//        [--role <name>] [--fallback <agent>[,<agent>]] [--report <path>] [--vision] [--kaggle] [--no-kaggle]
+//        [--role <name> [--writer <agent>]] [--fallback <agent>[,<agent>]] [--report <path>] [--vision] [--kaggle] [--no-kaggle]
 //        [--persistent --queue <queue.jsonl> | --stream <stream> --slot <slot> [--max-idle-min <n>] [--model <model>]]
 //        [--detach | --no-detach]
 //   node oc-worker.mjs --help   (or -h) prints this text and exits 0; nothing is launched
@@ -24,7 +24,7 @@
 // - --fallback: when a run dies on a provider quota/rate limit or "model unavailable" before producing any
 //   text (e.g. Go weekly limit), that model is marked down in ~/.config/orchestrator/pool-health.json (until
 //   the provider's retry-after) and the next agent in the list runs; later runs skip known-down models
-//   without calling them. Max 3 real attempts. The receipt records every hop and skip.
+//   without calling them. Auto allows three OpenCode attempts after subscriptions. Other chains allow three attempts total. The receipt records every hop and skip.
 // - Machine-wide worker slot cap: `WORKER_SLOTS=N` (or --slots N) is a fixed cap of N. When unset, the cap is
 //   dynamic between WORKER_SLOTS_MIN (default 2) and WORKER_SLOTS_MAX (default 10), decided from machine load over
 //   the last 5 minutes (/proc/pressure/cpu some avg300, /proc/loadavg, /proc/meminfo MemAvailable); ORCH_PROC_ROOT
@@ -125,6 +125,9 @@
 //   appended, and oc-worker exits 143 / 130 / 129. A second signal during cleanup is ignored. While a slot wait is in
 //   progress, any held provider slot and the registry entry are released and oc-worker exits 143/130/129 with no
 //   receipt (nothing ran).
+// - codex-worker, codex-worker-strong and codex-critic run ORCH_CODEX_BIN (default codex) exec --json.
+//   codex.models in usage-limits.json defaults to null per role (CLI default). Writers use workspace-write,
+//   critics read-only. Thread IDs resume on the same agent. Only usage metadata goes to codex-usage.jsonl.
 // - --agent cc-worker | cc-worker-strong | cc-critic | cc-senior (any key of `cc.models`): the backend is headless
 //   Claude Code, not OpenCode. The cc agents are the keys of `cc.models` in usage-limits.json merged over the default
 //   {"cc-worker":"sonnet","cc-worker-strong":"sonnet","cc-critic":"sonnet","cc-senior":"opus"} (only "cc-" keys count;
@@ -172,14 +175,9 @@
 //   same output and status. SIGTERM / SIGINT / SIGHUP to the launcher exit it (143 / 130 / 129) WITHOUT signalling the
 //   child, so a Claude Code session that ends its turn no longer kills the run; signal the child pid to stop the run.
 //   --no-detach runs in process (the old behaviour). Windows never detaches. OpenCode agents detach only with --detach.
-// - Pace-aware routing (bin/pace-read.mjs): every launch reads `cc-pace.mjs status --json` once (10 s timeout; any
-//   failure reads as `unknown`, never fails the run; ORCH_NO_PACE=1 → `off`). PACE_POLICY (pace-read.mjs) maps
-//   worker → cc-worker, worker-strong → cc-worker-strong, critic → cc-critic, senior → cc-senior. On an `under`
-//   pace, `--role <r>` for r in the table becomes [<r's cc agent>, <today's chain after the Nvidia drop rule>],
-//   except senior while Fable is over; scout and orchestrator, every other state, --agent / --fallback launches and
-//   any `--session` launch never pace-prepend. A `--role <r> --session <id>` (r in the table) whose id does not
-//   start with `ses_` is a Claude session: the chain becomes [<r's cc agent>, <today's chain>] so the resume goes
-//   to that cc agent, in every pace state, without a pace decision; a `ses_` id keeps today's chain.
+// - Auto tries Codex writers and Claude reviewers first. --writer cc-worker puts Codex first for review.
+//   Only an over pace drops a subscription. ORCH_SUBSCRIPTION_FIRST=0 restores the previous policy.
+//   A non-ses_ --role session resumes Claude. Desk pins Codex threads with --agent and --session.
 //   Pool profile pinning applies only to `--role` launches: `--agent`/`--fallback` bypass the profile and run
 //   the named agents regardless of the stream's `pool_profile`. Use `--role` to pin a stream to one harness.
 //   With --vision (or an image Mandate) cc-worker counts as vision-capable; a first hop that is not the agent
@@ -190,9 +188,9 @@
 //   A detached child takes the launcher's read and chain (env ORCH_PACE_DECISION) and never reads again.
 //   ORCH_PACE_BIN overrides the cc-pace.mjs path (tests).
 // - Kaggle box (bin/kaggle-probe.mjs + bin/kaggle-wake.mjs): the Kaggle agents are in no static CHAINS role.
-//   For a `--role worker|critic` launch (no --session, not the claude profile, not --vision), the launcher probes
-//   the box once; when it answers, worker-kaggle heads the worker chain and critic-kaggle sits second in the
-//   critic chain (behind the sign-off-capable head) — for every session, with no file edits. `--kaggle` first
+//   For a `--role worker|critic` launch (no --session, auto or opencode profile, not --vision), the launcher probes
+//   the box once. A responding box follows subscription agents. Without a subscription it heads the worker
+//   chain and sits second in the critic chain. `--kaggle` first
 //   wakes a cold box (`kq start`, then polls health up to ORCH_KAGGLE_WAKE_TIMEOUT_MIN, default 240) and routes
 //   the same way once it answers; `--no-kaggle` / ORCH_NO_KAGGLE=1 opts out. The decision rides the detached
 //   child's ORCH_PACE_DECISION with the chain. Receipt `kaggle` records {up, routed, wake}.
@@ -216,7 +214,8 @@ import { agentModel, classify, isDown, isPolicyFree, markDown, markGroupDown, ma
 import crypto from "node:crypto";
 import { appendEvent, atomicWrite, streamsDir, checkName } from "./handoff.mjs";
 import { workerOutcome } from "./outcome.mjs";
-import { CHAINS, chainFor, PROFILES, profileChain, POOL_PROFILES, KAGGLE_AGENTS, withKaggleAgent } from "./chains.mjs";
+import { subscriptionFirst, CHAINS, chainFor, PROFILES, profileChain, POOL_PROFILES, KAGGLE_AGENTS, withKaggleAgent } from "./chains.mjs";
+import { readCodexPace } from "./codex-pace.mjs";
 import { readPace, readGoPace, paceChain, ccPaceRecord, goPaceRecord, pacedChain, PACE_POLICY } from "./pace-read.mjs";
 import { probeKaggle, isKaggleModel, isKaggleAgent, kaggleModelId, slotConfigOverride } from "./kaggle-probe.mjs";
 import { ensureKaggleUp } from "./kaggle-wake.mjs";
@@ -234,16 +233,16 @@ Run constraints (from the orchestrator):
   (RESULT: ... for workers, VERDICT: ... for critics).
 - Workers: The first line of your final reply is exactly \`RESULT: DONE\` or \`RESULT: BLOCKED: <reason>\`: capitals, with no markdown, emoji, quote or prefix. The parser is case-sensitive, and anything else counts as an error.`;
 
-export const READONLY_AGENT_RE = /^(cc-)?(critic|senior|scout|explorer)(-|$)/;
+export const READONLY_AGENT_RE = /^((?:cc|codex)-)?(critic|senior|scout|explorer)(-|$)/;
 // Agents the verdict gate judges (OpenCode critic/senior and their headless Claude twins).
-export const VERDICT_AGENT_RE = /^(cc-)?(critic|senior)/;
+export const VERDICT_AGENT_RE = /^((?:cc|codex)-)?(critic|senior)/;
 
 // A writer worker: not read-only (critic/senior/scout/explorer, with or without cc-), name matches
-// /^(cc-)?worker/ (desk.mjs isWorkerAgent), and the launch's --role if any is not a read-only role
+// /^((?:cc|codex)-)?worker/ (desk.mjs isWorkerAgent), and the launch's --role if any is not a read-only role
 // (CHAINS.scout falls back to worker-nvidia, so a scout run on that agent stays exempt).
 export function isWriterWorkerAgent(agent, role) {
   if (!agent || READONLY_AGENT_RE.test(agent)) return false;
-  if (!/^(cc-)?worker/.test(agent)) return false;
+  if (!/^((?:cc|codex)-)?worker/.test(agent)) return false;
   if (role && READONLY_AGENT_RE.test(role)) return false;
   return true;
 }
@@ -437,6 +436,7 @@ export function args(argv, opts = {}) {
     else if (k === "--slots") a.slots = v();
     else if (k === "--fallback") a.fallback = v().split(",").map((x) => x.trim()).filter(Boolean).slice(0, 8);
     else if (k === "--role") a.role = v();
+    else if (k === "--writer") a.writer = v();
     else if (k === "--vision") a.vision = true;
     else if (k === "--no-vision") a.vision = false; // explicit opt-out
     else if (k === "--detach") a.detach = true;
@@ -476,12 +476,16 @@ export function args(argv, opts = {}) {
   // PROFILES[profile][role] and cc is never prepended; under `auto` it is CHAINS[role] plus today's pace prepend.
   // A detached child keeps the launcher's chain (opts.chain) and never re-reads the pace or the profile.
   if (a.role) {
+    if (!Object.hasOwn(CHAINS, a.role)) throw new Error(`unknown role ${a.role}; known roles: ${Object.keys(CHAINS).join(", ")}`);
+    const codexPace = () => typeof opts.codexPace === "function" ? opts.codexPace() : opts.codexPace ?? readCodexPace();
     if (a.agent || a.fallback) throw new Error("--role may not be combined with --agent or --fallback");
     let chain;
     if (Array.isArray(opts.chain) && opts.chain.length) {
       chain = [...opts.chain]; // detached child: the launcher's decision, never a second pace read
     } else if (a.poolProfile !== "auto") {
-      if (a.poolProfile === "claude") {
+      if (a.poolProfile === "codex") {
+        chain = profileChain("codex", a.role);
+      } else if (a.poolProfile === "claude") {
         // One pool only: scout/orchestrator under claude have no cc twin → empty chain → exit 6
         // no-healthy-pool at launch instead of hopping to the OpenCode pools.
         chain = profileChain(a.poolProfile, a.role);
@@ -497,7 +501,7 @@ export function args(argv, opts = {}) {
         }
       } else {
         // opencode: today's CHAINS, cc agents never prepended, but Go-pace reorder still applies.
-        chain = chainFor(a.role); // throws on unknown role
+        chain = profileChain("opencode", a.role);
         const pace = typeof opts.pace === "function" ? opts.pace() : opts.pace;
         const goPace = typeof opts.goPace === "function" ? opts.goPace() : opts.goPace;
         const route = pacedChain(a.role, chain, { cc: pace, go: goPace, session: false, profile: "opencode" });
@@ -506,20 +510,17 @@ export function args(argv, opts = {}) {
         a.goRoute = { reordered: route.reordered === true, would_chain: route.would_chain };
       }
     } else {
-      chain = chainFor(a.role); // throws on unknown role
+      chain = a.session ? profileChain("opencode", a.role) : chainFor(a.role);
       if (Object.hasOwn(PACE_POLICY, a.role) && a.session && !a.session.startsWith("ses_")) {
         // A non-`ses_` session is a Claude Code session (a cc-* round): resume it on the role's cc agent (rule 5, same
         // agent and session) whatever the pace; fallback hops start fresh OpenCode sessions. Not a pace decision.
         const cc = PACE_POLICY[a.role];
         if (chain[0] !== cc) chain = [cc, ...chain];
-      } else if (!a.session && opts.pace !== undefined) {
-        // Pace-aware routing (M4, v2 A4): an `under` pace puts the role's cc agent first (PACE_POLICY). --session pins
-        // the backend (a revision round stays on its agent and session), so it never prepends. Go pacing (G5b,
-        // shadow by default): `pacedChain` composes paceChain with goTail; mode `shadow` keeps the chain and records
-        // `would_chain`, mode `on` reorders worker/worker-strong by Go state. A launch reads the Go pace at most once.
+      } else if (!a.session) {
         const pace = typeof opts.pace === "function" ? opts.pace() : opts.pace;
         const goPace = typeof opts.goPace === "function" ? opts.goPace() : opts.goPace;
-        const route = pacedChain(a.role, chain, { cc: pace, go: goPace, session: false });
+        const codex = subscriptionFirst() && ["worker", "worker-strong", "critic"].includes(a.role) ? codexPace() : null;
+        const route = pacedChain(a.role, chain, { cc: pace, codex, writer: a.writer, go: goPace, session: false });
         chain = route.chain;
         a.pacePrepended = route.prepended === true;
         a.goRoute = { reordered: route.reordered === true, would_chain: route.would_chain };
@@ -650,18 +651,34 @@ export function opencodeBin() {
 
 // usage.mjs loadLimits(), imported once and lazily: usage.mjs pulls in node:sqlite, which an old Node build cannot
 // load; then every limit below reads as its default. The file is re-read at every call, so an edit takes effect.
-let loadLimitsFn = null;
+let loadLimitsFn = null, orchDir;
 try {
-  ({ loadLimits: loadLimitsFn } = await import("./usage.mjs"));
+  ({ loadLimits: loadLimitsFn, orchDir } = await import("./usage.mjs"));
 } catch {}
-const ccLimit = (key) => {
+const ccLimit = (key, section = "cc") => {
   try {
     const l = loadLimitsFn ? loadLimitsFn() : null;
-    return l?.cc?.[key] ?? l?.[`cc.${key}`];
+    return l?.[section]?.[key] ?? l?.[`${section}.${key}`];
   } catch {
     return undefined;
   }
 };
+
+const CODEX_MODELS_DEFAULT = Object.freeze({ "codex-worker": null, "codex-worker-strong": null, "codex-critic": null });
+const isCodexAgent = agent => Object.hasOwn(CODEX_MODELS_DEFAULT, agent);
+function modelFor(agent, a, override) {
+  if (override) return override;
+  if (isCodexAgent(agent)) {
+    const configured = ccLimit("models", "codex")?.[agent];
+    return (typeof configured === "string" && configured.trim()) || "codex-default";
+  }
+  return isCcAgent(agent) ? ccModelFor(agent, a) : agentModel(agent);
+}
+
+function codexBin() {
+  const cmd = process.env.ORCH_CODEX_BIN || "codex";
+  return /\.m?js$/.test(cmd) ? { cmd: process.execPath, pre: [cmd], shell: false } : { cmd, shell: false };
+}
 
 // The headless Claude Code agents and their models. `cc.models` in usage-limits.json is merged over the default;
 // only keys starting "cc-" and non-empty string values count (the pool group and the read-only rule key on "cc-").
@@ -682,7 +699,7 @@ export const isCcAgent = (agent) => typeof agent === "string" && Object.hasOwn(c
 export const isCcReader = (agent) => isCcAgent(agent) && READONLY_AGENT_RE.test(agent);
 // The verdict gate's free-ness for a run. A cc agent bills the Claude subscription: paid, explicitly (it has no
 // OpenCode pin, so the model lookup alone would only be false by accident).
-export const gateFree = (a) => !isCcAgent(a.agent) && (/-free$/.test(a.agent) || isKaggleAgent(a.agent) || isKaggleModel(a.model || "") || /^opencode\/.*-free$/.test(a.model || "") || isPolicyFree(a.model || agentModel(a.agent) || ""));
+export const gateFree = (a) => !isCodexAgent(a.agent) && !isCcAgent(a.agent) && (/-free$/.test(a.agent) || isKaggleAgent(a.agent) || isKaggleModel(a.model || "") || /^opencode\/.*-free$/.test(a.model || "") || isPolicyFree(a.model || agentModel(a.agent) || ""));
 // The machine-wide provider slot of a cc agent: writers share `cc`, readers share `ccread` (not `cc-read`:
 // providerHeld/providerHolders match the `provider-cc-` prefix, so `cc-read` dirs would count as writer slots).
 export const ccSlotKey = (agent) => (isCcReader(agent) ? "ccread" : "cc");
@@ -1206,6 +1223,47 @@ export function summarizeClaude(lines) {
   return { session: s.session, final: s.final, all: s.texts.join("\n\n"), tokens: s.tokens, cost: Number(s.cost.toFixed(6)), errors: s.errors };
 }
 
+export function summarizeCodex(lines) {
+  const s = summarize([]);
+  const messages = [];
+  for (const line of lines) {
+    let e;
+    try { e = JSON.parse(line); } catch { continue; }
+    if (!e) continue;
+    const model = e.model ?? e.payload?.model ?? e.turn?.model ?? e.item?.model ?? e.usage?.model;
+    if (typeof model === "string" && model) s.model = model;
+    if (e.type === "thread.started") s.session = e.thread_id;
+    if (e.type === "item.completed" && e.item?.type === "agent_message") messages.push(e.item.text);
+    if (e.type === "turn.completed" && e.usage) {
+      s.tokens.input += e.usage.input_tokens || 0;
+      s.tokens.output += e.usage.output_tokens || 0;
+      s.tokens.cache_read += e.usage.cached_input_tokens || 0;
+      s.tokens.reasoning += e.usage.reasoning_output_tokens || 0;
+    }
+    if (e.type === "turn.failed" || e.type === "error") {
+      const detail = e.error?.message ?? e.message ?? e.error ?? e.type;
+      s.errors.push([e.error?.code ?? e.code, typeof detail === "string" ? detail : JSON.stringify(detail)].filter(Boolean).join(" ").slice(0, 500));
+    }
+  }
+  s.final = messages.at(-1) || "";
+  s.all = messages.join("\n\n");
+  return s;
+}
+
+// Record observations as they arrive so a long or interrupted run cannot refresh an old window on exit.
+function captureCodexUsage(line) {
+  try {
+    const e = JSON.parse(line);
+    const p = e.payload ?? e;
+    const rate_limits = p.rate_limits ?? e.rate_limits ?? e.usage?.rate_limits ?? p.token_count?.rate_limits;
+    const token_count = p.token_count ?? e.usage?.token_count ?? (p.type === "token_count" ? p.info : undefined);
+    if (!rate_limits && !token_count) return;
+    fs.mkdirSync(orchDir(), { recursive: true });
+    fs.appendFileSync(path.join(orchDir(), "codex-usage.jsonl"),
+      JSON.stringify({ at: e.timestamp ?? new Date().toISOString(), rate_limits, token_count }) + "\n");
+  } catch {} // Telemetry is best effort.
+}
+
 export function statusLine(text) {
   const m = String(text || "").match(/^\s*((?:RESULT|VERDICT):.*)$/m);
   return m ? m[1].trim().slice(0, 200) : "";
@@ -1424,7 +1482,7 @@ export function attachTicket(a) {
 }
 
 // Walk [agent, ...fallback]. Known-down pools (pool-health) are skipped without a call; a run that dies on
-// a quota/unavailable error before any output marks its model down and moves on. Max 3 real attempts.
+// a quota/unavailable error before any output marks its model down and moves on. Auto allows three OpenCode attempts after subscriptions. Other chains allow three attempts total.
 export async function runWithFallback(a) {
   if (!a.stream) return runChain(a);
   streamPreflight(a);
@@ -1596,7 +1654,7 @@ function streamPreflight(a) {
   a.base = ticket.base;
   // Fresh-worker freshness check: refuse a stale or dirty tree before the `queued` event and before any
   // slot is taken. Revision rounds (--session), critics, scouts and seniors are never checked.
-  if (!a.session && a.stream && /^(cc-)?worker/.test(a.agent)) {
+  if (!a.session && a.stream && /^((?:cc|codex)-)?worker/.test(a.agent)) {
     freshTreeCheck(path.resolve(a.dir), ticket.base);
   }
   // With --stream the agent writes the report itself (cwd = --dir), so a relative --report would
@@ -1625,6 +1683,7 @@ function doneEvent(a, r) {
   try {
     outcome = workerOutcome(r);
   } catch {}
+  if (isCodexAgent(r.agent) && outcome === "error" && classify(r.errors, r.agent)?.reason === "dropped") outcome = "dropped";
   return { key: `run:${run}:done`, kind: "run-done", run, out: path.resolve(a.out), agent: r.agent ?? a.agent, exit: r.exit, outcome, session: r.session ?? null };
 }
 
@@ -1641,7 +1700,7 @@ function streamEvent(a, ev) {
 export function filterVisionChain(chain, a) {
   if (!a.vision) return { chain, fallback: false };
   const visionChain = chain.filter((agent) => {
-    if (isCcAgent(agent)) return true;
+    if (isCodexAgent(agent) || isCcAgent(agent)) return true;
     const model = agentModel(agent);
     return model && isVisionCapable(model) && agentHasVision(agent);
   });
@@ -1695,20 +1754,22 @@ async function runChain(a) {
   let visionFallbackWarning = false;
   let liveModels; // `opencode models`, read once and only if some hop has a model to check
   const notes = []; // receipt `notes`: chain events that are not errors of the run that answered (cc-slot-timeout, cc-no-contract)
+  const autoSubscriptions = a.role && !a.session && a.poolProfile === "auto" && subscriptionFirst();
   for (let i = 0; i < chain.length && attempts < 3; i++) {
     const agent = chain[i];
     // The first hop reuses `a` (its --session, --model) only when it is the agent `a` books: after the vision
     // filter dropped a.agent, chain[0] is another agent and runs fresh, with its own pinned model.
     const first = i === 0 && agent === a.agent;
     const cc = isCcAgent(agent);
-    const model = cc ? ((first && a.model) || ccModelFor(agent, a)) : (first && a.model) || agentModel(agent);
-    const poolKey = cc ? agent : model; // pool-health key: a cc agent is keyed by its name whatever --model says
+    const subscription = cc || isCodexAgent(agent);
+    const model = modelFor(agent, a, first && a.model);
+    const poolKey = subscription ? agent : model; // pool-health key: a cc agent is keyed by its name whatever --model says
     if (model && !modelAllowed(model)) {
       hops.push({ agent, model, skipped: true, reason: policyReason(model) });
       continue;
     }
     // A model the harness no longer lists (its provider was removed) is skipped before a spawn and costs no attempt.
-    if (model && !cc) {
+    if (model && !subscription) {
       if (liveModels === undefined) liveModels = opencodeModelSet();
       if (liveModels && !liveModels.has(model)) {
         hops.push({ agent, model, skipped: true, reason: "absent: not in opencode models" });
@@ -1717,7 +1778,7 @@ async function runChain(a) {
     }
     // The Kaggle box exists only while a Kaggle session runs: one short probe, then skip like an absent model
     // (no attempt counted, no pool-health mark: the next run asks again).
-    if (model && !cc && isKaggleModel(model)) {
+    if (model && !subscription && isKaggleModel(model)) {
       const k = await probeKaggle({ slot: a.kaggleSlot });
       if (!k.up) {
         hops.push({ agent, model, skipped: true, reason: `unreachable: kaggle box down (${k.why}, ${k.base})` });
@@ -1735,11 +1796,14 @@ async function runChain(a) {
     if (nvidiaRateMark) {
       notes.push(`proceeded past a Nvidia rate-limit mark (until ${down.until}); the run backs off on a 429`);
     }
-    if (down && !nvidiaRateMark) {
+    // A desk resume must be able to reconnect the very thread whose drop set this short mark.
+    const reconnect = first && a.session && isCodexAgent(agent) && down?.reason === "dropped";
+    if (down && !nvidiaRateMark && !reconnect) {
       hops.push({ agent, model, skipped: true, reason: `${down.reason} until ${down.until}` });
       continue;
     }
-    attempts++;
+    const counts = !(autoSubscriptions && subscription);
+    if (counts) attempts++;
     // a new pool means a new session; a resumed session belongs to the first pool only
     const hopStartedAt = Date.now(); // markUp keeps a cc group mark written after this
     const hopA = first ? a : { ...a, agent, session: undefined, model: undefined };
@@ -1753,7 +1817,7 @@ async function runChain(a) {
       r = await runWorker(hopA);
     } catch (e) {
       if (!(e instanceof CcSlotTimeout) && !(e instanceof CcNoContract)) throw e;
-      attempts--; // nothing was spawned; r keeps the previous hop's result, if any
+      if (counts) attempts--; // nothing was spawned; r keeps the previous hop's result, if any
       hops.push({ agent, model, skipped: true, reason: e.message });
       notes.push(e.message);
       continue;
@@ -1791,7 +1855,7 @@ async function runChain(a) {
       // No agent was ever eligible: an empty profile chain (scout/orchestrator under `claude`) or a chain
       // whose every hop was skipped before a single attempt. Fail fast with no-healthy-pool instead of
       // hopping to another harness.
-      const m = isCcAgent(a.agent) ? a.model || ccModelFor(a.agent, a) : a.model || agentModel(a.agent);
+      const m = modelFor(a.agent, a, a.model);
       let noPoolReason = `no agent in the ${a.poolProfile} chain for role ${a.role}`;
       if (a.claudePaceOver) noPoolReason = `claude pace is over: no cc agent available for role ${a.role}`;
       r = { agent: a.agent === undefined ? null : a.agent, model: m || "(agent default)", session: null, exit: "no-healthy-pool", seconds: 0, tokens: null, cost: 0, first_line: "", verdict: null, out: null, partial: false, attempts: 0, pool_profile: a.poolProfile, errors: [noPoolReason], status: 6 };
@@ -1802,10 +1866,11 @@ async function runChain(a) {
       // every pool in the chain is known-down: fail fast, no calls made. When every hop was a cc reader that gave up
       // waiting for its ccread slot (a lone cc-critic with the slot held), the exit names that instead.
       const slotTimeout = hops.length > 0 && hops.every((h) => /^cc-slot-timeout/.test(h.reason || ""));
-      const m = isCcAgent(a.agent) ? a.model || ccModelFor(a.agent, a) : a.model || agentModel(a.agent);
+      const m = modelFor(a.agent, a, a.model);
       r = { agent: a.agent, model: m || "(agent default)", session: null, exit: slotTimeout ? "cc-slot-timeout" : "no-healthy-pool", seconds: 0, tokens: null, cost: 0, first_line: "", verdict: null, out: null, partial: false, attempts: 0, pool_profile: a.poolProfile, errors: noPoolErrors(hops), status: 6 };
     }
   }
+  if (isCodexAgent(r.agent)) r.harness = "codex";
   if (hops.length) r.repooled_from = hops;
   if (notes.length) r.notes = notes;
   r.cc_pace = a.ccPace ?? ccPaceRecord(null, false, a.role ?? null); // the launch's one pace read (main block), on every receipt
@@ -1943,12 +2008,13 @@ export async function runWorker(a) {
   if (!fs.existsSync(dir)) throw new Error(`--dir does not exist: ${dir}`);
   // The model the receipt records is the one that actually runs: --model, else the agent's pinned model. The
   // board reads this to decide whether a review was paid (a receipt no longer says "(agent default)").
-  const wanted = isCcAgent(a.agent) ? (a.model || ccModelFor(a.agent, a)) : a.model || agentModel(a.agent);
+  const wanted = modelFor(a.agent, a, a.model);
   if (!wanted && hasRestrictivePolicy()) return unresolvableReceipt(a); // policy cannot be checked without a model
   if (wanted && !modelAllowed(wanted)) return notAllowedReceipt(a, wanted); // before a slot is taken or opencode started
   const isCc = isCcAgent(a.agent);
   const model = isCc ? wanted : wanted || "(agent default)";
-  const bin = isCc ? claudeBin() : opencodeBin();
+  const codex = isCodexAgent(a.agent);
+  const bin = codex ? codexBin() : isCc ? claudeBin() : opencodeBin();
   const title = a.title || defaultTitle({ stream: a.stream, out: a.out, agent: a.agent, role: a.role, dir });
   // A message that starts with "-" (YAML front-matter) would be parsed by `opencode run` as a flag.
   const safe = (m) => (m.startsWith("-") ? "\n" + m : m);
@@ -2073,12 +2139,13 @@ export async function runWorker(a) {
     // cc writers: at most cc.max_workers headless Claude runs machine-wide (slot `cc`); a waiting writer waits and
     // never fails. cc readers: at most cc.max_readers (slot `ccread`); a reader that waited cc.reader_wait_min gives up
     // (CcSlotTimeout) and runChain moves to the next agent.
-    if (isCc) {
-      const reader = isCcReader(a.agent);
+    if (isCc || codex) {
+      const reader = READONLY_AGENT_RE.test(a.agent);
+      const slot = codex ? (reader ? "codexread" : "codex") : ccSlotKey(a.agent);
       const waitMin = reader ? ccReaderWaitMin() : null;
       const deadline = reader ? Date.now() + waitMin * 60000 : Infinity;
       try {
-        providerSlot = await acquireProviderSlot(ccSlotKey(a.agent), reader ? capReader("max_readers", 1) : capReader("max_workers", 1), {
+        providerSlot = await acquireProviderSlot(slot, reader ? capReader("max_readers", 1) : capReader("max_workers", 1), {
           pollMs: Number(process.env.ORCH_CC_POLL_MS) || 3000,
           deadline,
           pid: process.pid,
@@ -2145,7 +2212,7 @@ export async function runWorker(a) {
   // Nvidia recovery runs are unlimited by default and each attempt restarts its own timeout window, so the
   // dashboard must measure OVERDUE from the current attempt, not from the run's first start (a healthy
   // unlimited run is long-lived by design). Registered here so the registry row says so explicitly.
-  const isNvidiaRun = !isCc && (isNvidiaModel(wanted) || isNvidiaAgent(a.agent));
+  const isNvidiaRun = !isCc && !codex && (isNvidiaModel(wanted) || isNvidiaAgent(a.agent));
   if (resumeMax === Infinity && isNvidiaRun) run.touch({ unlimited: true, attemptStarted: Date.now() });
 
   // Read-only guard: prepare scratch dir and footer before first attempt
@@ -2202,6 +2269,12 @@ export async function runWorker(a) {
   }
   const base = promptText + reportLine + FOOTER + readonlyFooter + visionFooter + fenceFooter + smallEditFooter;
   const cliFor = (session, message) => {
+    if (codex) {
+      const resume = session ? ["resume", session] : [];
+      const pin = model === "codex-default" ? [] : ["-m", model];
+      return ["exec", ...resume, "--json", "--skip-git-repo-check", "-C", dir,
+        "-s", READONLY_AGENT_RE.test(a.agent) ? "read-only" : "workspace-write", ...pin, safe(message)];
+    }
     if (isCc) {
       // The prompt comes right after -p: --tools and --allowedTools are variadic and would swallow a later positional.
       // --settings disableAllHooks: the owner's Stop hooks must not keep a finished run alive or dirty the worktree.
@@ -2295,6 +2368,7 @@ export async function runWorker(a) {
           const line = buf.slice(0, i);
           buf = buf.slice(i + 1);
           lines.push(line);
+          if (codex) captureCodexUsage(line);
           if (nvRun && line.includes('"retry"') && line.includes("429") && Date.now() - retryRecordedAt >= retryRecordMs) {
             let ev = null;
             try { ev = JSON.parse(line); } catch {}
@@ -2496,12 +2570,20 @@ export async function runWorker(a) {
       }
       for (const o of r.orphans) orphansKilled.push({ pid: o.pid, cmd: String(o.cmd || "").slice(0, 120) });
       if (r.hungToolChild) orphansKilled.push({ pid: r.hungToolChild.pid, cmd: String(r.hungToolChild.cmd || "").slice(0, 120) });
-      sum = isCc ? summarizeClaude(r.lines) : summarize(r.lines);
+      sum = codex ? summarizeCodex(r.lines) : isCc ? summarizeClaude(r.lines) : summarize(r.lines);
       maxSilenceMs = Math.max(maxSilenceMs, r.maxSilence);
       for (const k of Object.keys(tokens)) tokens[k] += sum.tokens[k];
       cost += sum.cost;
       if (sum.all.trim()) alls.push(sum.all);
       errors = sum.errors.slice();
+      if (codex && /stream disconnected|connection (?:lost|dropped)/i.test([...errors, r.stderr].join(" ")) && r.code) {
+        errors.push("ECONNRESET: Codex stream dropped");
+      }
+      if (codex && !sum.all) {
+        const detail = [...errors, r.stderr].join(" ");
+        if (/unauthorized|not logged in|codex login|unauthenticated|\b401\b/i.test(detail)) errors.push("authentication_error");
+        else if ([429, 429 % 256].includes(r.code) || /too many requests|usage_limit_reached/i.test(detail)) errors.push("Codex quota exceeded");
+      }
       if (r.killReason === "stalled") errors.push(`stalled — no output for ${idleMin} min`);
       // stderr is always shown in the receipt, but it is pool/drop evidence only when the attempt did not finish cleanly
       const clean = !r.killReason && r.code === 0 && Boolean(sum.final);
@@ -2732,7 +2814,8 @@ export async function runWorker(a) {
     if (readonlyViolation && gateResult) gateResult = { ...gateResult, effective: "INVALID", reasons: [...gateResult.reasons, "readonly_violation"] };
     const receipt = {
       agent: a.agent,
-      model,
+      model: codex ? sum.model || model : model,
+      ...(codex ? { harness: "codex" } : {}),
       session: sum.session,
       exit: receiptExitOverride ?? killReason ?? code,
       seconds: Math.round((Date.now() - started) / 1000),
@@ -2748,14 +2831,14 @@ export async function runWorker(a) {
       queued_s: Math.round(queuedMs / 1000), // seconds spent waiting for a slot (nvidia + worker together)
       resumed,
       attempts,
-      ...(providerSlot && !isCc ? { provider_slot: `nvidia ${providerSlot.index}/${providerSlot.cap}` } : {}),
+      ...(providerSlot && !isCc && !codex ? { provider_slot: `nvidia ${providerSlot.index}/${providerSlot.cap}` } : {}),
       ...(orphansKilled.length ? { orphans_killed: orphansKilled } : {}),
       ...(landed ? { landed } : {}),
       ...(stall ? { stall } : {}),
       ...(extendedMin !== undefined ? { extended_min: extendedMin } : {}),
       slept_ms: totalSleptMs, // host-sleep time given back to the deadline (0 when none, capped at 2 h)
       // An orchestrator's own events do not include the subagents it spawned; price the whole tree.
-      tree: sum.session && !isCc ? sessionTree(sum.session) : null,
+      tree: sum.session && !isCc && !codex ? sessionTree(sum.session) : null,
       // Read-only guard fields
       ...(tampered.length ? { tampered } : {}),
       ...(worktreeChanged ? { worktree_changed: worktreeChanged } : {}),
@@ -2766,7 +2849,7 @@ export async function runWorker(a) {
       cc_pace: a.ccPace ?? ccPaceRecord(null, false, a.role ?? null),
       // Go pace at launch (G4b shadow): read once per launch, never fails the run. G5b wires routing.
       go_pace: a.goPace ?? goPaceRecord(null),
-      // The stream's pool profile (auto | claude | opencode): which pool harness this run was pinned to.
+      // The stream's pool profile (auto | claude | codex | opencode): which pool harness this run was pinned to.
       pool_profile: a.poolProfile,
       ...(a.kaggle ? { kaggle: a.kaggle } : {}),
       // Critics: the mechanical decision, not the critic's own claim (free critics find, then approve).
@@ -2980,7 +3063,7 @@ export function paceDecision(text) {
 export async function prepareKaggleRouting(a) {
   const slot = a.kaggleSlot || process.env.KAGGLE_SLOT || "qwen";
   const eligible = Boolean(
-    a.role && KAGGLE_AGENTS[a.role] && !a.session && a.poolProfile !== "claude" && !a.vision && !a.kaggleDisabled
+    a.role && KAGGLE_AGENTS[a.role] && !a.session && a.poolProfile !== "claude" && a.poolProfile !== "codex" && !a.vision && !a.kaggleDisabled
     && [a.agent, ...(a.fallback || [])].filter(Boolean).length,
   );
   if (!a.kaggleWake && !eligible) return null;

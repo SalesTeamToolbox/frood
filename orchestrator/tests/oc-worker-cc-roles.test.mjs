@@ -46,7 +46,7 @@ const limits = (home, cc) => {
 };
 
 function env(home, extra = {}) {
-  const e = { ...process.env, ORCH_CLAUDE_BIN: FAKE_CC, OPENCODE_BIN: FAKE_OC, ORCH_NO_PROCTREE: "1", ORCH_HOME: home, ORCH_CC_POLL_MS: "50", ORCH_NO_PACE: "1", FAKE_CC_MAX_MS: "60000", FAKE_OC_MAX_MS: "60000", ...extra };
+  const e = { ...process.env, ORCH_CLAUDE_BIN: FAKE_CC, OPENCODE_BIN: FAKE_OC, ORCH_NO_PROCTREE: "1", HOME: home, ORCH_HOME: home, ORCH_CODEX_BIN: path.join(HERE, "fixtures", "fake-codex.mjs"), ORCH_CC_POLL_MS: "50", ORCH_NO_PACE: "1", FAKE_CC_MAX_MS: "60000", FAKE_OC_MAX_MS: "60000", ...extra };
   delete e.WORKER_SLOTS;
   delete e.ORCH_NO_READONLY_GUARD;
   delete e.ORCH_PACE_DECISION;
@@ -499,4 +499,43 @@ test("minors: the contract file is removed after a timed-out run", () => {
   assert.equal(r.receipt.exit, "timeout", r.stderr);
   assert.match(JSON.parse(fs.readFileSync(r.argsFile, "utf8")).contract ?? "", /^CONTRACT-MARKER-critic/);
   assert.ok(!fs.existsSync(r.out + ".contract.md"));
+});
+
+test("subscription heads, cross-family reviews, fixed fallback order and rollback", t => {
+  const home = tmp();
+  const prompt = path.join(home, "m.md");
+  fs.writeFileSync(prompt, "Review.");
+  const prior = process.env.ORCH_SUBSCRIPTION_FIRST;
+  t.after(() => {
+    if (prior == null) delete process.env.ORCH_SUBSCRIPTION_FIRST;
+    else process.env.ORCH_SUBSCRIPTION_FIRST = prior;
+  });
+  process.env.ORCH_SUBSCRIPTION_FIRST = "1";
+  const route = (role, cc, codex, writer) => {
+    const a = parseArgs(["--role", role, "--dir", home, "--prompt", prompt, ...(writer ? ["--writer", writer] : [])],
+      { pace: { state: cc }, codexPace: { state: codex }, goPace: { mode: "on", state: "over" } });
+    return [a.agent, ...a.fallback];
+  };
+  const tail = ["worker", "worker-free", "worker-nvidia", "worker-qwen4-free"];
+  for (const state of ["under", "unknown"]) assert.deepEqual(route("worker", state, state), ["codex-worker", "cc-worker", ...tail]);
+  assert.deepEqual(route("worker", "under", "over"), ["cc-worker", ...tail]);
+  assert.deepEqual(route("worker", "over", "over"), tail);
+  assert.deepEqual(route("worker", "over", "under"), ["codex-worker", ...tail]);
+  assert.deepEqual(route("worker-strong"), ["codex-worker-strong", "cc-worker-strong", "worker-strong", "worker-free", "worker-nvidia"]);
+  assert.deepEqual(route("senior"), ["cc-senior", "senior", "senior-free", "senior-nvidia"]);
+  const critics = ["critic", "critic-go", "critic-free", "critic-qwen4-free", "critic-nvidia"];
+  assert.deepEqual(route("critic", "under", "under", "cc-worker-strong"), ["codex-critic", "cc-critic", ...critics]);
+  assert.deepEqual(route("critic", "under", "under", "codex-worker"), ["cc-critic", "codex-critic", ...critics]);
+  assert.deepEqual(route("critic", "over", "over"), critics);
+  process.env.ORCH_SUBSCRIPTION_FIRST = "0";
+  assert.deepEqual(route("worker", "unknown"), ["worker-nvidia", "worker-qwen4-free", "worker", "worker-free"]);
+});
+
+test("a responding Kaggle box stays behind subscription heads", async () => {
+  const { withKaggleAgent, CHAINS } = await import("../bin/chains.mjs");
+  const { paceChain } = await import("../bin/pace-read.mjs");
+  for (const role of ["worker", "critic"]) {
+    const chain = paceChain(role, CHAINS[role], { state: "unknown" });
+    assert.deepEqual(withKaggleAgent(role, chain, true), [...chain.slice(0, 2), role + "-kaggle", ...CHAINS[role]]);
+  }
 });

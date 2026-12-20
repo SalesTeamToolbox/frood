@@ -456,7 +456,7 @@ const sameOrder = (a, b) => a.length === b.length && a.every((v, i) => v === b[i
 
 /**
  * Order a role chain's tail by Go state. agentModel(name) is the pinned model (a throw or null is
- * class `other`). Classes: `cc-*` name -> cc; `opencode-go/*` (not `-free`) model -> go; else other.
+ * class `other`). Classes: `cc-*` and `codex-*` -> subscription harness; `opencode-go/*` (not `-free`) model -> go; else other.
  * Leading cc agents never move; a cc agent inside the tail counts as other. `roles` (default
  * worker/worker-strong) gates reordering; `session: true` never reorders. Mode `on` reorders;
  * `shadow` keeps the chain and records would_chain. The input array is never mutated.
@@ -471,13 +471,13 @@ export function goTail(role, chain, go, mode, { agentModel, roles = DEFAULT_ROLE
     }
   };
   const cls = (name) => {
-    if (typeof name === "string" && name.startsWith("cc-")) return "cc";
+    if (typeof name === "string" && /^(cc|codex)-/.test(name)) return name.split("-")[0];
     const m = modelOf(name);
     if (typeof m === "string" && m.startsWith("opencode-go/") && !m.endsWith("-free")) return "go";
     return "other";
   };
   let head = 0;
-  while (head < list.length && cls(list[head]) === "cc") head++;
+  while (head < list.length && ["cc", "codex"].includes(cls(list[head]))) head++;
   const headAgents = list.slice(0, head);
   const tail = list.slice(head);
   const state = typeof go === "string" ? go : go?.state;

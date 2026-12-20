@@ -115,9 +115,10 @@ import { holderSession, openEscalations, orphanLedgerKey, parentSession, resolve
 export { streamOrphaned } from "./orphan.mjs";
 import { killPid, processStart, isZombie, sameStart } from "./proc-tree.mjs";
 import { agentModel, isPolicyFree, isDown, modelAllowed, policyReason } from "./pool-health.mjs";
-import { chainFor, profileChain } from "./chains.mjs";
+import { chainFor, profileChain, subscriptionFirst } from "./chains.mjs";
 import { slotConfig, readSample, allowedSlots, heldCount } from "./slots.mjs";
-import { readPace } from "./pace-read.mjs";
+import { readCodexPace } from "./codex-pace.mjs";
+import { paceChain, readPace } from "./pace-read.mjs";
 import { statusLine as paceStatusLine } from "./cc-pace.mjs";
 import { activeRuns } from "./oc-worker.mjs";
 import { ROUND_CAP, EXTEND_CAP, lapIndex, lapFloor, lapCounted, roundCap } from "./round-cap.mjs";
@@ -2884,13 +2885,13 @@ const baseFindings = (f) => (typeof f === "string" ? f.replace(/-alt\.md$/, ".md
 
 // A worker run: worker, worker-<pool> or cc-worker (headless Claude Code). Critics are never workers.
 // Same test as oc-worker's own worker-role check.
-const isWorkerAgent = (a) => /^(cc-)?worker/.test(a ?? "");
+const isWorkerAgent = (a) => /^((?:cc|codex)-)?worker/.test(a ?? "");
 // A critic run: critic, critic-<pool> or cc-critic (headless Claude Code). Its run-done is verdicted, never stepped.
-const isCriticAgent = (a) => /^(cc-)?critic/.test(a ?? "");
-// A headless Claude Code agent (cc-worker, cc-worker-strong, cc-critic, cc-senior) bills the Claude subscription.
-const isCcAgent = (a) => /^cc-/.test(a ?? "");
+const isCriticAgent = (a) => /^((?:cc|codex)-)?critic/.test(a ?? "");
+// Subscription agents are paid regardless of receipt model.
+const isSubscriptionAgent = (a) => /^(cc|codex)-/.test(a ?? "");
 // The model a cc receipt names, if any ("" and "(agent default)" name none).
-const ccReceiptModel = (raw) => (raw && raw !== "(agent default)" ? raw : null);
+const subscriptionReceiptModel = (raw) => (raw && raw !== "(agent default)" ? raw : null);
 
 function criticReviewedRun(lines, events, slug, findings) {
   for (const l of lines) {
@@ -2956,7 +2957,8 @@ export function decideStep(stream, key, events, lines) {
     // same worker role with `--role worker --session` — oc-worker resumes retryable
     // Nvidia failures unlimited times on the same session instead of falling through
     // to another pool. Retryable Nvidia failures never escalate on a second timeout:
-    // they keep resuming until a free slot runs out or the run finishes. Paid workers
+    // they keep resuming until a free slot runs out or the run finishes. Codex threads resume
+    // on their exact agent after a timeout or drop. Other paid workers
     // and runs without a session are escalated with their original outcome.
     //
     // Timeout resume: resumes on the same session with the default --timeout-min
@@ -2968,11 +2970,12 @@ export function decideStep(stream, key, events, lines) {
     const wsession = done?.session ?? null;
     // An Nvidia worker hop (worker-nvidia, worker-qwen4-free — anything pinned to an `nvidia/*` model,
     // read from the installed agent so a new Nvidia sibling needs no edit here) and worker-free resume.
-    const wmodel = agentModel(wagent) || "";
+    const codex = /^codex-worker(?:-strong)?$/.test(wagent);
+    const wmodel = isSubscriptionAgent(wagent) ? "" : agentModel(wagent) || "";
     let canResume = false;
-    if ((wagent === "worker-nvidia" || wagent === "worker-free" || wmodel.startsWith("nvidia/")) && wsession) canResume = true;
+    if ((codex || wagent === "worker-nvidia" || wagent === "worker-free" || wmodel.startsWith("nvidia/")) && wsession) canResume = true;
     const isTimeout = ev.exit === "timeout" || ev.exit === "stalled" || ev.outcome === "timeout";
-    if (canResume && isTimeout) {
+    if (canResume && (isTimeout || (codex && (ev.outcome === "dropped" || ev.exit === "dropped")))) {
       // Resume on the next free slot, same session, same agent role. No second-timeout
       // escalation: a retryable Nvidia timeout keeps resuming until slots are exhausted.
       let nr = workerRound;
@@ -2982,7 +2985,7 @@ export function decideStep(stream, key, events, lines) {
         // The prompt is the Mandate: it always exists, and step stays pure (an interactive desk runs this verbatim).
         const next = path.join(runDir, `worker-r${nr + 1}.md`);
         const prompt = ticket.mandate;
-        const cmd = `node ${OC_WORKER} --role worker --dir ${ticket.worktree} --prompt ${prompt} --report ${ticket.report} --out ${next} --session ${wsession} --stream ${stream}`;
+        const cmd = `node ${OC_WORKER} ${codex ? `--agent ${wagent}` : "--role worker"} --dir ${ticket.worktree} --prompt ${prompt} --report ${ticket.report} --out ${next} --session ${wsession} --stream ${stream}`;
         return { action: `ACTION resume-worker ${cmd}`, ticket: slug };
       }
     }
@@ -3109,9 +3112,9 @@ function criticFreeFromReceipt(receiptPath) {
     const receipt = JSON.parse(fs.readFileSync(receiptPath, "utf8"));
     const agent = isStr(receipt.agent) ? receipt.agent : "";
     const rawModel = isStr(receipt.model) ? receipt.model : null;
-    // A cc-* agent is paid whatever its receipt says: it has no OpenCode pin, so the model lookup would find nothing
+    // A subscription agent is paid whatever its receipt says: it has no OpenCode pin, so the model lookup would find nothing
     // and call it free.
-    if (isCcAgent(agent)) return { free: false, model: ccReceiptModel(rawModel), free_source: `agent:${agent}` };
+    if (isSubscriptionAgent(agent)) return { free: false, model: subscriptionReceiptModel(rawModel), free_source: `agent:${agent}` };
     const model = resolvedModel(agent, rawModel);
     if (/-free$/.test(agent)) return { free: true, model, free_source: `agent:${agent}` };
     if (!model) return { free: true, model: rawModel, free_source: "unknown" };
@@ -3358,7 +3361,7 @@ function ticketOrProblem(events, stream, run) {
 }
 
 // The critic's claim is advice; verdict-gate's gate() is the decision. Free-ness comes from the critic's receipt:
-// a cc-* critic (cc-critic, headless Claude Code) is always paid; an OpenCode critic is judged by its model.
+// a subscription critic is always paid; an OpenCode critic is judged by its model.
 function cmdVerdict(opts) {
   const [stream, run] = opts.args ?? [];
   const findings = opts.findings;
@@ -4266,7 +4269,13 @@ async function verdictFlow(stream, key, state) {
       if (profile !== "auto") {
         chain = profileChain(profile, "critic").filter((a) => failed ? a !== failed : true);
       } else {
-        chain = chainFor("critic").filter((a) => failed ? a !== failed : true);
+        chain = chainFor("critic");
+        if (subscriptionFirst()) {
+          const linked = criticReviewedRun(readAckLines(stream), events, ticket.ticket, path.resolve(findings));
+          const done = events.get(`run:${linked}:done`);
+          chain = paceChain("critic", chain, readPace(), profile, readCodexPace(), criticWriter(done?.out, done));
+        }
+        chain = chain.filter(a => a !== failed);
       }
     } catch {
       // An invalid pool_profile on the stream must not crash the desk: page instead.
@@ -4301,7 +4310,16 @@ const promptFor = (ticket, findings) => {
   return path.join(runDir, `critic-prompt-r${m ? m[1] : 1}.md`);
 };
 
-// The session's 6-line critic prompt, written the same way so a human can re-run it verbatim.
+// A fallback can change the writer after the queued event. Prefer the completed receipt.
+export function criticWriter(out, done) {
+  try {
+    if (!out) return done?.agent;
+    const { agent } = JSON.parse(fs.readFileSync(out + ".receipt.json", "utf8"));
+    if (isWorkerAgent(agent)) return agent;
+  } catch {}
+  return isWorkerAgent(done?.agent) ? done.agent : undefined;
+}
+
 async function doCritic(stream, key, events, ticketPath, out, findings, round) {
   const ticket = readTicket(ticketPath);
   if (!ticket?.mandate || !ticket.worktree) {
@@ -4390,7 +4408,8 @@ async function doCritic(stream, key, events, ticketPath, out, findings, round) {
   // --stream: oc-worker writes this run's `queued` and `run-done` events to the stream. Without it (a19c2e87 to
   // 2026-11-24) awaitQueued below never saw a queued event and paged critic-spawn-failed for a running critic, and the
   // finished critic's verdict never reached the desk.
-  detached(process.execPath, [OC_WORKER, "--role", "critic", "--dir", ticket.worktree, "--prompt", prompt, "--out", findings, "--stream", stream]);
+  const writer = criticWriter(out, events.get(key));
+  detached(process.execPath, [OC_WORKER, "--role", "critic", ...(writer ? ["--writer", writer] : []), "--dir", ticket.worktree, "--prompt", prompt, "--out", findings, "--stream", stream]);
   const started = await awaitQueued(stream, crun);
   if (!started) {
     dpage(stream, key, `critic-spawn-failed ${findings} (no queued event in 30s — check oc-worker)`);
