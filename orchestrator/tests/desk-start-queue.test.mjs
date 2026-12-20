@@ -79,8 +79,8 @@ const startCtrl = (h, c) => {
   fs.writeFileSync(f, JSON.stringify(c));
   return f;
 };
-function setStart(h, { exit = 0, stderr = "", stdout = "", sleep = 0 } = {}) {
-  process.env.FAKE_START_CTRL = startCtrl(h, { exit, stderr, stdout, sleep });
+function setStart(h, { exit = 0, stderr = "", stdout = "", sleep = 0, byTicket } = {}) {
+  process.env.FAKE_START_CTRL = startCtrl(h, { exit, stderr, stdout, sleep, byTicket });
   process.env.FAKE_START_ARGV_LOG = argvLog(h);
 }
 const argvCalls = (h) => {
@@ -136,6 +136,20 @@ const waitForArgv = async (h, n = 1, timeoutMs = 5000) => {
 // Wait for the async start spawned by sweepStartQueue to finish (child exit handled on pendingStart).
 const awaitStart = (c) => c.pendingStart ? c.pendingStart : Promise.resolve();
 const advance = (ms) => { process.env.ORCH_NOW_MS = String(Number(process.env.ORCH_NOW_MS || Date.now()) + ms); };
+
+// Build a `waiting` row with explicit timestamps (all ms). `next_try_at` unset/null means the
+// last_try_at cadence path decides due-ness; a past `next_try_at` makes a held row due again.
+function waitRow(ticket, repo, {
+  enqueued_at, last_try_at, next_try_at, fails = 0, hold = null, merge = "train",
+  notify = null, role = "worker-strong", stream = "s1",
+} = {}) {
+  return {
+    ticket, repo, stream, role, merge, notify,
+    enqueued_at, state: "waiting", hold, last_try_at, attempt: null,
+    pid: null, started_at: null, run_dir: null, error: null, escalated: [], done_at: null,
+    next_try_at, fails,
+  };
+}
 
 function mkRunDir(h, slug = "t1", merge = "ff") {
   const runDir = path.join(h, "reports", slug);
@@ -491,6 +505,123 @@ test("none while a row is starting; CLI enqueue succeeds while pendingStart pend
   await inHome(h, () => sweepStartQueue(c2));
   await awaitStart(c2);
   assert.equal(qread(h).rows.find((r2) => r2.ticket === "t2").state, "started");
+});
+
+// ----------------------------------------------------------------------- least-recently-tried ordering
+
+test("least-recently-tried first: a never-tried newer row starts ahead of held older rows", async () => {
+  const h = home();
+  const r = gitRepo();
+  ["t1","t2","t3","t4","t5"].forEach((t) => mkBoardTicket(r.dir, t, { stage: "queued" }));
+  mkStream(h, "s1");
+  const now = Date.now();
+  const runDir5 = mkRunDir(h, "t5");
+  const rows = [
+    waitRow("t1", r.dir, { enqueued_at: now - 300000, last_try_at: now - 200000, fails: 1, hold: "held by dispatch" }),
+    waitRow("t2", r.dir, { enqueued_at: now - 290000, last_try_at: now - 210000, fails: 1, hold: "held by dispatch" }),
+    waitRow("t3", r.dir, { enqueued_at: now - 280000, last_try_at: now - 220000, fails: 1, hold: "held by dispatch" }),
+    waitRow("t4", r.dir, { enqueued_at: now - 270000, last_try_at: now - 230000, fails: 1, hold: "held by dispatch" }),
+    waitRow("t5", r.dir, { enqueued_at: now - 100000, last_try_at: null, fails: 0, hold: null }),
+  ];
+  // t1-t4 held; the never-tried t5 succeeds
+  setStart(h, { exit: 3, stderr: "HELD held by dispatch", byTicket: {
+    t5: { exit: 0, stdout: startJson(runDir5, "t5") },
+  } });
+  const c = ctx();
+  await inHome(h, () => {
+    writeStartQueue({ schema: 1, rows });
+    return sweepStartQueue(c);
+  }, now);
+  await c.pendingStart;
+  assert.equal(argvCalls(h).length, 1, "exactly one start on the first tick");
+  assert.equal(argvCalls(h)[0][0], "t5", "never-tried newer row attempted first");
+  const state = (t) => qread(h).rows.find((r2) => r2.ticket === t).state;
+  assert.equal(state("t5"), "started", "t5 started");
+  for (const t of ["t1", "t2", "t3", "t4"]) {
+    assert.equal(state(t), "waiting", `${t} still waiting, not starved by older held rows`);
+  }
+});
+
+test("all held: least-recently-tried rotates, no row retried before all due rows tried once", async () => {
+  const h = home();
+  const r = gitRepo();
+  ["t1","t2","t3","t4","t5"].forEach((t) => mkBoardTicket(r.dir, t, { stage: "queued" }));
+  mkStream(h, "s1");
+  // t1 is the oldest enqueued row; each tick the clock moves past startEveryS so every row
+  // is due again, but never-tried rows (last_try_at null) always sort ahead of tried ones.
+  let now = Date.now();
+  const rows = ["t1","t2","t3","t4","t5"].map((t, i) =>
+    waitRow(t, r.dir, { enqueued_at: now - 540000 + i * 10000, last_try_at: null, fails: 0, hold: null })
+  );
+  setStart(h, { exit: 3, stderr: "HELD held by dispatch" });
+  const order = [];
+  let seen = 0; // argv log is append-only; only count newly logged calls each tick
+  for (let tick = 0; tick < 6; tick++) {
+    process.env.ORCH_NOW_MS = String(now); // pin for sweep and for handleStartResult's last_try_at
+    const c = ctx();
+    await inHome(h, () => {
+      if (tick === 0) writeStartQueue({ schema: 1, rows });
+      return sweepStartQueue(c);
+    }, now);
+    await c.pendingStart;
+    order.push(...argvCalls(h).slice(seen).map((a) => a[0]));
+    seen = argvCalls(h).length;
+    now += 121000;
+  }
+  assert.equal(argvCalls(h).length, 6, "one start per tick, six ticks");
+  assert.deepEqual(order.slice(0, 5), ["t1","t2","t3","t4","t5"], "each due row tried once before any retry");
+  assert.equal(order[5], "t1", "rotation resumes with the least recently tried row");
+  for (const row of qread(h).rows) assert.equal(row.state, "waiting", `${row.ticket} not stuck starting`);
+});
+
+test("two never-tried free rows: older enqueued_at starts first", async () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1", { stage: "queued" });
+  mkBoardTicket(r.dir, "t2", { stage: "queued" });
+  mkStream(h, "s1");
+  const now = Date.now();
+  const runDir1 = mkRunDir(h, "t1");
+  const rows = [
+    waitRow("t1", r.dir, { enqueued_at: now - 200000, last_try_at: null, fails: 0, hold: null }),
+    waitRow("t2", r.dir, { enqueued_at: now - 100000, last_try_at: null, fails: 0, hold: null }),
+  ];
+  setStart(h, { exit: 0, stdout: startJson(runDir1, "t1") });
+  const c = ctx();
+  await inHome(h, () => {
+    writeStartQueue({ schema: 1, rows });
+    return sweepStartQueue(c);
+  }, now);
+  await c.pendingStart;
+  assert.equal(argvCalls(h).length, 1, "one start per tick");
+  assert.equal(argvCalls(h)[0][0], "t1", "older enqueued_at starts first among never-tried equals");
+  assert.equal(qread(h).rows.find((r2) => r2.ticket === "t1").state, "started");
+  assert.equal(qread(h).rows.find((r2) => r2.ticket === "t2").state, "waiting");
+});
+
+test("a row tried within startEveryS is skipped (not due); never-tried row starts instead", async () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1", { stage: "queued" });
+  mkBoardTicket(r.dir, "t2", { stage: "queued" });
+  mkStream(h, "s1");
+  const now = Date.now();
+  const runDir2 = mkRunDir(h, "t2");
+  const rows = [
+    waitRow("t1", r.dir, { enqueued_at: now - 200000, last_try_at: now - 60000, fails: 0, hold: null }), // within startEveryS
+    waitRow("t2", r.dir, { enqueued_at: now - 100000, last_try_at: null, fails: 0, hold: null }),        // never tried
+  ];
+  setStart(h, { exit: 0, stdout: startJson(runDir2, "t2") });
+  const c = ctx();
+  await inHome(h, () => {
+    writeStartQueue({ schema: 1, rows });
+    return sweepStartQueue(c);
+  }, now);
+  await c.pendingStart;
+  assert.equal(argvCalls(h).length, 1, "one start per tick");
+  assert.equal(argvCalls(h)[0][0], "t2", "never-tried row starts; recently-tried row skipped");
+  assert.equal(qread(h).rows.find((r2) => r2.ticket === "t2").state, "started");
+  assert.equal(qread(h).rows.find((r2) => r2.ticket === "t1").state, "waiting", "t1 not attempted within startEveryS");
 });
 
 // ----------------------------------------------------------------------- argv: owner

@@ -2202,13 +2202,13 @@ export async function sweepStartQueue(ctx) {
     try { q = readStartQueue(); } catch { q = { schema: START_QUEUE_SCHEMA, rows: [] }; }
     // 2. If any row is starting, start nothing this tick (one start in flight keeps cap honest).
     if (q.rows.some((r) => r.state === "starting")) return;
-    // 3. Pick the oldest waiting row due for a start.
+    // 3. Pick the least recently tried due row, oldest first among equals.
+    //    last_try_at ascending: never-tried (null) before any number; ties broken by enqueued_at.
     const now = nowMs();
     const dueAt = (r) => (typeof r.next_try_at === "number" ? now >= r.next_try_at : (r.last_try_at === null || now - r.last_try_at >= startEveryS() * 1000));
     const due = q.rows.filter((r) => r.state === "waiting" && dueAt(r));
-    // Rows that never failed keep oldest-first priority; a row that has been held sorts behind them.
-    const failed = (r) => (Number.isInteger(r.fails) && r.fails > 0 ? 1 : 0);
-    due.sort((a, b) => failed(a) - failed(b) || (a.enqueued_at ?? 0) - (b.enqueued_at ?? 0));
+    const lastTry = (r) => (r.last_try_at === null ? -1 : r.last_try_at);
+    due.sort((a, b) => lastTry(a) - lastTry(b) || (a.enqueued_at ?? 0) - (b.enqueued_at ?? 0));
     const row = due[0];
     if (!row) return;
     // Check the board file again (missing → failed + escalate, stop).
