@@ -17,7 +17,9 @@ after(() => {
 });
 
 function git(cwd, ...args) {
-  const r = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", timeout: 30_000 });
+  const r = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", timeout: 30_000,
+    env: { ...process.env, GIT_AUTHOR_NAME: "board test", GIT_AUTHOR_EMAIL: "board@example.test",
+      GIT_COMMITTER_NAME: "board test", GIT_COMMITTER_EMAIL: "board@example.test" } });
   assert.equal(r.status, 0, `git ${args.join(" ")}: ${r.stderr}`);
   return r.stdout.trim();
 }
@@ -29,9 +31,6 @@ function mk() {
   const repo = path.join(root, "repo");
   fs.mkdirSync(repo);
   git(repo, "init", "-b", "main");
-  git(repo, "config", "user.email", "board@example.test");
-  git(repo, "config", "user.name", "board test");
-  git(repo, "config", "commit.gpgsign", "false");
   fs.mkdirSync(path.join(repo, ".opencode", "board"), { recursive: true });
   fs.copyFileSync(path.join(FIX, "adapter.json"), path.join(repo, ".opencode", "board", "adapter.json"));
   fs.writeFileSync(path.join(repo, "README.md"), "board test repo\n");
@@ -3541,4 +3540,17 @@ test("capability: carrying senior changes requires a later counted approval on a
     assert.equal(refused.status, 1, refused.stderr);
     assert.match(refused.stderr, /senior review is required/);
   }
+});
+
+test("board records a Codex critic as paid before resolving the model", () => {
+  const c = mk();
+  workingTicket(c, "codex-paid");
+  const reviewed = landBlastFile(c);
+  const critic = fixtureJson(c, "codex-critic", "receipts/critic-unknown.json", { agent: "codex-critic", model: "(agent default)", harness: "codex" });
+  const r = round(c, "codex-paid", { critic, reviewed });
+  assert.equal(r.status, 0, r.stderr);
+  const review = r.ticket.rounds[0].critic;
+  assert.equal(review.free, false);
+  assert.equal(review.free_source, "agent:codex-critic");
+  assert.equal(review.effective, "APPROVED");
 });

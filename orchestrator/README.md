@@ -207,6 +207,10 @@ Example (a consuming repo, shipped):
 
 ## Routing pools
 
+Use `bin/oc-worker.mjs --role worker` for Codex-first writing and `--role critic --writer <receipt agent>` for review. Claude Code reviews first unless Claude Code wrote the change, in which case Codex reviews first. An over-budget subscription drops out independently. Unknown pace keeps the subscription eligible. OpenCode fallbacks run Go → Zen free → Nvidia.
+
+`bin/router-health.mjs` reports both paces and effective chains. `node bin/codex-pace.mjs status --json` shows the Codex windows. Set `ORCH_POOL_PROFILE` to `codex`, `claude` or `opencode` for a single harness. Set `ORCH_SUBSCRIPTION_FIRST=0` for the previous auto policy.
+
 `rules/01-orchestrator-models.md` is the only place with model IDs, prices and allowances. Do not copy them
 elsewhere; `bin/check-routing.mjs` lints the dispatch files against it. Role agents (`agents/`; each pins its
 own model so a spawn cannot inherit the orchestrator's):
@@ -217,7 +221,7 @@ own model so a spawn cannot inherit the orchestrator's):
 | `worker` | Routine code worker: one Mandate, one worktree, tests, commit, report. |
 | `worker-strong` | Same contract, for harder tickets. |
 | `worker-nvidia` | Same contract; free tier (cannot sign off). |
-| `worker-free` | Same contract; free tier, last resort. |
+| `worker-free` | Zen free fallback before Nvidia. |
 | `critic` | One review pass of a diff against the Mandate; APPROVED or CHANGES_REQUESTED with file:line findings; never edits. |
 | `critic-free` | Free-tier critic; its APPROVED counts only via `verdict-gate --free` plus a paid or human sign-off. |
 | `senior` | Final blockers-only review of an already critic-approved diff, when a critic or the ticket asks for it. |

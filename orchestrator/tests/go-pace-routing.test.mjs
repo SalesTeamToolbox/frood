@@ -1,7 +1,7 @@
 // go-pacing G5b: Go pace wired into role chains (shadow by default).
 // Pass bars 2-6: pacedChain table, oc-worker end-to-end, router-health goldens + unknown/stale/off/json,
 // check-routing minors. Hermetic: temp ORCH_HOME, fake opencode only, no paid run.
-import test, { after } from "node:test";
+import test, { describe, before, after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -14,6 +14,13 @@ import { markDown } from "../bin/pool-health.mjs";
 import { checkRouting } from "../bin/check-routing.mjs";
 import { installFixtureGuard } from "./fixtures/fixture-guard.mjs";
 
+describe("ORCH_SUBSCRIPTION_FIRST=0 compatibility", () => {
+const previous = process.env.ORCH_SUBSCRIPTION_FIRST;
+before(() => { process.env.ORCH_SUBSCRIPTION_FIRST = "0"; });
+after(() => {
+  if (previous == null) delete process.env.ORCH_SUBSCRIPTION_FIRST;
+  else process.env.ORCH_SUBSCRIPTION_FIRST = previous;
+});
 installFixtureGuard();
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -371,3 +378,5 @@ function withEnv(vars, fn) {
     for (const [k, v] of Object.entries(saved)) v === undefined ? delete process.env[k] : (process.env[k] = v);
   }
 }
+
+});

@@ -196,3 +196,19 @@ test("a verdict keyed on a critic whose ACTION link names a critic run is not re
   });
   assert.match(step(s2.h, s2.name, "verdict:t8c/findings-r1"), /^ACTION resume-worker .*--agent cc-worker .*--session ses_claude /);
 });
+
+test("Codex workers resume on the same agent and thread after timeout or drop", () => {
+  for (const outcome of ["timeout", "dropped"]) {
+    const t = runDone("codex-" + outcome, "codex-worker", { outcome, exit: outcome, session: "my-thread" });
+    assert.match(t.line, /^ACTION resume-worker .*--agent codex-worker .*--session my-thread /);
+  }
+  assert.match(runDone("codex-done", "codex-worker").line, /^ACTION critic /);
+});
+
+test("critic writer follows the actual receipt after fallback", async () => {
+  const { criticWriter } = await import("../bin/desk.mjs");
+  const { runDir } = t8Stream("writer");
+  const out = path.join(runDir, "worker-r1.md");
+  fs.writeFileSync(out + ".receipt.json", JSON.stringify({ agent: "cc-worker" }));
+  assert.equal(criticWriter(out, { agent: "codex-worker" }), "cc-worker");
+});
