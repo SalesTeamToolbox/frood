@@ -505,11 +505,16 @@ test("subscription heads, cross-family reviews, fixed fallback order and rollbac
   const home = tmp();
   const prompt = path.join(home, "m.md");
   fs.writeFileSync(prompt, "Review.");
-  const prior = process.env.ORCH_SUBSCRIPTION_FIRST;
+  // Pin HOME and ORCH_HOME to the temp dir: the real home's pool-health quota marks (Go down) reorder the tail.
+  const prior = { ORCH_SUBSCRIPTION_FIRST: process.env.ORCH_SUBSCRIPTION_FIRST, HOME: process.env.HOME, ORCH_HOME: process.env.ORCH_HOME };
   t.after(() => {
-    if (prior == null) delete process.env.ORCH_SUBSCRIPTION_FIRST;
-    else process.env.ORCH_SUBSCRIPTION_FIRST = prior;
+    for (const [k, v] of Object.entries(prior)) {
+      if (v == null) delete process.env[k];
+      else process.env[k] = v;
+    }
   });
+  process.env.HOME = home;
+  process.env.ORCH_HOME = home;
   process.env.ORCH_SUBSCRIPTION_FIRST = "1";
   const route = (role, cc, codex, writer) => {
     const a = parseArgs(["--role", role, "--dir", home, "--prompt", prompt, ...(writer ? ["--writer", writer] : [])],
