@@ -3087,7 +3087,8 @@ function codexSandboxBlock(verdict) {
 
   // Require a whole diagnostic, including any cause after a colon. Unknown
   // clauses stay blocked even when another clause names a sandbox error.
-  const diagnostic = reason.replace(/\.$/, "").replace(/ and escalation failed$/i, "");
+  const diagnostic = reason.replace(/^(?:fatal|error):\s*/i, "")
+    .replace(/\.$/, "").replace(/ and escalation failed$/i, "");
   return diagnostic.split(/\s*(?:[:,;]|\band\b)\s*/i).every(part =>
     /^(?:git (?:add|commit|stage|staging) (?:failed|failure|blocked)|(?:cannot|could not|unable to|failed to) (?:run )?git (?:add|commit|stage))$/i.test(part)
     || /^(?:(?:git (?:worktree )?metadata|\.git|(?:worktree |git )?index|filesystem|file system) (?:is )?)?read-only(?: file ?system)?$/i.test(part)

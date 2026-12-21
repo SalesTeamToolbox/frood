@@ -191,6 +191,8 @@ test("a Codex DONE without edits still trips done-no-commit", t => {
 for (const reason of ["index.lock is read-only", "suite lock is read-only", "suite-lock unavailable",
   "EPERM on loopback", "EROFS", "git commit failed", "cannot git add",
   "Git worktree metadata is read-only and escalation failed.",
+  "fatal: Unable to create '/repo/.git/worktrees/ticket/index.lock': Read-only file system",
+  "error: Unable to open '.git/index.lock': Read-only file system",
   "cannot acquire the shared suite lock", "git commit failed: unable to create '.git/index.lock': Read-only file system"]) {
   test("Codex sandbox fallback commits tracked edits for " + reason, t => {
     const { before, wt, receipt, out } = run(t, ["--agent", "codex-worker"], {
@@ -209,6 +211,7 @@ for (const reason of ["index.lock is read-only", "suite lock is read-only", "sui
 }
 
 for (const reason of ["git commit refused by public-guard", "git commit failed: pre-commit hook returned EPERM",
+  "fatal: commit refused by public-guard",
   "git add blocked by policy: read-only filesystem"]) {
   test("Codex never retries a rejection: " + reason, t => {
     const { home, before, wt, receipt } = run(t, ["--agent", "codex-worker"], {
@@ -228,6 +231,7 @@ for (const reason of ["git commit refused by public-guard", "git commit failed: 
 }
 
 for (const [reason, file] of [
+  ["error: Read-only file system; missing input", "tracked.txt"],
   ["tests failed for read-only users", "tracked.txt"],
   ["missing input and EPERM on loopback", "tracked.txt"],
   ["EPERM on loopback and tests failed", "tracked.txt"],
