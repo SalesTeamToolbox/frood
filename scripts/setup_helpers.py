@@ -981,13 +981,21 @@ def _codex_toml(project_dir: str, source: str) -> tuple[str, dict]:
 
 def _codex_owned(command: str, scripts: set[str]) -> bool:
     normalized = command.replace("\\", "/")
-    if ".claude/hooks/" in normalized or ".codex/hooks/" in normalized:
-        return True
+    lexer = shlex.shlex(normalized, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
     try:
-        words = shlex.split(normalized)
+        words = list(lexer)
     except ValueError:
         words = normalized.split()
-    return any(word.rsplit("/", 1)[-1] in scripts for word in words)
+    for word in words:
+        # Anchor relative and absolute hook directories at a path boundary.
+        path = "/" + word
+        if "/.claude/hooks/" in path or "/.codex/hooks/" in path:
+            return True
+        if word.rsplit("/", 1)[-1] in scripts:
+            return True
+    return False
 
 
 def _codex_hooks(project_dir: str, config: dict) -> dict:

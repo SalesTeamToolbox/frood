@@ -149,13 +149,22 @@ def test_hook_metadata_and_allowlist(project):
 def test_import_cleanup_preserves_mixed_group(project):
     path = project / ".codex/hooks.json"
     path.parent.mkdir()
-    user = {"type": "command", "command": "python my-memory-recall.py", "timeout": 8}
-    entries = [user] + [
+    users = [
+        {"type": "command", "command": "python my-memory-recall.py", "timeout": 8},
+        {"type": "command", "command": "python /opt/custom.claude/hooks/my.py"},
+        {"type": "command", "command": "python 'my tools.codex/hooks/my.py'"},
+    ]
+    entries = users + [
         {"type": "command", "command": f"python {script}"}
         for script in (
             ".codex/hooks/x.py",
             ".claude/hooks/old.py",
             "'/old path/credential-sync.py'",
+            "/old/credential-sync.py; echo done",
+            "'/old path/credential-sync.py'&&echo done",
+            "/old/credential-sync.py|cat",
+            "/old/credential-sync.py>/dev/null",
+            "'/old path/.codex/hooks/import.py'",
         )
     ]
     group = {"matcher": "custom", "hooks": entries}
@@ -163,7 +172,7 @@ def test_import_cleanup_preserves_mixed_group(project):
     run_config(project)
     result = json.loads(path.read_text())
     assert result["extra"] is True
-    assert result["hooks"]["SessionStart"] == [{"matcher": "custom", "hooks": [user]}]
+    assert result["hooks"]["SessionStart"] == [{"matcher": "custom", "hooks": users}]
     run_config(project)
     assert json.loads(path.read_text()) == result
 
