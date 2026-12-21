@@ -53,7 +53,12 @@ export const DENY = [
 ];
 
 export const PATTERNS = [
-  /^(aff|pace|pacegate|stt|stg|tb|train-batch|ahp|kaggle|kq-serve)(-[A-Za-z0-9]+)*-[A-Za-z0-9]{6}$/,
+  // List the exact prefixes. A six-letter word like "backup" can look like a random suffix.
+  /^(aff|pace|pacegate|pacegate-ro|pacegate-rotate|stt|stg|train-batch)-[A-Za-z0-9]{6}$/,
+  /^tb-(count|home|lock|origin|reports|stub)-[A-Za-z0-9]{6}$/,
+  /^ahp-(cfg|cfg-redact|cfg2|file|orch|real|reg|reg-redact|sym|test|ticket|wt)-[A-Za-z0-9]{6}$/,
+  /^kaggle-(args|args2|base|chain|probe|probe-kq|rh|rh-up)-[A-Za-z0-9]{6}$/,
+  /^kq-serve-(down|empty)-[A-Za-z0-9]{6}$/,
   /^(ccquiet|ccspool|ccusage-reminder|codex-reports|codex-slots|codex-test|ctx-size|gpr-home|gpt|peer-id|tmp-sweep-test)-[A-Za-z0-9]{6}$/,
   // Python tempfile.mkdtemp default: "tmp" + 8 chars.
   /^tmp[a-z0-9_]{8}$/,

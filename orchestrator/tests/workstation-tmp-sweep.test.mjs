@@ -70,13 +70,19 @@ const SWEEP = path.join(
 const OLD_MS = 7 * 3600_000; // 7 h ago: older than the 6 h default max age
 
 const REMOVED_DIRS = [
+  "tb-origin-AbC123",
   "orch-ho-abc123",
   "tmpab12cd34",
   "orch-scratch-123-1795712345678",
   "frood-train-Ab12Cd",
   "wv-git-ZxkENX-q1w2e3",
 ];
+const REMOVED_COUNT = REMOVED_DIRS.length + 1; // also the stale regular file
 const NON_MATCHING = [
+  "stt-project-backup",
+  "tb-manual-export",
+  "kaggle-dataset-backup",
+  "aff-personal-photos",
   "aff-12345",
   "pacegate-rotate-1234567",
   "tb-origin-keep",
@@ -248,12 +254,12 @@ test("sweep removes exactly the stale matching entries", () => {
     const lines = readLogLines(state);
     assert.equal(lines.length, 1, "one JSON line per run: " + JSON.stringify(lines));
     const summary = JSON.parse(lines[0]);
-    assert.equal(summary.matched, 6, JSON.stringify(summary));
-    assert.equal(summary.removed, 6, JSON.stringify(summary));
+    assert.equal(summary.matched, REMOVED_COUNT, JSON.stringify(summary));
+    assert.equal(summary.removed, REMOVED_COUNT, JSON.stringify(summary));
     assert.equal(summary.kept_young, 3, JSON.stringify(summary));
     assert.equal(summary.kept_in_use, 1, JSON.stringify(summary));
     assert.equal(summary.errors, 0, JSON.stringify(summary));
-    assert.match(r.stdout, /removed=6/);
+    assert.ok(r.stdout.includes(` removed=${REMOVED_COUNT} `), r.stdout);
   } finally {
     fs.rmSync(scratch, { recursive: true, force: true });
   }
@@ -269,7 +275,7 @@ test("--dry-run removes nothing and logs the would-remove names", () => {
     assert.ok(lines.length >= 2, "summary plus would-remove lines: " + JSON.stringify(lines));
     const summary = JSON.parse(lines[0]);
     assert.equal(summary.dryRun, true);
-    assert.equal(summary.matched, 6, JSON.stringify(summary));
+    assert.equal(summary.matched, REMOVED_COUNT, JSON.stringify(summary));
     assert.equal(summary.removed, 0, JSON.stringify(summary));
     const rest = lines.slice(1).join("\n");
     assert.ok(rest.includes("orch-ho-abc123"), "would-remove names logged: " + rest);
