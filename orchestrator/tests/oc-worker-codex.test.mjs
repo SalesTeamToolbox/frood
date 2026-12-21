@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { workerOutcome } from "../bin/outcome.mjs";
-import { capReader } from "../bin/oc-worker.mjs";
+import { capReader, resumeMessage } from "../bin/oc-worker.mjs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -28,7 +28,9 @@ function run(t, flags, extra = {}, { repo = false, refuse = false, status = 0, p
   let before;
   if (repo) {
     git("init", "-q", "-b", "main", "base");
-    git("-C", "base", "commit", "--allow-empty", "-m", "initial");
+    fs.writeFileSync(path.join(home, "base/tracked.txt"), "original\n");
+    git("-C", "base", "add", "tracked.txt");
+    git("-C", "base", "commit", "-m", "initial");
     git("-C", "base", "worktree", "add", "-b", "ticket", dir);
     before = wt("rev-parse", "HEAD");
     fs.writeFileSync(path.join(home, "ticket.json"), JSON.stringify({ ticket: "sample" }));
@@ -43,6 +45,39 @@ function run(t, flags, extra = {}, { repo = false, refuse = false, status = 0, p
   const args = fs.existsSync(argsFile) ? JSON.parse(fs.readFileSync(argsFile)) : null;
   return { before, wt, receipt: JSON.parse(r.stdout), args, argsFile, home, config, out };
 }
+
+test("Codex writer first and resume prompts hand commits and locked tests to the supervisor", t => {
+  const { args } = run(t, ["--agent", "codex-worker"]);
+  for (const message of [args.at(-1), resumeMessage({ agent: "codex-worker-strong" })]) {
+    assert.match(message, /override the Mandate's Commit rule/);
+    assert.match(message, /Do not run git add or git commit: this sandbox cannot write git metadata\. oc-worker commits your changes when you finish\. When the work is complete, end with RESULT: DONE\./);
+    assert.match(message, /You cannot take the shared suite lock: do not run .*affected-tests\.mjs --run.*make test.*make check.*do not set SUITE_LOCK=0/);
+    assert.match(message, /nice -n 10 timeout 600 node --test <files>/);
+    assert.match(message, /EPERM on pipes or loopback, EROFS.*is not a block/);
+    assert.doesNotMatch(message, /Commit each coherent piece/);
+  }
+  assert.match(resumeMessage({ agent: "cc-worker" }), /Commit each coherent piece/);
+});
+
+test("only Codex readers get the scratch sandbox instructions", t => {
+  for (const agent of ["codex-critic", "codex-senior", "codex-scout"]) {
+    const { args } = run(t, ["--agent", agent]);
+    assert.equal(args[args.indexOf("-s") + 1], "read-only");
+    for (const message of [args.at(-1), resumeMessage({ agent, readOnly: true })]) {
+      assert.ok(message.includes("This sandbox cannot write outside $ORCH_SCRATCH, take the suite lock, or run git commands that write. Review by reading and by tests that run inside $ORCH_SCRATCH. The orchestrator owns the locked test run."));
+      assert.doesNotMatch(message, /Do not run git add|Commit each coherent piece|SUITE_LOCK=0/);
+    }
+  }
+  const { home } = run(t, ["--agent", "cc-critic"], {}, {
+    prepare({ home, env }) {
+      fs.mkdirSync(path.join(home, ".claude/agents"), { recursive: true });
+      fs.writeFileSync(path.join(home, ".claude/agents/critic.md"), "Review the changes.");
+      env.FAKE_CC_ARGV_OUT = path.join(home, "cc.json");
+    },
+  });
+  const argv = JSON.parse(fs.readFileSync(path.join(home, "cc.json")));
+  assert.doesNotMatch(argv[argv.indexOf("-p") + 1], /This sandbox cannot write|Do not run git add|SUITE_LOCK=0/);
+});
 
 test("Codex workspace, default model, final message, usage and thread", t => {
   const { args, receipt, home, config, out } = run(t, ["--agent", "codex-worker"]);
@@ -152,6 +187,42 @@ test("a Codex DONE without edits still trips done-no-commit", t => {
   assert.equal(wt("rev-parse", "HEAD"), before);
   assert.equal(receipt.commit_sha, undefined);
 });
+
+for (const reason of ["index.lock is read-only", "suite lock is read-only", "suite-lock unavailable",
+  "EPERM on loopback", "EROFS", "git commit failed", "cannot git add"]) {
+  test("Codex sandbox fallback commits tracked edits for " + reason, t => {
+    const { before, wt, receipt, out } = run(t, ["--agent", "codex-worker"], {
+      FAKE_CODEX_WRITE: "tracked.txt", FAKE_CODEX_TEXT: "RESULT: BLOCKED: " + reason,
+    }, { repo: true });
+    const head = wt("rev-parse", "HEAD");
+    assert.notEqual(head, before);
+    assert.equal(wt("show", "HEAD:tracked.txt"), "fake edit");
+    for (const r of [receipt, JSON.parse(fs.readFileSync(out + ".receipt.json"))]) {
+      assert.equal(r.commit_sha, head);
+      assert.equal(r.committed_by, "oc-worker");
+      assert.ok(r.notes.some(note => note.includes("fallback") && note.includes(reason)));
+      assert.equal(workerOutcome(r), "done");
+    }
+  });
+}
+
+for (const [reason, file] of [
+  ["question — why is index.lock read-only?", "tracked.txt"],
+  ["missing input\nTests also hit EPERM", "tracked.txt"],
+  ["index.lock is read-only", ""],
+  ["suite lock unavailable", "new.txt"],
+]) {
+  test("Codex stays blocked for " + reason.split("\n")[0], t => {
+    const { before, wt, receipt } = run(t, ["--agent", "codex-worker"], {
+      FAKE_CODEX_WRITE: file, FAKE_CODEX_TEXT: "RESULT: BLOCKED: " + reason,
+    }, { repo: true });
+    assert.equal(wt("rev-parse", "HEAD"), before);
+    assert.equal(receipt.commit_sha, undefined);
+    assert.equal(receipt.verdict, "RESULT: BLOCKED: " + reason.split("\n")[0]);
+    assert.equal(workerOutcome(receipt), reason.startsWith("question") ? "blocked_question" : "blocked");
+    if (file) assert.ok(wt("status", "--porcelain").includes(file));
+  });
+}
 
 test("a blocked Codex writer leaves its edits uncommitted", t => {
   const { before, wt, receipt } = run(t, ["--agent", "codex-worker"],

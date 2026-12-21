@@ -127,11 +127,11 @@
 //   appended, and oc-worker exits 143 / 130 / 129. A second signal during cleanup is ignored. While a slot wait is in
 //   progress, any held provider slot and the registry entry are released and oc-worker exits 143/130/129 with no
 //   receipt (nothing ran).
-// - codex-worker, codex-worker-strong and codex-critic run ORCH_CODEX_BIN (default codex) exec --json.
+// - Codex workers, critics, seniors and scouts run ORCH_CODEX_BIN (default codex) exec --json.
 //   codex.models in usage-limits.json defaults to null per role (CLI default). Writers use workspace-write,
-//   critics read-only. Thread IDs resume on the same agent. Only usage metadata goes to codex-usage.jsonl.
-//   codex.max_workers and codex.max_readers each default to one independently of Claude. After DONE or
-//   timeout the supervisor commits a writer's changes with normal hooks and records committed_by and commit_sha.
+//   readers read-only. Thread IDs resume on the same agent. Only usage metadata goes to codex-usage.jsonl.
+//   codex.max_workers and codex.max_readers each default to one independently of Claude. After DONE,
+//   timeout or a sandbox block with tracked edits the supervisor commits with normal hooks and records the SHA.
 // - --agent cc-worker | cc-worker-strong | cc-critic | cc-senior (any key of `cc.models`): the backend is headless
 //   Claude Code, not OpenCode. The cc agents are the keys of `cc.models` in usage-limits.json merged over the default
 //   {"cc-worker":"sonnet","cc-worker-strong":"sonnet","cc-critic":"sonnet","cc-senior":"opus"} (only "cc-" keys count;
@@ -668,7 +668,9 @@ const subscriptionLimit = (key, section = "cc") => {
   }
 };
 
-const CODEX_MODELS_DEFAULT = Object.freeze({ "codex-worker": null, "codex-worker-strong": null, "codex-critic": null });
+const CODEX_MODELS_DEFAULT = Object.freeze({
+  "codex-worker": null, "codex-worker-strong": null, "codex-critic": null, "codex-senior": null, "codex-scout": null,
+});
 const isCodexAgent = agent => Object.hasOwn(CODEX_MODELS_DEFAULT, agent);
 function modelFor(agent, a, override) {
   if (override) return override;
@@ -1879,7 +1881,7 @@ async function runChain(a) {
   }
   if (isCodexAgent(r.agent)) r.harness = "codex";
   if (hops.length) r.repooled_from = hops;
-  if (notes.length) r.notes = notes;
+  if (notes.length) r.notes = [...notes, ...(r.notes ?? [])];
   r.cc_pace = a.ccPace ?? ccPaceRecord(null, false, a.role ?? null); // the launch's one pace read (main block), on every receipt
   r.go_pace = a.goPace ?? goPaceRecord(null); // the launch's one Go pace read (shadow only, G4b)
   if (a.kaggle) r.kaggle = a.kaggle; // the launch's one Kaggle probe/wake decision (main block)
@@ -1981,10 +1983,20 @@ function truncateTo(s, maxLen) {
   return s.slice(0, maxLen - 1) + "…";
 }
 
+function codexFooter(agent) {
+  if (READONLY_AGENT_RE.test(agent)) {
+    return "This sandbox cannot write outside $ORCH_SCRATCH, take the suite lock, or run git commands that write. Review by reading and by tests that run inside $ORCH_SCRATCH. The orchestrator owns the locked test run.";
+  }
+  return "These instructions override the Mandate's Commit rule for this run. " +
+    "Do not run git add or git commit: this sandbox cannot write git metadata. oc-worker commits your changes when you finish. When the work is complete, end with RESULT: DONE. " +
+    "You cannot take the shared suite lock: do not run `affected-tests.mjs --run`, `make test` or `make check`, and do not set SUITE_LOCK=0. Run the Mandate's named test files directly (`nice -n 10 timeout 600 node --test <files>`); the orchestrator runs the locked selection after the round. " +
+    "A test that fails only from sandbox limits (EPERM on pipes or loopback, EROFS) is not a block. Say so in the report and end with RESULT: DONE when the work is complete.";
+}
+
 // Pure text assembly for the resume message: the loop supplies the git snapshots and the
 // pre-computed log section, and this function assembles the message so a test can check the
 // text without spawning opencode. Never throws and never blocks a resume on git.
-export function resumeMessage({ why, status, diffStat, log, hungToolChild, idleMin, truncated, readOnly }) {
+export function resumeMessage({ why, status, diffStat, log, hungToolChild, idleMin, truncated, readOnly, agent }) {
   const out = [];
   out.push(`The previous run was interrupted (${why}). Continue the task from where you stopped. The Mandate is unchanged.`);
   out.push(`Before continuing, check the worktree state below and verify any half-finished edit or command.`);
@@ -2001,9 +2013,8 @@ export function resumeMessage({ why, status, diffStat, log, hungToolChild, idleM
   }
   out.push(``);
   out.push(`Continue from the last commit and the uncommitted diff above; do not re-read files you already read earlier in this session — they are still in your context; read a file again only if the diff shows it changed or you need a part you have not seen.`);
-  // Read-only agents (critic/senior/scout/explorer, cc-* too) cannot commit: they only review, so do not
-  // tell them to commit each coherent piece. Writer agents keep the commit-as-you-go clause.
-  if (!readOnly) out.push(`Commit each coherent piece as soon as its tests pass — a run that times out keeps its commits.`);
+  if (isCodexAgent(agent)) out.push(codexFooter(agent));
+  else if (!readOnly) out.push(`Commit each coherent piece as soon as its tests pass — a run that times out keeps its commits.`);
   if (hungToolChild) out.push(`\nA tool command ran over ${idleMin} min and was stopped: ${hungToolChild.cmd}`);
   if (truncated) out.push("\nYour last response was cut off at the output token limit; split the remaining edit into smaller pieces, one function or section at a time, and never write more than about 150 lines in one tool call.");
   out.push(FOOTER);
@@ -2294,7 +2305,8 @@ export async function runWorker(a) {
   if (!isReadOnly) {
     smallEditFooter = "\n- Make file changes in small pieces with the edit tool, one function or section at a time, and never write more than about 150 lines in one tool call, because one model response is capped at about 8k output tokens.";
   }
-  const base = promptText + reportLine + FOOTER + readonlyFooter + visionFooter + fenceFooter + smallEditFooter;
+  const base = promptText + reportLine + FOOTER + readonlyFooter + visionFooter + fenceFooter + smallEditFooter
+    + (codex ? "\n- " + codexFooter(a.agent) : "");
   const cliFor = (session, message) => {
     if (codex) {
       const readOnly = READONLY_AGENT_RE.test(a.agent);
@@ -2723,6 +2735,7 @@ export async function runWorker(a) {
         idleMin,
         truncated: resumeReason === "truncated",
         readOnly: isReadOnly,
+        agent: a.agent,
       });
       cli = cliFor(sum.session, msg);
     }
@@ -2842,10 +2855,15 @@ export async function runWorker(a) {
     }
     // The Codex sandbox cannot update the worktree index. Checkpoint timeouts without
     // promoting partial work to landed, and never retry or re-pool a rejected commit.
-    let commitSha;
-    if (!receiptExitOverride && codex && writer && (done || killReason === "timeout")) {
+    let commitSha, fallbackNote;
+    const sandboxBlock = codex && writer && !killReason && code === 0 && codexSandboxBlock(verdict);
+    if (!receiptExitOverride && codex && writer && (done || killReason === "timeout" || sandboxBlock)) {
       try {
-        commitSha = commitCodexWork(dir, out, a);
+        commitSha = commitCodexWork(dir, out, a, sandboxBlock);
+        if (sandboxBlock && commitSha) {
+          fallbackNote = `Codex sandbox commit fallback: ${verdict}`;
+          verdict = "RESULT: DONE";
+        }
       } catch (e) {
         receiptExitOverride = "blocked";
         verdict = "RESULT: BLOCKED: oc-worker could not commit Codex work";
@@ -2888,8 +2906,9 @@ export async function runWorker(a) {
       seconds: Math.round((Date.now() - started) / 1000),
       tokens,
       cost: Number(cost.toFixed(6)),
-      first_line: receiptExitOverride === "blocked" ? verdict : firstLine,
+      first_line: receiptExitOverride === "blocked" || fallbackNote ? verdict : firstLine,
       verdict,
+      ...(fallbackNote ? { notes: [fallbackNote] } : {}),
       ...(commitSha ? { committed_by: "oc-worker", commit_sha: commitSha } : {}),
       out: sum.final || (killReason && all.trim()) ? out : null,
       partial: Boolean(killReason && all.trim()),
@@ -3059,9 +3078,17 @@ function codexExtraDir(dir, reportDir) {
   return canonical;
 }
 
+function codexSandboxBlock(verdict) {
+  const reason = /^RESULT: BLOCKED:\s*(.+)$/.exec(verdict)?.[1];
+  if (!reason || /^question\b/i.test(reason)) return false;
+  return /\b(index\.lock|read-only|suite[ -]lock|EPERM|EROFS)\b/i.test(reason)
+    || (/\bgit (add|commit|stag(?:e|ing))\b/i.test(reason)
+      && /\b(fail(?:ed|ure|s)?|cannot|could not|unable|denied|blocked|refused)\b/i.test(reason));
+}
+
 // Run in the supervisor, with normal Git hooks and inherited author identity.
 // Do not stage the launcher’s output or report when they live inside the worktree.
-function commitCodexWork(dir, out, a) {
+function commitCodexWork(dir, out, a, requireTracked = false) {
   if (!fs.existsSync(path.join(dir, ".git"))) return; // scratch, non-repository launch
   const git = (...args) => execFileSync("git", args, {
     cwd: dir, encoding: "utf8", timeout: 120000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
@@ -3074,7 +3101,7 @@ function commitCodexWork(dir, out, a) {
     const rel = path.relative(root, path.join(canonical, path.basename(file)));
     if (rel && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel)) paths.push(`:(exclude,literal)${rel}`);
   }
-  if (!git("status", "--porcelain", "--untracked-files=normal", "--", ...paths)) return;
+  if (!git("status", "--porcelain", requireTracked ? "--untracked-files=no" : "--untracked-files=normal", "--", ...paths)) return;
   const round = path.basename(out).match(/-r(\d+)\b/)?.[1] ?? "1";
   git("add", "-A", "--", ...paths);
   git("commit", "-m", `${a.ticket || ticketIdOf(out)}: codex-worker r${round}`);
