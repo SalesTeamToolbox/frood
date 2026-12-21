@@ -558,7 +558,7 @@ trap: `notice:` subjects (case-insensitive, after optional whitespace) never wak
 
 ### oc-worker dispatch preflight
 handler: orchestrator/bin/oc-worker.mjs (--stream ticket.json preflight, caller-cwd --out/--report resolution); orchestrator/bin/board.mjs create (blast-radius test: refusal; Token surface line parsing + refusal)
-decides: refused at dispatch/create time rather than late: --stream without dirname(--out)/ticket.json exits 2 before spawning; relative --report resolves against caller cwd; board create refuses a non-"unchanged" blast-radius bullet with no test: path; board create refuses a Mandate with no answered `Token surface:` line; an `origin/-…` base is refused with exit 10 before any git call
+decides: refused at dispatch/create time rather than late: --stream without dirname(--out)/ticket.json exits 2 before spawning; relative --report resolves against caller cwd; board create refuses a non-"unchanged" blast-radius bullet with no test: path or a path outside the train’s supported suffixes (.py, .test.mjs, .test.js); board create refuses a Mandate with no answered `Token surface:` line; an `origin/-…` base is refused with exit 10 before any git call
 
 ### oc-worker: timed-out worker whose work landed counts done
 handler: orchestrator/bin/oc-worker.mjs (HEAD captured at run start; `landed` receipt field on timeout/stalled when HEAD moved + clean tree + DONE report); orchestrator/bin/outcome.mjs workerOutcome; orchestrator/bin/board.mjs imports it from outcome.mjs (copy collapsed, identical behaviour)
