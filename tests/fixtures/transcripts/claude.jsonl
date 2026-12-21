@@ -1,0 +1,5 @@
+{"type":"user","message":{"role":"user","content":"Placeholder request"}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"Bash","input":{"command":"echo placeholder"}}]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"b","name":"Edit","input":{"file_path":"tools/example.py"}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"b","content":"Placeholder result"}]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Placeholder assistant response."}]}}

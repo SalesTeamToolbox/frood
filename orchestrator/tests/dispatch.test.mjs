@@ -780,3 +780,62 @@ test("status: stream last-event age appears in --json when a run names a stream"
   assert.ok(t.last_event_age_s != null, "last_event_age_s missing for streamed run");
   assert.ok(Number.isFinite(t.last_event_age_s) && t.last_event_age_s > 0);
 });
+
+function codexSnapshot(repo, ...args) {
+  const r = spawnSync(process.execPath, [BIN, ...args, "--repo", repo, "--json"], {
+    env: { ...process.env, ORCH_HOME: repo }, encoding: "utf8", timeout: 60000,
+  });
+  assert.equal(r.status, 0, r.stderr);
+  return JSON.parse(r.stdout);
+}
+
+test("Codex leases and assignments stay visible and block overlapping dispatch even in a joint plan", () => {
+  const repo = mk({ max_parallel: { build: 3, train: 1 } });
+  const streams = path.join(repo, ".config", "orchestrator", "streams");
+  fs.mkdirSync(streams, { recursive: true });
+  fs.writeFileSync(path.join(streams, "leased.json"), JSON.stringify({ name: "leased", repo, held_by: "codex", held_session: "holder" }));
+  ticket(repo, "leased", { scope: ["a.js"] });
+  ticket(repo, "assigned", { scope: ["b.js"] });
+  const file = path.join(repo, ".opencode", "board", "tickets", "assigned.json");
+  const board = JSON.parse(fs.readFileSync(file, "utf8"));
+  board.assignment = { harness: "codex", owner: "worker" };
+  fs.writeFileSync(file, JSON.stringify(board));
+  ticket(repo, "both", { scope: ["a.js", "b.js"] });
+  ticket(repo, "free", { scope: ["c.js"] });
+  const snapshot = (...args) => codexSnapshot(repo, ...args);
+  const result = snapshot("plan", "leased", "assigned", "both", "free");
+  assert.deepEqual(result.groups, [["free"]]);
+  assert.deepEqual(result.held.find((t) => t.id === "both").waiting_on, ["assigned", "leased"]);
+  assert.equal(snapshot("status").counts.building, 2);
+  assert.equal(snapshot("status", "--session", "holder").tickets[0].id, "leased");
+});
+
+test("Codex review history after release preserves session handling without consuming build capacity", () => {
+  const repo = mk({ max_parallel: { build: 1, train: 1 } });
+  const snapshot = (...args) => codexSnapshot(repo, ...args);
+  const streams = path.join(repo, ".config", "orchestrator", "streams");
+  fs.mkdirSync(streams, { recursive: true });
+  ticket(repo, "free", { scope: ["free.js"] });
+  for (const [id, critic] of [
+    ["normal", { source: "codex" }],
+    ["fenced", { source: "scope", fenced_source: "codex" }],
+  ]) {
+    ticket(repo, id, { scope: [id + ".js"] });
+    const file = path.join(repo, ".opencode", "board", "tickets", id + ".json");
+    const board = JSON.parse(fs.readFileSync(file, "utf8"));
+    board.rounds = [{ critic }];
+    board.stream = "alias";
+    fs.writeFileSync(file, JSON.stringify(board));
+    const stream = path.join(streams, id + ".json");
+    fs.writeFileSync(stream, JSON.stringify({ name: id, repo, held_by: "codex", held_session: "holder" }));
+    assert.equal(snapshot("status").counts.building, 1, "stream still leased after board release");
+    fs.writeFileSync(stream, JSON.stringify({ name: id, repo, held_by: null }));
+    assert.equal(snapshot("status").counts.building, 0);
+    assert.deepEqual(snapshot("cap"), { kind: "build", running: 0, max: 1, ok: true });
+    const result = snapshot("plan", id, "free");
+    assert.deepEqual(result.held, [{ id, waiting_on: ["codex"] }]);
+    assert.deepEqual(result.groups, [["free"]]);
+  }
+  ticket(repo, "desktop", { session: "live" });
+  assert.equal(snapshot("status", "--session", "live").counts.building, 1);
+});

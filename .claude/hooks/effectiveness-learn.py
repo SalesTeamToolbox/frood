@@ -165,7 +165,7 @@ Extract:
 Be specific and actionable. If the session was trivial, say so briefly."""
 
     try:
-        client_kwargs = {"api_key": api_key}
+        client_kwargs = {"api_key": api_key, "timeout": 5, "max_retries": 0}
         if base_url:
             client_kwargs["base_url"] = base_url
         client = instructor.from_openai(OpenAI(**client_kwargs), mode=instructor.Mode.JSON)
@@ -222,10 +222,14 @@ def persist_learning(learning_data, task_id, task_type, tools_used, files_modifi
 
 
 def main():
+    from hook_compat import stop_event
+
     try:
         event = json.loads(sys.stdin.read())
     except (json.JSONDecodeError, EOFError):
         sys.exit(0)
+
+    event = stop_event(event)
 
     # ── Trivial session guard (LEARN-05: skip noise) ─────────────────────
     tool_call_count = count_tool_calls(event)

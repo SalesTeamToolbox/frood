@@ -2840,3 +2840,56 @@ def test_handoff_parked_not_stale_even_when_old(tmp_path):
         {"name": "fx", "status": "parked", "waiting": "", "next": "M2", "written_at": noted},
     )
     assert _hq_findings(rep) == [], _hq_findings(rep)
+
+
+def test_codex_ids_do_not_collect_claude_transcripts_or_relabel_claimants(tmp_path):
+    home = tmp_path / "home"
+    orch = home / ".config" / "orchestrator"
+    (orch / "streams").mkdir(parents=True)
+    proj = home / "proj"
+    tickets = proj / ".opencode" / "board" / "tickets"
+    tickets.mkdir(parents=True)
+    held, claim, child, history, cc, owner, legacy = [
+        f"0000000{i}-aaaa-bbbb-cccc-dddddddddddd" for i in range(7)
+    ]
+    _write_stream(
+        orch,
+        "fx",
+        {
+            "name": "fx",
+            "status": "active",
+            "repo": str(proj),
+            "held_by": "codex",
+            "held_session": held,
+            "session": held,
+        },
+        [
+            {"kind": "claim", "by": "codex", "session": claim},
+            {"event": "child", "harness": "codex", "session": child},
+            {"kind": "claim", "by": "cc", "session": cc},
+            {"kind": "child", "harness": "codex", "session": cc, "role": "nested"},
+        ],
+    )
+    (tickets / "fx.json").write_text(
+        json.dumps(
+            {
+                "assignment": {"harness": "codex", "owner": owner},
+                "history": [
+                    {"cmd": "attach", "by": sid}
+                    for sid in (held, claim, child, history, owner, legacy)
+                ]
+                + [{"cmd": "claim", "by": history, "harness": "codex"}],
+            }
+        )
+    )
+    _cc_subagents(
+        home, "frood", held, [("scout", [{"agentId": "agent_scout"}], {"agentType": "scout"})]
+    )
+    out = home / "out.json"
+    r = run(["fx", "--phase", "1", "--no-mcp", "--report", str(out)], home, cwd=proj)
+    assert r.returncode == 0, r.stderr
+    children = json.loads(out.read_text())["children"]
+    assert [(c["session"], c["harness"], c["role"]) for c in children] == [
+        (cc, "claude-code", "orchestrator"),
+        (legacy, "claude-code", "orchestrator"),
+    ]

@@ -136,3 +136,24 @@ test("SessionStart startup: held stream not listed with run /frood-next, held li
     assert.equal(t.split("\n").filter((l) => /held by OpenCode/.test(l)).length, 1);
   }
 });
+
+test("Codex leases and handbacks are absent from Claude startup, event counts and titles", () => {
+  for (const fallback of [false, true]) {
+    const { h, e } = env();
+    if (fallback) e.ORCH_REPO = path.join(h, "nowhere");
+    put(h, "native", { held_by: "codex", held_session: "thread", held_at: NOW });
+    put(h, "returned", { handback_to: "codex" });
+    for (const name of ["native", "returned"]) {
+      fs.writeFileSync(path.join(h, ".config", "orchestrator", "streams", name + ".events.jsonl"),
+        JSON.stringify({ key: "run", kind: "run-done" }) + "\n");
+      assert.equal(prompt(e, "/frood-next " + name).stdout, "");
+    }
+    assert.equal(run(e, { source: "startup" }).stdout, "");
+    assert.equal(prompt(e, "/frood-next").stdout, "");
+    put(h, "free", { next: "free work" });
+    assert.equal(out(prompt(e, "/frood-next")).sessionTitle, "[free] free work");
+    const text = out(run(e, { source: "startup" })).additionalContext;
+    assert.match(text, /stream free: next = free work/);
+    assert.doesNotMatch(text, /native|returned|unhandled/);
+  }
+});

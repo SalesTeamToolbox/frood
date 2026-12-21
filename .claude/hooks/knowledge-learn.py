@@ -109,11 +109,15 @@ def get_last_assistant_message(event: dict) -> str:
 
 
 def main():
+    from hook_compat import stop_event
+
     # Read stdin event
     try:
         event = json.loads(sys.stdin.read())
     except (json.JSONDecodeError, EOFError):
         sys.exit(0)
+
+    event = stop_event(event)
 
     # Trivial session guard — skip if not enough activity to learn from
     tool_call_count = count_tool_calls(event)

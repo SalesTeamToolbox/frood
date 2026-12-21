@@ -1,0 +1,7 @@
+{"type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"echo placeholder\"}","call_id":"a"}}
+{"type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","input":"*** Begin Patch\n*** Update File: missing.py\n*** End Patch","call_id":"b"}}
+{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"FileChange","id":"b","status":"failed","changes":{"missing.py":{"type":"update"}}}}}
+{"type":"response_item","payload":{"type":"function_call","name":"apply_patch","arguments":"{\"command\":\"*** Add File: absent.py\"}","call_id":"c"}}
+{"type":"response_item","payload":{"type":"function_call_output","call_id":"c","output":"apply_patch verification failed: placeholder"}}
+{"type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","input":"*** Update File: rejected.py","call_id":"d"}}
+{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"d","output":"{\"output\":\"placeholder\",\"metadata\":{\"exit_code\":1}}"}}

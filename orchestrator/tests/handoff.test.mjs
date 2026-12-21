@@ -945,9 +945,9 @@ test("the table shows held-by and handed-back lines under the row, columns uncha
 test("bad --by / --to / --session and a missing --stream exit 2", () => {
   const { e, h } = leased();
   const cases = [
-    [["claim", "--stream", "s1", "--by", "xx"], "handoff: --by must be cc or oc"],
-    [["claim", "--stream", "s1"], "handoff: --by must be cc or oc"],
-    [["release", "--stream", "s1", "--by", "cc", "--to", "zz"], "handoff: --to must be cc or oc"],
+    [["claim", "--stream", "s1", "--by", "xx"], "handoff: --by must be cc or oc or codex"],
+    [["claim", "--stream", "s1"], "handoff: --by must be cc or oc or codex"],
+    [["release", "--stream", "s1", "--by", "cc", "--to", "zz"], "handoff: --to must be cc or oc or codex"],
     [["claim", "--stream", "s1", "--by", "cc", "--session", "bad id!"], "handoff: bad --session"],
     [["claim", "--by", "cc"], "handoff: --stream is required"],
     [["release", "--by", "cc"], "handoff: --stream is required"],
@@ -1545,11 +1545,11 @@ test("child rejects a bad harness, a bad role, a bad session and missing fields"
   assert.equal(run(h, e, "write", "--stream", "s1", "--plan", plan, "--next", "M1").status, 0);
   const base = ["child", "--stream", "s1", "--session", "ses_x", "--harness", "claude-code", "--role", "worker"];
   const cases = [
-    [["child", "--stream", "s1", "--session", "ses_x", "--harness", "zzz", "--role", "worker"], "--harness must be opencode or claude-code"],
+    [["child", "--stream", "s1", "--session", "ses_x", "--harness", "zzz", "--role", "worker"], "--harness must be opencode or claude-code or codex"],
     [["child", "--stream", "s1", "--session", "ses_x", "--harness", "claude-code", "--role", "boss"], "--role must be one of"],
     [["child", "--stream", "s1", "--session", "bad id!", "--harness", "claude-code", "--role", "worker"], "bad --session"],
     [["child", "--stream", "s1", "--session", "ses_x", "--harness", "claude-code"], "--role must be one of"],
-    [["child", "--stream", "s1", "--session", "ses_x", "--role", "worker"], "--harness must be opencode or claude-code"],
+    [["child", "--stream", "s1", "--session", "ses_x", "--role", "worker"], "--harness must be opencode or claude-code or codex"],
   ];
   for (const [args, msg] of cases) {
     const r = run(h, e, ...args);
@@ -1773,4 +1773,172 @@ test("gate regression: 11 ticketed follow-ups, open: 0, write --status done pass
   assert.equal(o.open, 0);
   for (const it of o.items) assert.equal(it.state, "ticketed");
   assert.equal(run(h, e, "write", "--stream", "fu", "--plan", plan, "--next", "M2", "--status", "done").status, 0);
+});
+
+const codexOwner = "11111111-1111-4111-8111-111111111111";
+const codexOther = "22222222-2222-4222-8222-222222222222";
+const nativeArgs = ["--by", "codex", "--session", codexOwner];
+
+function codexStream(t) {
+  const { h, e, plan } = leased();
+  t.after(() => fs.rmSync(h, { recursive: true, force: true }));
+  e.PATH = h + path.delimiter + e.PATH;
+  e.CODEX_THREAD_ID = codexOwner;
+  fs.writeFileSync(path.join(h, "codex"), `#!/usr/bin/env node
+    require("node:fs").appendFileSync("calls", "start\\n");
+    require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+      const { id, method, params } = JSON.parse(line);
+      if (method === "initialized") return;
+      const result = method === "initialize" ? { userAgent: "test" }
+        : { thread: { id: params.threadId, cwd: process.env.TEST_CWD || process.cwd() } };
+      if (method === "thread/read" && params.threadId === "${codexOther}") {
+        if (params.includeTurns !== false) process.exit(1);
+        Object.assign(result.thread, {
+          agentRole: "worker", parentThreadId: "${codexOwner}",
+          ...JSON.parse(process.env.TEST_CHILD || "{}"),
+        });
+        if (process.env.TEST_REPLACE) {
+          const fs = require("node:fs");
+          const file = process.env.TEST_REPLACE;
+          if (fs.existsSync(file.slice(0, -5) + ".lock")) process.exit(1);
+          const stream = JSON.parse(fs.readFileSync(file));
+          const field = process.env.TEST_FIELD;
+          if (field === "at") stream.claim.at = new Date(0).toISOString();
+          else stream.held_at = new Date(0).toISOString();
+          fs.writeFileSync(file, JSON.stringify(stream));
+        }
+      }
+      console.log(JSON.stringify({ id, result }));
+    });
+  `, { mode: 0o755 });
+  const cli = (...args) => run(h, e, ...args, "--stream", "s1");
+  return { h, e, plan, cli };
+}
+
+test("Codex lease verifies identity, supports progress, child and release, and reads never spawn Codex", (t) => {
+  const { h, e, plan, cli } = codexStream(t);
+  assert.equal(cli("claim", "--by", "codex").status, 2);
+  assert.equal(cli("claim", "--by", "codex", "--session", codexOther).status, 2);
+  e.TEST_CWD = path.dirname(h);
+  assert.equal(cli("claim", ...nativeArgs).status, 2);
+  delete e.TEST_CWD;
+  assert.equal(stream(h, "s1").held_by, null);
+  const claimed = cli("claim", ...nativeArgs);
+  assert.equal(claimed.status, 0, claimed.stderr);
+  assert.equal(stream(h, "s1").held_session, codexOwner);
+  const calls = () => fs.readFileSync(path.join(h, "calls"), "utf8");
+  const before = calls();
+  assert.equal(cli("show").status, 0);
+  assert.equal(cli("list", "--json").status, 0);
+  assert.equal(calls(), before);
+  assert.equal(cli("consume", ...nativeArgs).status, 0);
+  assert.equal(cli("write", ...nativeArgs, "--plan", plan, "--next", "progress").status, 0);
+  assert.equal(cli("note", ...nativeArgs, "--done", "step").status, 0);
+  assert.equal(stream(h, "s1").claim.session, codexOwner);
+  const child = cli("child", "--harness", "codex", "--role", "worker", "--session", codexOther);
+  assert.equal(child.status, 0, child.stderr);
+  assert.equal(JSON.parse(child.stdout).harness, "codex");
+  assert.equal(cli("release", ...nativeArgs, "--to", "cc").status, 0);
+  assert.equal(stream(h, "s1").held_by, null);
+  assert.equal(cli("claim", "--by", "cc").status, 0);
+});
+
+test("Codex child verifies parent, assignment and repository before recording or deduping", (t) => {
+  const { h, e, cli } = codexStream(t);
+  const child = (session = codexOther, harness = "codex") =>
+    cli("child", "--harness", harness, "--role", "worker", "--session", session);
+  const refused = (...args) => {
+    const before = eventsRaw(h, "s1");
+    assert.notEqual(child(...args).status, 0);
+    assert.equal(eventsRaw(h, "s1"), before);
+  };
+  refused();
+  assert.equal(cli("claim", ...nativeArgs).status, 0);
+  refused("ses_legacy");
+  refused(codexOwner);
+  refused("ses_legacy", "opencode");
+  refused(codexOther, "claude-code");
+  delete e.CODEX_THREAD_ID;
+  refused();
+  e.CODEX_THREAD_ID = codexOther;
+  refused();
+  e.CODEX_THREAD_ID = codexOwner;
+  e.TEST_CWD = path.dirname(h);
+  e.TEST_CHILD = JSON.stringify({ cwd: h });
+  refused();
+  delete e.TEST_CWD;
+  for (const change of [{ agentRole: "critic" }, { parentThreadId: codexOther }, { cwd: path.dirname(h) }, { id: codexOwner }]) {
+    e.TEST_CHILD = JSON.stringify(change);
+    refused();
+  }
+  delete e.TEST_CHILD;
+  const added = child();
+  assert.equal(added.status, 0, added.stderr);
+  const after = eventsRaw(h, "s1");
+  assert.equal(JSON.parse(child().stdout).duplicate, true);
+  assert.equal(eventsRaw(h, "s1"), after);
+  e.TEST_CHILD = JSON.stringify({ agentRole: "critic" });
+  refused();
+});
+
+test("Codex child refuses a replaced lease or refreshed claim during thread/read", (t) => {
+  const { h, e, cli } = codexStream(t);
+  assert.equal(cli("claim", ...nativeArgs).status, 0);
+  const before = eventsRaw(h, "s1");
+  e.TEST_REPLACE = jpath(h, "s1");
+  for (const field of ["held_at", "at"]) {
+    e.TEST_FIELD = field;
+    const result = cli("child", "--harness", "codex", "--role", "worker", "--session", codexOther);
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /lease changed during child verification/);
+    assert.equal(eventsRaw(h, "s1"), before);
+  }
+});
+
+test("Codex lease survives stale claims, takeover, same-id legacy calls and unqualified updates", (t) => {
+  const { h, e, plan, cli } = codexStream(t);
+  assert.equal(cli("claim", ...nativeArgs).status, 0);
+  writeClaimWithTime(h, "s1", { session: codexOwner, at: new Date(0).toISOString() });
+  const before = fs.readFileSync(jpath(h, "s1"), "utf8");
+  const events = eventsRaw(h, "s1");
+  e.CODEX_THREAD_ID = codexOther;
+  for (const args of [
+    ["claim", "--by", "oc", "--session", codexOwner, "--takeover"],
+    ["claim", "--by", "cc", "--takeover"],
+    ["claim", "--by", "codex", "--session", codexOther, "--takeover"],
+    ["release", "--by", "codex", "--session", codexOther],
+    ["release", ...nativeArgs],
+    ["consume"], ["consume", "--session", codexOwner, "--takeover"],
+    ["note", "--next", "other"], ["done"], ["pool", "auto"],
+    ["write", "--plan", plan, "--next", "other", "--release"],
+  ]) {
+    assert.ok([2, 3].includes(cli(...args).status), args.join(" "));
+  }
+  assert.equal(fs.readFileSync(jpath(h, "s1"), "utf8"), before);
+  assert.equal(eventsRaw(h, "s1"), events);
+  assert.deepEqual(leaseLines(h, "s1"), []);
+  e.CODEX_THREAD_ID = codexOwner;
+  assert.equal(cli("done", ...nativeArgs).status, 0);
+  assert.equal(stream(h, "s1").status, "done");
+});
+
+test("Codex cannot take a legacy lease, stale session claim or assigned ticket in either direction", (t) => {
+  const { h, cli } = codexStream(t);
+  assert.equal(cli("claim", "--by", "oc").status, 0);
+  assert.equal(cli("claim", ...nativeArgs, "--takeover").status, 3);
+  assert.equal(cli("release", "--by", "oc").status, 0);
+  writeClaimWithTime(h, "s1", { session: "previous", at: new Date(0).toISOString() });
+  assert.equal(cli("claim", ...nativeArgs, "--takeover").status, 4);
+  writeClaimWithTime(h, "s1", null);
+  const dir = path.join(h, ".opencode", "board", "tickets");
+  fs.mkdirSync(dir, { recursive: true });
+  const assign = (harness, owner) => fs.writeFileSync(path.join(dir, "s1.json"), JSON.stringify({
+    stage: "working", assignment: { harness, owner }, updated: new Date(0).toISOString(),
+  }));
+  assign("opencode", "previous");
+  assert.equal(cli("claim", ...nativeArgs, "--takeover").status, 6);
+  assign("codex", codexOwner);
+  assert.equal(cli("claim", "--by", "cc", "--session", codexOwner, "--takeover").status, 6);
+  assert.equal(cli("consume", "--takeover").status, 6);
+  assert.equal(cli("claim", ...nativeArgs).status, 0);
 });
