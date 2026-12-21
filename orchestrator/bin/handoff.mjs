@@ -1012,6 +1012,10 @@ function writeTombstone(record) {
   atomicWrite(tombstoneFile(record.name), JSON.stringify(record, null, 2) + "\n");
 }
 
+function eligibleForPrune(s, now) {
+  return s.state === "done" && typeof s.done_at === "string" && now - Date.parse(s.done_at) > DONE_KEEP_MS;
+}
+
 // Persist evidence before removing the pointer or any of its resolution history.
 export function pruneStream(name) {
   checkName(name);
@@ -1022,7 +1026,14 @@ export function pruneStream(name) {
       if (prior) writeTombstone(prior);
       return;
     }
-    writeTombstone({ name, pruned_at: new Date().toISOString(), repo: s.repo ?? "", plan: s.plan ?? null });
+    // The list snapshot can be stale by the time this lock is acquired.
+    if (!eligibleForPrune(s, Date.now())) return;
+    writeTombstone({
+      name,
+      pruned_at: new Date().toISOString(),
+      repo: typeof s.repo === "string" ? s.repo : "",
+      plan: typeof s.plan === "string" ? s.plan : null,
+    });
     for (const file of [streamFile(name), eventsFile(name), acksFile(name), leaseFile(name)]) {
       try {
         fs.rmSync(file, { force: true });
@@ -1289,7 +1300,7 @@ function cmdConsume(a) {
 function cmdList(a) {
   const now = Date.now();
   for (const s of listStreams(now)) {
-    if (s.state === "done" && now - Date.parse(s.done_at) > DONE_KEEP_MS) pruneStream(s.name);
+    if (eligibleForPrune(s, now)) pruneStream(s.name);
   }
   const all = listStreams();
   if (a.has("json")) {

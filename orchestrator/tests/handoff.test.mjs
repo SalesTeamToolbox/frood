@@ -6,7 +6,7 @@ import path from "node:path";
 import { spawnSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { appendEvent, appendAck, prunedStream, pruneStream, readEvents, readAcks, readAckLines, repoFromPlan, unhandled, withStreamLock, streamTitle } from "../bin/handoff.mjs";
+import { appendEvent, appendAck, listStreams, prunedStream, pruneStream, readEvents, readAcks, readAckLines, repoFromPlan, unhandled, withStreamLock, streamTitle, writeStream } from "../bin/handoff.mjs";
 import { processStart } from "../bin/proc-tree.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -479,12 +479,53 @@ test("repoFromPlan requires an existing absolute plan and picks the nearest adap
   assert.equal(repoFromPlan(plan + ".missing"), "");
 });
 
+function oldDone(h, fields = {}) {
+  fs.mkdirSync(dirOf(h), { recursive: true });
+  fs.writeFileSync(jpath(h, "old"), JSON.stringify({
+    name: "old", status: "done", done_at: new Date(Date.now() - 15 * DAY).toISOString(), ...fields,
+  }));
+}
+
+test("pruneStream rechecks status and age after listing before writing a tombstone", () => {
+  const { h } = env();
+  oldDone(h);
+  withHome(h, () => {
+    const [candidate] = listStreams();
+    assert.equal(candidate.state, "done");
+    assert.ok(Date.now() - Date.parse(candidate.done_at) > 14 * DAY);
+    writeStream("old", { next: "resumed" });
+    appendAck("old", "keep");
+    pruneStream(candidate.name);
+    assert.equal(stream(h, "old").status, "active");
+    assert.equal(readAckLines("old")[0].key, "keep");
+    assert.equal(fs.existsSync(path.join(dirOf(h), ".pruned", "old.json")), false);
+
+    const recent = new Date().toISOString();
+    oldDone(h, { done_at: recent });
+    pruneStream(candidate.name);
+    assert.equal(stream(h, "old").done_at, recent);
+    assert.equal(fs.existsSync(path.join(dirOf(h), ".pruned", "old.json")), false);
+  });
+});
+
+test("pruneStream normalizes malformed metadata into a readable tombstone", () => {
+  const { h } = env();
+  oldDone(h, { repo: 42, plan: { path: "invalid" } });
+  withHome(h, () => {
+    pruneStream("old");
+    assert.equal(fs.existsSync(jpath(h, "old")), false);
+    const marker = prunedStream("old");
+    assert.ok(marker);
+    assert.equal(marker.repo, "");
+    assert.equal(marker.plan, null);
+  });
+});
+
 test("pruneStream persists a tombstone before deletion and preserves it on repeat", (t) => {
   const { h, plan } = env();
   const pointer = jpath(h, "old");
   const marker = path.join(dirOf(h), ".pruned", "old.json");
-  fs.mkdirSync(dirOf(h), { recursive: true });
-  fs.writeFileSync(pointer, JSON.stringify({ name: "old", repo: h, plan, status: "done" }));
+  oldDone(h, { repo: h, plan });
   const remove = fs.rmSync;
   let beforeRemoval;
   t.mock.method(fs, "rmSync", (file, opts) => {

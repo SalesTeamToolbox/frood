@@ -1232,6 +1232,13 @@ test("nested: a dry run sends nothing and writes no ledger across two polls", ()
   }
 });
 
+function mkPrunableStream(h, name) {
+  mkStream(h, name);
+  const file = path.join(sdir(h), name + ".json");
+  const done_at = new Date(Date.now() - 15 * 86400_000).toISOString();
+  fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file)), status: "done", done_at }));
+}
+
 function seedPages(h, rows) {
   const dir = path.join(h, ".config", "orchestrator", "desk-daemon");
   fs.mkdirSync(dir, { recursive: true });
@@ -1261,7 +1268,7 @@ test("pendingEscalations derives an empty repo from the plan and keeps working t
     fs.writeFileSync(path.join(board, "tickets", stage + ".json"), JSON.stringify({ stage }));
     return { stream: "m6a", key: "run:" + stage + "/worker" };
   });
-  mkStream(h, "gone");
+  mkPrunableStream(h, "gone");
   const live = { stream: "m6a", key: "live" };
   seedPages(h, [...rows, live, { stream: "m6a", key: "acked" }, { stream: "m6a", key: "child:1" }, { stream: "gone", key: "old" }]);
   inHome(h, () => {
@@ -1273,7 +1280,7 @@ test("pendingEscalations derives an empty repo from the plan and keeps working t
 
 test("unreadable pointer and missing pointer keep pages and orphan history without a tombstone", () => {
   const h = home();
-  mkStream(h, "gone");
+  mkPrunableStream(h, "gone");
   fs.writeFileSync(path.join(sdir(h), "broken.json"), "{");
   const rows = ["broken", "missing", "gone"].map((stream) => ({ stream, key: "live" }));
   const dir = seedPages(h, rows);
@@ -1289,7 +1296,7 @@ test("unreadable pointer and missing pointer keep pages and orphan history witho
 
 test("failed tombstone write leaves the pointer, acks and pending page intact", () => {
   const h = home();
-  mkStream(h);
+  mkPrunableStream(h, "m6a");
   fs.writeFileSync(path.join(sdir(h), ".pruned"), "blocked");
   const rows = [{ stream: "m6a", key: "live" }];
   seedPages(h, rows);

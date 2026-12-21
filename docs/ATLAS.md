@@ -619,7 +619,7 @@ decides: a write by the claim holder keeps the claim (refreshing claim.at, keepi
 
 ### orchestrator handoff pruning
 handler: orchestrator/bin/handoff.mjs `cmdList`, `pruneStream`, `prunedStream`, `cmdTombstone`
-decides: `handoff list` prunes streams done for over 14 days. Under the stream lock, `pruneStream` atomically records name, time, repo and plan in `streams/.pruned/<name>.json` before deleting the pointer and logs. A failed write leaves them intact. A current pointer takes precedence over an old tombstone.
+decides: `handoff list` selects streams done for over 14 days. Under the stream lock, `pruneStream` rechecks status and age with `eligibleForPrune`, then atomically records name, time, repo and plan in `streams/.pruned/<name>.json` before deleting the pointer and logs. Non-string repo and plan values become `""` and `null` respectively. A failed write leaves the pointer and logs intact. A current pointer takes precedence over an old tombstone.
 trap: only the owner should backfill a confirmed historical prune with `handoff.mjs tombstone <name> --by human --note <text>`. It requires an absent pointer, preserves the first note and reports newly hidden pending rows. Neither operation rewrites the escalation ledger.
 
 ### orchestrator handoff claim
