@@ -774,6 +774,17 @@ function isUnchangedExpect(expect) {
   const e = String(expect ?? "").replace(/^expected:\s*/i, "");
   return /^unchanged\b/i.test(e);
 }
+// Mirror the test runner case statement in ops/train.sh.
+const TRAIN_TEST_SUFFIXES = [".py", ".test.mjs", ".test.js"];
+function hasTrainRunner(file) {
+  return TRAIN_TEST_SUFFIXES.some((suffix) => file.endsWith(suffix));
+}
+function requireBlastTest(b) {
+  if (!b.test) throw new Refuse(`blast radius "${b.caller}" changes expectations but names no test path`);
+  if (!hasTrainRunner(b.test)) {
+    throw new Refuse(`blast radius "${b.caller}": no train runner for ${b.test} (expected ${TRAIN_TEST_SUFFIXES.join(", ")})`);
+  }
+}
 // Atlas line: the Mandate says what the repo map (`docs/ATLAS.md`, `docs/atlas/`, or the map the repo's
 // CLAUDE.md/AGENTS.md names) said about the entry points the ticket touches, and which map lines change.
 // Written as a bold label with the answer after it ("**Atlas refs consulted / updated?** no map in this repo")
@@ -947,12 +958,8 @@ function cmdCreate(ctx) {
   if (open) throw new Refuse(`mandate scope is open-ended: "${open}"`);
   const blast = parseBlastRadius(mand);
   if (!blast.length) throw new Refuse("mandate has no blast-radius bullets");
-  // A changed-expectation bullet must name a test path: create refuses it here, not at ready
-  // after critic rounds and gates, when there is no command to amend the blast radius.
   for (const b of blast) {
-    if (!isUnchangedExpect(b.expect) && !b.test) {
-      throw new Refuse(`blast radius "${b.caller}" changes expectations but names no test path`);
-    }
+    if (!isUnchangedExpect(b.expect)) requireBlastTest(b);
   }
   warnBareCallers(blast);
   // The Atlas line is the Mandate's map answer; `no map` is an answer, silence is not (atlas-m1).
@@ -1782,7 +1789,7 @@ function cmdReady(ctx, id) {
     }
     for (const b of t.blast_radius) {
       if (isUnchangedExpect(b.expect)) continue;
-      if (!b.test) throw new Refuse(`blast radius "${b.caller}" changed expectations but names no test path`);
+      requireBlastTest(b);
       const abs = path.resolve(wt, b.test);
       const rel = path.relative(wt, abs);
       // The test has to be the ticket's, not some file it points at outside its own tree (`../shared/x.test.mjs`).
@@ -1949,9 +1956,7 @@ function cmdScope(ctx, id) {
     if (blastChanged) {
       if (!freshBlast.length) throw new Refuse("mandate has no blast-radius bullets");
       for (const b of freshBlast) {
-        if (!isUnchangedExpect(b.expect) && !b.test) {
-          throw new Refuse(`blast radius "${b.caller}" changes expectations but names no test path`);
-        }
+        if (!isUnchangedExpect(b.expect)) requireBlastTest(b);
       }
       warnBareCallers(freshBlast);
     }

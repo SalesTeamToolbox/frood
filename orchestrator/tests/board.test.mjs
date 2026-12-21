@@ -235,6 +235,30 @@ test("5. a Mandate with no blast-radius bullets is refused", () => {
   assert.equal(missing.status, 2, missing.stderr);
 });
 
+const lintScript = "orchestrator/bin/check-routing.mjs";
+function assertNoRunner(r) {
+  assert.equal(r.status, 1, r.stderr);
+  assert.ok(r.stderr.includes(lintScript), r.stderr);
+  assert.match(r.stderr, /no train runner.*\.py, \.test\.mjs, \.test\.js/);
+}
+
+test("create refuses a changed expectation with no train runner and writes nothing", () => {
+  const c = mk();
+  fs.writeFileSync(c.mandate, blastText("lint", [`- run — changed; test: ${lintScript}`]));
+  assertNoRunner(board(c, "create", "lint", "--mandate", c.mandate, "--scope", "bin/**"));
+  assert.equal(fs.existsSync(ticketFile(c, "lint")), false);
+});
+
+test("create accepts all train runner suffixes and skips unchanged expectations", () => {
+  const c = mk();
+  const paths = ["tests/a.test.mjs", "tests/b.test.js", "tests/c.py"];
+  fs.writeFileSync(c.mandate, blastText("runners", [
+    ...paths.map((file, i) => `- caller ${i} — changed; test: ${file}`),
+    `- lint — unchanged; test: ${lintScript}`,
+  ]));
+  assert.deepEqual(created(c, "runners").blast_radius.map((b) => b.test), [...paths, lintScript]);
+});
+
 test("5c. create refuses a changed-expectation bullet with no test: path, naming the bullet", () => {
   const c = mk();
   const bullets = "**Blast radius:**\n\n- `run()` in `bin/main.mjs` — unchanged; test: bin/demo.test.mjs\n- `parse()` in `bin/other.mjs` — changed\n";
@@ -2225,6 +2249,21 @@ test("finding 4: gates refuse a dirty worktree, and a gate that never started is
   assert.doesNotMatch(log, /timed out/);
 });
 
+test("ready refuses an existing ticket with a real file but no train runner", () => {
+  const c = mk();
+  workingTicket(c, "lint");
+  const sha = commitFile(c, "bin/check-routing.mjs", "// lint script\n");
+  editTicket(c, "lint", (t) => {
+    t.blast_radius.find((b) => b.test === "bin/load.test.mjs").test = "bin/check-routing.mjs";
+  });
+  round(c, "lint", { reviewed: sha });
+  signedCritic(c, "lint");
+  gatesOk(c, "lint");
+  const r = board(c, "ready", "lint", "--owner", "s1");
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stderr, /no train runner for bin\/check-routing\.mjs/);
+});
+
 test("finding 5: a blast-radius test path that leaves the worktree is refused", () => {
   const c = mk();
   workingTicket(c, "p2-escape");
@@ -3104,6 +3143,15 @@ test("scope: a Mandate with no blast-radius bullets is refused and writes nothin
   assert.ok(Buffer.compare(before, after) === 0, "wrote nothing");
   assert.equal(JSON.parse(after).epoch, tBefore.epoch, "epoch unchanged");
   assert.equal(JSON.parse(after).history.length, tBefore.history.length, "no new history event");
+});
+
+test("scope refuses a changed expectation with no train runner and writes nothing", () => {
+  const c = mk();
+  created(c, "lint");
+  const before = bytes(ticketFile(c, "lint"));
+  fs.writeFileSync(c.mandate, blastText("lint", [`- run — changed; test: ${lintScript}`]));
+  assertNoRunner(board(c, "scope", "lint", "--scope", "bin/**", "--reason", "change test", "--by", "rick"));
+  assert.deepEqual(bytes(ticketFile(c, "lint")), before);
 });
 
 test("scope: a changed-expectation bullet with no test is refused and writes nothing", { timeout: 30_000 }, () => {
