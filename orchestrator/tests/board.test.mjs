@@ -3426,7 +3426,7 @@ require("readline").createInterface({input: process.stdin}).on("line", line => {
   const signoff = board(c, "signoff", id, ...own, "--by", "critic");
   assert.equal(signoff.status, 0, signoff.stderr);
   assert.equal(signoff.ticket.signoffs.at(-1).free, true);
-  assert.match(board(c, "ready", id, ...own).stderr, /free/i);
+  assert.match(board(c, "ready", id, ...own).stderr, /bake-off evidence/);
 
   assert.equal(board(c, "signoff", id, "--by", "human").status, 0);
   assert.equal(board(c, "gates", id, ...own).status, 0);
