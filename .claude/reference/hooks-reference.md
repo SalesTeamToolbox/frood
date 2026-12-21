@@ -12,13 +12,28 @@
 | `security-monitor.py` | PostToolUse (Write/Edit) | Flags security-sensitive changes for review (sandbox, auth, command filter) |
 | `format-on-write.py` | PostToolUse (Write/Edit) | Auto-formats Python files with ruff on every write |
 | `cc-memory-sync.py` | PostToolUse (Write/Edit) | Embeds CC memory files into Qdrant for semantic recall |
-| ~~`session-handoff.py`~~ | ~~Stop~~ | **REMOVED** from project hooks — global `~/.claude/settings.json` already registers a Stop session-handoff, so the project copy was a duplicate. |
-| `test-validator.py` | Stop | Validates tests pass, checks new modules have test coverage |
+| `session-handoff.py` | Stop | Records files, tools and conversation context for resume |
+| `test-validator.py` | Stop | Reminds about tests for transcript edits, runs pytest for explicit tool lists |
 | `learning-engine.py` | Stop | Records development patterns, vocabulary, and skill candidates |
 | `memory-learn.py` | Stop | Captures new learnings into memory system for future recall |
-| ~~`effectiveness-learn.py`~~ | ~~Stop~~ | **REMOVED** — redundant with `knowledge-learn.py` (both do LLM extraction of session learnings; was causing double API calls per session). |
+| `effectiveness-learn.py` | Stop | Extracts structured learnings when a provider is configured |
 | `knowledge-learn.py` | Stop | Extracts session knowledge and upserts to Qdrant |
 | `credential-sync.py` | SessionStart | Syncs CC credentials to remote VPS on session start |
+
+## Stop transcripts
+
+When a Stop event omits `tool_uses`, `tool_results` and `messages`, the six hooks above
+read the last 2 MiB of `transcript_path` in Claude Code or Codex JSONL format.
+They use `project_dir` or `cwd`, keep up to 128 tool entries and 20 user or assistant
+messages (4,096 characters each), and skip malformed lines, reasoning and tool output.
+An explicit failure excludes the matching edit by call ID. Calls without a result
+still count. Earlier turns can fall outside this window. Multiple Stops can include the same edits.
+The knowledge worker receives this message context and the effectiveness hook can
+send the assistant summary, tool names and modified filenames to its configured provider.
+
+Transcript validation never blocks or starts pytest. It prints one reminder for Python
+edits unless the window contains a Python test edit or a shell command mentioning
+`pytest`, `unittest`, `make test` or `make check`. It stays silent on active Stop retries.
 
 ## Codex (codex-cli 0.177) note
 
@@ -102,7 +117,7 @@ output for previous session state.
 ┌──────────────────────────────────────────────────────────────────┐
 │  Stop Event Triggers:                                            │
 │  ├─ session-handoff.py       — captures state for auto-resume    │
-│  ├─ test-validator.py        — runs pytest, checks coverage      │
+│  ├─ test-validator.py        — advises on Python tests          │
 │  ├─ learning-engine.py       — records patterns, updates lessons │
 │  ├─ memory-learn.py          — captures learnings to memory      │
 │  ├─ effectiveness-learn.py   — structured learning extraction    │

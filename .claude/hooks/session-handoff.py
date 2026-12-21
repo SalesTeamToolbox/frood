@@ -368,10 +368,14 @@ def build_conversation_context(user_prompts, tool_summaries, max_entries=20):
 
 
 def main():
+    from hook_compat import stop_event
+
     try:
         event = json.loads(sys.stdin.read())
     except (json.JSONDecodeError, EOFError):
         sys.exit(0)
+
+    event = stop_event(event)
 
     if event.get("hook_event_name") != "Stop":
         sys.exit(0)

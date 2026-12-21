@@ -27,9 +27,7 @@ from pathlib import Path
 def extract_session_summary(event):
     """Extract a meaningful summary from the stop event.
 
-    Claude Code Stop events provide: hook_event_name, project_dir, stop_reason,
-    and optionally transcript_summary. They do NOT include tool_results or
-    messages (those were from the old Frood standalone pipeline).
+    stop_event supplies messages and tool metadata for transcript-backed stops.
 
     Strategy:
     1. Use transcript_summary if CC provides it (best quality)
@@ -145,8 +143,6 @@ def is_trivial_session(event):
     - No transcript_summary AND no files modified AND fewer than 3 tool calls
     - Session duration < 30 seconds (if timestamps available)
 
-    Claude Code Stop events provide transcript_summary but NOT tool_results.
-    A session with a meaningful transcript_summary is never trivial.
     """
     stop_reason = event.get("stop_reason", "")
     if stop_reason == "interrupted":
@@ -158,7 +154,7 @@ def is_trivial_session(event):
     # Check for git changes as evidence of work
     has_git_changes = False
     project_dir = event.get("project_dir", "")
-    if project_dir:
+    if has_transcript and project_dir:
         try:
             import subprocess
 
@@ -289,10 +285,14 @@ def check_dedup(history_path, summary):
 
 
 def main():
+    from hook_compat import stop_event
+
     try:
         event = json.loads(sys.stdin.read())
     except (json.JSONDecodeError, EOFError):
         sys.exit(0)
+
+    event = stop_event(event)
 
     project_dir = event.get("project_dir", ".")
 
