@@ -3080,10 +3080,21 @@ function codexExtraDir(dir, reportDir) {
 
 function codexSandboxBlock(verdict) {
   const reason = /^RESULT: BLOCKED:\s*(.+)$/.exec(verdict)?.[1];
-  if (!reason || /^question\b/i.test(reason)) return false;
-  return /\b(index\.lock|read-only|suite[ -]lock|EPERM|EROFS)\b/i.test(reason)
-    || (/\bgit (add|commit|stag(?:e|ing))\b/i.test(reason)
-      && /\b(fail(?:ed|ure|s)?|cannot|could not|unable|denied|blocked|refused)\b/i.test(reason));
+  // statusLine caps the verdict at 200 characters. A clipped reason could hide
+  // a second blocker or a hook rejection. Never retry a policy decision.
+  if (!reason || verdict.length >= 200 || /^question\b/i.test(reason)) return false;
+  if (/\b(public[- ]?guard|hooks?|pre-commit|commit-msg|policy|refused|rejected)\b/i.test(reason)) return false;
+
+  // Require a whole diagnostic, including any cause after a colon. Unknown
+  // clauses stay blocked even when another clause names a sandbox error.
+  const diagnostic = reason.replace(/\.$/, "").replace(/ and escalation failed$/i, "");
+  return diagnostic.split(/\s*(?:[:,;]|\band\b)\s*/i).every(part =>
+    /^(?:git (?:add|commit|stage|staging) (?:failed|failure|blocked)|(?:cannot|could not|unable to|failed to) (?:run )?git (?:add|commit|stage))$/i.test(part)
+    || /^(?:(?:git (?:worktree )?metadata|\.git|(?:worktree |git )?index|filesystem|file system) (?:is )?)?read-only(?: file ?system)?$/i.test(part)
+    || /^(?:(?:cannot|could not|unable to|failed to) (?:create|write|open) )?['"]?(?:\S+\/)?index\.lock['"]?(?: (?:is )?(?:read-only|unwritable))?$/i.test(part)
+    || /^(?:(?:cannot|could not|unable to|failed to) (?:take|acquire) )?(?:the )?(?:shared )?suite[ -]lock(?: (?:is )?(?:read-only|unavailable|unwritable))?$/i.test(part)
+    || /^(?:EPERM|EROFS)(?: (?:on|opening) (?:child[- ]process )?(?:pipes?|loopback(?: sockets?)?))?$/i.test(part)
+  );
 }
 
 // Run in the supervisor, with normal Git hooks and inherited author identity.

@@ -189,7 +189,9 @@ test("a Codex DONE without edits still trips done-no-commit", t => {
 });
 
 for (const reason of ["index.lock is read-only", "suite lock is read-only", "suite-lock unavailable",
-  "EPERM on loopback", "EROFS", "git commit failed", "cannot git add"]) {
+  "EPERM on loopback", "EROFS", "git commit failed", "cannot git add",
+  "Git worktree metadata is read-only and escalation failed.",
+  "cannot acquire the shared suite lock", "git commit failed: unable to create '.git/index.lock': Read-only file system"]) {
   test("Codex sandbox fallback commits tracked edits for " + reason, t => {
     const { before, wt, receipt, out } = run(t, ["--agent", "codex-worker"], {
       FAKE_CODEX_WRITE: "tracked.txt", FAKE_CODEX_TEXT: "RESULT: BLOCKED: " + reason,
@@ -206,7 +208,31 @@ for (const reason of ["index.lock is read-only", "suite lock is read-only", "sui
   });
 }
 
+for (const reason of ["git commit refused by public-guard", "git commit failed: pre-commit hook returned EPERM",
+  "git add blocked by policy: read-only filesystem"]) {
+  test("Codex never retries a rejection: " + reason, t => {
+    const { home, before, wt, receipt } = run(t, ["--agent", "codex-worker"], {
+      FAKE_CODEX_WRITE: "tracked.txt", FAKE_CODEX_TEXT: "RESULT: BLOCKED: " + reason,
+    }, {
+      repo: true,
+      prepare({ env, home }) { env.GIT_TRACE2_EVENT = path.join(home, "trace.jsonl"); },
+    });
+    const commands = fs.readFileSync(path.join(home, "trace.jsonl"), "utf8").trim().split("\n")
+      .map(line => JSON.parse(line)).filter(event => event.event === "cmd_name").map(event => event.name);
+    assert.ok(commands.includes("status"));
+    assert.ok(!commands.includes("add") && !commands.includes("commit"));
+    assert.equal(wt("rev-parse", "HEAD"), before);
+    assert.equal(receipt.verdict, "RESULT: BLOCKED: " + reason);
+    assert.equal(workerOutcome(receipt), "blocked");
+  });
+}
+
 for (const [reason, file] of [
+  ["tests failed for read-only users", "tracked.txt"],
+  ["missing input and EPERM on loopback", "tracked.txt"],
+  ["EPERM on loopback and tests failed", "tracked.txt"],
+  ["git commit failed: unresolved conflicts", "tracked.txt"],
+  ["suite lock unavailable; missing input", "tracked.txt"],
   ["question — why is index.lock read-only?", "tracked.txt"],
   ["missing input\nTests also hit EPERM", "tracked.txt"],
   ["index.lock is read-only", ""],
