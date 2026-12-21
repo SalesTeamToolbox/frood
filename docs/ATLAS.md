@@ -846,12 +846,12 @@ sibling traps: box-wide suite lock
 ### Test-run temp dirs (run-tmp)
 handler: orchestrator/tests/support/run-tmp.mjs (preloaded by orchestrator/package.json `test`), tests/conftest.py `_sweep` / `_RUN_TMP`, ops/train.sh `train_tmp` (private TMPDIR for the pytest and node --test children, removed on every exit path)
 decides: every orchestrator `npm test` run and every pytest session writes its temp dirs under one private root (TMPDIR) that is removed at exit; when ORCH_HOME is unset it also pins a private scratch ORCH_HOME for the whole run (under the same TMPDIR root) so no test can reach the real home through `ORCH_HOME || os.homedir()` (the m6a leak class); a root older than 6 h left by a killed run is swept at the next start
-trap: a bare `node --test <file>` outside the train (targeted worker runs) and worktrees on pre-b1bb3217 branches still write to the real /tmp; the hourly frood-tmp-sweep timer removes their leftovers after 6 h
+trap: `affected-tests.mjs --run` preloads run-tmp on both lock paths. Bare `node --test <file>` outside the train and older worktrees can still write to the real /tmp. The hourly sweep removes eligible leftovers after 6 h.
 
 ### /tmp sweep (frood-tmp-sweep)
 handler: orchestrator/ops/workstation/tmp-sweep.mjs sweep / selectEntries (frood-tmp-sweep.service + .timer, hourly; installed by orchestrator/bin/install.mjs installWorkstation)
-decides: which top-level /tmp entries are removed — own uid, dir or regular file (never a symlink/socket), name in PATTERNS and not in DENY, not held open or as cwd by a live own-uid process, entry and everything to depth 2 untouched for 6 h; tmp-sweep.off pauses it; --dry-run; one JSON line per run in ~/.local/state/frood-workstation/tmp-sweep.log
-trap: a new test temp prefix is not swept until it is added to PATTERNS
+decides: top-level /tmp files and directories must match PATTERNS, pass DENY and be untouched through depth 2 for over 6 h. A separate pass inside own-uid pytest-of-* directories removes only numeric pytest-N directories untouched through depth 2 for over 24 h, excluding the pytest-current target. Both passes skip symlinks, other owners and paths held open or used as cwd by live own-uid processes. tmp-sweep.off pauses both. --dry-run logs candidates. ~/.local/state/frood-workstation/tmp-sweep.log records pytest_removed separately.
+trap: orchestrator/tests/workstation-tmp-sweep.test.mjs checks mkdtemp prefixes in tests and bin against PATTERNS and DENY. Keep the six-character suffix requirement when adding a family.
 
 ### Frood systemd user service
 handler: ops/frood_service.py install / render_unit; ops/systemd/frood.service

@@ -9,17 +9,19 @@
 // `node --test <file>` outside the train (the train's per-file node step got
 // its own private root; targeted worker runs did not) and worktrees on
 // pre-b1bb3217 branches still write to the real /tmp. This hourly sweep
-// deletes their leftovers: only top-level entries of the root that are
+// deletes their leftovers. Its top-level pass selects entries that are
 // (1) not in DENY, (2) named in PATTERNS, (3) not held open or as cwd by a
 // live same-uid process, (4) an own-uid directory or regular file (never a
 // symlink, socket, fifo or device), and (5) untouched — entry and everything
 // down to depth 2 untouched — for longer than the max age.
 //
-// It never touches: anything outside the root; dotfiles and desktop/runtime
+// A separate pass inside own-uid pytest-of-* directories removes only
+// inactive pytest-N directories older than 24 h, excluding pytest-current's
+// target. The top-level pass skips dotfiles and desktop/runtime
 // dirs (DENY covers .X11-unix, systemd-private-, tmux-, ssh-, pulse-, snap.,
 // pytest-of-, tsx-, vscode-, sddm-, org.chromium, claude-*); names outside
 // PATTERNS; files held by a live process; anything younger than the max age.
-// A new test temp prefix is not swept until it is added to PATTERNS.
+// workstation-tmp-sweep.test.mjs checks new test prefixes against PATTERNS.
 //
 //   node tmp-sweep.mjs [--dry-run] [--root <dir>] [--max-age-h <n>] [--proc <dir>]
 //   defaults: root /tmp, max age 6 h. --proc overrides /proc (tests only).
@@ -51,6 +53,8 @@ export const DENY = [
 ];
 
 export const PATTERNS = [
+  /^(aff|pace|pacegate|stt|stg|tb|train-batch|ahp|kaggle|kq-serve)(-[A-Za-z0-9]+)*-[A-Za-z0-9]{6}$/,
+  /^(ccquiet|ccspool|ccusage-reminder|codex-reports|codex-slots|codex-test|ctx-size|gpr-home|gpt|peer-id|tmp-sweep-test)-[A-Za-z0-9]{6}$/,
   // Python tempfile.mkdtemp default: "tmp" + 8 chars.
   /^tmp[a-z0-9_]{8}$/,
   // Run roots (run-tmp preload, pytest conftest, train.sh children).
@@ -171,6 +175,50 @@ function ageVerdict(entryPath, isDir, nowMs, maxAgeMs) {
   return "old";
 }
 
+function inUse(entryPath, held) {
+  for (const h of held) {
+    if (h === entryPath || h.startsWith(entryPath + path.sep)) return true;
+  }
+  return false;
+}
+
+// A missing link is normal. Fail closed on a broken or unreadable link.
+function pytestCurrent(parent) {
+  const link = path.join(parent, "pytest-current");
+  if (!fs.lstatSync(link, { throwIfNoEntry: false })) return null;
+  return fs.realpathSync(link);
+}
+
+function ownedDir(dir) {
+  const st = fs.lstatSync(dir);
+  return st.isDirectory() && st.uid === process.getuid();
+}
+
+function sweepPytest(parent, now, held, dryRun, out) {
+  if (!ownedDir(parent)) return;
+  const current = pytestCurrent(parent);
+  for (const name of fs.readdirSync(parent)) {
+    if (!/^pytest-\d+$/.test(name)) continue;
+    const dir = path.join(parent, name);
+    try {
+      if (dir === current || !ownedDir(dir) || inUse(dir, held)) continue;
+      const age = ageVerdict(dir, true, now, 24 * 3600_000);
+      if (age === "error") out.errors++;
+      if (age !== "old") continue;
+      if (dryRun) {
+        out.wouldRemove.push(path.join(path.basename(parent), name));
+      } else {
+        // A pytest session may have updated the link during the age scan.
+        if (!ownedDir(parent) || !ownedDir(dir) || dir === pytestCurrent(parent)) continue;
+        fs.rmSync(dir, { recursive: true });
+        out.pytest_removed++;
+      }
+    } catch {
+      out.errors++;
+    }
+  }
+}
+
 // Select the top-level entries of root that ALL the removal rules hold for.
 // Returns { selected, scanned, matched, kept_young, kept_in_use, errors }.
 // Never throws for a readable root; never descends to decide.
@@ -190,14 +238,7 @@ export function selectEntries(root, nowMs, maxAgeMs, procRoot = defaultProcRoot(
     if (DENY.some((re) => re.test(name))) continue;
     if (!PATTERNS.some((re) => re.test(name))) continue;
     const entryPath = path.join(root, name);
-    let inUse = false;
-    for (const h of held) {
-      if (h === entryPath || h.startsWith(entryPath + path.sep)) {
-        inUse = true;
-        break;
-      }
-    }
-    if (inUse) {
+    if (inUse(entryPath, held)) {
       out.kept_in_use += 1;
       continue;
     }
@@ -245,15 +286,33 @@ export function sweep({ root, dryRun = false, maxAgeH = 6, now = Date.now(), pro
       }
     }
   }
-  return {
+  const out = {
     scanned: sel.scanned,
     matched: sel.matched,
     removed,
+    pytest_removed: 0,
     kept_young: sel.kept_young,
     kept_in_use: sel.kept_in_use,
     errors,
     wouldRemove: dryRun ? [...sel.selected] : [],
   };
+  try {
+    const real = fs.realpathSync(root);
+    const parents = fs.readdirSync(real).filter((name) => /^pytest-of-.+/.test(name));
+    // The first pass can take a while when thousands of entries are stale.
+    if (!parents.length) return out;
+    const held = heldPaths(procRoot ?? defaultProcRoot(), process.getuid());
+    for (const name of parents) {
+      try {
+        sweepPytest(path.join(real, name), now, held, dryRun, out);
+      } catch {
+        out.errors++;
+      }
+    }
+  } catch {
+    out.errors++;
+  }
+  return out;
 }
 
 function rotateLog(lf) {
@@ -340,6 +399,7 @@ function main(argv) {
     scanned: r.scanned,
     matched: r.matched,
     removed: r.removed,
+    pytest_removed: r.pytest_removed,
     kept_young: r.kept_young,
     kept_in_use: r.kept_in_use,
     errors: r.errors,

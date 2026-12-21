@@ -3,8 +3,61 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { fileURLToPath } from "node:url";
+import { DENY, PATTERNS, sweep } from "../ops/workstation/tmp-sweep.mjs";
+
+function* tempPrefixes(source) {
+  // Match named imports and aliases such as osp.tmpdir().
+  const direct = /\bmkdtemp(?:Sync)?\s*\(\s*(?:path\.)?join\s*\(\s*(?:\w+\.)?tmpdir\s*\(\s*\)\s*,\s*/g;
+  const calls = [...source.matchAll(direct)];
+  // Some tests forward a parameter through a local helper (e.g. pacegate).
+  if (calls.some(m => /^(?:prefix|p)\b/.test(source.slice(m.index + m[0].length)))) {
+    calls.push(...source.matchAll(/\b(?:tmpDir|tmp|mkdtemp)\s*\(\s*|\b(?:prefix|p)\s*=\s*/g));
+  }
+  for (const call of calls) {
+    const arg = source.slice(call.index + call[0].length);
+    const literal = arg.match(/^(?:"([^"]+)"|'([^']+)'|`([^`$]+)(?:`|\$\{))/);
+    if (literal) yield literal[1] ?? literal[2] ?? literal[3];
+  }
+}
+
+function uncoveredPrefixes(orch) {
+  const missing = new Set();
+  for (const sub of ["bin", "tests"]) {
+    const dir = path.join(orch, sub);
+    for (const file of fs.readdirSync(dir, { recursive: sub === "tests" })) {
+      if (!file.endsWith(".mjs")) continue;
+      const source = fs.readFileSync(path.join(dir, file), "utf8");
+      for (const prefix of tempPrefixes(source)) {
+        const name = prefix + "XXXXXX";
+        if (DENY.some((re) => re.test(name)) || !PATTERNS.some((re) => re.test(name))) {
+          missing.add(sub + "/" + file + ": " + name);
+        }
+      }
+    }
+  }
+  return [...missing];
+}
+
+test("all orchestrator mkdtemp prefixes are sweepable", () => {
+  assert.deepEqual(uncoveredPrefixes(fileURLToPath(new URL("../", import.meta.url))), []);
+});
+
+test("prefix guard catches new literal and template prefixes in scratch sources", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tmp-sweep-test-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dir, "bin"));
+  fs.mkdirSync(path.join(dir, "tests", "nested"), { recursive: true });
+  const call = "(path.join(os.tmpdir(), ";
+  fs.writeFileSync(path.join(dir, "bin", "a.mjs"), "fs.mkdtempSync" + call + "'unknown-'));");
+  fs.writeFileSync(path.join(dir, "tests", "nested", "b.mjs"),
+    "await mkdtemp" + call + "`new-family-${label}-`));");
+  assert.deepEqual(uncoveredPrefixes(dir), [
+    "bin/a.mjs: unknown-XXXXXX", "tests/nested/b.mjs: new-family-XXXXXX",
+  ]);
+});
 
 const SWEEP = path.join(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -24,6 +77,10 @@ const REMOVED_DIRS = [
   "wv-git-ZxkENX-q1w2e3",
 ];
 const NON_MATCHING = [
+  "aff-12345",
+  "pacegate-rotate-1234567",
+  "tb-origin-keep",
+  "train-batch-",
   "claude-1000",
   "systemd-private-abc-x",
   ".X11-unix",
@@ -103,6 +160,76 @@ function runSweep(root, state, extraArgs = []) {
 function readLogLines(state) {
   return fs.readFileSync(path.join(state, "tmp-sweep.log"), "utf8").trim().split("\n");
 }
+
+test("pytest sweep protects current, recent, held and unrelated entries", async (t) => {
+  const { scratch, root, state, outside } = makeRoot();
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const parent = path.join(root, "pytest-of-user");
+  fs.mkdirSync(parent);
+  const run = n => path.join(parent, "pytest-" + n);
+  const old = new Date(Date.now() - 25 * 3600_000);
+  for (const n of [1, 2, 3, 4, 5, "misc"]) fs.mkdirSync(run(n));
+  fs.symlinkSync("pytest-2", run("current"));
+  fs.symlinkSync(outside, run(6));
+  fs.writeFileSync(run(7), "");
+  const nested = path.join(run(5), "worker");
+  fs.mkdirSync(nested);
+  fs.writeFileSync(path.join(nested, "active"), "");
+  const file = path.join(run(4), "held");
+  fs.writeFileSync(file, "");
+  for (const p of [file, nested, run(1), run(2), run(4), run(5), run(7), run("misc")]) {
+    fs.utimesSync(p, old, old);
+  }
+  touchOld(run(3)); // older than the normal sweep threshold, younger than 24 h
+  const fd = fs.openSync(file, "r");
+  let child;
+  try {
+    child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 20000)"], {
+      stdio: ["ignore", "ignore", "ignore", fd], timeout: 25000,
+    });
+  } finally {
+    fs.closeSync(fd);
+  }
+  const exited = once(child, "close");
+  t.after(async () => {
+    child.kill();
+    await exited;
+  });
+  await once(child, "spawn");
+  const before = fs.readdirSync(parent);
+  const dry = runSweep(root, state, ["--dry-run", "--proc", "/proc"]);
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.deepEqual(fs.readdirSync(parent), before);
+  const [summary, names] = readLogLines(state).map(line => JSON.parse(line));
+  assert.equal(summary.pytest_removed, 0);
+  assert.deepEqual(names.wouldRemove.filter(n => n.startsWith("pytest-of-")), ["pytest-of-user/pytest-1"]);
+  const result = runSweep(root, state, ["--proc", "/proc"]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(readLogLines(state).at(-1)).pytest_removed, 1);
+  assert.deepEqual(fs.readdirSync(parent), before.filter(n => n !== "pytest-1"));
+});
+
+test("pytest sweep rejects other owners and symlink parents", (t) => {
+  const { scratch, root, proc, outside } = makeRoot();
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const foreign = path.join(root, "pytest-of-other");
+  const own = path.join(root, "pytest-of-user");
+  const foreignRun = path.join(own, "pytest-1");
+  fs.symlinkSync(outside, path.join(root, "pytest-of-link"));
+  for (const dir of [foreign, own, outside]) {
+    fs.mkdirSync(path.join(dir, "pytest-1"), { recursive: true });
+  }
+  const lstat = fs.lstatSync;
+  t.mock.method(fs, "lstatSync", (p, ...args) => {
+    const st = lstat(p, ...args);
+    if (p === foreign || p === foreignRun) st.uid++;
+    return st;
+  });
+  const result = sweep({ root, procRoot: proc, now: Date.now() + 26 * 3600_000 });
+  assert.equal(result.pytest_removed, 0);
+  assert.equal(result.errors, 0);
+  for (const dir of [foreign, own, outside]) assert.ok(fs.existsSync(path.join(dir, "pytest-1")));
+});
 
 test("sweep removes exactly the stale matching entries", () => {
   const { scratch, root, state, proc, outside, link, held } = makeRoot();

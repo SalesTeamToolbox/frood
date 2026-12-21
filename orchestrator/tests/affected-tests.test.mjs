@@ -360,11 +360,12 @@ test("--run executes the selection under the lock and returns its exit code", { 
   fs.writeFileSync(
     path.join(d, "orchestrator", "tests", "smoke.test.mjs"),
     'import test from "node:test";\nimport assert from "node:assert/strict";\n' +
-      'import "../bin/moda.mjs";\ntest("smoke", () => assert.equal(1, 1));\n',
+      'import "../bin/moda.mjs";\nimport os from "node:os";\n' +
+      'console.log("child-tmp=" + os.tmpdir());\ntest("smoke", () => assert.equal(1, 1));\n',
   );
   const pass = cli(d, ["--run", "--timeout", "60"], {
     timeout: 110_000,
-    extraEnv: { SUITE_LOCK_ROOT: root },
+    extraEnv: { SUITE_LOCK_ROOT: root, TMPDIR: d },
   });
   assert.equal(pass.status, 0, `expected exit 0: ${pass.stderr}`);
   assert.equal(fs.existsSync(path.join(root, "held")), false, "the lock is released after --run");
@@ -373,11 +374,18 @@ test("--run executes the selection under the lock and returns its exit code", { 
   const root2 = path.join(tmp(), "lockroot");
   const held = cli(d, ["--run", "--timeout", "60"], {
     timeout: 110_000,
-    extraEnv: { SUITE_LOCK_ROOT: root2, FROOD_SUITE_LOCK_HELD: "1" },
+    extraEnv: { SUITE_LOCK_ROOT: root2, FROOD_SUITE_LOCK_HELD: "1", TMPDIR: d },
   });
   assert.equal(held.status, 0, `expected exit 0: ${held.stderr}`);
   assert.equal(fs.existsSync(path.join(root2, "held")), false, "no lock dir created");
   assert.equal(fs.existsSync(path.join(root2, "history.jsonl")), false, "no lock history written");
+  for (const { stdout } of [pass, held]) {
+    const childTmp = stdout.match(/child-tmp=([^\r\n]+)/)?.[1];
+    assert.ok(childTmp, stdout);
+    assert.equal(path.dirname(childTmp), d);
+    assert.match(path.basename(childTmp), /^orch-test-run-[a-zA-Z0-9]{6}$/);
+    assert.ok(!fs.existsSync(childTmp), "private run root removed at exit");
+  }
 });
 
 test("--run uses the full timeout from half the files without expanding the selection", () => {
