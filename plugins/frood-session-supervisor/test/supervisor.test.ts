@@ -439,7 +439,34 @@ test("supervisor: non-Nvidia session untouched by retryable failures", async () 
 // supervisor: watchdog interrupt + same-session resume on stall
 // ---------------------------------------------------------------------------
 
-test("supervisor: watchdog interrupts a stalled Nvidia session then schedules same-session resume", async () => {
+// The test runner itself may be a descendant of a headless worker.
+function setHeadless(t: import("node:test").TestContext, marked: boolean) {
+  const saved = process.env.ORCH_HEADLESS_OPENCODE;
+  t.after(() => {
+    if (saved === undefined) delete process.env.ORCH_HEADLESS_OPENCODE;
+    else process.env.ORCH_HEADLESS_OPENCODE = saved;
+  });
+  if (marked) process.env.ORCH_HEADLESS_OPENCODE = "1";
+  else delete process.env.ORCH_HEADLESS_OPENCODE;
+}
+
+for (const marked of [true, false]) {
+  test(`supervisor: 400s silent Nvidia shell in ${marked ? "headless" : "interactive"} OpenCode`, async (t) => {
+    setHeadless(t, marked);
+    const clock = mutableNow(1000);
+    const sched = makeScheduler();
+    const sessionID = "ses_suite_wait";
+    const h = await build({ scheduler: sched.scheduler, now: clock.get, idleMin: 6, seedSessions: [nvidiaSession(sessionID)] });
+    await push(h.stream, { type: "session.execution.started", data: { sessionID } });
+    await push(h.stream, { type: "session.tool.called", data: { sessionID, tool: "shell" } });
+    clock.set(clock.get() + 400_000);
+    await runTimer(sched, 5000);
+    assert.equal(h.interrupts.length, marked ? 0 : 1);
+  });
+}
+
+test("supervisor: watchdog interrupts a stalled Nvidia session then schedules same-session resume", async (t) => {
+  setHeadless(t, false);
   const clock = mutableNow(1000);
   const sched = makeScheduler();
   const sid = "ses_stall";

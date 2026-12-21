@@ -2344,6 +2344,8 @@ export async function runWorker(a) {
       const attemptStart = Date.now();
       let hungToolChild = null; // a descendant tool child killed because it outlived the idle window
       const childEnv = isReadOnly ? { ...workerEnv(), ORCH_SCRATCH: scratchDir, ...visionEnv } : { ...workerEnv(), ...visionEnv };
+      // Only our watchdog can see suite-lock waits and live test children.
+      if (!isCc && !codex) childEnv.ORCH_HEADLESS_OPENCODE = "1";
       if (isCc) childEnv.PEER_WAKE_MAX_MIN = "0"; // backstop for the hook-free flag: no peer-mail wake keeps the run alive
       // Opt-in OpenCode edit fence: merge per-run edit permissions into OPENCODE_CONFIG_CONTENT.
       // --kaggle-slot <s>: point the `kaggle` provider at host kaggle-<s> for this run only.
