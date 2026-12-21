@@ -236,6 +236,53 @@ test("5. a Mandate with no blast-radius bullets is refused", () => {
 });
 
 const lintScript = "orchestrator/bin/check-routing.mjs";
+const froodSuffixes = [".py", ".test.mjs", ".test.js"];
+function withTestSuffixes(test_suffixes) {
+  const c = mk();
+  const p = path.join(c.repo, ".opencode", "board", "adapter.json");
+  fs.writeFileSync(p, JSON.stringify({ ...JSON.parse(bytes(p)), test_suffixes }));
+  return c;
+}
+
+test("without test_suffixes, create, scope and ready accept a TypeScript test", () => {
+  const c = mk();
+  const file = "tests/x.test.ts";
+  fs.writeFileSync(c.mandate, blastText("ts", [`- run — changed; test: ${file}`]));
+  assert.equal(created(c, "ts").blast_radius[0].test, file);
+  fs.writeFileSync(c.mandate, blastText("ts", [`- parse — changed; test: ${file}`]));
+  const scoped = board(c, "scope", "ts", "--scope", "tests/**", "--reason", "cover parse", "--by", "rick");
+  assert.equal(scoped.status, 0, scoped.stderr);
+  assert.equal(scoped.ticket.blast_radius[0].caller, "parse");
+  waived(c, "ts");
+  const claimed = claim(c, "ts");
+  assert.equal(claimed.status, 0, claimed.stderr);
+  const sha = commitFile(c, file, "// TypeScript test\n");
+  round(c, "ts", { reviewed: sha });
+  signedCritic(c, "ts");
+  gatesOk(c, "ts");
+  const ready = board(c, "ready", "ts", "--owner", "s1");
+  assert.equal(ready.status, 0, ready.stderr);
+});
+
+test("create enforces the adapter's test_suffixes", () => {
+  const c = withTestSuffixes([".test.ts"]);
+  fs.writeFileSync(c.mandate, blastText("ts", ["- run — changed; test: tests/x.test.ts"]));
+  created(c, "ts");
+  fs.writeFileSync(c.mandate, blastText("lint", ["- run — changed; test: bin/check.mjs"]));
+  const r = board(c, "create", "lint", "--mandate", c.mandate, "--scope", "bin/**");
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stderr, /bin\/check\.mjs.*test_suffixes.*\.test\.ts/);
+});
+
+test("malformed test_suffixes are usage errors", () => {
+  for (const value of [[], [".py", 1], [""], ".py", null]) {
+    const c = withTestSuffixes(value);
+    const r = board(c, "create", "bad", "--mandate", c.mandate, "--scope", "bin/**");
+    assert.equal(r.status, 2, r.stderr);
+    assert.match(r.stderr, /adapter\.json: test_suffixes/);
+  }
+});
+
 function assertNoRunner(r) {
   assert.equal(r.status, 1, r.stderr);
   assert.ok(r.stderr.includes(lintScript), r.stderr);
@@ -243,14 +290,14 @@ function assertNoRunner(r) {
 }
 
 test("create refuses a changed expectation with no train runner and writes nothing", () => {
-  const c = mk();
+  const c = withTestSuffixes(froodSuffixes);
   fs.writeFileSync(c.mandate, blastText("lint", [`- run — changed; test: ${lintScript}`]));
   assertNoRunner(board(c, "create", "lint", "--mandate", c.mandate, "--scope", "bin/**"));
   assert.equal(fs.existsSync(ticketFile(c, "lint")), false);
 });
 
 test("create accepts all train runner suffixes and skips unchanged expectations", () => {
-  const c = mk();
+  const c = withTestSuffixes(froodSuffixes);
   const paths = ["tests/a.test.mjs", "tests/b.test.js", "tests/c.py"];
   fs.writeFileSync(c.mandate, blastText("runners", [
     ...paths.map((file, i) => `- caller ${i} — changed; test: ${file}`),
@@ -2250,7 +2297,7 @@ test("finding 4: gates refuse a dirty worktree, and a gate that never started is
 });
 
 test("ready refuses an existing ticket with a real file but no train runner", () => {
-  const c = mk();
+  const c = withTestSuffixes(froodSuffixes);
   workingTicket(c, "lint");
   const sha = commitFile(c, "bin/check-routing.mjs", "// lint script\n");
   editTicket(c, "lint", (t) => {
@@ -3146,7 +3193,7 @@ test("scope: a Mandate with no blast-radius bullets is refused and writes nothin
 });
 
 test("scope refuses a changed expectation with no train runner and writes nothing", () => {
-  const c = mk();
+  const c = withTestSuffixes(froodSuffixes);
   created(c, "lint");
   const before = bytes(ticketFile(c, "lint"));
   fs.writeFileSync(c.mandate, blastText("lint", [`- run — changed; test: ${lintScript}`]));
