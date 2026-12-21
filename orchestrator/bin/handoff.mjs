@@ -89,6 +89,19 @@ export function streamsDir() {
   return path.join(orchRoot(), ".config", "orchestrator", "streams");
 }
 
+// Legacy streams can have a plan but no repo. Never resolve a relative plan against the desk's cwd.
+export function repoFromPlan(plan) {
+  if (typeof plan !== "string" || !path.isAbsolute(plan) || !fs.existsSync(plan)) return "";
+  for (let dir = path.dirname(plan); ; dir = path.dirname(dir)) {
+    try {
+      if (fs.statSync(path.join(dir, ".opencode", "board", "adapter.json")).isFile()) return dir;
+    } catch (err) {
+      if (err.code !== "ENOENT") return "";
+    }
+    if (path.dirname(dir) === dir) return "";
+  }
+}
+
 const streamFile = (name) => path.join(streamsDir(), `${name}.json`);
 const eventsFile = (name) => path.join(streamsDir(), `${name}.events.jsonl`);
 const acksFile = (name) => path.join(streamsDir(), `${name}.acks.jsonl`);
@@ -971,10 +984,45 @@ export function releaseStream(name, by, { to } = {}) {
   });
 }
 
-// Delete a finished stream's four files (the pointer, its events, its acks and its lease audit).
+const tombstoneFile = (name) => path.join(streamsDir(), ".pruned", checkName(name) + ".json");
+
+// A reused name, a dangling symlink or an inaccessible pointer must not hide live pages.
+function pointerAbsent(name) {
+  try {
+    fs.lstatSync(streamFile(checkName(name)));
+    return false;
+  } catch (err) {
+    return err.code === "ENOENT";
+  }
+}
+
+export function prunedStream(name) {
+  if (!pointerAbsent(name)) return null;
+  try {
+    const record = JSON.parse(fs.readFileSync(tombstoneFile(name), "utf8"));
+    if (record?.name !== name || typeof record.pruned_at !== "string" || !Number.isFinite(Date.parse(record.pruned_at))
+        || typeof record.repo !== "string" || (record.plan !== null && typeof record.plan !== "string")) return null;
+    return record;
+  } catch {
+    return null;
+  }
+}
+
+function writeTombstone(record) {
+  atomicWrite(tombstoneFile(record.name), JSON.stringify(record, null, 2) + "\n");
+}
+
+// Persist evidence before removing the pointer or any of its resolution history.
 export function pruneStream(name) {
   checkName(name);
   withStreamLock(name, () => {
+    const s = readStream(name);
+    if (!s) {
+      const prior = prunedStream(name);
+      if (prior) writeTombstone(prior);
+      return;
+    }
+    writeTombstone({ name, pruned_at: new Date().toISOString(), repo: s.repo ?? "", plan: s.plan ?? null });
     for (const file of [streamFile(name), eventsFile(name), acksFile(name), leaseFile(name)]) {
       try {
         fs.rmSync(file, { force: true });
@@ -1011,6 +1059,7 @@ function usage() {
       "       handoff.mjs pool --stream <n> <auto|claude|opencode>   (writes pool_profile to the pointer and appends a pool-change event)\n" +
       "       handoff.mjs note --stream <n> [--next <text>] [--done <text>] [--waiting <text>]\n" +
       "       handoff.mjs show [--stream <n>] | consume [--stream <n>] | list [--json]\n" +
+      "       handoff.mjs tombstone <name> --by human --note <text>\n" +
       "       handoff.mjs ack --stream <n> --key <k> [--action <line>] [--ticket <slug>] [--resolved]\n" +
       "       handoff.mjs done --stream <n> [--followups-deferred <reason>]\n" +
       "       handoff.mjs claim --stream <n> --by <cc|oc> [--session <id>] [--parent <id>] [--takeover]\n" +
@@ -1314,8 +1363,27 @@ function cmdChild(a) {
   return 0;
 }
 
-function main(argv) {
+async function cmdTombstone(name, a) {
+  checkName(name);
+  if (a.get("by") !== "human") throw new Error("tombstone requires --by human");
+  const note = a.get("note")?.trim();
+  if (!note) throw new Error("tombstone requires a non-empty --note");
+  // Load the desk only for this CLI operation, after handoff has finished initializing.
+  const { pendingEscalations } = await import("./desk.mjs");
+  const hidden = withStreamLock(name, () => {
+    if (!pointerAbsent(name)) throw new Error("stream pointer exists or cannot be checked");
+    if (prunedStream(name)) return 0;
+    const count = pendingEscalations().filter((row) => row.stream === name).length;
+    writeTombstone({ name, pruned_at: new Date().toISOString(), repo: "", plan: null, note });
+    return count;
+  });
+  console.log(`${name}: ${hidden} pending escalation rows hidden`);
+  return 0;
+}
+
+async function main(argv) {
   const [cmd, ...rest] = argv;
+  if (cmd === "tombstone") return cmdTombstone(rest[0], parseArgs(rest.slice(1)));
   migrate();
   // `pool` takes a positional profile arg (`pool --stream <n> <profile>`), which parseArgs rejects;
   // it parses its own argv.
@@ -1350,12 +1418,8 @@ function main(argv) {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  let code = 2;
-  try {
-    code = main(process.argv.slice(2));
-  } catch (e) {
+  main(process.argv.slice(2)).then((code) => process.exit(code)).catch((e) => {
     console.error(`handoff: ${e.message}`);
-    code = e.exitCode ?? 2;
-  }
-  process.exit(code);
+    process.exit(e.exitCode ?? 2);
+  });
 }

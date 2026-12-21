@@ -227,7 +227,7 @@ function seedLedger(h, orphaned) {
   fs.writeFileSync(f, JSON.stringify({ retries: {}, paged: [], pagedIds: [], errors: {}, orphaned }));
 }
 
-test("sweepOrphans: ledger entries for a deleted stream, a done stream and a superseded claim are pruned", () => {
+test("sweepOrphans: missing pointers without tombstones survive while done and superseded claims are pruned", () => {
   const h = mkdtemp();
   const heldAt = iso(300);
   mkStream(h, "done1", { status: "done", held_by: "cc", held_at: heldAt });
@@ -237,12 +237,12 @@ test("sweepOrphans: ledger entries for a deleted stream, a done stream and a sup
     escalate("done1");
     escalate("parked1");
     escalate("live1");
-    // "gone" has no pointer file, but a daemon page for it is still open: only the missing stream can drop it
+    // "gone" has no pointer file or tombstone. Its daemon page is still open.
     const ddir = path.join(h, ".config", "orchestrator", "desk-daemon");
     fs.mkdirSync(ddir, { recursive: true });
     fs.writeFileSync(path.join(ddir, "escalations.jsonl"), JSON.stringify({ stream: "gone", key: "k", reason: "r" }) + "\n");
     seedLedger(h, [
-      "orphan:Bad Name:unheld", // not a valid stream name: readStream reads it as missing, so it is pruned and the prune goes on
+      "orphan:Bad Name:unheld", // invalid names cannot prove pruning either
       "orphan:gone:unheld", // the pointer file was deleted
       `orphan:done1:${heldAt}`, // the stream finished after it paged
       `orphan:parked1:${heldAt}`, // the stream was parked after it paged
@@ -250,7 +250,7 @@ test("sweepOrphans: ledger entries for a deleted stream, a done stream and a sup
       `orphan:live1:${heldAt}`, // the live stream's current claim
     ]);
     assert.deepEqual(sweepOrphans(), [], "nothing to page: live1 was already paged for this claim");
-    assert.deepEqual(readDaemonState().orphaned, [`orphan:live1:${heldAt}`], "only the live stream's current entry survives");
+    assert.deepEqual(readDaemonState().orphaned, ["orphan:Bad Name:unheld", "orphan:gone:unheld", `orphan:live1:${heldAt}`]);
   });
 });
 
