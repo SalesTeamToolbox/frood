@@ -281,6 +281,8 @@ const ADAPTER_RULES = [
   ["base", (v) => isStr(v) && v !== "", "a non-empty string"],
   ["branch_prefix", isStr, "a string"],
   ["gates", (v) => isArr(v) && v.length > 0 && v.every(isArgv), "a non-empty array of argv arrays"],
+  ["test_suffixes", (v) => v === undefined || (isArr(v) && v.length > 0 && v.every((s) => isStr(s) && s !== "")),
+    "a non-empty array of non-empty strings (optional)"],
   ["egm_paths", isGlobs, "an array of globs"],
   ["guarded_paths", isGlobs, "an array of globs"],
   ["stale_minutes", (v) => typeof v === "number" && v > 0, "a positive number"],
@@ -774,15 +776,12 @@ function isUnchangedExpect(expect) {
   const e = String(expect ?? "").replace(/^expected:\s*/i, "");
   return /^unchanged\b/i.test(e);
 }
-// Mirror the test runner case statement in ops/train.sh.
-const TRAIN_TEST_SUFFIXES = [".py", ".test.mjs", ".test.js"];
-function hasTrainRunner(file) {
-  return TRAIN_TEST_SUFFIXES.some((suffix) => file.endsWith(suffix));
-}
-function requireBlastTest(b) {
+// Each repo may declare its runner suffixes. Frood's list mirrors ops/train.sh.
+function requireBlastTest(b, adapter) {
   if (!b.test) throw new Refuse(`blast radius "${b.caller}" changes expectations but names no test path`);
-  if (!hasTrainRunner(b.test)) {
-    throw new Refuse(`blast radius "${b.caller}": no train runner for ${b.test} (expected ${TRAIN_TEST_SUFFIXES.join(", ")})`);
+  const suffixes = adapter.test_suffixes;
+  if (suffixes && !suffixes.some((suffix) => b.test.endsWith(suffix))) {
+    throw new Refuse(`blast radius "${b.caller}": no train runner for ${b.test} (adapter.json test_suffixes: ${suffixes.join(", ")})`);
   }
 }
 // Atlas line: the Mandate says what the repo map (`docs/ATLAS.md`, `docs/atlas/`, or the map the repo's
@@ -959,7 +958,7 @@ function cmdCreate(ctx) {
   const blast = parseBlastRadius(mand);
   if (!blast.length) throw new Refuse("mandate has no blast-radius bullets");
   for (const b of blast) {
-    if (!isUnchangedExpect(b.expect)) requireBlastTest(b);
+    if (!isUnchangedExpect(b.expect)) requireBlastTest(b, ctx.adapter);
   }
   warnBareCallers(blast);
   // The Atlas line is the Mandate's map answer; `no map` is an answer, silence is not (atlas-m1).
@@ -1789,7 +1788,7 @@ function cmdReady(ctx, id) {
     }
     for (const b of t.blast_radius) {
       if (isUnchangedExpect(b.expect)) continue;
-      requireBlastTest(b);
+      requireBlastTest(b, ctx.adapter);
       const abs = path.resolve(wt, b.test);
       const rel = path.relative(wt, abs);
       // The test has to be the ticket's, not some file it points at outside its own tree (`../shared/x.test.mjs`).
@@ -1956,7 +1955,7 @@ function cmdScope(ctx, id) {
     if (blastChanged) {
       if (!freshBlast.length) throw new Refuse("mandate has no blast-radius bullets");
       for (const b of freshBlast) {
-        if (!isUnchangedExpect(b.expect)) requireBlastTest(b);
+        if (!isUnchangedExpect(b.expect)) requireBlastTest(b, ctx.adapter);
       }
       warnBareCallers(freshBlast);
     }
