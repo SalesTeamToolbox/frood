@@ -89,6 +89,34 @@ def test_large_session(event, tmp_path):
     transcript.unlink()
 
 
+def test_failed_edits(event, tmp_path):
+    source = Path(event["transcript_path"])
+    event["transcript_path"] = str(source.with_stem(source.stem + "-failed"))
+    tools = compat.load_session(event)["tool_uses"]
+    assert [tool["tool_name"] for tool in tools] == ["Bash"]
+    assert not run_hook("test-validator", event)
+    run_hook("session-handoff", event)
+    last = json.loads((tmp_path / ".claude/handoff.json").read_text())["last_session"]
+    assert last["files_modified"] == []
+    assert "0 file mods" in run_hook("knowledge-learn", event)
+    assert "0 file mods" in run_hook("effectiveness-learn", event)
+    run_hook("memory-learn", event)
+    assert not (tmp_path / ".frood/memory/HISTORY.md").exists()
+
+
+def test_retry_without_result_survives_prior_failure(event, tmp_path):
+    source = Path(event["transcript_path"])
+    failed = source.with_stem(source.stem + "-failed").read_text().splitlines()
+    retry = failed[1].replace('"call_id":"b"', '"call_id":"retry"')
+    if source.stem == "claude":
+        retry = failed[0].replace('"id":"b"', '"id":"retry"')
+    path = tmp_path / "retry.jsonl"
+    path.write_text("\n".join([*failed, retry]))
+    tools = compat.load_session(dict(event, transcript_path=str(path)))["tool_uses"]
+    edits = [t["tool_input"]["file_path"] for t in tools if t["tool_name"] == "Edit"]
+    assert [Path(name).name for name in edits] == ["missing.py"]
+
+
 def test_explicit_inputs_win(event):
     for key in ("tool_uses", "messages", "tool_results"):
         supplied = {**event, key: []}

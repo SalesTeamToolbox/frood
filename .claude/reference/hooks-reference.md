@@ -26,7 +26,8 @@ When a Stop event omits `tool_uses`, `tool_results` and `messages`, the six hook
 read the last 2 MiB of `transcript_path` in Claude Code or Codex JSONL format.
 They use `project_dir` or `cwd`, keep up to 128 tool entries and 20 user or assistant
 messages (4,096 characters each), and skip malformed lines, reasoning and tool output.
-Earlier turns can fall outside this window. Multiple Stops can include the same edits.
+An explicit failure excludes the matching edit by call ID. Calls without a result
+still count. Earlier turns can fall outside this window. Multiple Stops can include the same edits.
 The knowledge worker receives this message context and the effectiveness hook can
 send the assistant summary, tool names and modified filenames to its configured provider.
 

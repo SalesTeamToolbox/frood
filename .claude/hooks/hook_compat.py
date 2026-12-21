@@ -116,7 +116,65 @@ def _records(path):
             yield record
 
 
-def _message(message, tools, messages):
+def _patch_failed(output):
+    """Recognize Codex patch diagnostics and JSON tool result envelopes."""
+    if isinstance(output, str) and output.lstrip().startswith("{"):
+        try:
+            output = json.loads(output)
+        except (ValueError, RecursionError):
+            return False
+    if isinstance(output, dict):
+        metadata = output.get("metadata", output)
+        if isinstance(metadata, dict) and metadata.get("exit_code") not in (None, 0, "0"):
+            return True
+        if output.get("error") or output.get("success") is False:
+            return True
+        output = output.get("output")
+    return isinstance(output, str) and output.lstrip().lower().startswith(
+        ("apply_patch verification failed", "apply_patch failed", "failed to apply patch")
+    )
+
+
+def _failed_calls(records):
+    """Index explicit failures before expanding a single patch into multiple edits."""
+    failed = set()
+    for record in records:
+        kind = record.get("type")
+        message = record.get("message")
+        if kind == "user" and isinstance(message, dict):
+            content = message.get("content")
+            if isinstance(content, list):
+                for block in content:
+                    if not isinstance(block, dict) or block.get("type") != "tool_result":
+                        continue
+                    call_id = block.get("tool_use_id")
+                    if block.get("is_error") and isinstance(call_id, str):
+                        failed.add(call_id)
+        payload = record.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        subtype = payload.get("type")
+        call_id = payload.get("call_id")
+        if kind == "event_msg" and subtype == "item_completed":
+            item = payload.get("item")
+            if not isinstance(item, dict) or item.get("type") != "FileChange":
+                continue
+            if item.get("status") in ("failed", "declined", "cancelled", "canceled"):
+                if isinstance(item.get("id"), str):
+                    failed.add(item["id"])
+        elif kind == "event_msg" and subtype == "patch_apply_end":
+            if payload.get("success") is False and isinstance(call_id, str):
+                failed.add(call_id)
+        elif kind == "response_item" and subtype in (
+            "function_call_output",
+            "custom_tool_call_output",
+        ):
+            if isinstance(call_id, str) and _patch_failed(payload.get("output")):
+                failed.add(call_id)
+    return failed
+
+
+def _message(message, tools, messages, failed):
     role = message.get("role")
     if role not in ("assistant", "user"):
         return
@@ -130,7 +188,7 @@ def _message(message, tools, messages):
         if not isinstance(block, dict):
             continue
         kind = block.get("type")
-        if kind == "tool_use" and role == "assistant":
+        if kind == "tool_use" and role == "assistant" and block.get("id") not in failed:
             _append_tool(tools, block.get("name"), block.get("input"))
         elif kind in ("text", "input_text", "output_text") and isinstance(block.get("text"), str):
             parts.append(block["text"])
@@ -198,12 +256,18 @@ def load_session(event: dict) -> dict:
     messages = deque(maxlen=20)
     direct_calls = set()
     try:
-        for record in _records(event.get("transcript_path")):
+        records = [
+            record
+            for record in _records(event.get("transcript_path"))
+            if record.get("type") in ("user", "assistant", "response_item", "event_msg")
+        ]
+        failed = _failed_calls(records)
+        for record in records:
             kind = record.get("type")
             if kind in ("assistant", "user"):
                 message = record.get("message")
                 if isinstance(message, dict):
-                    _message(message, tools, messages)
+                    _message(message, tools, messages, failed)
                 continue
             payload = record.get("payload")
             if not isinstance(payload, dict):
@@ -211,9 +275,11 @@ def load_session(event: dict) -> dict:
             subtype = payload.get("type")
             if kind == "response_item":
                 if subtype == "message":
-                    _message(payload, tools, messages)
+                    _message(payload, tools, messages, failed)
                 elif subtype in ("function_call", "custom_tool_call"):
                     call_id = payload.get("call_id")
+                    if payload.get("name") == "apply_patch" and call_id in failed:
+                        continue
                     if isinstance(call_id, str) and payload.get("name") in (
                         "exec_command",
                         "apply_patch",
@@ -222,7 +288,11 @@ def load_session(event: dict) -> dict:
                     _codex_call(payload, cwd, tools)
             elif kind == "event_msg" and subtype == "item_completed":
                 item = payload.get("item")
-                if isinstance(item, dict) and item.get("id") not in direct_calls:
+                if (
+                    isinstance(item, dict)
+                    and item.get("id") not in direct_calls
+                    and item.get("id") not in failed
+                ):
                     _completed_item(item, cwd, tools)
     except (OSError, TypeError, ValueError, RecursionError):
         tools.clear()
