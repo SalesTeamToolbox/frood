@@ -455,6 +455,36 @@ handler: orchestrator/bin/dispatch.mjs (plan: independence check, cap: concurren
 decides: which board tickets may run in their own sessions at once (both edit a file, one edits a file the other's blast-radius caller names, or `depends:` means serial; two callers of the same file do not — dispatch.mjs overlapOf/fileSetsOf), which are held (in flight, or queue priority: an older queued EGM-cleared ticket within adapter `queue_priority_hours`, default 48), and whether the build cap leaves room — build cap may be `auto` (slots.mjs); the train cap counts live train markers (`.opencode/board/trains/<ticket>.json`, held by `ops/train.sh` from before lint until every exit), not `ready` tickets, so several `ready` tickets depart one after another — exact shared files named in adapter `merge_friendly` (default `docs/ATLAS.md`) never serialise when both tickets name the exact file, and a blast-radius test outside the ticket's scope is run-only and does not count
 trap: merge-friendly skips only the edit-vs-edit check; a glob or directory scope over the file (e.g. `docs/**`, `docs`) and a caller naming it still conflict; a textual merge conflict stops the merge (keep both sections, re-run gates); gates run on the ticket branch, not the merged tree, so a semantic clash between two atlas edits shows on the next ticket's atlas test
 
+### Native Codex ownership and review
+
+handler: orchestrator/bin/handoff.mjs, orchestrator/bin/board.mjs, orchestrator/bin/codex-evidence.mjs
+decides: the coordinator claims the existing ticket stream first, then the ticket. Run from the board repo with ticket ID `id` and absolute ticket worktree `wt`. The local Codex app-server verifies the coordinator thread and repository. A desktop session alone grants no ownership. Use the same `--by codex --session "$owner"` for stream updates and release. Release before transferring. A liveness sweep cannot release a native claim.
+
+```sh
+owner="$CODEX_THREAD_ID"
+board=orchestrator/bin/board.mjs
+node orchestrator/bin/handoff.mjs claim --stream "$id" --by codex --session "$owner"
+node "$board" claim "$id" --owner "$owner" --harness codex --worktree "$wt"
+```
+
+After claim, spawn distinct direct child threads with roles `worker` then `critic`, each with one completed turn and one final answer. Start the report with `RESULT: DONE` and the findings with `VERDICT: APPROVED` or `VERDICT: CHANGES_REQUESTED` plus the required blast radius and token surface sections. End each answer with this exact compact line, substituting the ticket ID, actual role, canonical absolute paths and same 40-character lowercase HEAD.
+
+```text
+FROOD-CODEX {"ticket":"<id>","role":"<worker|critic>","repo":"<repo>","worktree":"<wt>","sha":"<sha>"}
+```
+
+Use the child UUIDs as `worker` and `critic`. Set `dir` to a fresh local report directory and `sha` to the reviewed commit.
+
+```sh
+node "$board" codex-receipt "$id" --owner "$owner" --role worker --session "$worker" --artifact "$dir/report.md" --out "$dir/worker.json"
+node "$board" codex-receipt "$id" --owner "$owner" --role critic --session "$critic" --artifact "$dir/findings.md" --out "$dir/critic.json"
+node "$board" round "$id" --owner "$owner" --reviewed-sha "$sha" \
+  --worker-receipt "$dir/worker.json" --report "$dir/report.md" \
+  --critic-receipt "$dir/critic.json" --findings "$dir/findings.md"
+```
+
+trap: Fresh review jobs may return identical findings after reopen. Recorded job IDs cannot be reused. The Claude startup hook skips Codex holds and Learn skips their unsupported transcripts. Child events require verified parent, role and current lease and never count as receipts. A round re-reads both jobs and checks the exported bytes and HEAD. Codex approval is advisory. Model metadata grants no signoff and native senior evidence is unsupported. Desk and dispatch hold tickets with a Codex lease, assignment or review (even a fenced review) for session handling. Aliased runs also check the ticket stream in its repo before board claim. Review history alone takes no build slot after release. Ready uses the actual checked-out branch (e.g. `codex/codex-board-handoff`) and refuses detached HEAD.
+
 ### ticket-start (one-command ticket start)
 
 handler: orchestrator/bin/ticket-start.mjs
