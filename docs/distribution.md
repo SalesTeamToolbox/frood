@@ -13,6 +13,7 @@ The MCP server registers six tools. Everything else under `tools/` was retired f
 
 | Item | Verdict | Reason |
 |---|---|---|
+| Codex project setup | KEEP | `bash setup.sh` writes `.codex/config.toml` and `.codex/hooks.json`. Trust the project and approve hooks in the Codex TUI on first use and whenever they change. Disable desktop external-agent import for the repo or rerun setup after import. |
 | `memory_tool`, `knowledge_tool`, `context_assembler`, `behaviour_tool`, `node_sync`, `python_exec` | KEEP | The registered MCP tools. |
 | `base`, `registry`, `context`, `plugin_loader`, `cron`, `__init__` | KEEP | Imported by `frood.py`, `mcp_registry.py` and the tests. |
 | `security_analyzer`, `security_audit` | KEEP | Imported by `core/security_scanner.py` (dashboard security scan). |

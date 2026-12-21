@@ -337,6 +337,7 @@ else
     $PYTHON_CMD scripts/setup_helpers.py mcp-config "$PROJECT_DIR"
 fi
 info "MCP configuration complete"
+$PYTHON_CMD scripts/setup_helpers.py codex-config "$PROJECT_DIR" || warn "Codex config not written (see above); Claude Code setup is unaffected"
 
 # ── Hook registration ────────────────────────────────────────────────────────
 info "Registering Claude Code hooks..."
@@ -379,6 +380,10 @@ if ! $QUIET; then
     echo "  2. Open http://localhost:8000 to complete setup in your browser"
     echo "  3. MCP config:     .mcp.json (configured for Claude Code)"
     echo "  4. Hooks:          .claude/settings.json (auto-registered)"
+    echo "  5. Codex:          .codex/config.toml and .codex/hooks.json written on successful Codex setup"
+    echo "     Trust the project in Codex."
+    echo "     Approve Frood's hooks in the Codex TUI once and again after updates change them."
+    echo "     Codex desktop users should disable external-agent import for this repo or re-run bash setup.sh."
     echo ""
     warn "Your git repo needs a 'dev' branch for coding/debugging/refactoring tasks."
     info "  git checkout -b dev  (if you don't have one)"
