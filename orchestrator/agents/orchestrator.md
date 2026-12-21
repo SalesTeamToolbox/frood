@@ -1,8 +1,8 @@
 ---
 description: Orchestrator — runs one ticket end to end with the worker -> critic -> (senior) loop. Plans, delegates, judges; does not write product code itself. Use for headless OpenCode-only runs.
 mode: primary
-model: opencode-go/muse-spark-1.3-contributor
-vision: true
+model: opencode-go/mimo-v2.6-flash
+vision: false
 permission:
   question: deny
 ---

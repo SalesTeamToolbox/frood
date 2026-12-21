@@ -1,7 +1,7 @@
 // cc-pacing M4: pace-aware routing. router-health's pace line against the goldens captured before the change,
 // oc-worker's --role worker chain per pace state, the cc_pace receipt field, and check-routing knowing cc-worker.
 // Hermetic: every child runs with ORCH_HOME in a temp dir and a timeout; fake claude/opencode only, no paid run.
-import test, { after } from "node:test";
+import test, { describe, before, after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -14,6 +14,13 @@ import { markDown } from "../bin/pool-health.mjs";
 import { checkRouting } from "../bin/check-routing.mjs";
 import { installFixtureGuard } from "./fixtures/fixture-guard.mjs";
 
+describe("ORCH_SUBSCRIPTION_FIRST=0 compatibility", () => {
+const previous = process.env.ORCH_SUBSCRIPTION_FIRST;
+before(() => { process.env.ORCH_SUBSCRIPTION_FIRST = "0"; });
+after(() => {
+  if (previous == null) delete process.env.ORCH_SUBSCRIPTION_FIRST;
+  else process.env.ORCH_SUBSCRIPTION_FIRST = previous;
+});
 installFixtureGuard();
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -647,4 +654,6 @@ test("A4: --role critic --session <Claude id> resumes on cc-critic (fake claude 
     assert.equal(r.receipt.cc_pace.prepended, false);
     assert.equal(r.receipt.cc_pace.role, "critic");
   }
+});
+
 });

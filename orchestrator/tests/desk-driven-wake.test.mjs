@@ -110,6 +110,21 @@ function mkMailbox(h) {
   }
   return file;
 }
+// Make the stream's oc holder session "live": an opencode.db session_v2 row for held_session
+// (holderSession returns { alive: true } once the row exists with a finite time_updated).
+function mkOCDb(h, sessionId = HOLDER, t = Date.now()) {
+  const dbFile = path.join(h, ".local", "share", "opencode", "opencode.db");
+  fs.mkdirSync(path.dirname(dbFile), { recursive: true });
+  const { DatabaseSync } = require("node:sqlite");
+  const db = new DatabaseSync(dbFile);
+  try {
+    db.exec(`CREATE TABLE session_v2 (id TEXT PRIMARY KEY, time_updated INTEGER NOT NULL)`);
+    db.prepare("INSERT INTO session_v2 (id, time_updated) VALUES (?, ?)").run(sessionId, t);
+  } finally {
+    db.close();
+  }
+  return dbFile;
+}
 const mailTo = (file, to) => {
   if (!fs.existsSync(file)) return [];
   const { DatabaseSync } = require("node:sqlite");
@@ -323,6 +338,160 @@ test("driven wake: a session-driven ESCALATE merge still wakes once via COMPLETI
   }
 });
 
+test("driven wake: a dry-run rehearsal writes no durable pagedIds/driven, armed run unchanged", async () => {
+  // ORCH_DAEMON_DRY_RUN=1: wakeDrivenHolder uses an in-process once-only set and writes no
+  // durable pagedIds/driven, so the armed run's first wake is not swallowed. A unique stream
+  // name keeps this test's wakeId out of the module-level `wokenDrivenThisProcess` set that any
+  // earlier test in the same process may have filled.
+  const h = home();
+  const T0 = Date.now() + 5 * 60_000;
+  const stream = "m6a-dry";
+  const run = "t1-dry/worker-r1";
+  mkStream(h, stream, { held_by: "oc", held_session: HOLDER, held_at: at(T0 - 60_000) });
+  const t = mkTicket(h, "t1-dry", { driver: "session" });
+  const out = path.join(h, "reports", "t1-dry", "worker-r1.md");
+  fs.writeFileSync(out, "did the thing\nRESULT: DONE\n");
+  const mailbox = mkMailbox(h);
+  inHome(h, T0, () => {
+    appendEvent(stream, evQ(run, out, path.join(h, "reports", "t1-dry", "ticket.json"), T0));
+    appendEvent(stream, evDone(run, out, T0));
+  });
+  const id = `${stream}\0run:${run}:done`;
+  const saved = { ...process.env };
+  Object.assign(process.env, { ORCH_DAEMON_DRY_RUN: "1" });
+  try {
+    const r = await inHome(h, T0, () => handleEvent(stream, `run:${run}:done`, undefined));
+    assert.equal(r.outcome, "session-driven", JSON.stringify(r));
+    assert.equal(mailTo(mailbox, HOLDER).length, 1, "the rehearsal still mails the holder once");
+    const st = inHome(h, T0, () => readDaemonState());
+    assert.equal(st.pagedIds.length, 0, "no durable pagedIds mark from a rehearsal");
+    assert.deepEqual(st.driven ?? {}, {}, "no durable driven timer from a rehearsal");
+    const r2 = await inHome(h, T0, () => handleEvent(stream, `run:${run}:done`, undefined));
+    assert.equal(mailTo(mailbox, HOLDER).length, 1, "once-only in the rehearsal process: no second mail");
+    // Armed run (live): wasPaged is false because the rehearsal wrote no ledger — the first wake fires.
+    delete process.env.ORCH_DAEMON_DRY_RUN;
+    const r3 = await inHome(h, T0, () => handleEvent(stream, `run:${run}:done`, undefined));
+    assert.equal(r3.outcome, "session-driven", JSON.stringify(r3));
+    assert.equal(mailTo(mailbox, HOLDER).length, 2, "the armed run's first wake fires, not swallowed");
+    const st3 = inHome(h, T0, () => readDaemonState());
+    assert.ok(st3.pagedIds.includes(id), "the armed run marks pagedIds");
+    assert.ok(st3.driven[id], "the armed run's driven timer entry persists");
+  } finally {
+    restoreEnv(saved);
+  }
+});
+
+test("driven sweep: a dry-run tick writes no durable nudge/orphan/driven", async () => {
+  const h = home();
+  const T0 = Date.now() + 5 * 60_000;
+  mkStream(h, "m6a", { held_by: "oc", held_session: HOLDER, held_at: at(T0 - 60_000) });
+  const mailbox = mkMailbox(h);
+  await wakeAt(h, T0, mailbox); // live wake: driven timer entry on disk
+  const saved = { ...process.env };
+  Object.assign(process.env, { ORCH_DAEMON_DRY_RUN: "1" });
+  try {
+    await inHome(h, T0 + 35 * 60_000, () => driveOnce({ lastPoll: null, printed: new Set() }, {}));
+    const st = ddState(h);
+    const key = Object.keys(st.driven).find((k) => k.endsWith("run:t1/worker-r1:done"));
+    assert.ok(st.driven[key], "the driven timer entry from the live wake is untouched");
+    assert.equal(st.driven[key]?.nudge, null, "no nudge stamp from a dry sweep");
+    assert.equal(st.driven[key]?.orphan, null, "no orphan stamp from a dry sweep");
+    assert.equal(escRows(h).length, 0, "no driven-stall escalation row from a dry sweep");
+  } finally {
+    restoreEnv(saved);
+  }
+});
+
+test("driven sweep: a dry-run tick nudges once per wake, not every tick", async () => {
+  // Finding 1: under ORCH_DAEMON_DRY_RUN=1 the nudge branch is not durable-gated, so without the
+  // in-process once-only set every tick past ORCH_DRIVEN_NUDGE_MIN re-sends the nudge mail. A
+  // rehearsal nudges once per wake and persists nothing.
+  const h = home();
+  const T0 = Date.now() + 5 * 60_000;
+  mkStream(h, "m6a", { held_by: "oc", held_session: HOLDER, held_at: at(T0 - 60_000) });
+  const mailbox = mkMailbox(h);
+  await wakeAt(h, T0, mailbox); // live wake: driven timer on disk
+  const saved = { ...process.env };
+  Object.assign(process.env, { ORCH_DAEMON_DRY_RUN: "1" });
+  try {
+    // First dry tick past the nudge bound: one dry-run nudge.
+    await inHome(h, T0 + 16 * 60_000, () => {
+      return driveOnce({ lastPoll: null, printed: new Set() }, {});
+    });
+    const after = mailTo(mailbox, HOLDER);
+    assert.equal(after.length, 2, "wake + exactly one dry-run nudge");
+    // Second dry tick past the nudge bound: still one nudge (in-process once-only, nothing persisted).
+    await inHome(h, T0 + 25 * 60_000, () => driveOnce({ lastPoll: null, printed: new Set() }, {}));
+    assert.equal(mailTo(mailbox, HOLDER).length, 2, "no second dry-run nudge on the next tick");
+    const st = ddState(h);
+    const key = Object.keys(st.driven).find((k) => k.endsWith("run:t1/worker-r1:done"));
+    assert.ok(st.driven[key], "driven timer entry untouched by dry run");
+    assert.equal(st.driven[key]?.nudge, null, "no nudge stamp persisted by a dry sweep");
+    assert.equal(escRows(h).length, 0, "no driven-stall row from a dry sweep");
+  } finally {
+    restoreEnv(saved);
+  }
+});
+
+test("driven sweep: at most one driven-stall row per wake across ticks", async () => {
+  // Finding 2: once orphan is stamped for the driven id, a later tick must not append a second
+  // driven-stall row (the holder never acts, so the stall stays open).
+  const h = home();
+  const T0 = Date.now() + 5 * 60_000;
+  mkStream(h, "m6a", { held_by: "oc", held_session: HOLDER, held_at: at(T0 - 60_000) });
+  // No opencode.db session row → holder is not live → the orphan page path fires.
+  const mailbox = mkMailbox(h);
+  await wakeAt(h, T0, mailbox);
+  const saved = { ...process.env };
+  Object.assign(process.env, { ORCH_NO_NOTIFY: "1" });
+  try {
+    await inHome(h, T0 + 35 * 60_000, () => driveOnce({ lastPoll: null, printed: new Set() }, {})); // first orphan tick
+    assert.equal(escRows(h).length, 1, "one driven-stall escalation row on the first orphan tick");
+    assert.match(escRows(h)[0].reason, /^driven-stall t1\/worker-r1 idle 35m — \/frood-next m6a$/);
+    const st1 = ddState(h);
+    const key = Object.keys(st1.driven).find((k) => k.endsWith("run:t1/worker-r1:done"));
+    assert.ok(st1.driven[key]?.orphan, "driven orphan stamped on the page tick");
+    assert.equal(mailTo(mailbox, HOLDER).length, 2, "wake + nudge only, no holder re-mail for the orphan page");
+    await inHome(h, T0 + 50 * 60_000, () => driveOnce({ lastPoll: null, printed: new Set() }, {})); // second orphan tick
+    assert.equal(escRows(h).length, 1, "no second driven-stall row on the next tick");
+    const st2 = ddState(h);
+    const key2 = Object.keys(st2.driven).find((k) => k.endsWith("run:t1/worker-r1:done"));
+    assert.ok(st2.driven[key2]?.orphan, "driven orphan stamp persists");
+  } finally {
+    restoreEnv(saved);
+  }
+});
+
+test("driven sweep: a driven-stall row is recorded once even when pageOrphanOrParent returns false", async () => {
+  // Finding 2, paged=false path: the stream is already orphan-paged via the regular orphan path
+  // (orphan:<stream>:<held_at> in state.orphaned), so pageOrphanOrParent returns false. sweepDriven
+  // must still append exactly one driven-stall row and stamp the driven orphan, then never repeat.
+  const h = home();
+  const T0 = Date.now() + 5 * 60_000;
+  const heldAt = at(T0 - 60_000);
+  mkStream(h, "m6a", { held_by: "oc", held_session: HOLDER, held_at: heldAt });
+  // Pre-seed the orphan ledger so pageOrphanOrParent reports this stream already paged.
+  const stFile = path.join(h, ".config", "orchestrator", "desk-daemon", "state.json");
+  fs.mkdirSync(path.dirname(stFile), { recursive: true });
+  fs.writeFileSync(stFile, JSON.stringify({ retries: {}, paged: [], pagedIds: [], errors: {}, orphaned: [`orphan:m6a:${heldAt}`], driven: {} }));
+  const mailbox = mkMailbox(h);
+  await wakeAt(h, T0, mailbox);
+  const saved = { ...process.env };
+  Object.assign(process.env, { ORCH_NO_NOTIFY: "1" });
+  try {
+    await inHome(h, T0 + 35 * 60_000, () => driveOnce({ lastPoll: null, printed: new Set() }, {}));
+    assert.equal(escRows(h).length, 1, "one driven-stall row even though pageOrphanOrParent returned false");
+    assert.match(escRows(h)[0].reason, /^driven-stall t1\/worker-r1 idle 35m — \/frood-next m6a$/);
+    const st1 = ddState(h);
+    const key = Object.keys(st1.driven).find((k) => k.endsWith("run:t1/worker-r1:done"));
+    assert.ok(st1.driven[key]?.orphan, "driven orphan stamped when pageOrphanOrParent returned false");
+    await inHome(h, T0 + 50 * 60_000, () => driveOnce({ lastPoll: null, printed: new Set() }, {}));
+    assert.equal(escRows(h).length, 1, "no second driven-stall row on the next tick");
+  } finally {
+    restoreEnv(saved);
+  }
+});
+
 // ---------------------------------------------------------------- nudge at 10m, orphan page at 30m (fake clock)
 
 async function wakeAt(h, T0, mailbox, holder = HOLDER) {
@@ -352,7 +521,8 @@ test("driven timers: the holder is re-mailed once at 10m and the owner paged at 
     await inHome(h, T0 + 16 * 60_000, () => driveOnce({ lastPoll: null, printed: new Set() }, {}));
     const nudged = mailTo(mailbox, HOLDER);
     assert.equal(nudged.length, 2, "exactly one nudge mail");
-    assert.equal(nudged[1].subject, "desk: t1/worker-r1 finished — your move");
+    // The nudge carries a distinct subject (the first wake keeps "desk: … finished — your move").
+    assert.equal(nudged[1].subject, "desk: still waiting — t1/worker-r1 finished (10m)");
     assert.match(nudged[1].body, /still waiting: t1\/worker-r1 on m6a is still open \(16m since the run finished\)\./);
     assert.ok(nudged[1].body.includes("ACTION critic "), "the nudge repeats the ACTION line");
     // +35m: past ORCH_DRIVEN_ORPHAN_MIN (default 30). The holder session is not live
@@ -415,6 +585,102 @@ test("driven timers: nothing pages once a new run is queued", async () => {
     assert.equal(mailTo(mailbox, HOLDER).length, 1, "no nudge after the new run");
     assert.equal(escRows(h).length, 0, "no orphan page after the new run");
     assert.deepEqual(ddState(h).driven ?? {}, {}, "the timer entry is dropped");
+  } finally {
+    restoreEnv(saved);
+  }
+});
+
+test("driven timers: nudge and orphan on the same tick stamp both, no re-nudge later", async () => {
+  // Regression for sweepDriven re-reading state after pageOrphanOrParent: when a tick crosses
+  // both the nudge and the orphan bound at once, entry.nudge must survive the orphan page and
+  // only one driven-stall row may be appended.
+  const h = home();
+  const T0 = Date.now() + 5 * 60_000;
+  mkStream(h, "m6a", { held_by: "oc", held_session: HOLDER, held_at: at(T0 - 60_000) });
+  const mailbox = mkMailbox(h);
+  await wakeAt(h, T0, mailbox); // driven timer anchored at T0, nudge/ornphan unstamped
+  const saved = { ...process.env };
+  Object.assign(process.env, { ORCH_NO_NOTIFY: "1" });
+  try {
+    // Jump past both bounds: nudge (10m) and orphan (30m) fire on this one tick.
+    await inHome(h, T0 + 35 * 60_000, () => driveOnce({ lastPoll: null, printed: new Set() }, {}));
+    const mails = mailTo(mailbox, HOLDER);
+    assert.equal(mails.length, 2, "wake + exactly one nudge, never two still-waiting mails");
+    assert.equal(mails[1].subject, "desk: still waiting — t1/worker-r1 finished (10m)");
+    assert.match(mails[1].body, /still waiting: t1\/worker-r1 on m6a is still open \(35m since the run finished\)\./);
+    const rows = escRows(h);
+    assert.equal(rows.length, 1, "one driven-stall escalation row");
+    assert.match(rows[0].reason, /^driven-stall t1\/worker-r1 idle 35m — \/frood-next m6a$/);
+    const st = ddState(h);
+    const key = Object.keys(st.driven).find((k) => k.endsWith("run:t1/worker-r1:done"));
+    assert.ok(st.driven[key]?.nudge, "the nudge stamp survives the orphan page");
+    assert.ok(st.driven[key]?.orphan, "the orphan stamp is recorded on the page tick");
+    // One more tick: neither the nudge nor the page repeats.
+    await inHome(h, T0 + 50 * 60_000, () => driveOnce({ lastPoll: null, printed: new Set() }, {}));
+    assert.equal(mailTo(mailbox, HOLDER).length, 2, "no re-nudge on the next tick");
+    assert.equal(escRows(h).length, 1, "no second driven-stall row");
+    const st2 = ddState(h);
+    const key2 = Object.keys(st2.driven).find((k) => k.endsWith("run:t1/worker-r1:done"));
+    assert.ok(st2.driven[key2]?.nudge && st2.driven[key2]?.orphan, "both stamps survive a later tick");
+  } finally {
+    restoreEnv(saved);
+  }
+});
+
+test("driven timers: a live holder who has not touched the stream gets the owner paged at 30m", async () => {
+  // streamTouchedSince branch: holder.alive but nothing written to the stream since the wake → page.
+  const h = home();
+  const T0 = Date.now() + 5 * 60_000;
+  mkStream(h, "m6a", { held_by: "oc", held_session: HOLDER, held_at: at(T0 - 60_000) });
+  mkOCDb(h, HOLDER, T0 - 60_000); // the holder session is live
+  const mailbox = mkMailbox(h);
+  await wakeAt(h, T0, mailbox);
+  const saved = { ...process.env };
+  Object.assign(process.env, { ORCH_NO_NOTIFY: "1" });
+  try {
+    await inHome(h, T0 + 16 * 60_000, () => driveOnce({ lastPoll: null, printed: new Set() }, {})); // nudge
+    assert.equal(mailTo(mailbox, HOLDER).length, 2, "one nudge at 16m");
+    await inHome(h, T0 + 35 * 60_000, () => driveOnce({ lastPoll: null, printed: new Set() }, {})); // orphan tick
+    assert.equal(mailTo(mailbox, HOLDER).length, 2, "the live holder is not re-mailed; the owner is paged instead");
+    const rows = escRows(h);
+    assert.equal(rows.length, 1, "one driven-stall escalation row (live holder, untouched stream)");
+    assert.match(rows[0].reason, /^driven-stall t1\/worker-r1 idle 35m — \/frood-next m6a$/);
+    const st = ddState(h);
+    const key = Object.keys(st.driven).find((k) => k.endsWith("run:t1/worker-r1:done"));
+    assert.ok(st.driven[key]?.nudge, "nudge stamped");
+    assert.ok(st.driven[key]?.orphan, "orphan stamped for the untouched live holder");
+  } finally {
+    restoreEnv(saved);
+  }
+});
+
+test("driven timers: a live holder who touched the stream after the wake is not paged", async () => {
+  // streamTouchedSince branch: holder.alive and the stream was touched since the wake → no page.
+  const h = home();
+  const T0 = Date.now() + 5 * 60_000;
+  mkStream(h, "m6a", { held_by: "oc", held_session: HOLDER, held_at: at(T0 - 60_000) });
+  mkOCDb(h, HOLDER, T0 - 60_000); // the holder session is live
+  const mailbox = mkMailbox(h);
+  await wakeAt(h, T0, mailbox);
+  // The session acted: a stream write after the wake (no new run queued).
+  const streamFile = path.join(sdir(h), "m6a.json");
+  inHome(h, T0 + 5 * 60_000, () => {
+    const s = JSON.parse(fs.readFileSync(streamFile, "utf8"));
+    s.written_at = at(T0 + 5 * 60_000);
+    fs.writeFileSync(streamFile, JSON.stringify(s));
+  });
+  const saved = { ...process.env };
+  Object.assign(process.env, { ORCH_NO_NOTIFY: "1" });
+  try {
+    await inHome(h, T0 + 16 * 60_000, () => driveOnce({ lastPoll: null, printed: new Set() }, {})); // nudge
+    assert.equal(mailTo(mailbox, HOLDER).length, 2, "one nudge at 16m");
+    await inHome(h, T0 + 35 * 60_000, () => driveOnce({ lastPoll: null, printed: new Set() }, {})); // orphan tick
+    assert.equal(mailTo(mailbox, HOLDER).length, 2, "no page mail: the holder is live and on it");
+    assert.equal(escRows(h).length, 0, "no driven-stall escalation row (stream touched)");
+    const st = ddState(h);
+    const key = Object.keys(st.driven).find((k) => k.endsWith("run:t1/worker-r1:done"));
+    assert.ok(st.driven[key], "the driven timer entry still exists");
+    assert.equal(st.driven[key]?.orphan, null, "no orphan stamp for a touched stream");
   } finally {
     restoreEnv(saved);
   }
@@ -561,6 +827,24 @@ test("peer-mail-wake: a notice: subject stays quiet (control)", async () => {
   kill();
   const res = await waitWithTimeout(wait, 3000, "hook did not exit after kill");
   assert.equal(res.code, 0, `killed hook exited ${res.code} (${res.signal})`);
+});
+
+test("peer-mail-wake: a desk: still waiting nudge mail wakes the session (non-notice subject)", async () => {
+  // Item 3: the nudge subject is `desk: still waiting …`, so peer-mail-wake.js relays it (exit 2)
+  // just like the first wake — only `notice:` subjects stay quiet.
+  const d = home();
+  const mbox = path.join(d, "m.db");
+  const SESSION = "ses_wake0000000000000000003";
+  pmMailbox(mbox, [{ id: "msg_n2", to: SESSION, subject: "desk: still waiting — t1/worker-r1 finished (10m)" }]);
+  const { ps, wait } = startHook({ orchHome: d, mailbox: mbox }, JSON.stringify({ session_id: SESSION }));
+  const r = await waitWithTimeout(wait, 5000, "wake hook did not exit 2").catch((e) => {
+    try { ps.kill("SIGTERM"); } catch {}
+    throw e;
+  });
+  assert.equal(r.code, 2, `expected exit 2, got ${r.code} (${r.signal})`);
+  assert.match(r.stderr, /msg_n2/, "the wake names the message id");
+  assert.match(r.stderr, /still waiting/, "the wake shows the nudge subject");
+  assert.match(r.stderr, /peer_read/, "the wake points at peer_read");
 });
 
 // ---------------------------------------------------------------- resolve: session-driven ACTION keys

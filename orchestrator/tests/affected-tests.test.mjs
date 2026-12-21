@@ -17,6 +17,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CLI = path.join(HERE, "..", "bin", "affected-tests.mjs");
 const REAL_LOCK = path.join(HERE, "..", "ops", "workstation", "suite-lock.sh");
 const REAL_NOWINDOW = path.join(HERE, "..", "bin", "no-window.mjs");
+const REAL_RUNTMP = path.join(HERE, "..", "tests", "support", "run-tmp.mjs");
 
 const CLEAN = [];
 after(() => {
@@ -291,6 +292,36 @@ test("uncommitted and untracked changes are seen without --head; renames count b
   assert.equal(o2.head, headSha);
 });
 
+test("--head reads the test list from the head tree, excluding disk-only tests", () => {
+  const d = mkrepo({
+    "orchestrator/bin/a.mjs": "export const a = 1;\n",
+    "orchestrator/tests/t-a.test.mjs": '// exercises a.mjs\n',
+    "orchestrator/tests/t-b.test.mjs": "// unrelated b\n",
+    "orchestrator/tests/fixture.md": "# a committed non-test file\n",
+  });
+  git(d, ["update-ref", "refs/remotes/origin/main", "HEAD"]); // base = C1
+  // commit C2 on top with a bin change
+  append(d, "orchestrator/bin/a.mjs", "// touch\n");
+  git(d, ["add", "-A"]);
+  git(d, ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "c2"]);
+  const headSha = git(d, ["rev-parse", "--verify", "HEAD"]).stdout.trim();
+  // disk-only test file, never committed, so it is not in the head tree
+  fs.writeFileSync(path.join(d, "orchestrator", "tests", "t-extra.test.mjs"), "// disk only\n");
+
+  const oHead = cliJson(d, ["--head", headSha]);
+  assert.equal(oHead.mode, "selected");
+  assert.deepEqual(oHead.files, ["tests/t-a.test.mjs"]);
+  // head tree counts only committed *.test.mjs: the committed fixture.md and the disk-only
+  // t-extra.test.mjs are both excluded from total and from selection.
+  assert.equal(oHead.total, 2, "head tree counts only committed test.mjs files");
+  assert.ok(!oHead.files.includes("tests/fixture.md"), "committed non-test file must not be selected");
+  assert.ok(oHead.changed.includes("orchestrator/bin/a.mjs"), JSON.stringify(oHead.changed));
+
+  // without --head the on-disk walk counts the disk-only test too (3 committed + disk-only)
+  const oDisk = cliJson(d, []);
+  assert.equal(oDisk.total, 3, "on-disk walk must count the disk-only test");
+});
+
 test("missing origin/main falls back to full with the reason", () => {
   const d = mkrepo(
     {
@@ -310,6 +341,7 @@ test("--run executes the selection under the lock and returns its exit code", { 
     "orchestrator/bin/moda.mjs": "export const moda = 1;\n",
     "orchestrator/bin/no-window.mjs": fs.readFileSync(REAL_NOWINDOW, "utf8"),
     "orchestrator/ops/workstation/suite-lock.sh": fs.readFileSync(REAL_LOCK, "utf8"),
+    "orchestrator/tests/support/run-tmp.mjs": fs.readFileSync(REAL_RUNTMP, "utf8"),
     "orchestrator/tests/smoke.test.mjs":
       'import test from "node:test";\nimport assert from "node:assert/strict";\n' +
       'import "../bin/moda.mjs";\ntest("smoke", () => assert.equal(1, 2));\n',
@@ -346,4 +378,94 @@ test("--run executes the selection under the lock and returns its exit code", { 
   assert.equal(held.status, 0, `expected exit 0: ${held.stderr}`);
   assert.equal(fs.existsSync(path.join(root2, "held")), false, "no lock dir created");
   assert.equal(fs.existsSync(path.join(root2, "history.jsonl")), false, "no lock history written");
+});
+
+test("--run uses the full timeout from half the files without expanding the selection", () => {
+  const d = mkrepo({
+    "orchestrator/bin/no-window.mjs": fs.readFileSync(REAL_NOWINDOW, "utf8"),
+    "orchestrator/tests/support/run-tmp.mjs": fs.readFileSync(REAL_RUNTMP, "utf8"),
+    "orchestrator/tests/a.test.mjs": "",
+    "orchestrator/tests/b.test.mjs": "",
+    "orchestrator/tests/c.test.mjs": "",
+    "orchestrator/tests/d.test.mjs": "",
+  });
+  const run = (...args) => {
+    const r = cli(d, ["--run", ...args], { extraEnv: { FROOD_SUITE_LOCK_HELD: "1" } });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stderr;
+  };
+
+  append(d, "orchestrator/tests/a.test.mjs", "// touch\n");
+  assert.match(run(), /timeout 600s \(selected mode\)/);
+  append(d, "orchestrator/tests/b.test.mjs", "// touch\n");
+  assert.match(run(), /timeout 1200s \(selected mode\)/);
+  assert.match(run("--timeout", "45"), /timeout 45s \(selected mode\)/);
+  assert.doesNotMatch(run("--json"), /affected-tests: timeout/);
+  append(d, "orchestrator/tests/c.test.mjs", "// touch\n");
+  assert.match(run(), /timeout 1200s \(full mode\)/);
+});
+
+test("--run reports a possible timeout, returns 124 and releases the lock", () => {
+  const d = mkrepo({
+    "orchestrator/bin/no-window.mjs": fs.readFileSync(REAL_NOWINDOW, "utf8"),
+    "orchestrator/ops/workstation/suite-lock.sh": fs.readFileSync(REAL_LOCK, "utf8"),
+    "orchestrator/tests/support/run-tmp.mjs": fs.readFileSync(REAL_RUNTMP, "utf8"),
+    "orchestrator/tests/slow.test.mjs":
+      'import test from "node:test";\ntest("slow", () => new Promise(resolve => setTimeout(resolve, 5000)));\n',
+  });
+  append(d, "orchestrator/tests/slow.test.mjs", "// touch\n");
+  const root = lockRoot();
+  const bin = tmp();
+  fs.writeFileSync(path.join(bin, "timeout"), `#!/bin/sh
+[ "$1" = "1" ] && [ "$2" = "node" ] || exit 125
+PATH="$ORIGINAL_PATH" exec timeout "$@"
+`, { mode: 0o755 });
+  const extraEnv = {
+    SUITE_LOCK_ROOT: root,
+    ORIGINAL_PATH: process.env.PATH,
+    PATH: `${bin}:${process.env.PATH}`,
+  };
+  const args = ["--run", "--timeout", "1"];
+  const r = cli(d, args, { extraEnv });
+  assert.equal(r.status, 124, r.stderr);
+  assert.match(r.stderr, /timeout 1s \(full mode\)/);
+  const diagnostic = /affected-tests: exit 124 .*possible timeout after 1s or child exit 124/;
+  assert.match(r.stderr, diagnostic);
+  assert.equal(fs.existsSync(path.join(root, "held")), false);
+
+  const held = { extraEnv: { ...extraEnv, FROOD_SUITE_LOCK_HELD: "1" } };
+  const direct = cli(d, args, held);
+  assert.equal(direct.status, 124, direct.stderr);
+  assert.match(direct.stderr, diagnostic);
+
+  const json = cli(d, [...args, "--json"], held);
+  assert.equal(json.status, 124, json.stderr);
+  assert.doesNotMatch(json.stderr, /affected-tests: exit 124/);
+});
+
+test("--json --run: JSON goes to stderr, stdout carries only the run's own output", () => {
+  const d = mkrepo({
+    "orchestrator/bin/no-window.mjs": fs.readFileSync(REAL_NOWINDOW, "utf8"),
+    "orchestrator/ops/workstation/suite-lock.sh": fs.readFileSync(REAL_LOCK, "utf8"),
+    "orchestrator/tests/support/run-tmp.mjs": fs.readFileSync(REAL_RUNTMP, "utf8"),
+    "orchestrator/bin/moda.mjs": "export const moda = 1;\n",
+    "orchestrator/tests/smoke.test.mjs":
+      'import test from "node:test";\nimport assert from "node:assert/strict";\nimport "../bin/moda.mjs";\ntest("smoke", () => assert.equal(1, 1));\n',
+    "orchestrator/tests/other.test.mjs": "// unrelated\n",
+  });
+  append(d, "orchestrator/bin/moda.mjs", "// touch\n");
+  const root = lockRoot();
+  const r = cli(d, ["--run", "--json", "--timeout", "60"], {
+    timeout: 110_000,
+    extraEnv: { SUITE_LOCK_ROOT: root },
+  });
+  assert.equal(r.status, 0, `expected exit 0: ${r.stderr}`);
+  assert.equal(fs.existsSync(path.join(root, "held")), false, "the lock is released after --run");
+  const jsonLines = r.stderr.split("\n").filter((l) => l.trim().startsWith("{"));
+  assert.equal(jsonLines.length, 1, `stderr must carry exactly one JSON object, got: ${jsonLines.length}`);
+  const json = JSON.parse(jsonLines[0]);
+  assert.equal(json.mode, "selected");
+  assert.ok(Array.isArray(json.files));
+  assert.ok(!r.stdout.includes(`"base"`), "stdout must not carry the JSON object");
+  assert.ok(r.stdout.includes("smoke"), `stdout must carry the test run's own output, got: ${r.stdout}`);
 });

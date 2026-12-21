@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { check, ledgerTick, ccUsageTick } from "../bin/desk-check.mjs";
 import { appendAck, appendEvent, orchRoot } from "../bin/handoff.mjs";
@@ -136,7 +137,7 @@ test("check: pending events with a stale watcher pages and names it", () => {
 test("check CLI: exits 0/1/2 with ORCH_NO_NOTIFY=1", () => {
   const h = home();
   const env = cliEnv(h);
-  const cli = (args) => spawnSync(process.execPath, [BIN, ...args], { env, encoding: "utf8" });
+  const cli = (args) => spawnSync(process.execPath, [BIN, ...args], { env, encoding: "utf8", timeout: 60_000 });
   assert.equal(cli([]).status, 0);
   mkStream(h);
   fs.appendFileSync(path.join(sdir(h), "m6a.events.jsonl"), JSON.stringify(done("worker-r1")) + "\n");
@@ -146,7 +147,7 @@ test("check CLI: exits 0/1/2 with ORCH_NO_NOTIFY=1", () => {
   assert.equal(cli(["--nope"]).status, 2);
 });
 
-test("desk-check syncs a holder tab to its stream's work (best effort, exit code unchanged)", async (t) => {
+function spawnStub(t) {
   // The stub runs in its own process: spawnSync blocks this loop, so an
   // in-process stub server could never accept the CLI's connection (deadlock).
   const stubDir = fs.mkdtempSync(path.join(os.tmpdir(), "orch-dc-stub-"));
@@ -154,6 +155,8 @@ test("desk-check syncs a holder tab to its stream's work (best effort, exit code
   const stubFile = path.join(stubDir, "stub-server.mjs");
   fs.writeFileSync(stubFile, `
     import http from "node:http";
+    process.on("disconnect", () => process.exit(0));
+    setTimeout(() => process.exit(0), 120_000);
     let title = "Next m6a";
     const seen = [];
     const srv = http.createServer((req, res) => {
@@ -170,22 +173,34 @@ test("desk-check syncs a holder tab to its stream's work (best effort, exit code
         }
       });
     });
-    srv.listen(0, "127.0.0.1", () => { console.log("READY " + srv.address().port); });
-    process.on("message", (m) => { if (m === "dump") process.send(seen); });
-  `);
-  const { spawn: spawnChild } = await import("node:child_process");
-  const stubCheck = spawnSync(process.execPath, ["--check", stubFile], { encoding: "utf8" });
-  assert.equal(stubCheck.status, 0, stubCheck.stderr);
-  const child = spawnChild(process.execPath, [stubFile], { stdio: ["ignore", "pipe", "inherit", "ipc"] });
-  t.after(() => child.kill());
-  const port = await new Promise((resolve, reject) => {
-    const to = setTimeout(() => reject(new Error("stub never became ready")), 10_000);
-    child.stdout.on("data", (d) => {
-      const m = /READY (\d+)/.exec(d.toString());
-      if (m) { clearTimeout(to); resolve(Number(m[1])); }
+    process.on("message", (m) => {
+      if (m === "listen") srv.listen(0, "127.0.0.1", () => process.send(srv.address().port));
+      if (m === "dump") process.send(seen);
     });
-    child.on("error", reject);
+  `);
+  const stubCheck = spawnSync(process.execPath, ["--check", stubFile], { encoding: "utf8", timeout: 10_000 });
+  assert.equal(stubCheck.status, 0, stubCheck.stderr);
+  const child = spawn(process.execPath, [stubFile], {
+    cwd: stubDir, signal: AbortSignal.timeout(125_000), stdio: ["ignore", "ignore", "inherit", "ipc"],
   });
+  t.after(() => child.kill());
+  return child;
+}
+
+test("desk-check stub exits when its IPC parent disconnects", async (t) => {
+  const child = spawnStub(t);
+  // Wait for the stub to handle IPC before simulating parent loss.
+  child.send("dump");
+  await once(child, "message", { signal: AbortSignal.timeout(5_000) });
+  const exited = once(child, "exit", { signal: AbortSignal.timeout(5_000) });
+  child.disconnect();
+  assert.deepEqual(await exited, [0, null]);
+});
+
+test("desk-check syncs a holder tab to its stream's work (best effort, exit code unchanged)", async (t) => {
+  const child = spawnStub(t);
+  child.send("listen");
+  const [port] = await once(child, "message", { signal: AbortSignal.timeout(10_000) });
   const h = home();
   mkStream(h);
   const svc = path.join(h, "service.json");

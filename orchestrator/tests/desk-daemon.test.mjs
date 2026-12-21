@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { driveOnce, handleEvent, sweepOrphans } from "../bin/desk.mjs";
+import { driveOnce, handleEvent, sweepOrphans, sweepZombies, sweepForeignErrors } from "../bin/desk.mjs";
 import { appendAck, appendEvent, orchRoot, readAckLines, readEvents, unhandled } from "../bin/handoff.mjs";
 import { processStart } from "../bin/proc-tree.mjs";
 
@@ -654,6 +654,65 @@ test("doCritic pages critic-spawn-failed when the spawn never queues (and retrie
   }
 });
 
+// Subscription-first (the default): the -alt retry heads with the subscription critic of the OTHER family than
+// the writer, and never repeats the agent that just failed.
+for (const [writer, head] of [["cc-worker", "codex-critic"], ["codex-worker", "cc-critic"]]) {
+  test(`subscription-first critic -alt retry after a ${writer} writer heads with ${head}`, { skip: process.platform === "win32" ? "POSIX stub" : false }, async () => {
+    const h = home();
+    mkStream(h);
+    mkTicket(h);
+    const runDir = path.join(h, "reports", "t1");
+    const out = path.join(runDir, "worker-r1.md");
+    fs.writeFileSync(out, "done\n");
+    const argvLog = path.join(h, "argv.log");
+    const stub = path.join(h, "stub-oc-worker.mjs");
+    fs.writeFileSync(stub, `import fs from "node:fs"; fs.appendFileSync(${JSON.stringify(argvLog)}, JSON.stringify(process.argv.slice(2)) + "\\n");\n`);
+    inHome(h, () => {
+      appendEvent("m6a", evQ("t1/worker-r1", out, path.join(runDir, "ticket.json"), writer));
+      appendEvent("m6a", evDone("t1/worker-r1", out, writer));
+    });
+    const keys = ["ORCH_NO_NOTIFY", "ORCH_AWAIT_QUEUED_MS", "ORCH_OC_WORKER", "ORCH_SUBSCRIPTION_FIRST"];
+    const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+    Object.assign(process.env, { ORCH_NO_NOTIFY: "1", ORCH_AWAIT_QUEUED_MS: "300", ORCH_OC_WORKER: stub, ORCH_SUBSCRIPTION_FIRST: "1" });
+    const desk = await import(`../bin/desk.mjs?subfirst=${writer}-${Date.now()}`);
+    const waitArgv = async (n) => {
+      for (let i = 0; i < 50; i++) {
+        try {
+          const lines = fs.readFileSync(argvLog, "utf8").trim().split("\n");
+          if (lines.length >= n) return lines.map((l) => JSON.parse(l));
+        } catch {}
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      return [];
+    };
+    try {
+      await inHome(h, async () => await desk.handleEvent("m6a", "run:t1/worker-r1:done", undefined));
+      const [critic] = await waitArgv(1);
+      assert.equal(critic[critic.indexOf("--writer") + 1], writer, JSON.stringify(critic));
+      // The critic (the cross-family head) ran and failed with no verdict.
+      const findings = path.join(runDir, "findings-r1.md");
+      fs.writeFileSync(findings, "no verdict here\n");
+      inHome(h, () => {
+        appendEvent("m6a", evQ("t1/findings-r1", findings, path.join(runDir, "ticket.json"), head));
+        appendEvent("m6a", evDone("t1/findings-r1", findings, head));
+      });
+      await inHome(h, async () => await desk.handleEvent("m6a", "run:t1/findings-r1:done", undefined));
+      const alt = (await waitArgv(2))[1];
+      assert.ok(alt, "the critic retry was spawned");
+      const chain = [alt[alt.indexOf("--agent") + 1], ...alt[alt.indexOf("--fallback") + 1].split(",")];
+      assert.ok(!chain.includes(head), `the failed ${head} is not retried: ${chain}`);
+      const other = head === "cc-critic" ? "codex-critic" : "cc-critic";
+      assert.equal(chain[0], other, `the other subscription critic heads the retry: ${chain}`);
+      assert.equal(alt[alt.indexOf("--out") + 1], path.join(runDir, "findings-r1-alt.md"));
+    } finally {
+      for (const k of keys) {
+        if (saved[k] === undefined) delete process.env[k];
+        else process.env[k] = saved[k];
+      }
+    }
+  });
+}
+
 // The daemon's critic spawns must carry --stream, or oc-worker writes no queued/run-done event and the desk pages
 // critic-spawn-failed for a running critic and never sees its verdict (findings 7, plan-desk-daemon-errors).
 test("doCritic and the critic retry spawn oc-worker with --stream <stream>", { skip: process.platform === "win32" ? "POSIX stub" : false }, async () => {
@@ -670,9 +729,11 @@ test("doCritic and the critic retry spawn oc-worker with --stream <stream>", { s
     appendEvent("m6a", evQ("t1/worker-r1", out, path.join(runDir, "ticket.json")));
     appendEvent("m6a", evDone("t1/worker-r1", out));
   });
-  const keys = ["ORCH_NO_NOTIFY", "ORCH_AWAIT_QUEUED_MS", "ORCH_OC_WORKER"];
+  // These assert the OpenCode retry chain, so they run under the rollback switch. The subscription-first critic
+  // dispatch is in desk-cc-critic.test.mjs, and the subscription-first -alt retry in the test after these.
+  const keys = ["ORCH_NO_NOTIFY", "ORCH_AWAIT_QUEUED_MS", "ORCH_OC_WORKER", "ORCH_SUBSCRIPTION_FIRST"];
   const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
-  Object.assign(process.env, { ORCH_NO_NOTIFY: "1", ORCH_AWAIT_QUEUED_MS: "300", ORCH_OC_WORKER: stub });
+  Object.assign(process.env, { ORCH_NO_NOTIFY: "1", ORCH_AWAIT_QUEUED_MS: "300", ORCH_OC_WORKER: stub, ORCH_SUBSCRIPTION_FIRST: "0" });
   const desk = await import(`../bin/desk.mjs?stub=${Date.now()}`); // re-read OC_WORKER with the stub in place
   const waitArgv = async (n) => {
     for (let i = 0; i < 50; i++) {
@@ -738,9 +799,11 @@ test("critic retry after a failed critic-nvidia run spawns critic first", { skip
   const argvLog = path.join(h, "argv.log");
   const stub = path.join(h, "stub-oc-worker.mjs");
   fs.writeFileSync(stub, `import fs from "node:fs"; fs.appendFileSync(${JSON.stringify(argvLog)}, JSON.stringify(process.argv.slice(2)) + "\\n");\n`);
-  const keys = ["ORCH_NO_NOTIFY", "ORCH_AWAIT_QUEUED_MS", "ORCH_OC_WORKER"];
+  // These assert the OpenCode retry chain, so they run under the rollback switch. The subscription-first critic
+  // dispatch is in desk-cc-critic.test.mjs, and the subscription-first -alt retry in the test after these.
+  const keys = ["ORCH_NO_NOTIFY", "ORCH_AWAIT_QUEUED_MS", "ORCH_OC_WORKER", "ORCH_SUBSCRIPTION_FIRST"];
   const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
-  Object.assign(process.env, { ORCH_NO_NOTIFY: "1", ORCH_AWAIT_QUEUED_MS: "300", ORCH_OC_WORKER: stub });
+  Object.assign(process.env, { ORCH_NO_NOTIFY: "1", ORCH_AWAIT_QUEUED_MS: "300", ORCH_OC_WORKER: stub, ORCH_SUBSCRIPTION_FIRST: "0" });
   const desk = await import(`../bin/desk.mjs?nvidia=${Date.now()}`);
   const waitArgv = async (n) => {
     for (let i = 0; i < 50; i++) {
@@ -1188,6 +1251,109 @@ test("pendingEscalations drops a closed/shipped board ticket's escalation", () =
   const r2 = cli(h, ["daemon", "status"], { ORCH_NO_NOTIFY: "1" });
   assert.match(r2.stdout, /escalations pending: 1/);
   assert.match(r2.stdout, /run:t9\/worker-r1:done blocked/);
+});
+
+// ---------------------------------------------------------------- verdict grace: merge-needs-board waits out the grace
+
+test("grace: APPROVED verdict + board ready within grace -> no escalation record; past grace -> exactly one escalation, one peer send; board ready resolves it", async () => {
+  const h = home();
+  mkStream(h);
+  // A real git repo: main behind feat/t1 by one commit, plus an adapter and a board ticket t1 (stage "working").
+  // The branch is created only inside the worktree (never checked out in `repo`), so `git worktree add` works.
+  const groot = path.join(h, "trepo");
+  const repo = path.join(groot, "repo");
+  const wt = path.join(groot, "wt");
+  fs.mkdirSync(repo, { recursive: true });
+  const g = (...args) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8", timeout: 30000 }).trim();
+  const gw = (...args) => execFileSync("git", ["-C", wt, ...args], { encoding: "utf8", timeout: 30000 }).trim();
+  g("init", "-b", "main");
+  g("config", "user.email", "grace@example.test");
+  g("config", "user.name", "grace");
+  fs.writeFileSync(path.join(repo, "a.txt"), "a\n");
+  g("add", "a.txt");
+  g("commit", "-q", "-m", "base");
+  const baseSha = g("rev-parse", "HEAD");
+  execFileSync("git", ["-C", repo, "worktree", "add", wt, "-b", "feat/t1"], { encoding: "utf8", timeout: 30000 });
+  fs.appendFileSync(path.join(wt, "a.txt"), "work\n");
+  gw("add", "a.txt");
+  gw("commit", "-q", "-m", "ticket work");
+  const featSha = gw("rev-parse", "HEAD");
+  fs.mkdirSync(path.join(repo, ".opencode", "board", "tickets"), { recursive: true });
+  fs.writeFileSync(path.join(repo, ".opencode", "board", "adapter.json"), JSON.stringify({ base: "main", guarded_paths: [], egm_paths: [] }));
+  fs.writeFileSync(path.join(repo, ".opencode", "board", "tickets", "t1.json"), JSON.stringify({ id: "t1", stage: "working", base_sha: baseSha, assignment: { owner: "s1" } }));
+  const boardRepo = repo;
+  const sp = path.join(sdir(h), "m6a.json");
+  fs.writeFileSync(sp, JSON.stringify({ ...JSON.parse(fs.readFileSync(sp, "utf8")), repo: boardRepo, held_by: "oc", held_session: "ses_holder", held_at: new Date().toISOString() }));
+  const mailbox = mkMailbox(h);
+  mkPeers2(h, { "ses_holder": 2 }); // holder is live: not orphaned, so dpage mails instead of orphan-paging
+  // ticket + an APPROVED verdict run
+  const runDir = path.join(h, "reports", "t1");
+  fs.mkdirSync(runDir, { recursive: true });
+  fs.writeFileSync(path.join(runDir, "ticket.json"), JSON.stringify({ ticket: "t1", worktree: wt, branch: "feat/t1", base: "main", mandate: path.join(runDir, "mandate.md"), report: path.join(runDir, "report.md"), repo: boardRepo, merge: "ff" }));
+  fs.writeFileSync(path.join(runDir, "mandate.md"), "mandate\n");
+  fs.writeFileSync(path.join(runDir, "report.md"), "report\n");
+  const out = path.join(runDir, "worker-r1.md");
+  fs.writeFileSync(out, "done\n");
+  const findings = path.join(runDir, "findings-r1.md");
+  fs.writeFileSync(findings, "VERDICT: APPROVED\nTESTS: ok\n");
+  const T0 = Date.UTC(2026, 11, 18, 12, 0, 0);
+  const verdictAt = new Date(T0).toISOString();
+  const key = "verdict:t1/worker-r1";
+  const ticketPath = path.join(runDir, "ticket.json");
+  // Stub board verify so it always fails -> the board gate pages merge-needs-board (guarded check passes).
+  const boardStub = path.join(h, "board-stub.mjs");
+  fs.writeFileSync(boardStub, `process.exit(1);\n`);
+  inHome(h, () => {
+    appendEvent("m6a", { key: "run:t1/worker-r1:queued", kind: "queued", run: "t1/worker-r1", out, agent: "worker", ticket: ticketPath, pid: 1, pid_start: null, at: verdictAt });
+    appendEvent("m6a", { key: "run:t1/worker-r1:done", kind: "run-done", run: "t1/worker-r1", out, agent: "worker", exit: 0, outcome: "done", session: "ses_holder", at: verdictAt });
+    // run-done is decided (critic ACTION already recorded) so only the verdict key is unhandled;
+    // stepping it would otherwise spawn a real critic and race `ORCH_OC_WORKER` set by other test files.
+    appendAck("m6a", "run:t1/worker-r1:done", `ACTION critic ${ticketPath} ${out} ${findings} 1`, { ticket: "t1", resolved: true });
+    appendEvent("m6a", { key, kind: "verdict", run: "t1/worker-r1", effective: "APPROVED", senior: false, findings, reviewed_sha: featSha, guardedCheck: "ok", guarded: null, guardedSigned: false, at: verdictAt });
+  });
+  const saved = { ORCH_NOW_MS: process.env.ORCH_NOW_MS, ORCH_MERGE_GRACE_MIN: process.env.ORCH_MERGE_GRACE_MIN, ORCH_NO_NOTIFY: process.env.ORCH_NO_NOTIFY, ORCH_BOARD_BIN: process.env.ORCH_BOARD_BIN, ORCH_DESK_REPO_ROOT: process.env.ORCH_DESK_REPO_ROOT };
+  process.env.ORCH_NO_NOTIFY = "1";
+  process.env.ORCH_MERGE_GRACE_MIN = "10"; // default grace, 10 min
+  process.env.ORCH_BOARD_BIN = boardStub;
+  process.env.ORCH_DESK_REPO_ROOT = repo;
+  const escRows = (h) => { try { return escLines(h); } catch { return []; } };
+  try {
+    // Within grace: T0 + 5 min -> outcome "waiting", no escalation record, no peer mail.
+    process.env.ORCH_NOW_MS = String(T0 + 5 * 60_000);
+    const first = await inHome(h, () => driveOnce({ lastPoll: null, printed: new Set() }, {}));
+    assert.ok(first.some((r) => r.outcome === "waiting"), `event should wait within grace, got ${JSON.stringify(first)}`);
+    assert.ok(!first.some((r) => r.outcome === "paged"), "no page within grace");
+    assert.equal(escRows(h).length, 0, "no escalation record within grace");
+    assert.deepEqual(mailTo(mailbox, "ses_holder"), [], "no peer mail within grace");
+
+    // Past grace: T0 + 11 min -> exactly one page, one escalation record, one peer send to the held session.
+    process.env.ORCH_NOW_MS = String(T0 + 11 * 60_000);
+    const second = await inHome(h, () => driveOnce({ lastPoll: null, printed: new Set() }, {}));
+    assert.equal(second.filter((r) => r.outcome === "paged").length, 1, "exactly one page after grace");
+    const esc = escLines(h);
+    assert.equal(esc.length, 1, "exactly one escalation record after grace");
+    assert.match(esc[0], /merge-needs-board/, "the escalation is merge-needs-board");
+    const mail = mailTo(mailbox, "ses_holder");
+    assert.equal(mail.length, 1, "exactly one peer send to the held session");
+    assert.match(mail[0].subject, /^desk: /);
+
+    // Replay at the same time: once-only, no second escalation record and no second mail.
+    await inHome(h, () => driveOnce({ lastPoll: null, printed: new Set() }, {}));
+    assert.equal(escRows(h).length, 1, "no second escalation record on replay");
+    assert.deepEqual(mailTo(mailbox, "ses_holder"), [mail[0]], "no second peer send");
+
+    // Auto-resolve: flip the board ticket to "ready" -> sweepMergeBoardReady resolves the key.
+    fs.writeFileSync(path.join(boardRepo, ".opencode", "board", "tickets", "t1.json"), JSON.stringify({ id: "t1", stage: "ready", base_sha: baseSha, assignment: { owner: "s1" } }));
+    await inHome(h, () => driveOnce({ lastPoll: null, printed: new Set() }, {}));
+    const acks = inHome(h, () => readAckLines("m6a"));
+    assert.ok(acks.some((l) => l.key === key && l.resolved), "the escalation key is resolved-acked when the board reaches ready");
+    assert.equal(escRows(h).length, 1, "the escalation record stays (resolved, not removed)");
+  } finally {
+    for (const k of ["ORCH_NOW_MS", "ORCH_MERGE_GRACE_MIN", "ORCH_NO_NOTIFY", "ORCH_BOARD_BIN", "ORCH_DESK_REPO_ROOT"]) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  }
 });
 
 // ---------------------------------------------------------------- session-driven guard (desk-live-guard)
@@ -1662,5 +1828,121 @@ test("doCritic on a ready ticket is board-final", async () => {
     assert.ok(!fs.existsSync(path.join(h, ".config", "orchestrator", "desk-daemon", "escalations.jsonl")), "no page");
   } finally {
     restoreEnv(saved, keys);
+  }
+});
+
+// ---------------------------------------------------------------- daemon tick: throttled zombie sweep (bar b)
+
+test("daemon tick: throttled zombie sweep runs at most once per ORCH_SWEEP_EVERY_S across driveOnce ticks", async () => {
+  const h = home();
+  const repo = path.join(h, "boardrepo");
+  fs.mkdirSync(path.join(repo, ".opencode", "board", "tickets"), { recursive: true });
+  fs.writeFileSync(path.join(repo, ".opencode", "board", "tickets", "z1.json"), JSON.stringify({ id: "z1", stage: "working", rounds: [], signoffs: [], reopens: [] }));
+  const tf = path.join(repo, ".opencode", "board", "tickets", "z1.json");
+  mkStream(h, "s1");
+  fs.writeFileSync(path.join(sdir(h), "s1.json"), JSON.stringify({
+    name: "s1", repo, plan: "", status: "active", held_by: null, held_session: null,
+    held_at: null, written_at: new Date().toISOString(), written_by: "",
+  }));
+  const log = path.join(h, "board-argv.log");
+  const env = { ORCH_BOARD_BIN: path.join(HERE, "fixtures", "stub-board-watch.mjs"), STUB_BOARD_LOG: log, STUB_BOARD_BLOCK: tf, ORCH_SWEEP_EVERY_S: "1" };
+  const saved = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
+  Object.assign(process.env, env);
+  try {
+    const ctx = { lastPoll: null, printed: new Set() };
+    await inHome(h, () => driveOnce(ctx, {})); // first tick: sweep runs, board watch once, z1 blocked
+    let calls = fs.readFileSync(log, "utf8").split("\n").filter(Boolean).length;
+    assert.equal(calls, 1, "first tick runs board watch exactly once");
+    await inHome(h, () => driveOnce(ctx, {})); // second tick inside the 1s window: throttled, no board call
+    calls = fs.readFileSync(log, "utf8").split("\n").filter(Boolean).length;
+    assert.equal(calls, 1, "second tick within the window does not re-sweep");
+    assert.equal(JSON.parse(fs.readFileSync(tf, "utf8")).stage, "blocked", "z1 went working -> blocked");
+  } finally {
+    for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
+});
+
+test("errored run-done on a desk-held stream escalates and pages the holder once (decideStep path)", async () => {
+  const h = home();
+  mkStream(h, "s1");
+  fs.writeFileSync(path.join(sdir(h), "s1.json"), JSON.stringify({
+    name: "s1", repo: "", plan: "", status: "active", held_by: "cc", held_session: "ses_holder",
+    held_at: new Date().toISOString(), written_at: new Date().toISOString(), written_by: "",
+  }));
+  const mailbox = mkMailbox(h);
+  const runDir = path.join(h, "reports", "t1");
+  fs.mkdirSync(runDir, { recursive: true });
+  const out = path.join(runDir, "worker-r1.md");
+  fs.writeFileSync(out, "no commit, no report\n");
+  const tp = path.join(runDir, "ticket.json");
+  const mandate = path.join(runDir, "mandate.md");
+  const report = path.join(runDir, "report.md");
+  fs.writeFileSync(mandate, "mandate\n");
+  fs.writeFileSync(report, "report\n");
+  fs.writeFileSync(tp, JSON.stringify({ ticket: "t1", worktree: "", branch: "feat/t1", base: "HEAD", mandate, report, max_rounds: 3, senior_trigger: null, repo: "", merge: "ff" }));
+  inHome(h, () => {
+    appendEvent("s1", evQ("t1/worker-r1", out, tp));
+    appendEvent("s1", evDone("t1/worker-r1", out, "worker", { outcome: "error", exit: 1 }));
+  });
+  const saved = { ...process.env };
+  Object.assign(process.env, { ORCH_NO_NOTIFY: "1" });
+  try {
+    const ctx = { lastPoll: null, printed: new Set() };
+    const first = await inHome(h, () => driveOnce(ctx, {}, { by: "cc" }));
+    assert.equal(first.length, 1, "one event handled", JSON.stringify(first));
+    assert.equal(first[0].outcome, "paged", "errored run-done is paged, not silent");
+    assert.equal(escLines(h).length, 1, "one escalation row");
+    assert.match(escLines(h)[0], /worker-error/);
+    const mails = mailTo(mailbox, "ses_holder");
+    assert.equal(mails.length, 1, "holder paged exactly once");
+    assert.match(mails[0].subject, /worker-error/);
+    const second = await inHome(h, () => driveOnce(ctx, {}, { by: "cc" })); // same ctx: printed set suppresses the replay
+    assert.equal(second.length, 0, "no re-handling on the second tick");
+    assert.equal(escLines(h).length, 1, "escalation once across ticks");
+    assert.equal(mailTo(mailbox, "ses_holder").length, 1, "page once across ticks");
+  } finally {
+    for (const k of Object.keys(saved)) {
+      if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k];
+    }
+  }
+});
+
+test("foreign-held errored run-done pages its holder once per run across daemon ticks (sweepForeignErrors)", async () => {
+  const h = home();
+  mkStream(h, "s1");
+  fs.writeFileSync(path.join(sdir(h), "s1.json"), JSON.stringify({
+    name: "s1", repo: "", plan: "", status: "active", held_by: "oc", held_session: "ses_holder",
+    held_at: new Date().toISOString(), written_at: new Date().toISOString(), written_by: "",
+  }));
+  const mailbox = mkMailbox(h);
+  const runDir = path.join(h, "reports", "t1");
+  fs.mkdirSync(runDir, { recursive: true });
+  const out = path.join(runDir, "worker-r1.md");
+  fs.writeFileSync(out, "no commit, no report\n");
+  const tp = path.join(runDir, "ticket.json");
+  fs.writeFileSync(tp, JSON.stringify({ ticket: "t1", worktree: "", branch: "feat/t1", base: "HEAD", mandate: path.join(runDir, "mandate.md"), report: path.join(runDir, "report.md"), max_rounds: 3, senior_trigger: null, repo: "", merge: "ff" }));
+  fs.writeFileSync(path.join(runDir, "mandate.md"), "mandate\n");
+  fs.writeFileSync(path.join(runDir, "report.md"), "report\n");
+  inHome(h, () => {
+    appendEvent("s1", evQ("t1/worker-r1", out, tp));
+    appendEvent("s1", evDone("t1/worker-r1", out, "worker", { outcome: "error", out: "/x/o" }));
+  });
+  const saved = { ...process.env };
+  Object.assign(process.env, { ORCH_NO_NOTIFY: "1" });
+  try {
+    const ctx = { lastPoll: null, printed: new Set() };
+    await inHome(h, () => driveOnce(ctx, {}, { by: "cc" })); // tick 1: sweepForeignErrors pages the holder once
+    await inHome(h, () => driveOnce(ctx, {}, { by: "cc" })); // tick 2: same event still unhandled, must not re-page
+    const mails = mailTo(mailbox, "ses_holder");
+    assert.equal(mails.length, 1, "foreign holder paged once per run, not every tick");
+    assert.match(mails[0].subject, /worker-error/);
+    const esc = escLines(h).filter((l) => /worker-error/.test(l));
+    assert.equal(esc.length, 1, "one escalation row");
+    // the daemon's own harness (by=oc) leaves a stream held by oc to the normal loop
+    assert.equal(inHome(h, () => sweepForeignErrors("oc")).length, 0);
+  } finally {
+    for (const k of Object.keys(saved)) {
+      if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k];
+    }
   }
 });

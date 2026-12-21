@@ -32,7 +32,7 @@ function gitWt(h, name) {
   return spawnSync("git", ["-C", dir, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
 }
 function baseEnv(h, extra = {}) {
-  const e = { ...process.env, ORCH_HOME: h, ORCH_NO_PACE: "1", ORCH_NO_GO_PACE: "1", ORCH_NO_PROCTREE: "1", ORCH_CC_POLL_MS: "50", FAKE_CC_MAX_MS: "60000", FAKE_OC_MAX_MS: "60000", ...extra };
+  const e = { ...process.env, HOME: h, ORCH_HOME: h, ORCH_CODEX_BIN: path.join(HERE, "fixtures", "fake-codex.mjs"), FAKE_CODEX_TEXT: "Test response", ORCH_NO_PACE: "1", ORCH_NO_GO_PACE: "1", ORCH_NO_PROCTREE: "1", ORCH_CC_POLL_MS: "50", FAKE_CC_MAX_MS: "60000", FAKE_OC_MAX_MS: "60000", ...extra };
   delete e.WORKER_SLOTS;
   delete e.ORCH_POOL_PROFILE;
   for (const [k, v] of Object.entries(extra)) v === undefined ? delete e[k] : (e[k] = v);
@@ -71,10 +71,10 @@ test("env > stream > auto precedence, receipt records pool_profile", () => {
   const r2 = ocwStream(h, "w2", ["--role", "worker"]);
   assert.equal(r2.receipt.agent, "worker-nvidia", JSON.stringify(r2.receipt));
   assert.equal(r2.receipt.pool_profile, "opencode");
-  // missing field -> auto -> worker-nvidia
+  // missing field -> auto -> codex-worker
   streamFile(h, "w3");
   const r3 = ocwStream(h, "w3", ["--role", "worker"]);
-  assert.equal(r3.receipt.agent, "worker-nvidia", JSON.stringify(r3.receipt));
+  assert.equal(r3.receipt.agent, "codex-worker", JSON.stringify(r3.receipt));
   assert.equal(r3.receipt.pool_profile, "auto");
 });
 

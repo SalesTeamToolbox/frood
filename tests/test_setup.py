@@ -279,8 +279,8 @@ class TestHookRegistration:
         assert "PostToolUse" in hooks
         assert "Stop" in hooks
 
-    def test_hook_command_uses_absolute_path(self, tmp_path):
-        """Hook command format: cd /abs/path && python .claude/hooks/script.py"""
+    def test_hook_command_uses_portable_prefix(self, tmp_path):
+        """Hook command format: cd "${CLAUDE_PROJECT_DIR:-.}" && python .claude/hooks/script.py"""
         hooks_dir = tmp_path / ".claude" / "hooks"
         _make_hook_file(str(hooks_dir), "myhook.py", ["Stop"])
 
@@ -297,8 +297,11 @@ class TestHookRegistration:
             for h in block.get("hooks", []):
                 all_commands.append(h["command"])
 
-        assert any(str(tmp_path) in cmd for cmd in all_commands), (
-            f"Absolute path not in any command: {all_commands}"
+        expected = 'cd "${CLAUDE_PROJECT_DIR:-.}" && python .claude/hooks/myhook.py'
+        assert expected in all_commands, f"Portable prefix not in any command: {all_commands}"
+        # No absolute project path (and therefore no home path) baked into tracked settings
+        assert not any(str(tmp_path) in cmd for cmd in all_commands), (
+            f"Absolute path baked into command: {all_commands}"
         )
 
     def test_hook_timeout_from_frontmatter(self, tmp_path):

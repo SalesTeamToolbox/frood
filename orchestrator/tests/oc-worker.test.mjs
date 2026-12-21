@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { summarize, acquireSlot, slotDir, prio, args, FOOTER, sleepGapMs, sleepExtensionMs, resumableReason, resumeMessage, READONLY_AGENT_RE } from "../bin/oc-worker.mjs";
+import { summarize, acquireSlot, slotDir, prio, args, FOOTER, sleepGapMs, sleepExtensionMs, resumableReason, resumeMessage, READONLY_AGENT_RE, filterVisionChain } from "../bin/oc-worker.mjs";
 import { workerOutcome } from "../bin/outcome.mjs";
 import { CHAINS } from "../bin/chains.mjs";
 import { installFixtureGuard, fixtureChildren, reapFixtureChildren } from "./fixtures/fixture-guard.mjs";
@@ -168,6 +168,18 @@ test("happy path: saves final message, receipt, events; passes agent, cwd, foote
   for (const f of ["run", "--standalone", "--format", "json", "--auto", "--agent", "critic"]) assert.ok(argv.includes(f), f);
   assert.match(argv[argv.length - 1], /Review the diff\.[\s\S]*RESULT: BLOCKED: question/);
 });
+
+for (const [agent, command, marker] of [["critic", "run", "1"], ["cc-worker", "-p", undefined], ["codex-critic", "exec", undefined]]) {
+  test(`headless OpenCode marker is scoped to standalone launches: ${agent}`, () => {
+    // Use the same recorder for all three CLIs. Only the launch environment matters here.
+    const r = run({ ORCH_HEADLESS_OPENCODE: undefined, ORCH_CLAUDE_BIN: FAKE, ORCH_CODEX_BIN: FAKE },
+      "--agent", agent, "--no-detach", "--resume", "0");
+    const { argv, headless } = JSON.parse(fs.readFileSync(r.argsFile, "utf8"));
+    assert.equal(argv[0], command);
+    assert.equal(argv.includes("--standalone"), command === "run");
+    assert.equal(headless, marker);
+  });
+}
 
 test("--session resumes the same session (revision rounds)", () => {
   const r = run({}, "--session", "ses_round1");
@@ -363,7 +375,7 @@ function spawnRole(dir, ...flags) {
   const argsFile = path.join(dir, "args.json");
   const out = path.join(dir, "out", "worker-r1.md");
   const r = spawnSync(process.execPath, [BIN, "--dir", dir, "--prompt", prompt, "--out", out, ...flags], {
-    env: { ...process.env, OPENCODE_BIN: FAKE, ORCH_NO_PROCTREE: "1", ORCH_HOME: dir, FAKE_OC_ARGS_FILE: argsFile },
+    env: { ...process.env, ORCH_POOL_PROFILE: "opencode", OPENCODE_BIN: FAKE, ORCH_NO_PROCTREE: "1", ORCH_HOME: dir, FAKE_OC_ARGS_FILE: argsFile },
     encoding: "utf8",
   });
   return { ...r, dir, argsFile, out };
@@ -373,14 +385,14 @@ function receiptOf(r) {
   return JSON.parse(r.stdout.trim());
 }
 
-test("--role worker expands to worker-nvidia first (one chain source)", () => {
+test("OpenCode-only --role worker expands to worker-nvidia first (one chain source)", () => {
   const dir = tmp();
   const r = spawnRole(dir, "--role", "worker");
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.equal(receiptOf(r).agent, "worker-nvidia");
   // --role reads CHAINS directly, so this literal pin is what guards the expanded order (the fake
   // opencode harness does not record the --fallback tail).
-  assert.deepEqual(CHAINS.worker, ["worker-nvidia", "worker-qwen4-free", "worker", "worker-free"]);
+  assert.deepEqual(CHAINS.worker, ["worker", "worker-free", "worker-nvidia", "worker-qwen4-free"]);
 });
 
 test("--role worker-strong expands to worker-strong first (unchanged chain)", () => {
@@ -388,7 +400,34 @@ test("--role worker-strong expands to worker-strong first (unchanged chain)", ()
   const r = spawnRole(dir, "--role", "worker-strong");
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.equal(receiptOf(r).agent, "worker-strong");
-  assert.deepEqual(CHAINS["worker-strong"], ["worker-strong", "worker-nvidia", "worker-free"]);
+  assert.deepEqual(CHAINS["worker-strong"], ["worker-strong", "worker-free", "worker-nvidia"]);
+});
+
+test("--vision keeps all three qwen4 agents in their chains (vision contract: nvidia/qwen/qwen4-35b-a3b is vision-capable)", () => {
+  const dir = tmp();
+  CLEAN.push(dir);
+  const savedHome = process.env.ORCH_HOME;
+  process.env.ORCH_HOME = dir;
+  try {
+    const agentsDir = path.join(dir, ".config", "opencode", "agents");
+    fs.mkdirSync(agentsDir, { recursive: true });
+    // All three qwen4 agents pin nvidia/qwen/qwen4-35b-a3b and declare vision: true frontmatter.
+    for (const agent of ["worker-qwen4-free", "critic-qwen4-free", "scout-qwen4-free"]) {
+      fs.writeFileSync(path.join(agentsDir, `${agent}.md`), "---\nmode: subagent\nmodel: nvidia/qwen/qwen4-35b-a3b\nvision: true\n---\n");
+    }
+    const chains = [CHAINS.worker, CHAINS.critic, CHAINS.scout];
+    for (const chain of chains) {
+      const q4 = chain.find((a) => a.endsWith("-qwen4-free"));
+      assert.ok(q4, `chain ${JSON.stringify(chain)} has a qwen4 agent`);
+      const { chain: kept, fallback } = filterVisionChain(chain, { vision: true });
+      assert.equal(fallback, false, `${q4}: --vision must not fall back to the full chain`);
+      assert.ok(kept.includes(q4), `${q4}: survives the --vision filter`);
+      assert.equal(kept.filter((a) => a.endsWith("-qwen4-free")).length, 1, `${q4}: exactly one qwen4 agent kept`);
+    }
+  } finally {
+    if (savedHome === undefined) delete process.env.ORCH_HOME;
+    else process.env.ORCH_HOME = savedHome;
+  }
 });
 
 test("--role with --agent is refused (usage exit 2)", () => {
@@ -1630,7 +1669,7 @@ test("--role worker expansion runs on a clean tree (agent worker-nvidia)", () =>
   const out = path.join(runDir, "worker-r1.md");
   const argsFile = path.join(workdir, "args.json");
   const r = spawnSync(process.execPath, [BIN, "--role", "worker", "--dir", workdir, "--prompt", prompt, "--out", out, "--stream", "m6a"], {
-    env: { ...process.env, OPENCODE_BIN: FAKE, ORCH_NO_PROCTREE: "1", ORCH_HOME: h, FAKE_OC_ARGS_FILE: argsFile },
+    env: { ...process.env, ORCH_POOL_PROFILE: "opencode", OPENCODE_BIN: FAKE, ORCH_NO_PROCTREE: "1", ORCH_HOME: h, FAKE_OC_ARGS_FILE: argsFile },
     encoding: "utf8",
   });
   assert.equal(r.status, 0, r.stdout + r.stderr);
@@ -1802,9 +1841,10 @@ test("origin/-x base: option-like ref refused with exit 10 before any git call",
   assert.deepEqual(eventsOf(sd), [], "no queued event appended");
 });
 
-test("O4: both receipt writes go through atomicWrite", () => {
+test("O4: every receipt write goes through atomicWrite", () => {
   const src = fs.readFileSync(BIN, "utf8");
-  assert.equal((src.match(/atomicWrite\([^\n]*receipt\.json/g) || []).length, 2);
+  // The run receipt, the chain receipt and the codex blocked-before-launch receipt.
+  assert.equal((src.match(/atomicWrite\([^\n]*receipt\.json/g) || []).length, 3);
   assert.ok(!/writeFileSync\([^\n]*receipt\.json/.test(src), "no plain writeFileSync of a receipt");
 });
 
@@ -2197,7 +2237,7 @@ test("done-no-commit (guard): worker ending RESULT: BLOCKED, no commit -> exit u
   assert.equal(receipt.stall, undefined, "no stall on BLOCKED: " + r.stdout);
 });
 
-test("done-no-commit (guard): worker DONE, HEAD unchanged, dirty tree -> exit unchanged, no stall", () => {
+test("done-no-commit (guard): worker DONE, HEAD unchanged, dirty tree -> done-uncommitted, status 5, no critic", () => {
   const repo = tmp(); const artDir = tmp(); CLEAN.push(repo, artDir);
   const head = gitRepo(repo);
   const headBefore = head();
@@ -2213,11 +2253,167 @@ test("done-no-commit (guard): worker DONE, HEAD unchanged, dirty tree -> exit un
     encoding: "utf8",
     timeout: 30000,
   });
-  assert.equal(r.status, 0, "dirty tree clean finish 0: " + r.stdout + r.stderr);
+  assert.equal(r.status, 5, "dirty tree done-with-uncommitted exits 5: " + r.stdout + r.stderr);
   const receipt = JSON.parse(r.stdout.trim());
-  assert.equal(receipt.exit, 0, "exit unchanged on dirty tree: " + r.stdout);
-  assert.equal(receipt.stall, undefined, "no stall on dirty tree: " + r.stdout);
+  assert.equal(receipt.exit, "done-uncommitted", "exit done-uncommitted on dirty tree: " + r.stdout);
+  assert.equal(receipt.stall, "done-uncommitted", "stall done-uncommitted on dirty tree: " + r.stdout);
+  assert.ok(receipt.errors.some((e) => /^done-uncommitted:/.test(e)), "error line names it: " + JSON.stringify(receipt.errors));
+  assert.equal(workerOutcome(receipt), "error", "workerOutcome error: " + r.stdout);
 });
+
+// A fake opencode that creates and switches to its own branch (the worker-nvidia bug) before finishing DONE.
+// `branch` defaults to "feat/switch-test".
+function branchSwitchFake(dir, { branch = "feat/switch-test" } = {}) {
+  const fake = path.join(dir, "fake-branch-switch-oc.mjs");
+  fs.writeFileSync(fake, `#!/usr/bin/env node
+import fs from "node:fs";
+import { spawnSync } from "node:child_process";
+const argv = process.argv.slice(2);
+if (process.env.FAKE_OC_ARGS_FILE) fs.writeFileSync(process.env.FAKE_OC_ARGS_FILE, JSON.stringify({ argv, cwd: process.cwd() }));
+const session = argv[argv.indexOf("--session") + 1] || "ses_branch";
+const ev = (type, part) => process.stdout.write(JSON.stringify({ type, sessionID: session, part: { sessionID: session, messageID: "m", ...part } }) + "\\n");
+// Simulate the bug: the worker creates and switches to its own branch instead of the worktree branch.
+try { spawnSync("git", ["-C", process.cwd(), "checkout", "-b", ${JSON.stringify(branch)}], { stdio: "pipe", encoding: "utf8", timeout: 10000 }); } catch {}
+ev("text", { type: "text", text: ${JSON.stringify("RESULT: DONE\\nswitched branch\n")} });
+ev("step_finish", { type: "step-finish", cost: 0.001 });
+process.exit(0);
+`);
+  return fake;
+}
+
+// A fake opencode that switches to its own branch, commits (moves HEAD), writes a DONE report,
+// then hangs — a timed-out/ stalled writer run whose commit landed on the wrong branch.
+function branchSwitchHangFake(dir, { branch = "feat/switch-test" } = {}) {
+  const fake = path.join(dir, "fake-branch-switch-hang-oc.mjs");
+  fs.writeFileSync(fake, `#!/usr/bin/env node
+import fs from "node:fs";
+import { spawnSync } from "node:child_process";
+const argv = process.argv.slice(2);
+if (process.env.FAKE_OC_ARGS_FILE) fs.writeFileSync(process.env.FAKE_OC_ARGS_FILE, JSON.stringify({ argv, cwd: process.cwd() }));
+const session = argv[argv.indexOf("--session") + 1] || "ses_branch";
+const ev = (type, part) => process.stdout.write(JSON.stringify({ type, sessionID: session, part: { sessionID: session, messageID: "m", ...part } }) + "\\n");
+// Simulate the worker-nvidia bug: switch to its own branch, commit, write a DONE report, then hang.
+try { spawnSync("git", ["-C", process.cwd(), "checkout", "-b", ${JSON.stringify(branch)}], { stdio: "pipe", encoding: "utf8", timeout: 10000 }); } catch {}
+try { fs.writeFileSync(process.cwd() + "/done-work.txt", "done\\n"); spawnSync("git", ["-C", process.cwd(), "add", "done-work.txt"], { stdio: "pipe", encoding: "utf8", timeout: 10000 }); spawnSync("git", ["-C", process.cwd(), "commit", "-m", "work by fake"], { stdio: "pipe", encoding: "utf8", timeout: 10000 }); } catch {}
+const report = process.env.FAKE_OC_REPORT;
+if (report && !fs.existsSync(report)) { try { fs.writeFileSync(report, "RESULT: DONE\\nwork landed\\n"); } catch {} }
+ev("text", { type: "text", text: ${JSON.stringify("RESULT: DONE\\nswitched branch\n")} });
+ev("step_finish", { type: "step-finish", cost: 0.001 });
+setInterval(() => {}, 1000); // hang -> oc-worker times out
+`);
+  return fake;
+}
+
+test("branch switch: writer worker finishes on a different branch than it started -> branch-switched, status 5", () => {
+  const repo = tmp(); const artDir = tmp(); CLEAN.push(repo, artDir);
+  const head = gitRepo(repo);
+  const headBefore = head();
+  const branchBefore = spawnSync("git", ["-C", repo, "rev-parse", "--abbrev-ref", "HEAD"], { encoding: "utf8" }).stdout.trim();
+  const mandate = path.join(artDir, "mandate.md");
+  fs.writeFileSync(mandate, "Do the work.");
+  const out = path.join(artDir, "out", "worker-r1.md");
+  const argsFile = path.join(artDir, "args.json");
+  const fake = branchSwitchFake(artDir);
+  const r = spawnSync(process.execPath, [BIN, "--agent", "worker", "--dir", repo, "--prompt", mandate, "--out", out], {
+    env: { ...process.env, OPENCODE_BIN: fake, ORCH_NO_PROCTREE: "1", ORCH_HOME: artDir, FAKE_OC_ARGS_FILE: argsFile },
+    encoding: "utf8",
+    timeout: 30000,
+  });
+  assert.equal(r.status, 5, "branch switch exits 5: " + r.stdout + r.stderr);
+  const receipt = JSON.parse(r.stdout.trim());
+  assert.equal(receipt.exit, "branch-switched", "exit branch-switched: " + r.stdout);
+  assert.equal(receipt.stall, "branch-switched", "stall branch-switched: " + r.stdout);
+  assert.ok(receipt.errors.some((e) => /^branch-switched:/.test(e)), "error line names it: " + JSON.stringify(receipt.errors));
+  assert.ok(receipt.errors.some((e) => e.includes(branchBefore) && e.includes("feat/switch-test")), "error names both branches: " + JSON.stringify(receipt.errors));
+  assert.equal(workerOutcome(receipt), "error", "workerOutcome error: " + r.stdout);
+  // oc-worker never switches it back: the branch stays feat/switch-test
+  const branchAfter = spawnSync("git", ["-C", repo, "rev-parse", "--abbrev-ref", "HEAD"], { encoding: "utf8" }).stdout.trim();
+  assert.equal(branchAfter, "feat/switch-test", "oc-worker did not switch the branch back: " + branchAfter);
+});
+
+test("branch switch: writer run that switches branch then times out is not landed -> branch-switched", () => {
+  const repo = tmp(); const artDir = tmp(); CLEAN.push(repo, artDir);
+  const head = gitRepo(repo);
+  const branchBefore = spawnSync("git", ["-C", repo, "rev-parse", "--abbrev-ref", "HEAD"], { encoding: "utf8" }).stdout.trim();
+  const mandate = path.join(artDir, "mandate.md");
+  fs.writeFileSync(mandate, "Do the work.");
+  const report = path.join(artDir, "report.md");
+  const out = path.join(artDir, "out", "worker-r1.md");
+  const argsFile = path.join(artDir, "args.json");
+  const fake = branchSwitchHangFake(artDir);
+  const r = spawnSync(process.execPath, [BIN, "--agent", "worker", "--dir", repo, "--prompt", mandate, "--out", out, "--report", report, "--timeout-min", "0.02", "--grace-min", "0", "--resume", "0"], {
+    env: { ...process.env, OPENCODE_BIN: fake, ORCH_NO_PROCTREE: "1", ORCH_HOME: artDir, FAKE_OC_ARGS_FILE: argsFile, FAKE_OC_REPORT: report },
+    encoding: "utf8",
+    timeout: 30000,
+  });
+  assert.equal(r.status, 5, "branch-switch timeout exits 5 (branch-switched): " + r.stdout + r.stderr);
+  const receipt = JSON.parse(r.stdout.trim());
+  assert.equal(receipt.exit, "branch-switched", "exit branch-switched on timed-out branch switch: " + r.stdout);
+  assert.equal(receipt.stall, "branch-switched", "stall branch-switched on timed-out branch switch: " + r.stdout);
+  assert.equal(receipt.landed, undefined, "landed cleared when branch switched: " + r.stdout);
+  assert.equal(workerOutcome(receipt), "error", "workerOutcome error not done: " + r.stdout);
+  // oc-worker never switches it back: the branch stays feat/switch-test
+  const branchAfter = spawnSync("git", ["-C", repo, "rev-parse", "--abbrev-ref", "HEAD"], { encoding: "utf8" }).stdout.trim();
+  assert.equal(branchAfter, "feat/switch-test", "branch left switched: " + branchAfter);
+});
+
+// Two-hop fallback fake: hop 1 (counter file = 1) emits a pool-classifiable stderr line and misbehaves per
+// FAKE_HOP1 ("switch" = new branch + commit, then hang; "nocommit" = leave HEAD unchanged, exit 0); hop 2 commits and is DONE.
+function fenceFallbackFake(dir, counter) {
+  const fake = path.join(dir, "fake-fence-fallback-oc.mjs");
+  fs.writeFileSync(fake, `#!/usr/bin/env node
+import fs from "node:fs";
+import { spawnSync } from "node:child_process";
+const argv = process.argv.slice(2);
+const counter = ${JSON.stringify(counter)};
+const n = (fs.existsSync(counter) ? Number(fs.readFileSync(counter, "utf8")) : 0) + 1;
+fs.writeFileSync(counter, String(n));
+const session = argv[argv.indexOf("--session") + 1] || "ses_fence";
+const ev = (type, part) => process.stdout.write(JSON.stringify({ type, sessionID: session, part: { sessionID: session, messageID: "m", ...part } }) + "\\n");
+const git = (...a) => spawnSync("git", ["-C", process.cwd(), ...a], { stdio: "pipe", encoding: "utf8", timeout: 10000 });
+const commit = () => { fs.writeFileSync(process.cwd() + "/hop" + n + ".txt", "x\\n"); git("add", "hop" + n + ".txt"); git("commit", "-m", "hop " + n); };
+const report = process.env.FAKE_OC_REPORT;
+if (n === 1) {
+  if (process.env.FAKE_HOP1 === "switch") { git("checkout", "-b", "feat/switch-test"); commit(); }
+  process.stderr.write(process.env.FAKE_HOP1_ERR + "\\n");
+  if (report) fs.writeFileSync(report, "RESULT: DONE\\nhop 1\\n");
+  if (process.env.FAKE_HOP1 === "switch") setInterval(() => {}, 1000); // hang -> oc-worker times out
+  else { ev("step_finish", { type: "step-finish", cost: 0.001 }); process.exit(0); } // clean exit, DONE only in --report
+} else {
+  commit();
+  ev("text", { type: "text", text: "RESULT: DONE\\nhop 2 ran\\n" });
+  ev("step_finish", { type: "step-finish", cost: 0.001 });
+  process.exit(0);
+}
+`);
+  return fake;
+}
+
+for (const [label, hop1, err, expectExit] of [
+  ["branch-switched", "switch", "OAuth token has expired", "branch-switched"],
+  ["done-no-commit", "nocommit", "429 Too Many Requests - quota exceeded", "done-no-commit"],
+]) {
+  test(`--fallback: a ${label} fence exit with a pool-classifiable stderr is not re-pooled to hop 2`, () => {
+    const repo = tmp(); const artDir = tmp(); CLEAN.push(repo, artDir);
+    gitRepo(repo);
+    const mandate = path.join(artDir, "mandate.md");
+    fs.writeFileSync(mandate, "Do the work.");
+    const report = path.join(artDir, "report.md");
+    const out = path.join(artDir, "out", "worker-r1.md");
+    const counter = path.join(artDir, "counter");
+    const fake = fenceFallbackFake(artDir, counter);
+    const r = spawnSync(process.execPath, [BIN, "--agent", "worker", "--fallback", "worker-free", "--dir", repo, "--prompt", mandate, "--out", out, "--report", report, "--timeout-min", "0.02", "--grace-min", "0", "--resume", "0"], {
+      env: { ...process.env, OPENCODE_BIN: fake, ORCH_NO_PROCTREE: "1", ORCH_HOME: artDir, FAKE_OC_REPORT: report, FAKE_HOP1: hop1, FAKE_HOP1_ERR: err },
+      encoding: "utf8",
+      timeout: 60000,
+    });
+    assert.equal(r.status, 5, "fence exit status 5: " + r.stdout + r.stderr);
+    const receipt = JSON.parse(r.stdout.trim());
+    assert.equal(receipt.exit, expectExit, "hop 1 fence receipt returned: " + r.stdout);
+    assert.equal(workerOutcome(receipt), "error", "workerOutcome error: " + r.stdout);
+    assert.equal(fs.readFileSync(counter, "utf8"), "1", "hop 2 never ran");
+  });
+}
 
 // ── grace (worker-done-detection) ──────────────────────────────────────────
 

@@ -143,29 +143,49 @@ test("withKaggleAgent: worker head, critic second, down/other roles untouched", 
 });
 
 test("ensureKaggleUp: queued version is waited on, not re-pushed", async () => {
-  const calls = [];
-  let probes = 0;
-  const r = await ensureKaggleUp({
-    slot: "qwen", pollMs: 1, timeoutMs: 5000,
-    probeImpl: async () => (++probes >= 3 ? { up: true, why: "health ok", base: "http://kaggle-qwen:8080" } : { up: false, why: "down", base: "http://kaggle-qwen:8080" }),
-    execImpl: async (cmd, a) => { calls.push(a); return { code: 0, out: 'kaggle-qwen has status "KernelWorkerStatus.QUEUED"' }; },
-  });
-  assert.equal(r.up, true);
-  assert.equal(r.started, false);
-  assert.deepEqual(calls, [["status", "qwen"]], "no kq start while queued");
+  // Hermetic kqPath under the test's own temp dir: the scratch ORCH_HOME pinned
+  // by run-tmp.mjs has no projects/kaggle/bin/kq, so the default kaggleKqPath()
+  // would report "kq not found". Create a scratch kq file and pass it explicitly.
+  const kqDir = fs.mkdtempSync(path.join(os.tmpdir(), "kaggle-probe-kq-"));
+  const kqPath = path.join(kqDir, "kq");
+  fs.writeFileSync(kqPath, "");
+  try {
+    const calls = [];
+    let probes = 0;
+    const r = await ensureKaggleUp({
+      slot: "qwen", pollMs: 1, timeoutMs: 5000, kqPath,
+      probeImpl: async () => (++probes >= 3 ? { up: true, why: "health ok", base: "http://kaggle-qwen:8080" } : { up: false, why: "down", base: "http://kaggle-qwen:8080" }),
+      execImpl: async (cmd, a) => { calls.push(a); return { code: 0, out: 'kaggle-qwen has status "KernelWorkerStatus.QUEUED"' }; },
+    });
+    assert.equal(r.up, true);
+    assert.equal(r.started, false);
+    assert.deepEqual(calls, [["status", "qwen"]], "no kq start while queued");
+  } finally {
+    fs.rmSync(kqDir, { recursive: true, force: true });
+  }
 });
 
 test("ensureKaggleUp: terminal status pushes kq start <slot> <model>, then waits for health", async () => {
-  const calls = [];
-  let probes = 0;
-  const r = await ensureKaggleUp({
-    slot: undefined, model: "kaggle/qwen3.8-27b", pollMs: 1, timeoutMs: 5000, env: {},
-    probeImpl: async () => (++probes >= 2 ? { up: true, why: "health ok", base: "http://kaggle-qwen:8080" } : { up: false, why: "down", base: "http://kaggle-qwen:8080" }),
-    execImpl: async (cmd, a) => { calls.push(a); return { code: 0, out: a[0] === "status" ? 'KernelWorkerStatus.COMPLETE' : "Pushed" }; },
-  });
-  assert.equal(r.up, true);
-  assert.equal(r.started, true);
-  assert.deepEqual(calls, [["status", "qwen"], ["start", "qwen", "qwen3.8-27b"]], "default slot qwen, provider stripped from the model");
+  // Hermetic kqPath under the test's own temp dir: the scratch ORCH_HOME pinned
+  // by run-tmp.mjs has no projects/kaggle/bin/kq, so the default kaggleKqPath()
+  // would report "kq not found". Create a scratch kq file and pass it explicitly.
+  const kqDir = fs.mkdtempSync(path.join(os.tmpdir(), "kaggle-probe-kq-"));
+  const kqPath = path.join(kqDir, "kq");
+  fs.writeFileSync(kqPath, "");
+  try {
+    const calls = [];
+    let probes = 0;
+    const r = await ensureKaggleUp({
+      slot: undefined, model: "kaggle/qwen3.8-27b", pollMs: 1, timeoutMs: 5000, env: {}, kqPath,
+      probeImpl: async () => (++probes >= 2 ? { up: true, why: "health ok", base: "http://kaggle-qwen:8080" } : { up: false, why: "down", base: "http://kaggle-qwen:8080" }),
+      execImpl: async (cmd, a) => { calls.push(a); return { code: 0, out: a[0] === "status" ? 'KernelWorkerStatus.COMPLETE' : "Pushed" }; },
+    });
+    assert.equal(r.up, true);
+    assert.equal(r.started, true);
+    assert.deepEqual(calls, [["status", "qwen"], ["start", "qwen", "qwen3.8-27b"]], "default slot qwen, provider stripped from the model");
+  } finally {
+    fs.rmSync(kqDir, { recursive: true, force: true });
+  }
 });
 
 test("ensureKaggleUp: missing kq is a down result, never a throw", async () => {
@@ -188,7 +208,7 @@ function fixtureHome() {
 }
 const runWorker = (h, extra, env) => new Promise((resolve) => {
   const child = spawn(process.execPath, [BIN, "--dir", h, "--prompt", path.join(h, "mandate.md"), "--out", path.join(h, "out", "r.md"), ...extra], {
-    env: { ...process.env, OPENCODE_BIN: FAKE, ORCH_NO_PROCTREE: "1", ORCH_HOME: h, ...env }, stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, OPENCODE_BIN: FAKE, ORCH_NO_PROCTREE: "1", HOME: h, ORCH_HOME: h, ORCH_POOL_PROFILE: "opencode", ...env }, stdio: ["ignore", "pipe", "pipe"],
   });
   let out = "", err = "";
   child.stdout.on("data", (d) => (out += d)); child.stderr.on("data", (d) => (err += d));
@@ -237,7 +257,7 @@ test("oc-worker: box up -> the kaggle agent runs with the named model", async ()
   } finally { srv.close(); fs.rmSync(h, { recursive: true, force: true }); }
 });
 
-test("oc-worker: --role worker routes to kaggle first when the box probes up", async () => {
+test("oc-worker: OpenCode-only --role worker routes to kaggle first when the box probes up", async () => {
   const h = fixtureHome();
   const { srv, url } = await serve((q, r) => { r.statusCode = 200; r.end("{}"); });
   try {
@@ -250,7 +270,7 @@ test("oc-worker: --role worker routes to kaggle first when the box probes up", a
   } finally { srv.close(); fs.rmSync(h, { recursive: true, force: true }); }
 });
 
-test("oc-worker: --role worker with the box down keeps today's chain", async () => {
+test("oc-worker: OpenCode-only --role worker with the box down keeps today's chain", async () => {
   const h = fixtureHome();
   const port = await closedPort();
   try {
@@ -310,7 +330,7 @@ test("router-health: lists the kaggle box as down (note + json), roles untouched
   } finally { fs.rmSync(h, { recursive: true, force: true }); }
 });
 
-test("router-health: box up -> worker heads kaggle, critic gets kaggle second, routed reported", async () => {
+test("router-health: box up -> subscriptions precede kaggle, routed reported", async () => {
   const h = fs.mkdtempSync(path.join(os.tmpdir(), "kaggle-rh-up-"));
   const { srv, url } = await serve((q, r) => { r.statusCode = 200; r.end("{}"); });
   try {
@@ -325,7 +345,7 @@ test("router-health: box up -> worker heads kaggle, critic gets kaggle second, r
     fs.writeFileSync(af, "");
     const out = await new Promise((resolve, reject) => {
       const child = spawn(process.execPath, [path.join(HERE, "..", "bin", "router-health.mjs"), "--models-file", mf, "--auth-file", af, "--json"], {
-        env: { ...process.env, ORCH_HOME: h, OPENCODE_DB: path.join(h, "oc.db"), ORCH_KAGGLE_URL: url, ORCH_KAGGLE_PROBE_MS: "1000" }, stdio: ["ignore", "pipe", "pipe"],
+        env: { ...process.env, HOME: h, ORCH_HOME: h, OPENCODE_DB: path.join(h, "oc.db"), ORCH_KAGGLE_URL: url, ORCH_KAGGLE_PROBE_MS: "1000" }, stdio: ["ignore", "pipe", "pipe"],
       });
       let stdout = "", stderr = "";
       child.stdout.on("data", (d) => (stdout += d)); child.stderr.on("data", (d) => (stderr += d));
@@ -337,9 +357,9 @@ test("router-health: box up -> worker heads kaggle, critic gets kaggle second, r
     assert.equal(rep.kaggle.up, true);
     assert.equal(rep.kaggle.routed.worker, "worker-kaggle");
     assert.equal(rep.kaggle.routed.critic, "critic-kaggle");
-    assert.equal(rep.roles.worker.chain[0].agent, "worker-kaggle");
-    assert.equal(rep.roles.worker.use, "worker-kaggle");
-    assert.equal(rep.roles.critic.chain[1].agent, "critic-kaggle");
+    assert.equal(rep.roles.worker.chain[2].agent, "worker-kaggle");
+    assert.equal(rep.roles.worker.use, "codex-worker");
+    assert.equal(rep.roles.critic.chain[2].agent, "critic-kaggle");
     assert.ok(rep.notes.some((n) => /kaggle box: up/.test(n) && /routed dynamically/.test(n)));
   } finally { srv.close(); fs.rmSync(h, { recursive: true, force: true }); }
 });

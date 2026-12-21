@@ -98,6 +98,18 @@ test("orphaned: held with a session -> its peer-mail last_seen decides", () => {
   });
 });
 
+test("orphaned: a hook-registered holder reads live (fresh peers.last_seen, no tool use behind it)", () => {
+  const h = mkdtemp();
+  // hooks/peer-mail-session-id.js upserts the peers row at SessionStart and refreshes last_seen on
+  // UserPromptSubmit, so a fresh row with no peer-mail tool use behind it still counts as live.
+  mkPeers(h, { "hook-sess": 5 });
+  mkStream(h, "s", { ageMin: 300, held_by: "cc", held_session: "hook-sess", held_at: iso(300) });
+  withHome(h, {}, () => {
+    escalate("s");
+    assert.equal(streamOrphaned("s").orphaned, false, "hook-refreshed last_seen keeps the holder live");
+  });
+});
+
 test("orphaned: ORCH_ORPHAN_MIN moves the threshold", () => {
   const h = mkdtemp();
   mkPeers(h, { sess: 30 });

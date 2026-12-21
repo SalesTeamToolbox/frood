@@ -43,7 +43,8 @@ export { resolveDesktopSessionId, resolveDesktopSessionTitle };
 import { orchRoot, opencodeDb } from "./learn/paths.mjs";
 import { dbQuery } from "./learn/sqlite.mjs";
 import { readOpenCodeSession, sessionFirstMessageAtOrAfter, sessionToolParts } from "./learn/oc.mjs";
-import { readDeskDaemonLogs, readStreamEscalations } from "./learn/desk.mjs";
+import { readDeskDaemonLogs, readStreamEscalations, readResolvedAckKeys } from "./learn/desk.mjs";
+import { readPeerMailMessages, peerLatencyAndInbox } from "./learn/peer.mjs";
 import { readStreamState, readStreamEvents, readStreamHandoffs } from "./learn/stream.mjs";
 import { readWorkerReceipts } from "./learn/receipts.mjs";
 import { streamBoardIntegrityFindings } from "./learn/board.mjs";
@@ -1256,13 +1257,14 @@ function analyzeCommunicationPatterns(stream, args) {
   const handoff = readStreamHandoffs(args.stream);
   const peerMailEvents = readPeerMailEvents();
 
-  // Peer-mail latency analysis -> peer-mail lens
-  if (peerMailEvents.length > 0) {
-    const latencies = peerMailEvents
-      .filter(e => e.latency_ms)
-      .map(e => e.latency_ms)
-      .sort((a, b) => a - b);
+  // Peer-mail latency + inbox state -> peer-mail lens.
+  // Derive send->ack latency from message timestamps; fall back to unread/read-unacked
+  // counts when latency cannot be derived (today's events carry no usable latency_ms).
+  const peerMessages = readPeerMailMessages();
+  if (peerMessages && peerMessages.length > 0) {
+    const { latencies, unread, readUnacked, acked } = peerLatencyAndInbox(peerMessages);
     if (latencies.length > 0) {
+      latencies.sort((a, b) => a - b);
       const median = latencies[Math.floor(latencies.length / 2)];
       const p95 = latencies[Math.floor(latencies.length * 0.95)];
       findings.push({
@@ -1270,9 +1272,20 @@ function analyzeCommunicationPatterns(stream, args) {
         focus: "message latency",
         lens: "peer-mail",
         status: "analyzed",
-        detail: `peer-mail round-trip latency: median ${median}ms, p95 ${p95}ms across ${latencies.length} messages.`,
+        detail: `peer-mail round-trip latency: median ${median}ms, p95 ${p95}ms across ${latencies.length} message(s).`,
         recommendation: "Add async batching for non-critical notifications; reserve synchronous path for escalations.",
-        evidence: [".config/orchestrator/peer-mail/*.jsonl"],
+        evidence: [".config/orchestrator/peer-mail/mailbox.db"],
+        source: "session-data",
+      });
+    } else {
+      findings.push({
+        area: "peer-mail",
+        focus: "message latency",
+        lens: "peer-mail",
+        status: "analyzed",
+        detail: `peer-mail latency could not be derived from send/ack timestamps for ${peerMessages.length} message(s); inbox state: ${unread} unread, ${readUnacked} read-not-acked, ${acked} acked.`,
+        recommendation: "Record an ack timestamp on peer-mail messages so send->ack round-trip latency can be measured; meanwhile the inbox backlog is visible above.",
+        evidence: [".config/orchestrator/peer-mail/mailbox.db"],
         source: "session-data",
       });
     }
@@ -1392,6 +1405,7 @@ function analyzeCommunicationPatterns(stream, args) {
 function analyzeErrorHandlingPatterns(stream, args) {
   const findings = [];
   const escalations = readStreamEscalations(args.stream);
+  const resolved = readResolvedAckKeys(args.stream);
   const count = (p) => escalations.filter(e => String(e.reason ?? "").includes(p)).length;
 
   // Desk daemon escalations on THIS stream, by kind
@@ -1421,6 +1435,37 @@ function analyzeErrorHandlingPatterns(stream, args) {
         source: "session-data",
       });
     }
+  }
+
+  // Unresolved escalations (no resolved ack) classified by key prefix: verdict:, run:, queue-.
+  // The oldest open key's age flags a stalled verdict or board phase.
+  const PREFIX_RE = /^(verdict:|run:|queue-)/;
+  const byPrefix = new Map();
+  const unresolved = escalations.filter((e) => !resolved.has(e.key));
+  for (const e of unresolved) {
+    const m = PREFIX_RE.exec(String(e.key ?? ""));
+    const prefix = m ? m[1] : "other";
+    if (!byPrefix.has(prefix)) byPrefix.set(prefix, []);
+    byPrefix.get(prefix).push(e);
+  }
+  if (unresolved.length > 0) {
+    const now = Date.now();
+    const oldest = Math.min(...unresolved.map((e) => {
+      const t = Date.parse(e.at);
+      return Number.isFinite(t) ? t : now;
+    }));
+    const oldestMin = Math.floor((now - oldest) / 60_000);
+    const parts = [...byPrefix.entries()].map(([prefix, es]) => `${prefix}: ${es.length}`);
+    findings.push({
+      area: "desk-operations",
+      focus: "unresolved desk escalations",
+      lens: "error-propagation",
+      status: "analyzed",
+      detail: `${unresolved.length} unresolved desk escalation(s) on stream "${args.stream}" — oldest open ${oldestMin} m ago; by key prefix: ${parts.join(", ")}.`,
+      recommendation: "Resolve or re-run the oldest open escalation; an unresolved verdict key past its grace means the board phase has not completed.",
+      evidence: [".config/orchestrator/desk-daemon/escalations.jsonl"],
+      source: "session-data",
+    });
   }
 
   // Worker receipt analysis -> retry-recovery lens

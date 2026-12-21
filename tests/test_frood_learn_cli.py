@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import socket
+import sqlite3
 import subprocess
 import uuid
 from pathlib import Path
@@ -61,9 +62,38 @@ def fixture_home(tmp_path):
             {"name": "fx", "status": "active", "waiting": "", "next": "2020-01-01T00:00:00Z"}
         )
     )
-    (orch / "peer-mail" / "m.jsonl").write_text(
-        "\n".join(json.dumps({"latency_ms": ms}) for ms in (100, 200, 300)) + "\n"
-    )
+    mailbox = home / ".local" / "share" / "opencode-peer-mail"
+    mailbox.mkdir(parents=True)
+    db = sqlite3.connect(mailbox / "mailbox.db")
+    try:
+        db.executescript(
+            """
+            CREATE TABLE messages (
+              id TEXT PRIMARY KEY, ts INTEGER NOT NULL, from_session TEXT NOT NULL,
+              from_title TEXT NOT NULL DEFAULT '', from_branch TEXT NOT NULL DEFAULT '',
+              to_session TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL,
+              status TEXT NOT NULL DEFAULT 'unread', expires_at INTEGER NOT NULL
+            );
+            CREATE TABLE peers (
+              session_id TEXT PRIMARY KEY, harness TEXT NOT NULL DEFAULT 'claude',
+              title TEXT NOT NULL DEFAULT '', directory TEXT NOT NULL DEFAULT '',
+              branch TEXT NOT NULL DEFAULT '', first_seen INTEGER NOT NULL,
+              last_seen INTEGER NOT NULL
+            );
+            """
+        )
+        db.executemany(
+            "INSERT INTO messages (id, ts, from_session, to_session, subject, body, status, expires_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("m1", 1000, "desk-daemon", "owner", "s", "b", "unread", 9999999999),
+                ("m2", 2000, "desk-daemon", "owner", "s", "b", "read", 9999999999),
+                ("m3", 3000, "desk-daemon", "owner", "s", "b", "acked", 9999999999),
+            ],
+        )
+        db.commit()
+    finally:
+        db.close()
     proj = home / "proj"
     rep = proj / ".opencode" / "reports" / "fx"
     rep.mkdir(parents=True)
@@ -122,8 +152,9 @@ def test_phase1_findings_reflect_fixture(fixture_home):
     home, proj = fixture_home
     rep = _report(home, proj, 1)
     details = {f["focus"]: f for f in rep["findings"]}
-    assert "median 200ms" in details["message latency"]["detail"]
-    assert "across 3 messages" in details["message latency"]["detail"]
+    lat = details["message latency"]
+    assert "3 message(s)" in lat["detail"]
+    assert "1 unread, 1 read-not-acked, 1 acked" in lat["detail"]
     assert "4 desk daemon log line" in details["desk daemon stability"]["detail"]
     assert "2 critic round file" in details["worker-critic round efficiency"]["detail"]
     # No unmeasured claim is labelled as session data.

@@ -684,8 +684,10 @@ export function createSupervisor(ctx: CtxLike, opts: {
     const poll = globalThis.setInterval(() => void reconcile().catch(() => {}), 30_000);
     disposables.push({ dispose: () => globalThis.clearInterval(poll) });
 
-    const watchdog = startWatchdog();
-    disposables.push(watchdog);
+    // oc-worker owns idle detection for its standalone server, including suite-lock waits.
+    if (process.env.ORCH_HEADLESS_OPENCODE !== "1") {
+      disposables.push(startWatchdog());
+    }
 
     return async (): Promise<void> => {
       // Dispose actual registration objects on unload; no stacked handlers.

@@ -264,6 +264,38 @@ snapshots available to the deterministic desk tick — it does not create data w
    Mandate, the board ticket, the plan file and the stream, so the next session's `/frood-next <stream>` finds it.
    Never hand-write a ticket JSON under `.opencode/board/tickets/` — that is the case `/frood-next` cannot see.
 
+### Dispatch and landing checks
+
+- **Before pinning a pool**, compare its newest real receipt with the pool mark. A cooldown can expire
+  while quota is still exhausted. If authorized, run `router-health.mjs --probe`.
+  Confirm a successful response for that model. A skipped probe leaves recovery unverified.
+  Otherwise pick a healthy pool. See /frood-ticket for long runs and /frood-desk for silent streams.
+- **Need one agent?** `ticket-start.mjs` accepts a role and expands its chain. For an owner-approved
+  OpenCode pin, first check dispatch overlap, capacity, EGM, the queue and live runs. Register the stream and
+  claim it as yourself. Fetch the base, create the ticket worktree from the fresh base and link the
+  shared `.venv` if needed. Claim the board ticket with the real executor, then write the run directory's
+  `ticket.json` once as in §4. Use absolute paths and a fresh output file beside `ticket.json`.
+  `node {{ORCH_REPO}}/bin/oc-worker.mjs --agent <name> --dir <tree> --prompt <mandate> --report <report> --out <out> --stream <stream> --ticket <id> --owner <session> --detach`
+- **Before estimating ship time**, match every required gate argv and exit 0 in the board record
+  to the exact ticket HEAD. Inspect `.opencode/board/tickets/<id>.gate-<N>.log` for failures.
+  Reproduce failures on the base. Land a prerequisite or get owner approval to amend scope for a small
+  fix. A known base failure still blocks boarding. If the tree is dirty, check `git status --short`
+  for `orchestrator/undefined/.config/orchestrator/session-pressure.json`. Verify the source of each
+  generated file before removing it. Preserve unrelated edits and rerun the gate on a clean tree.
+- **Before signing**, check the effective board verdict and scope. For free reviews run
+  `verdict-gate.mjs <findings.md> --free`. `APPROVED_FREE` alone cannot board. Obtain a paid critic,
+  paid senior or human signoff on the same SHA. Check senior requirements separately.
+  For human signoff, batch final ticket IDs and full SHAs for explicit owner approval. Verify the
+  worktree HEAD matches the approved SHA immediately before running `board.mjs signoff <id> --by human`.
+  This records that HEAD and satisfies the senior requirement at that SHA.
+  Record the approver, message reference, scope and SHA in the report. Silence or permission
+  to continue work grants no signoff. A changed head needs fresh review, gates and any human approval.
+- **After shipping**, check the branch and HEAD in the canonical checkout. A new `oc-worker.mjs`
+  reads `chains.mjs` beside the invoked script. Switching that checkout can change role order before
+  reinstall. Check installed agent definitions separately, including for explicit pins.
+  Install only from the canonical checkout on current main. Verify managed headers point there.
+  Use a scratch `ORCH_HOME` for any installer test elsewhere.
+
 ### Dispatch in parallel
 
 When the plan has several tickets on the board, find out which may run at once before starting any:
@@ -484,8 +516,10 @@ inspection via `show --all-repos` is allowed; `list`/`list --json` keep the glob
   (progress write) must pass `--session <id>` with the same id as the claim; a different id or no `--session`
   releases the claim (the stream reads pending again). Exit 3 (another harness took the stream over) or exit 4
   (another live session holds it) → stop at once with a **NEEDS YOU** card naming the holder. Never act on it,
-  never take it back silently. Exit 7 means the stream belongs to another repo — cross-repo work goes to
-  `/frood-ticket <repo> <task>`, then stop. Repo scope is on by default (`repo_scoped_streams`); the off switch is
+  never take it back silently. Exit 6 means the stream's board ticket is worked by another live session (its
+  `working` ticket's owner/session is live, only with `--session`): stop with a **NEEDS YOU** card naming the
+  holder — `handoff.mjs claim --stream <n> --takeover` takes it over, or leave it to the holder and stop. Exit 7
+  means the stream belongs to another repo — cross-repo work goes to `/frood-ticket <repo> <task>`, then stop. Repo scope is on by default (`repo_scoped_streams`); the off switch is
   `node {{ORCH_REPO}}/bin/settings.mjs set repo_scoped_streams false`, which restores today's global behaviour.
 <!-- cc-only -->
 - **One level only** (desktop app): if `get_session self` shows `parentSessionId`, this session was started by a
@@ -777,5 +811,5 @@ launched by `oc-worker` need no peer-mail: the orchestrator reads their report f
 
 Taking a stream from the other harness is `/frood-next <n>` plus the owner's yes; giving it back is `/frood-handback <n>`.
 
-If Claude Code is unavailable, run this same command from OpenCode: Go Muse
+If Claude Code is unavailable, run this same command from OpenCode: Go MiMo
 orchestrates, OpenCode `worker`/`critic`/`senior` agents fill every role.

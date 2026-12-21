@@ -77,7 +77,21 @@ export function gate(text, { free = false } = {}) {
     "iu"
   );
   const lines = t.split("\n");
-  const start = lines.findIndex((l) => /^\s*\**BLAST RADIUS:?\**/i.test(l));
+  // BLAST RADIUS heading: the uppercase `BLAST RADIUS` line wins, so a reviewer's
+  // prose "Blast radius: …" (mixed case) above the real heading can no longer
+  // shadow it and gate a valid reply INVALID. Otherwise fall back to the first
+  // case-insensitive match after the VERDICT line — prose before the verdict never
+  // matches, and prose between verdict and heading still loses to the uppercase
+  // heading. Replies without prose are unchanged.
+  const HEADING_RE = /^\s*\**BLAST RADIUS:?\**/;          // case-sensitive uppercase
+  const PROSE_RE = /^\s*\**BLAST RADIUS:?\**/i;            // case-insensitive fallback
+  const VERDICT_LINE = /^\s*VERDICT:/i;
+  let start = lines.findIndex((l) => HEADING_RE.test(l));
+  if (start < 0) {
+    const verdictAt = lines.findIndex((l) => VERDICT_LINE.test(l));
+    const scanFrom = verdictAt >= 0 ? verdictAt + 1 : 0;
+    start = lines.findIndex((l, i) => i >= scanFrom && PROSE_RE.test(l));
+  }
   const entries = [];
   if (start >= 0) {
     for (let i = start + 1; i < lines.length; i++) {
@@ -198,9 +212,13 @@ export function gate(text, { free = false } = {}) {
   // open finding, exactly as today; in particular a line without a prior-finding reference is never
   // exempted, even if it contains "fixed". `RESOLVED:` section lines are not numbered, so the majors
   // regex already skips them.
-  // MAJOR is the single numbered-[blocker]/[major] pattern; MAJOR_LINE and MAJOR_TAG used to be two
-  // copies differing only in capture group, which let them drift. One constant keeps them in sync.
-  const MAJOR = /^\s*\d+\.\s*\[(?:blocker|major)\]/i;
+  // MAJOR matches a numbered/bulleted [blocker]/[major] finding in any accepted form:
+  // `1. [major]`, `1. **[major]**`, `- [major]`, `1) [major]` (and blocker equivalents).
+  // MAJOR_LINE and MAJOR_TAG used to be two copies differing only in capture group, which
+  // let them drift. One constant keeps them in sync. The leading decoration run (number or
+  // bullet plus optional emphasis around the tag) is consumed, so `l.replace(MAJOR, "")`
+  // in isResolved*/isResolvedRecap starts at the finding text.
+  const MAJOR = /^\s*(?:\d+[.)]|[-*+])\s*(?:\*\*|\*|_)?\[(?:blocker|major)\](?:\*\*|\*|_)?/i;
   const PRIOR_REF = /\br\d+\s*(?:finding\s+\d+|#\s*\d+)/i;
   const DONE_WORD = /\b(?:FIXED|RESOLVED)\b/;
   const NEGATION = /not\s+(?:fixed|resolved)|\bunfixed\b|\bunresolved\b|\bstill\s+open\b|\bremains\b|\bleft\s+open\b|\bregress(?:ed|ion)\b|\bpartially\b/i;
@@ -218,7 +236,7 @@ export function gate(text, { free = false } = {}) {
   // live here. `regress*`/`reopen*` match regressed/reopened etc. `only`/`except`/`remaining` reopen a
   // fixed-marked line too (`fixed. Only on the read path`, `fixed, except on Windows`, `resolved.
   // Remaining: the upload path`).
-  const AFTER_MARKER_NEG = /\bbut\b|\bhowever\b|\bnot\b|\bonly\b|\bexcept\b|\bremaining\b|\bunfixed\b|\bunresolved\b|\bregress\w*|\breopen\w*|\bbroken\b|\bstill\s+(?:open|fails|failing|broken|crashes)\b/i;
+  const AFTER_MARKER_NEG = /\bbut\b|\bhowever\b|\bnot\b|\bonly\b|\bexcept\b|\bremaining\b|\bremains\b|\bunfixed\b|\bunresolved\b|\bmissing\b|\buntouched\b|\bincomplete\b|\bregress\w*|\breopen\w*|\bbroken\b|\bstill\s+(?:open|fails|failing|broken|crashes)\b/i;
   const isResolvedFixedMarked = (l) => {
     const stripped = l.replace(/`[^`]*`/g, ""); // (a) code spans never count as negation
     if (NEGATION.test(stripped)) return false; // (c) whole line: existing negations

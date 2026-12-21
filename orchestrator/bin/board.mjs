@@ -286,6 +286,8 @@ const ADAPTER_RULES = [
   ["base", (v) => isStr(v) && v !== "", "a non-empty string"],
   ["branch_prefix", isStr, "a string"],
   ["gates", (v) => isArr(v) && v.length > 0 && v.every(isArgv), "a non-empty array of argv arrays"],
+  ["test_suffixes", (v) => v === undefined || (isArr(v) && v.length > 0 && v.every((s) => isStr(s) && s !== "")),
+    "a non-empty array of non-empty strings (optional)"],
   ["egm_paths", isGlobs, "an array of globs"],
   ["guarded_paths", isGlobs, "an array of globs"],
   ["stale_minutes", (v) => typeof v === "number" && v > 0, "a positive number"],
@@ -428,9 +430,9 @@ function resolvedModel(agent, raw) {
 }
 function criticFree(agent, rawModel) {
   const a = isStr(agent) ? agent : "";
-  // A cc-* agent (headless Claude Code) is paid before any lookup: it has no OpenCode pin, so an empty or
+  // A subscription agent is paid before any lookup: it has no OpenCode pin, so an empty or
   // "(agent default)" model would resolve to nothing and count as free.
-  if (/^cc-/.test(a)) {
+  if (/^(cc|codex)-/.test(a)) {
     const m = isStr(rawModel) && rawModel && rawModel !== "(agent default)" ? rawModel : null;
     return { free: false, model: m, free_source: `agent:${a}` };
   }
@@ -439,6 +441,78 @@ function criticFree(agent, rawModel) {
   if (!model) return { free: true, model: isStr(rawModel) ? rawModel : null, free_source: "unknown" };
   const free = (model.startsWith("opencode/") && model.endsWith("-free")) || isPolicyFree(model); // owner-allowlisted free-only provider model
   return { free, model, free_source: `model:${model}` };
+}
+// A completed receipt records a provider-qualified model. Resolved defaults,
+// aliases and Codex thread metadata are useful for reporting only.
+function exactProvider(model) {
+  return isStr(model) && /^[a-z0-9][a-z0-9.-]*\/[^\s/]+(?:\/[^\s/]+)*$/.test(model) ? model.split("/")[0] : null;
+}
+
+function receiptProvider(cr) {
+  const provider = exactProvider(cr.model);
+  if (!provider || cr.exit !== 0 || cr.partial !== false || !isStr(cr.session) || !cr.session.trim() ||
+      !isStr(cr.agent) || !AGENT_RE.test(cr.agent) || !/^critic(?:-|$)/.test(cr.agent) ||
+      (Object.hasOwn(cr, "role") && cr.role !== "critic") ||
+      (Object.hasOwn(cr, "harness") && cr.harness !== "opencode") ||
+      !isArr(cr.errors) || cr.errors.length || cr.readonly_violation || (Object.hasOwn(cr, "status") && cr.status !== 0) ||
+      cr.verdict !== "VERDICT: APPROVED" || cr.first_line !== cr.verdict) return null;
+  // sessionTree records the root at depth zero. Children can use other models.
+  const identities = [cr];
+  if (cr.tree != null) {
+    const sessions = cr.tree.sessions;
+    if (!isArr(sessions)) return null;
+    if (sessions.length) {
+      const roots = sessions.filter(s => s?.depth === 0 || s?.id === cr.session);
+      if (roots.length !== 1) return null;
+      const [root] = roots;
+      if (root.depth !== 0 || root.id !== cr.session || (root.model != null && root.model !== cr.model)) return null;
+      identities.push(root);
+    }
+  }
+  const id = cr.model.slice(provider.length + 1);
+  for (const identity of identities) {
+    for (const key of ["provider", "providerID", "providerId", "provider_id"]) {
+      if (Object.hasOwn(identity, key) && identity[key] !== provider) return null;
+    }
+    for (const key of ["modelID", "modelId", "model_id"]) {
+      if (Object.hasOwn(identity, key) && identity[key] !== id && identity[key] !== cr.model) return null;
+    }
+  }
+  return provider;
+}
+
+// The registry ships with the board. Never select it via caller environment.
+// Reject malformed rows and duplicate observations instead of picking by order.
+function hasCriticEvidence(t, sig) {
+  const round = t.rounds.findLast(r => r.counted === true);
+  const review = round?.critic;
+  if (review?.source !== "receipt" || typeof sig.free !== "boolean" ||
+      !review.receipt_sha256 || review.receipt_sha256 !== sig.receipt_sha256 ||
+      round.reviewed_sha !== sig.reviewed_sha || review.model !== sig.model || review.provider !== sig.provider ||
+      review.free !== sig.free || review.critic_verdict !== "APPROVED" ||
+      review.effective !== (sig.free ? "APPROVED_FREE" : "APPROVED")) return false;
+  // A receipt proves one review. Even a scope-fenced round consumed its receipt.
+  // Idempotent re-recording leaves only one counted round.
+  if (t.rounds.some(r => r !== round && r.counted && r.critic?.receipt_sha256 === review.receipt_sha256)) return false;
+  if (!sig.provider || exactProvider(sig.model) !== sig.provider) return false;
+  try {
+    const records = JSON.parse(fs.readFileSync(new URL("../bakeoffs.json", import.meta.url), "utf8"));
+    if (!isArr(records)) return false;
+    let latest;
+    const seen = new Set();
+    for (const e of records) {
+      if (!e || Object.keys(e).length !== 7 || e.role !== "critic" || !e.provider || exactProvider(e.model) !== e.provider ||
+          typeof e.pass !== "boolean" || ![e.fixture, e.outcome, e.date].every(v => isStr(v) && v.trim()) ||
+          !/^\d{4}-\d{2}-\d{2}$/.test(e.date) || new Date(e.date).toISOString().slice(0, 10) !== e.date) return false;
+      const key = e.model + " " + e.date;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      if (e.provider === sig.provider && e.model === sig.model && (!latest || e.date > latest.date)) latest = e;
+    }
+    return latest?.pass === true;
+  } catch {
+    return false;
+  }
 }
 function blockTicket(t, reason, note) {
   t.stage = "blocked";
@@ -712,6 +786,14 @@ function isUnchangedExpect(expect) {
   const e = String(expect ?? "").replace(/^expected:\s*/i, "");
   return /^unchanged\b/i.test(e);
 }
+// Each repo may declare its runner suffixes. Frood's list mirrors ops/train.sh.
+function requireBlastTest(b, adapter) {
+  if (!b.test) throw new Refuse(`blast radius "${b.caller}" changes expectations but names no test path`);
+  const suffixes = adapter.test_suffixes;
+  if (suffixes && !suffixes.some((suffix) => b.test.endsWith(suffix))) {
+    throw new Refuse(`blast radius "${b.caller}": no train runner for ${b.test} (adapter.json test_suffixes: ${suffixes.join(", ")})`);
+  }
+}
 // Atlas line: the Mandate says what the repo map (`docs/ATLAS.md`, `docs/atlas/`, or the map the repo's
 // CLAUDE.md/AGENTS.md names) said about the entry points the ticket touches, and which map lines change.
 // Written as a bold label with the answer after it ("**Atlas refs consulted / updated?** no map in this repo")
@@ -885,12 +967,8 @@ function cmdCreate(ctx) {
   if (open) throw new Refuse(`mandate scope is open-ended: "${open}"`);
   const blast = parseBlastRadius(mand);
   if (!blast.length) throw new Refuse("mandate has no blast-radius bullets");
-  // A changed-expectation bullet must name a test path: create refuses it here, not at ready
-  // after critic rounds and gates, when there is no command to amend the blast radius.
   for (const b of blast) {
-    if (!isUnchangedExpect(b.expect) && !b.test) {
-      throw new Refuse(`blast radius "${b.caller}" changes expectations but names no test path`);
-    }
+    if (!isUnchangedExpect(b.expect)) requireBlastTest(b, ctx.adapter);
   }
   warnBareCallers(blast);
   // The Atlas line is the Mandate's map answer; `no map` is an answer, silence is not (atlas-m1).
@@ -1195,6 +1273,7 @@ function doneRoundCritic(o, findingsText) {
       source: "receipt",
       alias: isStr(cr.agent) ? cr.agent : null,
       model: f.model,
+      provider: receiptProvider(cr),
       free: f.free,
       free_source: f.free_source,
       critic_verdict: g.critic,
@@ -1515,7 +1594,7 @@ function seniorSignoff(o) {
 // The ticket's recorded senior passes. Tickets from before `senior_passes` existed count their senior signoffs.
 function seniorPasses(t) {
   if (isArr(t.senior_passes)) return t.senior_passes;
-  return t.signoffs.filter((s) => s.by === "senior" && !s.free).map((s) => ({ verdict: "APPROVED", model: s.model, reviewed_sha: s.reviewed_sha, reasons: [], at: s.at }));
+  return t.signoffs.filter((s) => s.by === "senior" && s.free === false).map((s) => ({ verdict: "APPROVED", model: s.model, reviewed_sha: s.reviewed_sha, reasons: [], at: s.at }));
 }
 function requireCodexApproval(t, head) {
   if (t.assignment?.harness !== "codex") return;
@@ -1553,7 +1632,14 @@ function cmdSignoff(ctx, id) {
       if (!r) throw new Refuse("signoff --by critic needs a counted round");
       const verdict = String(r.critic?.effective ?? "MISSING");
       if (!verdict.startsWith("APPROVED")) throw new Refuse(`the latest counted round is ${verdict}, not APPROVED`);
-      s = { model: r.critic.model, free: r.critic.free, free_source: r.critic.free_source, reviewed_sha: r.reviewed_sha };
+      s = {
+        model: r.critic.model,
+        provider: r.critic.source === "receipt" ? r.critic.provider ?? null : null,
+        receipt_sha256: r.critic.receipt_sha256,
+        free: r.critic.free,
+        free_source: r.critic.free_source,
+        reviewed_sha: r.reviewed_sha,
+      };
     } else if (by === "senior") {
       // One senior pass per ticket (owner rule 2026-12-11): re-running the senior after fix rounds is what drained
       // the Fable budget. The critic verifies the fixes; `ready` carries the pass.
@@ -1788,15 +1874,20 @@ function cmdReady(ctx, id) {
         throw new Refuse(`signed-off sha leaves the ticket scope — ${reasons.join("; ")}`);
       }
     }
-    const humanSameSha = live.some((s) => s.by === "human" && s.reviewed_sha === sig.reviewed_sha);
-    if (sig.free && !humanSameSha) {
-      throw new Refuse(`the signoff is free (${sig.free_source ?? "free"}) — a paid critic, senior or human must sign this sha`);
-    }
-    // A senior signoff must itself be a paid review (a human is non-free by definition), so the answer cannot
-    // depend on the order the two signoffs arrived in: a free senior never satisfies the requirement.
+    const humanSameSha = live.some((s) => s.by === "human" && s.free === false && s.reviewed_sha === sig.reviewed_sha);
     const seniorSameSha = live.some(
-      (s) => (s.by === "senior" || s.by === "human") && !s.free && s.reviewed_sha === sig.reviewed_sha,
+      (s) => (s.by === "senior" || s.by === "human") && s.free === false && s.reviewed_sha === sig.reviewed_sha,
     );
+    if (sig.by === "critic" && !seniorSameSha && !hasCriticEvidence(t, sig)) {
+      throw new Refuse(
+        `the signoff has no bake-off evidence for ${sig.model ?? "(unknown)"} with this provider — a qualified critic, paid senior or human must sign this sha`,
+      );
+    }
+    // A free senior as the newest signoff is still refused (a senior signoff must be paid;
+    // new free seniors are refused at `signoff --by senior`, this guards legacy ones).
+    if (sig.by === "senior" && sig.free !== false && !humanSameSha) {
+      throw new Refuse(`the signoff is free (${sig.free_source ?? "free"}) — a paid senior or a human must sign this sha`);
+    }
     // One senior pass per ticket: after the senior ran, the fixes are verified by a paid critic, never by a
     // second senior. The pass carries when the newest live signoff is a paid critic signed after it, and every
     // guarded path the diff touches now was already a reason when the senior looked.
@@ -1804,7 +1895,11 @@ function cmdReady(ctx, id) {
     if (t.senior.required && !seniorSameSha) {
       const passes = seniorPasses(t);
       const pass = passes[passes.length - 1];
-      if (pass && sig.by === "critic" && !sig.free && String(sig.at) > String(pass.at)) {
+      // Re-signing an old round does not verify a senior's requested fixes.
+      const review = t.rounds.findLast(r => r.counted === true);
+      const fixesReviewed = pass?.verdict !== "CHANGES_REQUESTED" ||
+        (review && pass.reviewed_sha && review.reviewed_sha !== pass.reviewed_sha && Date.parse(review.at) > Date.parse(pass.at));
+      if (pass && fixesReviewed && sig.by === "critic" && sig.free === false && String(sig.at) > String(pass.at)) {
         const covered = new Set(isArr(pass.reasons) ? pass.reasons : []);
         const uncovered = t.senior.reasons.filter((r) => r.startsWith("guarded path:") && !covered.has(r));
         if (!uncovered.length && isArr(pass.reasons)) carried = { pass_at: pass.at, verdict: pass.verdict, sha: sig.reviewed_sha, at: now() };
@@ -1836,7 +1931,7 @@ function cmdReady(ctx, id) {
     }
     for (const b of t.blast_radius) {
       if (isUnchangedExpect(b.expect)) continue;
-      if (!b.test) throw new Refuse(`blast radius "${b.caller}" changed expectations but names no test path`);
+      requireBlastTest(b, ctx.adapter);
       const abs = path.resolve(wt, b.test);
       const rel = path.relative(wt, abs);
       // The test has to be the ticket's, not some file it points at outside its own tree (`../shared/x.test.mjs`).
@@ -2011,9 +2106,7 @@ function cmdScope(ctx, id) {
     if (blastChanged) {
       if (!freshBlast.length) throw new Refuse("mandate has no blast-radius bullets");
       for (const b of freshBlast) {
-        if (!isUnchangedExpect(b.expect) && !b.test) {
-          throw new Refuse(`blast radius "${b.caller}" changes expectations but names no test path`);
-        }
+        if (!isUnchangedExpect(b.expect)) requireBlastTest(b, ctx.adapter);
       }
       warnBareCallers(freshBlast);
     }

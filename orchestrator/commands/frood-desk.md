@@ -32,6 +32,18 @@ so `daemon stop` cannot hold. The unit runs with `KillMode=process`: stop and re
 the critics and workers it launched keep running and report to their stream. To end those runs too, follow the
 stop with `systemctl --user kill orchestrator-desk-daemon`.
 
+### When a stream goes quiet
+
+- Compare `desk.mjs daemon status` with `handoff.mjs show --stream <name>`. A daemon scoped with
+  `--by cc` or `--by oc` skips streams held by the other harness. Check the heartbeat as well as the PID across process namespaces.
+  If you hold the lease, check the event's ack and live runs before using
+  `desk.mjs step <stream> <key> --by <your-harness>` once. Never step as another harness.
+  Codex must leave these legacy steps to the holder.
+- Compare successive `desk.mjs queue --json` snapshots. A waiting row with null `last_try_at` while
+  older HELD rows cycle can be starved. Verify the hold, dispatch plan, capacity, EGM and lease.
+  If a manual OpenCode start is authorized, rule out an in-flight attempt before using `ticket-start.mjs`.
+  Confirm the desk cancels the waiting row as superseded after the ticket leaves queued.
+
 ## 2. Arm the watcher
 
 <!-- cc-only -->

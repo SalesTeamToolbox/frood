@@ -115,9 +115,10 @@ import { holderSession, openEscalations, orphanLedgerKey, parentSession, resolve
 export { streamOrphaned } from "./orphan.mjs";
 import { killPid, processStart, isZombie, sameStart } from "./proc-tree.mjs";
 import { agentModel, isPolicyFree, isDown, modelAllowed, policyReason } from "./pool-health.mjs";
-import { chainFor, profileChain } from "./chains.mjs";
+import { chainFor, profileChain, subscriptionFirst } from "./chains.mjs";
 import { slotConfig, readSample, allowedSlots, heldCount } from "./slots.mjs";
-import { readPace } from "./pace-read.mjs";
+import { readCodexPace } from "./codex-pace.mjs";
+import { paceChain, readPace } from "./pace-read.mjs";
 import { statusLine as paceStatusLine } from "./cc-pace.mjs";
 import { activeRuns } from "./oc-worker.mjs";
 import { ROUND_CAP, EXTEND_CAP, lapIndex, lapFloor, lapCounted, roundCap } from "./round-cap.mjs";
@@ -152,6 +153,12 @@ export const drivenNudgeMin = () => {
 export const drivenOrphanMin = () => {
   const n = Number(process.env.ORCH_DRIVEN_ORPHAN_MIN);
   return Number.isFinite(n) && n >= 0 ? n : 30;
+};
+// How long the board phase gets after an APPROVED verdict before the desk
+// escalates `merge-needs-board`. Read at use time so tests can move the clock.
+export const mergeGraceMin = () => {
+  const n = Number(process.env.ORCH_MERGE_GRACE_MIN);
+  return Number.isFinite(n) && n >= 0 ? n : 10;
 };
 
 // Only the daemon queues (EGM F): `daemonRun` flips this on, and the interactive
@@ -514,9 +521,12 @@ function notifyHeldSession(stream, key, reason, cls = mailClass(reason), out = {
     return false;
   }
   const by = s.held_by === "cc" ? "cc" : "oc";
+  // `singleRecipient` (verdict `merge-needs-board`): mail only the stream's held_session, not its
+  // nested parent too — one recipient per escalation.
+  const singleRecipient = !!(out && out.singleRecipient);
   // A nested claim: wake the parent alongside the child (same body, nested subject). The parent id is
   // resolved at use time — never stored mapped — so a `local_…` host id still tracks its session.
-  const rawParent = typeof s?.held_parent === "string" && s.held_parent ? s.held_parent : null;
+  const rawParent = singleRecipient ? null : (typeof s?.held_parent === "string" && s.held_parent ? s.held_parent : null);
   const parent = rawParent ? resolvePeerSession(rawParent) : null;
   const overrideSubject = extra && typeof extra.subject === "string" ? extra.subject : null;
   const overrideBody = extra && typeof extra.body === "string" ? extra.body : null;
@@ -633,6 +643,68 @@ export function runsOf(events) {
     runs.set(run, r);
   }
   return [...runs.values()];
+}
+
+// Ticket slug from an event key prefix: `verdict:<slug>/...` or `run:<slug>/...`.
+// Legacy bare ids (`verdict:worker-r1`) yield the whole id; a missing board ticket
+// simply never resolves, which is the safe direction.
+const KEY_SLUG = /^(?:verdict|run):([a-z0-9][a-z0-9-]*)\//;
+function slugOfKey(key) {
+  const m = KEY_SLUG.exec(String(key ?? ""));
+  return m ? m[1] : null;
+}
+
+// The mtime of the APPROVED verdict event for this key, or null when there is no
+// usable timestamp (grace can't be measured -> escalate immediately, today's behavior).
+function verdictEventTime(stream, key) {
+  try {
+    const ev = eventsOf(stream).get(key);
+    if (ev && typeof ev.at === "string") {
+      const t = Date.parse(ev.at);
+      if (Number.isFinite(t)) return t;
+    }
+  } catch {}
+  return null;
+}
+
+// True while the APPROVED verdict for `key` is inside the board grace window: the verdict's
+// board ticket is readable, its stage is not `ready`/`shipped`, the verdict is not guarded
+// or senior-triggered (those page immediately as today), and less than mergeGraceMin()
+// has elapsed since the verdict event. The event stays unhandled (no ack, no page, no mail)
+// and is retried on the next tick. Returns false for non-verdict events, non-APPROVED verdicts,
+// guarded/senior verdicts, missing/unreadable boards, ready/shipped boards, or once the grace
+// has elapsed.
+export function inMergeGrace(stream, key, events) {
+  const ev = events.get(key);
+  if (!ev || ev.kind !== "verdict" || ev.effective !== "APPROVED") return false;
+  const run = ev.run || runOfKey(key);
+  const queued = events.get(`run:${run}:queued`);
+  const ticketPath = queued?.ticket ?? null;
+  const ticket = ticketPath ? readTicket(ticketPath) : null;
+  const slug = typeof ticket?.ticket === "string" ? ticket.ticket : null;
+  if (!slug) return false;
+  const s = readStream(stream);
+  const repo = s && typeof s.repo === "string" && s.repo ? s.repo : "";
+  if (!repo) return false;
+  const stage = boardStage(repo, slug);
+  if (stage === "ready" || stage === "shipped") return false; // board done: no grace needed
+  // Only verdicts that would reach `ESCALATE merge` are deferred. Guarded/senior verdicts
+  // page immediately as today (decideStep reaches `ESCALATE senior` for them).
+  if (ev.guardedCheck !== "ok") return false;
+  if (ev.guarded && !ev.guardedSigned) return false;
+  let senior = ev.senior || ticket.senior_trigger;
+  if (!senior) {
+    const board = ticket && typeof ticket.repo === "string" ? boardRounds(ticket, slug) : null;
+    if (board) senior = board.counted + (board.has(String(ev.reviewed_sha ?? "")) ? 0 : 1) > 2;
+    else {
+      const lines = readAckLines(stream);
+      senior = roundOf(lines, slug) > 2;
+    }
+  }
+  if (senior) return false;
+  const verdictAt = verdictEventTime(stream, key);
+  if (verdictAt === null) return false; // can't measure: don't defer
+  return nowMs() - verdictAt < mergeGraceMin() * 60_000;
 }
 
 const wordOf = (e) => (e.kind === "run-done" ? e.outcome : e.kind === "verdict" ? e.effective : "-") ?? "-";
@@ -1358,6 +1430,10 @@ const START_LOCK_WAIT_MS = 5_000;
 const START_LOCK_POLL_MS = 50;
 // Cadence, timeout and staleness are read at use time so tests can move the clock with ORCH_* env.
 const startEveryS = () => { const n = Number(process.env.ORCH_START_EVERY_S); return Number.isFinite(n) && n > 0 ? n : 120; };
+// A HELD row backs off: the n-th consecutive hold waits startEveryS * 2^n, capped (default 4 h). Reaching the cap
+// escalates the row once (escalateRow), so a human sees it instead of it being retried forever at the queue head.
+const startBackoffCapS = () => { const n = Number(process.env.ORCH_START_BACKOFF_CAP_S); return Number.isFinite(n) && n > 0 ? n : 14400; };
+const startBackoffS = (fails) => Math.min(startBackoffCapS(), startEveryS() * 2 ** Math.min(fails, 30));
 const startTimeoutS = () => { const n = Number(process.env.ORCH_START_TIMEOUT_S); return Number.isFinite(n) && n > 0 ? n : 450; };
 const startStaleH = () => { const n = Number(process.env.ORCH_START_STALE_H); return Number.isFinite(n) && n > 0 ? n : 24; };
 const TICKET_START = () => process.env.ORCH_TICKET_START_BIN || path.join(REPO_ROOT, "bin", "ticket-start.mjs");
@@ -1638,7 +1714,9 @@ export function dpage(stream, key, reason) {
   console.log(text);
   // Notify the responsible orchestration session (stream holder) via peer-mail. A digest-class reason
   // is queued for the daemon to flush instead of mailed now; `queued` counts as mailed (EGM G).
-  const info = {};
+  // `merge-needs-board` (a verdict escalation) mails only the stream's current held_session: one
+  // recipient, not the holder plus its nested parent.
+  const info = { singleRecipient: String(reason ?? "").startsWith("merge-needs-board") };
   const mailed = notifyHeldSession(stream, key, reason, mailClass(reason), info);
   // The one desktop path: a stream nobody live is working (unheld, or its holder gone quiet) gets the
   // once-per-stream notice with a "Resolve in new session" action. A live holder keeps peer-mail only.
@@ -1870,6 +1948,47 @@ export function sweepOrphans() {
   return paged;
 }
 
+// Resolve open `ESCALATE merge` / `merge-needs-board` keys whose board ticket has
+// reached `ready` or `shipped`: the board phase is done for that ticket, so the
+// escalation no longer blocks and the holder is not left with a stale open key.
+// Runs once per daemon tick; idempotent (an existing resolved ack wins).
+export function sweepMergeBoardReady() {
+  const now = Date.now();
+  for (const s of listStreams(now)) {
+    if (s.status !== "active") continue;
+    const repo = typeof s.repo === "string" && s.repo ? s.repo : "";
+    if (!repo) continue;
+    let escalations;
+    try {
+      escalations = openEscalations(s.name);
+    } catch {
+      continue;
+    }
+    const resolvedKeys = new Set();
+    try {
+      resolvedKeys = new Set(readAckLines(s.name).filter((l) => l.resolved).map((l) => l.key));
+    } catch {}
+    for (const e of escalations) {
+      const reason = String(e.reason ?? "");
+      const isMerge = /^(?:merge-needs-board|merge) /.test(reason); // `merge-needs-board ...` (dpage) or `merge <ticket> <sha>` (cmdStep ack)
+      if (!isMerge) continue;
+      if (resolvedKeys.has(e.key)) continue;
+      const slug = slugOfKey(e.key);
+      if (!slug) continue;
+      let stage;
+      try {
+        stage = boardStage(repo, slug);
+      } catch {
+        continue;
+      }
+      if (stage !== "ready" && stage !== "shipped") continue;
+      try {
+        appendAck(s.name, e.key, `RESOLVED auto: board ${stage}`, { resolved: true, ticket: slug });
+      } catch {}
+    }
+  }
+}
+
 // ---------------------------------------------------------------- start queue sweep
 
 // Reconcile a `waiting` row. Returns true when the row was modified (queue needs rewriting).
@@ -2042,8 +2161,16 @@ function handleStartResult(attempt, code, signal, stdout, stderr, rowSnapshot) {
       row.state = "waiting";
       row.hold = errLine || String(stderr ?? "").trim();
       row.last_try_at = now;
+      // Additive optional fields: `fails` (consecutive holds) and `next_try_at` (ms). Old code ignores them.
+      row.fails = (Number.isInteger(row.fails) ? row.fails : 0) + 1;
+      const waitS = startBackoffS(row.fails);
+      row.next_try_at = now + waitS * 1000;
       row.pid = null;
       row.attempt = null;
+      if (startEveryS() * 2 ** Math.min(row.fails, 30) >= startBackoffCapS()) {
+        const h = row.enqueued_at != null ? Math.floor((now - row.enqueued_at) / 3600000) : 0;
+        escalateRow(q, row, `queued ${h} h, still held after ${row.fails} tries: ${row.hold ?? ""}`);
+      }
       writeStartQueue(q);
       return;
     }
@@ -2088,10 +2215,13 @@ export async function sweepStartQueue(ctx) {
     try { q = readStartQueue(); } catch { q = { schema: START_QUEUE_SCHEMA, rows: [] }; }
     // 2. If any row is starting, start nothing this tick (one start in flight keeps cap honest).
     if (q.rows.some((r) => r.state === "starting")) return;
-    // 3. Pick the oldest waiting row due for a start.
+    // 3. Pick the least recently tried due row, oldest first among equals.
+    //    last_try_at ascending: never-tried (null) before any number; ties broken by enqueued_at.
     const now = nowMs();
-    const due = q.rows.filter((r) => r.state === "waiting" && !codexStart(r) && (r.last_try_at === null || now - r.last_try_at >= startEveryS() * 1000));
-    due.sort((a, b) => (a.enqueued_at ?? 0) - (b.enqueued_at ?? 0));
+    const dueAt = (r) => (typeof r.next_try_at === "number" ? now >= r.next_try_at : (r.last_try_at === null || now - r.last_try_at >= startEveryS() * 1000));
+    const due = q.rows.filter((r) => r.state === "waiting" && !codexStart(r) && dueAt(r));
+    const lastTry = (r) => (r.last_try_at === null ? -1 : r.last_try_at);
+    due.sort((a, b) => lastTry(a) - lastTry(b) || (a.enqueued_at ?? 0) - (b.enqueued_at ?? 0));
     const row = due[0];
     if (!row) return;
     // Check the board file again (missing → failed + escalate, stop).
@@ -2163,6 +2293,96 @@ export async function sweepStartQueue(ctx) {
   } catch (e) {
     console.error(`daemon: start queue sweep failed: ${e.message}`);
   }
+}
+
+// ---------------------------------------------------------------- zombie sweep + foreign errored runs
+
+const sweepEveryS = () => { const n = Number(process.env.ORCH_SWEEP_EVERY_S); return Number.isFinite(n) && n >= 0 ? n : 300; };
+
+// Ids of a repo's board tickets in stage `working`.
+function workingTickets(repo) {
+  const dir = path.join(repo, ".opencode", "board", "tickets");
+  const out = [];
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch { return out; }
+  for (const f of names) {
+    if (!f.endsWith(".json")) continue;
+    try {
+      const t = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"));
+      if (t?.stage === "working") out.push(f.slice(0, -5));
+    } catch {}
+  }
+  return out;
+}
+
+// The stream a ticket slug belongs to: a start-queue row first, then a stream of that repo whose queued event names it.
+function streamForTicket(repo, slug, rows) {
+  const row = rows.find((r) => r.ticket === slug && r.repo === repo);
+  if (row?.stream) return row.stream;
+  for (const s of listStreams(Date.now())) {
+    if (s.status !== "active" || s.repo !== repo) continue;
+    try {
+      for (const e of readEvents(s.name)) {
+        if (e.kind === "queued" && typeof e.ticket === "string" && e.ticket.split(/[\\/]/).includes(slug)) return s.name;
+      }
+    } catch {}
+  }
+  return null;
+}
+
+// Throttled liveness sweep: `board.mjs watch` per repo with active streams or live queue rows (two sweeps in a row
+// block a dead run's ticket). A ticket that went working -> blocked pages its stream's holder (and the row's notify)
+// once. The page is `worker-*`, so it rides the digest class. Never throws out of the tick.
+export function sweepZombies(ctx, now = Date.now()) {
+  try {
+    const every = sweepEveryS() * 1000;
+    if (ctx.lastZombieSweep != null && now - ctx.lastZombieSweep < every) return [];
+    ctx.lastZombieSweep = now;
+    if (DAEMON_DRY()) return [];
+    const q = readStartQueue();
+    const rows = q.rows.filter((r) => r.state === "waiting" || r.state === "starting" || r.state === "started");
+    const repos = new Set(rows.map((r) => r.repo).filter((r) => isStr(r) && r));
+    for (const s of listStreams(now)) if (s.status === "active" && isStr(s.repo) && s.repo) repos.add(s.repo);
+    const boardBin = process.env.ORCH_BOARD_BIN || path.join(REPO_ROOT, "bin", "board.mjs");
+    const blockedNow = [];
+    for (const repo of repos) {
+      const before = workingTickets(repo);
+      if (!before.length) continue;
+      spawnSync(process.execPath, [boardBin, "watch", "--repo", repo], { encoding: "utf8", timeout: 60000, cwd: repo });
+      for (const slug of before) {
+        let t = null;
+        try { t = JSON.parse(fs.readFileSync(path.join(repo, ".opencode", "board", "tickets", `${slug}.json`), "utf8")); } catch {}
+        if (t?.stage !== "blocked") continue;
+        const stream = streamForTicket(repo, slug, rows);
+        const note = t.blocked?.note ?? t.blocked?.reason ?? "no live worker";
+        blockedNow.push({ repo, ticket: slug, stream, note });
+        if (!stream) { console.log(`desk daemon: zombie ticket ${slug} blocked in ${repo}: ${note} (no stream to page)`); continue; }
+        dpage(stream, `zombie-${slug}-${t.blocked?.at ?? "blocked"}`, `worker-zombie ${slug} blocked: ${note}`);
+      }
+    }
+    return blockedNow;
+  } catch (e) {
+    console.error(`daemon: zombie sweep failed: ${e.message}`);
+    return [];
+  }
+}
+
+// A stream the OTHER harness holds is not this desk's to drive (poll skips it), so its errored worker run-done used
+// to sit unhandled forever. Never act as that holder: page it once per run (worker-* = digest class).
+export function sweepForeignErrors(by) {
+  const paged = [];
+  if (!by) return paged;
+  for (const s of listStreams(Date.now())) {
+    if (s.status !== "active" || !s.held_by || s.held_by === by) continue;
+    try {
+      for (const e of unhandled(s.name)) {
+        if (e.kind !== "run-done" || isCriticAgent(e.agent) || !e.outcome || e.outcome === "done") continue;
+        dpage(s.name, e.key, `worker-${e.outcome} ${e.out ?? ""} (held by ${s.held_by}; the ${by} desk does not drive it)`);
+        paged.push(`${s.name}/${e.key}`);
+      }
+    } catch {}
+  }
+  return paged;
 }
 
 // ORCH_BOARD_BIN: the board.mjs the desk records critic verdicts through. Tests point it at a stub
@@ -2721,13 +2941,13 @@ const baseFindings = (f) => (typeof f === "string" ? f.replace(/-alt\.md$/, ".md
 
 // A worker run: worker, worker-<pool> or cc-worker (headless Claude Code). Critics are never workers.
 // Same test as oc-worker's own worker-role check.
-const isWorkerAgent = (a) => /^(cc-)?worker/.test(a ?? "");
+const isWorkerAgent = (a) => /^((?:cc|codex)-)?worker/.test(a ?? "");
 // A critic run: critic, critic-<pool> or cc-critic (headless Claude Code). Its run-done is verdicted, never stepped.
-const isCriticAgent = (a) => /^(cc-)?critic/.test(a ?? "");
-// A headless Claude Code agent (cc-worker, cc-worker-strong, cc-critic, cc-senior) bills the Claude subscription.
-const isCcAgent = (a) => /^cc-/.test(a ?? "");
+const isCriticAgent = (a) => /^((?:cc|codex)-)?critic/.test(a ?? "");
+// Subscription agents are paid regardless of receipt model.
+const isSubscriptionAgent = (a) => /^(cc|codex)-/.test(a ?? "");
 // The model a cc receipt names, if any ("" and "(agent default)" name none).
-const ccReceiptModel = (raw) => (raw && raw !== "(agent default)" ? raw : null);
+const subscriptionReceiptModel = (raw) => (raw && raw !== "(agent default)" ? raw : null);
 
 function criticReviewedRun(lines, events, slug, findings) {
   for (const l of lines) {
@@ -2793,7 +3013,8 @@ export function decideStep(stream, key, events, lines) {
     // same worker role with `--role worker --session` — oc-worker resumes retryable
     // Nvidia failures unlimited times on the same session instead of falling through
     // to another pool. Retryable Nvidia failures never escalate on a second timeout:
-    // they keep resuming until a free slot runs out or the run finishes. Paid workers
+    // they keep resuming until a free slot runs out or the run finishes. Codex threads resume
+    // on their exact agent after a timeout or drop. Other paid workers
     // and runs without a session are escalated with their original outcome.
     //
     // Timeout resume: resumes on the same session with the default --timeout-min
@@ -2805,11 +3026,12 @@ export function decideStep(stream, key, events, lines) {
     const wsession = done?.session ?? null;
     // An Nvidia worker hop (worker-nvidia, worker-qwen4-free — anything pinned to an `nvidia/*` model,
     // read from the installed agent so a new Nvidia sibling needs no edit here) and worker-free resume.
-    const wmodel = agentModel(wagent) || "";
+    const codex = /^codex-worker(?:-strong)?$/.test(wagent);
+    const wmodel = isSubscriptionAgent(wagent) ? "" : agentModel(wagent) || "";
     let canResume = false;
-    if ((wagent === "worker-nvidia" || wagent === "worker-free" || wmodel.startsWith("nvidia/")) && wsession) canResume = true;
+    if ((codex || wagent === "worker-nvidia" || wagent === "worker-free" || wmodel.startsWith("nvidia/")) && wsession) canResume = true;
     const isTimeout = ev.exit === "timeout" || ev.exit === "stalled" || ev.outcome === "timeout";
-    if (canResume && isTimeout) {
+    if (canResume && (isTimeout || (codex && (ev.outcome === "dropped" || ev.exit === "dropped")))) {
       // Resume on the next free slot, same session, same agent role. No second-timeout
       // escalation: a retryable Nvidia timeout keeps resuming until slots are exhausted.
       let nr = workerRound;
@@ -2819,7 +3041,7 @@ export function decideStep(stream, key, events, lines) {
         // The prompt is the Mandate: it always exists, and step stays pure (an interactive desk runs this verbatim).
         const next = path.join(runDir, `worker-r${nr + 1}.md`);
         const prompt = ticket.mandate;
-        const cmd = `node ${OC_WORKER} --role worker --dir ${ticket.worktree} --prompt ${prompt} --report ${ticket.report} --out ${next} --session ${wsession} --stream ${stream}`;
+        const cmd = `node ${OC_WORKER} ${codex ? `--agent ${wagent}` : "--role worker"} --dir ${ticket.worktree} --prompt ${prompt} --report ${ticket.report} --out ${next} --session ${wsession} --stream ${stream}`;
         return { action: `ACTION resume-worker ${cmd}`, ticket: slug };
       }
     }
@@ -2946,9 +3168,9 @@ function criticFreeFromReceipt(receiptPath) {
     const receipt = JSON.parse(fs.readFileSync(receiptPath, "utf8"));
     const agent = isStr(receipt.agent) ? receipt.agent : "";
     const rawModel = isStr(receipt.model) ? receipt.model : null;
-    // A cc-* agent is paid whatever its receipt says: it has no OpenCode pin, so the model lookup would find nothing
+    // A subscription agent is paid whatever its receipt says: it has no OpenCode pin, so the model lookup would find nothing
     // and call it free.
-    if (isCcAgent(agent)) return { free: false, model: ccReceiptModel(rawModel), free_source: `agent:${agent}` };
+    if (isSubscriptionAgent(agent)) return { free: false, model: subscriptionReceiptModel(rawModel), free_source: `agent:${agent}` };
     const model = resolvedModel(agent, rawModel);
     if (/-free$/.test(agent)) return { free: true, model, free_source: `agent:${agent}` };
     if (!model) return { free: true, model: rawModel, free_source: "unknown" };
@@ -3196,7 +3418,7 @@ function ticketOrProblem(events, stream, run) {
 }
 
 // The critic's claim is advice; verdict-gate's gate() is the decision. Free-ness comes from the critic's receipt:
-// a cc-* critic (cc-critic, headless Claude Code) is always paid; an OpenCode critic is judged by its model.
+// a subscription critic is always paid; an OpenCode critic is judged by its model.
 function cmdVerdict(opts) {
   const [stream, run] = opts.args ?? [];
   const findings = opts.findings;
@@ -3531,6 +3753,11 @@ export async function handleEvent(stream, key, by) {
   // A finished critic run (critic*, cc-critic) is not stepped (step would ESCALATE agent-critic): it is verdicted,
   // like a session does.
   if (ev?.kind === "run-done" && isCriticAgent(ev.agent)) return await verdictFlow(stream, key, state);
+  // Board grace window (merge-needs-board only): an APPROVED verdict whose board ticket is not yet ready or
+  // shipped stays unhandled and is retried on the next tick until the board completes or the grace elapses.
+  // No step runs, so nothing is acked, paged or mailed inside the window. Other escalations (merge-guarded,
+  // merge-train, senior, ...) page immediately as today.
+  if (inMergeGrace(stream, key, events)) return { stream, key, line: "", outcome: "waiting" };
   const r = sub(["step", stream, key, ...(by ? ["--by", by] : [])]);
   const line = r.out.split(/\r?\n/).filter(Boolean)[0] ?? "";
   if (r.status !== 0 || !line) {
@@ -3624,6 +3851,8 @@ async function actOn(stream, key, events, line) {
 // consumed with no effect; a stream-scoped id cannot match another stream's, so that cannot happen.
 const COMPLETION_RE = /^ESCALATE (?:merge|senior|owner-signoff)\b/;
 const wokenThisProcess = new Set(); // dry run only: this process's already-woken wakeIds
+const wokenDrivenThisProcess = new Set(); // dry run only: this process's already-woken driven wakeIds
+const wokenDrivenNudgeThisProcess = new Set(); // dry run only: this process's already-nudged driven wakeIds
 
 // Exported as the unit-test seam for the live/dry branches (like handleEvent/driveOnce): it takes no lock
 // and sleeps nowhere, so a test can assert the ledger decision without driving a whole merge.
@@ -3728,7 +3957,11 @@ function drivenMail(stream, key, line, events, head = null) {
   const ticket = tp ? readTicket(tp) : null;
   const report = ticket && typeof ticket.report === "string" && ticket.report ? ticket.report : "(unknown)";
   const result = resultLineOf(key, line, events);
-  const subject = `desk: ${run} finished — your move`;
+  // The nudge (head given) keeps a distinct subject so peer-mail-wake.js relays it and the holder
+  // can tell a "still waiting" re-mail from the first wake-up. The first wake subject is unchanged.
+  const subject = head
+    ? `desk: still waiting — ${run} finished (${drivenNudgeMin()}m)`
+    : `desk: ${run} finished — your move`;
   const body =
     `${head ? `${head}\n\n` : ""}Run ${run} on stream ${stream} finished and needs its session:\n\n` +
     `${line}\n${result}\nReport: ${report}\n\nResolve with:\n  node ${SELF_BIN} step ${stream} ${key}\n` +
@@ -3742,18 +3975,29 @@ function drivenMail(stream, key, line, events, head = null) {
 export function wakeDrivenHolder(stream, key, line, events) {
   if (!DRIVEN_ACTION_RE.test(line ?? "")) return false;
   const id = wakeId(stream, key);
-  const state = readDaemonState();
-  if (wasPaged(state, stream, key)) return false; // already woke the holder for this event
-  const { subject, body } = drivenMail(stream, key, line, events);
-  try {
-    markPaged(state, stream, key, id);
-    state.driven[id] = { wake: nowMs(), nudge: null, orphan: null };
-    writeDaemonState(state);
-  } catch (e) {
-    console.error(`daemon: cannot record driven wake-up: ${e.message}`);
+  const dry = DAEMON_DRY();
+  if (!dry) {
+    const state = readDaemonState();
+    if (wasPaged(state, stream, key)) return false; // already woke the holder for this event
+    try {
+      markPaged(state, stream, key, id);
+      state.driven[id] = { wake: nowMs(), nudge: null, orphan: null };
+      writeDaemonState(state);
+    } catch (e) {
+      console.error(`daemon: cannot record driven wake-up: ${e.message}`);
+      return false;
+    }
+    console.log(`daemon: waking the holder: ${runOfKey(key) ?? key} finished — your move (${stream} ${key})`);
+  } else if (wokenDrivenThisProcess.has(id)) {
+    // Rehearsal: once-only in process, no durable ledger. A pagedIds/driven write here would
+    // make the armed run's handleEvent skip this key (swallowing its first wake) and suppress
+    // its driven-timer owner page. The mail still goes out so a rehearsal shows what would be
+    // sent; nothing a live run can see is recorded.
     return false;
+  } else {
+    wokenDrivenThisProcess.add(id);
   }
-  console.log(`daemon: waking the holder: ${runOfKey(key) ?? key} finished — your move (${stream} ${key})`);
+  const { subject, body } = drivenMail(stream, key, line, events);
   return notifyHeldSession(stream, key, line, "now", {}, { subject, body });
 }
 
@@ -3821,6 +4065,7 @@ export function sweepDriven(now = nowMs()) {
   }
   if (!state.driven || typeof state.driven !== "object" || Array.isArray(state.driven)) state.driven = {};
   let dirty = false;
+  const dry = DAEMON_DRY(); // rehearsal: no durable pagedIds/driven/orphan writes, ever
   let streams;
   try {
     streams = listStreams(now);
@@ -3869,14 +4114,11 @@ export function sweepDriven(now = nowMs()) {
       }
       if (!entry) {
         // Anchor silently: the wake mail went out via handleEvent (or predates this ledger);
-        // timers run from the decision ack's time.
-        state.driven[id] = { wake, nudge: null, orphan: null };
-        dirty = true;
-        continue;
-      }
-      if (queuedSince(s.name, entry.wake)) {
-        delete state.driven[id];
-        dirty = true;
+        // timers run from the decision ack's time. Never durably anchored in a rehearsal.
+        if (!dry) {
+          state.driven[id] = { wake, nudge: null, orphan: null };
+          dirty = true;
+        }
         continue;
       }
       if (entry.nudge == null && now - entry.wake >= drivenNudgeMin() * 60000) {
@@ -3890,9 +4132,14 @@ export function sweepDriven(now = nowMs()) {
         const ageMin = Math.max(0, Math.floor((now - entry.wake) / 60000));
         const { subject, body } = drivenMail(s.name, c.key, c.action, events, `still waiting: ${run} on ${s.name} is still open (${ageMin}m since the run finished).`);
         console.log(`daemon: nudging the holder: still waiting on ${run} (${s.name} ${c.key})`);
-        notifyHeldSession(s.name, c.key, c.action, "now", {}, { subject, body });
+        // A rehearsal persists no stamp, so it nudges once per wake per process instead.
+        const nudgeId = `${id}@${entry.wake}`; // per wake: a later wake of the same key nudges again
+        if (!dry || !wokenDrivenNudgeThisProcess.has(nudgeId)) {
+          notifyHeldSession(s.name, c.key, c.action, "now", {}, { subject, body });
+          wokenDrivenNudgeThisProcess.add(nudgeId);
+        }
         entry.nudge = now;
-        dirty = true;
+        if (!dry) dirty = true;
       }
       if (entry.orphan == null && now - entry.wake >= drivenOrphanMin() * 60000) {
         let holder = null;
@@ -3909,6 +4156,8 @@ export function sweepDriven(now = nowMs()) {
         }
         if (!holder || !holder.alive || !touched) {
           if (codexStream(readStream(s.name))) continue;
+          // At most one driven-stall row per wake: the outer guard (entry.orphan == null) plus the
+          // unconditional live stamp below hold even when pageOrphanOrParent returns false.
           // A stream with no stream file under the current orchRoot() streams dir gets no
           // escalation row: refuse it and log one line instead (test-leak backstop).
           if (!streamHasFile(s.name)) {
@@ -3918,40 +4167,56 @@ export function sweepDriven(now = nowMs()) {
           const run = runOfKey(c.key) ?? c.key;
           const idle = fmtAge(now - entry.wake);
           const reason = `driven-stall ${run} idle ${idle} — /frood-next ${s.name}`;
+          // Write state before the page: this tick's nudge stamp (and any anchor) must survive
+          // pageOrphanOrParent's own state write, otherwise the holder can be re-nudged and a
+          // second driven-stall row appended on a later tick. A rehearsal writes nothing.
+          if (dirty && !dry) {
+            try {
+              writeDaemonState(state);
+            } catch (e) {
+              console.error(`daemon: cannot record driven sweep: ${e.message}`);
+            }
+          }
           try {
             fs.mkdirSync(daemonDir(), { recursive: true });
-            fs.appendFileSync(daemonEscFile(), JSON.stringify({ at: new Date(now).toISOString(), stream: s.name, key: c.key, reason }) + "\n");
+            if (!dry) fs.appendFileSync(daemonEscFile(), JSON.stringify({ at: new Date(now).toISOString(), stream: s.name, key: c.key, reason }) + "\n");
           } catch (e) {
             console.error(`daemon: cannot record driven stall: ${e.message}`);
           }
           console.log(`daemon: driven stall open ${idle} — ${s.name}/${run}: run /frood-next ${s.name}`);
           pageOrphanOrParent(s.name);
-          // pageOrphanOrParent wrote the orphan ledger through its own read: re-read so the
-          // write below keeps its entry instead of clobbering it with this stale state.
+          // pageOrphanOrParent wrote the orphan ledger through its own read: re-read so our
+          // final write keeps its entry instead of clobbering it with this stale state, then
+          // re-apply this tick's driven marks on the live object. Stamp orphan on the live
+          // object once the page decision is made (live runs only; a dry run never pages and
+          // writes nothing durable).
           try {
             state = readDaemonState();
           } catch {}
           if (!state.driven || typeof state.driven !== "object" || Array.isArray(state.driven)) state.driven = {};
           const kept = state.driven[id];
           if (kept && typeof kept === "object" && !Array.isArray(kept)) {
-            kept.orphan = now;
+            kept.nudge = entry.nudge; // this tick's nudge stamp survives the re-read
+            if (!dry) kept.orphan = now;
           } else {
-            state.driven[id] = { wake: entry.wake, nudge: entry.nudge ?? null, orphan: now };
+            state.driven[id] = { wake: entry.wake, nudge: entry.nudge ?? null, orphan: !dry ? now : null };
           }
           entry = state.driven[id];
-          dirty = true;
+          if (!dry) dirty = true;
         }
       }
     }
     // A timer whose decision is gone (resolved, or never driven) must not nudge or page later.
     for (const id of Object.keys(state.driven)) {
       if (id.startsWith(s.name + "\0") && !live.has(id)) {
-        delete state.driven[id];
-        dirty = true;
+        if (!dry) {
+          delete state.driven[id];
+          dirty = true;
+        }
       }
     }
   }
-  if (dirty) {
+  if (dirty && !dry) {
     try {
       writeDaemonState(state);
     } catch (e) {
@@ -4072,7 +4337,13 @@ async function verdictFlow(stream, key, state) {
       if (profile !== "auto") {
         chain = profileChain(profile, "critic").filter((a) => failed ? a !== failed : true);
       } else {
-        chain = chainFor("critic").filter((a) => failed ? a !== failed : true);
+        chain = chainFor("critic");
+        if (subscriptionFirst()) {
+          const linked = criticReviewedRun(readAckLines(stream), events, ticket.ticket, path.resolve(findings));
+          const done = events.get(`run:${linked}:done`);
+          chain = paceChain("critic", chain, readPace(), profile, readCodexPace(), criticWriter(done?.out, done));
+        }
+        chain = chain.filter(a => a !== failed);
       }
     } catch {
       // An invalid pool_profile on the stream must not crash the desk: page instead.
@@ -4107,7 +4378,16 @@ const promptFor = (ticket, findings) => {
   return path.join(runDir, `critic-prompt-r${m ? m[1] : 1}.md`);
 };
 
-// The session's 6-line critic prompt, written the same way so a human can re-run it verbatim.
+// A fallback can change the writer after the queued event. Prefer the completed receipt.
+export function criticWriter(out, done) {
+  try {
+    if (!out) return done?.agent;
+    const { agent } = JSON.parse(fs.readFileSync(out + ".receipt.json", "utf8"));
+    if (isWorkerAgent(agent)) return agent;
+  } catch {}
+  return isWorkerAgent(done?.agent) ? done.agent : undefined;
+}
+
 async function doCritic(stream, key, events, ticketPath, out, findings, round) {
   const ticket = readTicket(ticketPath);
   if (!ticket?.mandate || !ticket.worktree) {
@@ -4196,7 +4476,8 @@ async function doCritic(stream, key, events, ticketPath, out, findings, round) {
   // --stream: oc-worker writes this run's `queued` and `run-done` events to the stream. Without it (a19c2e87 to
   // 2026-11-24) awaitQueued below never saw a queued event and paged critic-spawn-failed for a running critic, and the
   // finished critic's verdict never reached the desk.
-  detached(process.execPath, [OC_WORKER, "--role", "critic", "--dir", ticket.worktree, "--prompt", prompt, "--out", findings, "--stream", stream]);
+  const writer = criticWriter(out, events.get(key));
+  detached(process.execPath, [OC_WORKER, "--role", "critic", ...(writer ? ["--writer", writer] : []), "--dir", ticket.worktree, "--prompt", prompt, "--out", findings, "--stream", stream]);
   const started = await awaitQueued(stream, crun);
   if (!started) {
     dpage(stream, key, `critic-spawn-failed ${findings} (no queued event in 30s — check oc-worker)`);
@@ -4427,7 +4708,10 @@ export async function driveOnce(ctx, opts = {}) {
       sweepDriven();
     } catch {}
     sweepOrphans();
+    try { sweepMergeBoardReady(); } catch {} // resolve verdict keys whose board is ready/shipped
     try { await sweepStartQueue(ctx); } catch {} // never throws out of the tick
+    sweepZombies(ctx); // throttled; never throws
+    try { sweepForeignErrors(opts.by); } catch {}
     return handled;
   } finally {
     if (digestEnabled) {

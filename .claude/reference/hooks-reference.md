@@ -20,6 +20,23 @@
 | `knowledge-learn.py` | Stop | Extracts session knowledge and upserts to Qdrant |
 | `credential-sync.py` | SessionStart | Syncs CC credentials to remote VPS on session start |
 
+## Codex (codex-cli 0.177) note
+
+Codex's import copies `.claude/settings.json` into `.codex/hooks.json`, but Codex never sets
+`CLAUDE_PROJECT_DIR`, so every hook command's `cd "$CLAUDE_PROJECT_DIR"` prefix failed
+("cd: null directory", exit 1) and no hook ran. All hook commands now use the portable form
+`cd "${CLAUDE_PROJECT_DIR:-.}" && python .claude/hooks/<file>`, which falls back to the session
+cwd (carried in the payload as `cwd`) when the variable is unset or empty. Claude Code always sets
+`CLAUDE_PROJECT_DIR`, so its behavior is unchanged.
+
+Codex edit payloads arrive as `tool_name: "apply_patch"` with the patch text in
+`tool_input.command` (no `file_path`), and headers like `*** Add File: <p>`,
+`*** Update File: <p>`, `*** Delete File: <p>`, `*** Move to: <p>`. The shared
+`.claude/hooks/hook_compat.py` (`patch_paths`, `edited_paths`) turns those into absolute paths so
+`security-gate.py`, `format-on-write.py` and `cc-memory-sync.py` treat apply_patch like Write/Edit:
+a patch touching a SECURITY_FILES path is blocked (exit 2), each `.py` is formatted with ruff, and
+each memory file is synced. Bash payloads (`tool_name: "Bash"`) are unchanged.
+
 ## Hook Protocol
 
 - Hooks receive JSON on stdin with `hook_event_name`, `project_dir`, and event-specific data

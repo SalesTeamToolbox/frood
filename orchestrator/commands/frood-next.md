@@ -21,6 +21,19 @@ Run this as the first message of a fresh session / new tab — that fresh contex
 <!-- /oc-only -->
 Do not /clear an existing session into it.
 
+**Interrupted parent or stale child** — A parent interruption can also end nested and background runs.
+Checkpoint each piece with a commit, board evidence and a stream note. Check recent peers, the lease,
+board assignment, live processes, receipts and worktree before resuming. Coordinate with any live holder.
+For a confirmed dead session, get explicit owner approval before takeover. Only a supported replacement
+session may use step 3 with its own identity and `--takeover` if required. Nested replacements must
+pass `--session <own-id> --parent <parent-id>` so the parent receives escalations. Stop if either ID
+is missing.
+Codex must never claim a legacy lease as cc or oc, even a stale one. Use native ownership or stop.
+A lease change leaves board ownership intact. Have the assignee release the ticket or refer a dead
+assignment to the human owner for release before reclaiming it. Preserve the tree or integrate only
+missing commits onto a freshly fetched base. If the parent owns review, the implementation
+child returns the report, HEAD and tests before running a critic or invoking `ready`.
+
 The tab title is set by the `orchestrator-handoff.js` hook to `[<stream>] <repo>: <module> — <what>` (truncated to
 60 chars). This helps distinguish which stream a tab belongs to.
 
@@ -66,7 +79,7 @@ The tab title is set by the `orchestrator-handoff.js` hook to `[<stream>] <repo>
    <!-- oc-only -->
    `node {{ORCH_REPO}}/bin/handoff.mjs claim --stream <name> --by oc --session "$OPENCODE_SESSION_ID"`
    (the `OPENCODE_SESSION_ID` environment variable of the shell tool). If `echo $OPENCODE_SESSION_ID` prints
-   nothing, run the claim without `--session`.
+   nothing, only a top-level session may claim without `--session`.
    <!-- /oc-only -->
    The stream's `pool_profile` (set with `handoff.mjs write --pool <claude|opencode|auto>` (or the
    shorthand `--claude` / `--opencode`) or `handoff.mjs pool --stream <name> <claude|opencode|auto>`)

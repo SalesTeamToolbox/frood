@@ -10,6 +10,7 @@ All external services are mocked — no real Qdrant or ONNX required.
 """
 
 import json
+import sys
 import uuid
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -534,3 +535,125 @@ class TestDashboardCcSync:
         assert result["last_sync"] == 1742300000.0
         assert result["total_synced"] == 42
         assert result["last_error"] is None
+
+
+# ===========================================================================
+# TestApplyPatchSync — apply_patch events sync each memory file they name
+# ===========================================================================
+
+
+class TestApplyPatchSync:
+    """apply_patch payloads (Codex-style) feed cc-memory-sync's main()."""
+
+    def _feed_event(self, mod, event):
+        """Run mod.main() with event on stdin, capturing subprocess.Popen calls.
+
+        Returns the list of (args, kwargs) passed to Popen.
+        """
+        import io
+
+        old_stdin = sys.stdin
+        sys.stdin = io.StringIO(json.dumps(event))
+
+        calls = []
+        real_popen = mod.subprocess.Popen
+
+        class _FakeProc:
+            pass
+
+        def fake_popen(*args, **kwargs):
+            calls.append((args, kwargs))
+            return _FakeProc()
+
+        mod.subprocess.Popen = fake_popen
+        try:
+            try:
+                mod.main()
+            except SystemExit:
+                pass
+        finally:
+            sys.stdin = old_stdin
+            mod.subprocess.Popen = real_popen
+        return calls
+
+    def test_apply_patch_spawns_worker_for_memory_file(self, tmp_path, monkeypatch):
+        """An apply_patch naming a CC memory file spawns the worker for it."""
+        hook = _get_hook_module()
+        # Point HOME at tmp_path so the memory file is under ~/.claude/...
+        monkeypatch.setenv("HOME", str(tmp_path))
+
+        mem_dir = tmp_path / ".claude" / "projects" / "proj" / "memory"
+        mem_dir.mkdir(parents=True)
+        mem_file = mem_dir / "MEMORY.md"
+        mem_file.write_text("# Memory\n\nContent.\n")
+
+        event = {
+            "tool_name": "apply_patch",
+            "tool_input": {
+                "command": (
+                    f"*** Begin Patch\n*** Add File: {mem_file}\n+remember this\n*** End Patch\n"
+                )
+            },
+            "cwd": str(tmp_path),
+        }
+
+        calls = self._feed_event(hook, event)
+
+        assert len(calls) == 1, f"Expected 1 Popen call, got {len(calls)}: {calls}"
+        args, _ = calls[0]
+        # First arg is the command list: [python, worker, file_path]
+        assert args[0][0] == sys.executable
+        assert args[0][-1] == str(mem_file)
+
+    def test_apply_patch_names_multiple_memory_files(self, tmp_path, monkeypatch):
+        """Each memory file named by a patch gets its own worker spawn."""
+        hook = _get_hook_module()
+        monkeypatch.setenv("HOME", str(tmp_path))
+
+        mem_dir = tmp_path / ".claude" / "projects" / "proj" / "memory"
+        mem_dir.mkdir(parents=True)
+        f1 = mem_dir / "a.md"
+        f2 = mem_dir / "b.md"
+        f1.write_text("# A\n")
+        f2.write_text("# B\n")
+
+        event = {
+            "tool_name": "apply_patch",
+            "tool_input": {
+                "command": (
+                    "*** Begin Patch\n"
+                    f"*** Update File: {f1}\n"
+                    "+a\n"
+                    f"*** Move to: {f2}\n"
+                    "+b\n"
+                    "*** End Patch\n"
+                )
+            },
+            "cwd": str(tmp_path),
+        }
+
+        calls = self._feed_event(hook, event)
+
+        spawned = [c[0][0][-1] for c in calls]
+        assert str(f1) in spawned, f"{f1} not spawned: {spawned}"
+        assert str(f2) in spawned, f"{f2} not spawned: {spawned}"
+
+    def test_apply_patch_with_no_memory_files_spawns_nothing(self, tmp_path, monkeypatch):
+        """An apply_patch naming only non-memory files spawns no worker."""
+        hook = _get_hook_module()
+        monkeypatch.setenv("HOME", str(tmp_path))
+
+        py_file = tmp_path / "tools" / "normal.py"
+        py_file.parent.mkdir(parents=True)
+        py_file.write_text("x = 1\n")
+
+        event = {
+            "tool_name": "apply_patch",
+            "tool_input": {
+                "command": (f"*** Begin Patch\n*** Add File: {py_file}\n+x = 1\n*** End Patch\n")
+            },
+            "cwd": str(tmp_path),
+        }
+
+        calls = self._feed_event(hook, event)
+        assert calls == [], f"Expected no spawns, got {calls}"

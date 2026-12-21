@@ -24,6 +24,8 @@ const {
   writeStartQueue,
   handleEvent,
   dpage,
+  sweepZombies,
+  sweepForeignErrors,
 } = await import("../bin/desk.mjs");
 if (SAVED_OC_WORKER === undefined) delete process.env.ORCH_OC_WORKER;
 else process.env.ORCH_OC_WORKER = SAVED_OC_WORKER;
@@ -39,14 +41,17 @@ after(() => {
   for (const d of CLEAN) fs.rmSync(d, { recursive: true, force: true, maxRetries: 10 });
 });
 const REAL_HOME = os.homedir();
-// The npm suite runs every file in one process (--test-isolation=none), so env set here must not
-// outlive the test that set it. A start's result is written when its child exits, after the
-// inHome() that spawned it returned: inHome() therefore leaves ORCH_HOME on h, every test awaits its
-// starts, and this wrapper restores ORCH_HOME / ORCH_NO_NOTIFY / ORCH_NOW_MS when the test ends.
-const PINNED = ["ORCH_HOME", "ORCH_NO_NOTIFY", "ORCH_NOW_MS"];
+// Tests share process.env under --test-isolation=none. Keep the fake and the fixture
+// home in place through child result handling, even if an assertion throws mid-start.
+const ctxs = [];
+const PINNED = ["ORCH_HOME", "ORCH_NO_NOTIFY", "ORCH_NOW_MS", "ORCH_TICKET_START_BIN",
+  "FAKE_START_CTRL", "FAKE_START_ARGV_LOG"];
 const test = (name, fn) => nodeTest(name, async (t) => {
   const saved = Object.fromEntries(PINNED.map((k) => [k, process.env[k]]));
+  process.env.ORCH_TICKET_START_BIN = FAKE_START;
   try { return await fn(t); } finally {
+    await Promise.allSettled(ctxs.map((c) => c.pendingStart));
+    ctxs.length = 0;
     for (const k of PINNED) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
   }
 });
@@ -77,8 +82,8 @@ const startCtrl = (h, c) => {
   fs.writeFileSync(f, JSON.stringify(c));
   return f;
 };
-function setStart(h, { exit = 0, stderr = "", stdout = "", sleep = 0 } = {}) {
-  process.env.FAKE_START_CTRL = startCtrl(h, { exit, stderr, stdout, sleep });
+function setStart(h, { exit = 0, stderr = "", stdout = "", sleep = 0, byTicket } = {}) {
+  process.env.FAKE_START_CTRL = startCtrl(h, { exit, stderr, stdout, sleep, byTicket });
   process.env.FAKE_START_ARGV_LOG = argvLog(h);
 }
 const argvCalls = (h) => {
@@ -90,13 +95,11 @@ function inHome(h, fn, now) {
   // ORCH_HOME and ORCH_NO_NOTIFY are not restored here: they stay on h until the test ends (see the
   // test() wrapper), so a start that finishes later still writes into h.
   const saved = { ORCH_NOW_MS: process.env.ORCH_NOW_MS,
-    ORCH_TICKET_START_BIN: process.env.ORCH_TICKET_START_BIN,
     FAKE_START_CTRL: process.env.FAKE_START_CTRL, FAKE_START_ARGV_LOG: process.env.FAKE_START_ARGV_LOG };
   process.env.ORCH_HOME = h;
   if (now !== undefined) process.env.ORCH_NOW_MS = String(now);
   // ORCH_NOW_MS is left as the caller left it (advance() may have set it); restoring it below
   // puts back whatever was there before inHome was called.
-  process.env.ORCH_TICKET_START_BIN = FAKE_START;
   process.env.ORCH_NO_NOTIFY = "1";
   const restore = () => {
     for (const [k, v] of Object.entries(saved)) {
@@ -120,7 +123,11 @@ const cli = (h, args, extraEnv = {}) => spawnSync(process.execPath, [BIN, ...arg
   encoding: "utf8", timeout: 60000,
 });
 const cliLines = (h, args, extraEnv) => { const r = cli(h, args, extraEnv); return { ...r, lines: r.stdout.split("\n").filter(Boolean) }; };
-const ctx = () => ({ lastPoll: null, printed: new Set() });
+function ctx() {
+  const c = { lastPoll: null, printed: new Set() };
+  ctxs.push(c);
+  return c;
+}
 // Wait for the fake start to have logged at least `n` argv calls: the child appends its argv
 // asynchronously after spawn, so poll briefly instead of racing it.
 const waitForArgv = async (h, n = 1, timeoutMs = 5000) => {
@@ -134,6 +141,20 @@ const waitForArgv = async (h, n = 1, timeoutMs = 5000) => {
 // Wait for the async start spawned by sweepStartQueue to finish (child exit handled on pendingStart).
 const awaitStart = (c) => c.pendingStart ? c.pendingStart : Promise.resolve();
 const advance = (ms) => { process.env.ORCH_NOW_MS = String(Number(process.env.ORCH_NOW_MS || Date.now()) + ms); };
+
+// Build a `waiting` row with explicit timestamps (all ms). `next_try_at` unset/null means the
+// last_try_at cadence path decides due-ness; a past `next_try_at` makes a held row due again.
+function waitRow(ticket, repo, {
+  enqueued_at, last_try_at, next_try_at, fails = 0, hold = null, merge = "train",
+  notify = null, role = "worker-strong", stream = "s1",
+} = {}) {
+  return {
+    ticket, repo, stream, role, merge, notify,
+    enqueued_at, state: "waiting", hold, last_try_at, attempt: null,
+    pid: null, started_at: null, run_dir: null, error: null, escalated: [], done_at: null,
+    next_try_at, fails,
+  };
+}
 
 function mkRunDir(h, slug = "t1", merge = "ff") {
   const runDir = path.join(h, "reports", slug);
@@ -388,7 +409,7 @@ test("held -> go starts exactly once across two ticks", async () => {
   assert.equal(argvCalls(h).length, 1, "one spawn on held tick");
   assert.equal(qread(h).rows[0].state, "waiting");
   // tick 2: go (advance past the cadence)
-  advance(121000);
+  advance(241000); // a held row backs off: startEveryS * 2 = 240 s before its next try
   setStart(h, { exit: 0, stdout: startJson(runDir) });
   const c2 = ctx();
   await inHome(h, () => sweepStartQueue(c2));
@@ -489,6 +510,142 @@ test("none while a row is starting; CLI enqueue succeeds while pendingStart pend
   await inHome(h, () => sweepStartQueue(c2));
   await awaitStart(c2);
   assert.equal(qread(h).rows.find((r2) => r2.ticket === "t2").state, "started");
+});
+
+// ----------------------------------------------------------------------- least-recently-tried ordering
+
+test("least-recently-tried first: a never-tried newer row starts ahead of held older rows", async () => {
+  const h = home();
+  const r = gitRepo();
+  ["t1","t2","t3","t4","t5"].forEach((t) => mkBoardTicket(r.dir, t, { stage: "queued" }));
+  mkStream(h, "s1");
+  const now = Date.now();
+  const runDir5 = mkRunDir(h, "t5");
+  const rows = [
+    waitRow("t1", r.dir, { enqueued_at: now - 300000, last_try_at: now - 200000, fails: 1, hold: "held by dispatch" }),
+    waitRow("t2", r.dir, { enqueued_at: now - 290000, last_try_at: now - 210000, fails: 1, hold: "held by dispatch" }),
+    waitRow("t3", r.dir, { enqueued_at: now - 280000, last_try_at: now - 220000, fails: 1, hold: "held by dispatch" }),
+    waitRow("t4", r.dir, { enqueued_at: now - 270000, last_try_at: now - 230000, fails: 1, hold: "held by dispatch" }),
+    waitRow("t5", r.dir, { enqueued_at: now - 100000, last_try_at: null, fails: 0, hold: null }),
+  ];
+  // t1-t4 held; the never-tried t5 succeeds
+  setStart(h, { exit: 3, stderr: "HELD held by dispatch", byTicket: {
+    t5: { exit: 0, stdout: startJson(runDir5, "t5") },
+  } });
+  const c = ctx();
+  await inHome(h, async () => {
+    writeStartQueue({ schema: 1, rows });
+    await sweepStartQueue(c);
+    await c.pendingStart; // child writes the queue while ORCH_HOME is still h
+  }, now);
+  assert.equal(argvCalls(h).length, 1, "exactly one start on the first tick");
+  assert.equal(argvCalls(h)[0][0], "t5", "never-tried newer row attempted first");
+  const state = (t) => qread(h).rows.find((r2) => r2.ticket === t).state;
+  assert.equal(state("t5"), "started", "t5 started");
+  for (const t of ["t1", "t2", "t3", "t4"]) {
+    assert.equal(state(t), "waiting", `${t} still waiting, not starved by older held rows`);
+  }
+});
+
+test("all held: least recently tried goes first even when enqueued later", async () => {
+  const h = home();
+  const r = gitRepo();
+  mkStream(h);
+  const now = Date.now();
+  const held = { fails: 1, hold: "held by dispatch", next_try_at: now - 1 };
+  const rows = [
+    waitRow("t1", r.dir, { ...held, enqueued_at: now - 900000, last_try_at: now - 300000 }),
+    waitRow("t2", r.dir, { ...held, enqueued_at: now - 800000, last_try_at: now - 400000 }),
+  ];
+  for (const row of rows) mkBoardTicket(r.dir, row.ticket);
+  setStart(h, { exit: 3, stderr: "HELD held by dispatch" });
+  await inHome(h, async () => {
+    writeStartQueue({ schema: 1, rows });
+    const c = ctx();
+    await sweepStartQueue(c);
+    await c.pendingStart;
+  }, now);
+  assert.deepEqual(argvCalls(h).map(([ticket]) => ticket), ["t2"]);
+});
+
+test("all held: each due row gets one turn before any retry", async () => {
+  const h = home();
+  const r = gitRepo();
+  mkStream(h);
+  let now = Date.now();
+  const tickets = ["t1", "t2", "t3", "t4", "t5"];
+  const rows = tickets.map((ticket, i) => {
+    mkBoardTicket(r.dir, ticket);
+    return waitRow(ticket, r.dir, {
+      enqueued_at: now - 900000 + i * 10000, last_try_at: now - 300000 - i * 10000,
+      next_try_at: now - 1, fails: 1, hold: "held by dispatch",
+    });
+  });
+  setStart(h, { exit: 3, stderr: "HELD held by dispatch" });
+  inHome(h, () => writeStartQueue({ schema: 1, rows }));
+  for (let tick = 0; tick < tickets.length; tick++) {
+    await inHome(h, async () => {
+      const c = ctx();
+      await sweepStartQueue(c);
+      await c.pendingStart;
+    }, now);
+    assert.equal(argvCalls(h).length, tick + 1, "exactly one start per tick");
+    const waiting = qread(h).rows;
+    for (const row of waiting) assert.equal(row.state, "waiting", row.ticket);
+    // Make all rows eligible again so backoff alone cannot force rotation.
+    now = Math.max(...waiting.map((row) => row.next_try_at)) + 1;
+  }
+  assert.deepEqual(argvCalls(h).map(([ticket]) => ticket), tickets.reverse());
+});
+
+test("two never-tried free rows: older enqueued_at starts first", async () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1", { stage: "queued" });
+  mkBoardTicket(r.dir, "t2", { stage: "queued" });
+  mkStream(h, "s1");
+  const now = Date.now();
+  const runDir1 = mkRunDir(h, "t1");
+  const rows = [
+    waitRow("t1", r.dir, { enqueued_at: now - 200000, last_try_at: null, fails: 0, hold: null }),
+    waitRow("t2", r.dir, { enqueued_at: now - 100000, last_try_at: null, fails: 0, hold: null }),
+  ];
+  setStart(h, { exit: 0, stdout: startJson(runDir1, "t1") });
+  const c = ctx();
+  await inHome(h, async () => {
+    writeStartQueue({ schema: 1, rows });
+    await sweepStartQueue(c);
+    await c.pendingStart; // child writes the queue while ORCH_HOME is still h
+  }, now);
+  assert.equal(argvCalls(h).length, 1, "one start per tick");
+  assert.equal(argvCalls(h)[0][0], "t1", "older enqueued_at starts first among never-tried equals");
+  assert.equal(qread(h).rows.find((r2) => r2.ticket === "t1").state, "started");
+  assert.equal(qread(h).rows.find((r2) => r2.ticket === "t2").state, "waiting");
+});
+
+test("a row tried within startEveryS is skipped (not due); never-tried row starts instead", async () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1", { stage: "queued" });
+  mkBoardTicket(r.dir, "t2", { stage: "queued" });
+  mkStream(h, "s1");
+  const now = Date.now();
+  const runDir2 = mkRunDir(h, "t2");
+  const rows = [
+    waitRow("t1", r.dir, { enqueued_at: now - 200000, last_try_at: now - 60000, fails: 0, hold: null }), // within startEveryS
+    waitRow("t2", r.dir, { enqueued_at: now - 100000, last_try_at: null, fails: 0, hold: null }),        // never tried
+  ];
+  setStart(h, { exit: 0, stdout: startJson(runDir2, "t2") });
+  const c = ctx();
+  await inHome(h, async () => {
+    writeStartQueue({ schema: 1, rows });
+    await sweepStartQueue(c);
+    await c.pendingStart; // child writes the queue while ORCH_HOME is still h
+  }, now);
+  assert.equal(argvCalls(h).length, 1, "one start per tick");
+  assert.equal(argvCalls(h)[0][0], "t2", "never-tried row starts; recently-tried row skipped");
+  assert.equal(qread(h).rows.find((r2) => r2.ticket === "t2").state, "started");
+  assert.equal(qread(h).rows.find((r2) => r2.ticket === "t1").state, "waiting", "t1 not attempted within startEveryS");
 });
 
 // ----------------------------------------------------------------------- argv: owner
@@ -1181,36 +1338,146 @@ test("doMerge: train queue row -> merge-train page, main sha unchanged", async (
   assert.equal(execFileSync("git", ["-C", repo.dir, "rev-parse", "HEAD"], { encoding: "utf8" }).trim(), head, "main unchanged");
 });
 
-// ----------------------------------------------------------------------- contract: real ticket-start, unknown ticket -> exit 3 HELD
-
-test("contract: real ticket-start, temp repo EGM pending -> exit 3 HELD on stderr", () => {
+// ticket-start.test.mjs covers the real EGM check. Exercise its HELD response via the fake.
+test("contract: EGM pending keeps the queued ticket waiting", async () => {
   const h = home();
   const repo = gitRepo();
-  // board ticket with EGM pending (not approved) -> ticket-start holds
-  const tdir = path.join(repo.dir, ".opencode", "board", "tickets");
-  fs.mkdirSync(tdir, { recursive: true });
-  fs.writeFileSync(path.join(tdir, "unknown-ticket.json"), JSON.stringify({
-    id: "unknown-ticket", stage: "queued", base_sha: repo.head(), egm: { status: "pending" },
-    assignment: { owner: "ses_owner" },
-  }));
-  mkAdapter(repo.dir, { base: "main" });
+  mkBoardTicket(repo.dir, "t1");
+  mkStream(h);
+  setStart(h, { exit: 3, stderr: "HELD t1 egm is pending" });
+  inHome(h, () => {
+    const r = cliLines(h, ["enqueue", "t1", "--stream", "s1", "--repo", repo.dir]);
+    assert.equal(r.status, 0, r.stderr);
+  });
+  // The wrapper must still pin the fake after inHome returns.
+  assert.equal(process.env.ORCH_TICKET_START_BIN, FAKE_START);
+  const c = ctx();
+  await sweepStartQueue(c);
+  await c.pendingStart;
+  assert.equal(argvCalls(h).length, 1);
+  const [row] = qread(h).rows;
+  assert.equal(row.state, "waiting");
+  assert.match(row.hold, /egm is pending/);
+});
+
+// ----------------------------------------------------------------------- backoff, zombie sweep, foreign errored runs
+
+test("backoff: a younger row is attempted while an older HELD row is in backoff", async () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1", { stage: "queued" });
+  mkBoardTicket(r.dir, "t2", { stage: "queued" });
   mkStream(h, "s1");
-  // Use the REAL ticket-start (not the fake): unset ORCH_TICKET_START_BIN.
-  const saved = process.env.ORCH_TICKET_START_BIN;
-  delete process.env.ORCH_TICKET_START_BIN;
+  setStart(h, { exit: 3, stderr: "HELD held by dispatch" });
+  const c1 = ctx();
+  await inHome(h, () => {
+    cliLines(h, ["enqueue", "t1", "--stream", "s1", "--repo", r.dir]);
+    advance(0);
+    return sweepStartQueue(c1);
+  });
+  await awaitStart(c1);
+  // enqueue t2 after t1 so it is the younger row
+  await inHome(h, () => cliLines(h, ["enqueue", "t2", "--stream", "s1", "--repo", r.dir]));
+  advance(121000); // past the old fixed 120 s cadence, inside t1's 240 s backoff
+  const c2 = ctx();
+  await inHome(h, () => sweepStartQueue(c2));
+  await awaitStart(c2);
+  const tickets = argvCalls(h).map((a) => a[0]);
+  assert.deepEqual(tickets, ["t1", "t2"], "t2 got its turn while t1 was backing off");
+  const rows = qread(h).rows;
+  assert.equal(rows.find((x) => x.ticket === "t1").fails, 1);
+  assert.ok(rows.find((x) => x.ticket === "t1").next_try_at > Number(process.env.ORCH_NOW_MS));
+});
+
+test("backoff: a HELD row escalates once when its backoff reaches the cap", async () => {
+  const h = home();
+  const r = gitRepo();
+  mkBoardTicket(r.dir, "t1", { stage: "queued" });
+  mkStream(h, "s1");
+  setStart(h, { exit: 3, stderr: "HELD held by dispatch" });
+  process.env.ORCH_START_BACKOFF_CAP_S = "500"; // 120 -> 240 -> 480 -> cap
   try {
-    const r = cliLines(h, ["enqueue", "unknown-ticket", "--stream", "s1", "--repo", repo.dir]);
-    // enqueue validation passes (board file exists, stream exists), row appended, print QUEUED
-    assert.equal(r.status, 0, JSON.stringify(r));
-    // Now run the real ticket-start directly via the sweep: it will exit 3 HELD.
-    // Easier: invoke ticket-start directly.
-    const ts = spawnSync(process.execPath, [path.join(HERE, "..", "bin", "ticket-start.mjs"), "unknown-ticket",
-      "--stream", "s1", "--repo", repo.dir, "--json"], {
-      env: { ...process.env, ORCH_HOME: h }, encoding: "utf8", timeout: 30000,
-    });
-    assert.equal(ts.status, 3, `expected exit 3, got ${ts.status}: ${ts.stderr}`);
-    assert.match(ts.stderr, /HELD/, "HELD on stderr");
+    await inHome(h, () => cliLines(h, ["enqueue", "t1", "--stream", "s1", "--repo", r.dir]));
+    for (let i = 0; i < 4; i++) {
+      advance(600000);
+      const c = ctx();
+      await inHome(h, () => sweepStartQueue(c));
+      await awaitStart(c);
+    }
+  } finally { delete process.env.ORCH_START_BACKOFF_CAP_S; }
+  const row = qread(h).rows[0];
+  assert.equal(row.state, "waiting", "never dropped");
+  assert.equal(row.fails, 4);
+  const esc = escLines(h).filter((l) => /still held after/.test(l));
+  assert.equal(esc.length, 1, "escalated exactly once");
+});
+
+test("zombie sweep: throttled board watch blocks a dead run and pages the holder once", async () => {
+  const h = home();
+  const r = gitRepo();
+  const tf = mkBoardTicket(r.dir, "z1", { stage: "working" }) && path.join(r.dir, ".opencode", "board", "tickets", "z1.json");
+  mkStream(h, "s1");
+  const mailbox = mkMailbox(h);
+  fs.writeFileSync(path.join(sdir(h), "s1.json"), JSON.stringify({
+    name: "s1", repo: r.dir, plan: "", status: "active", held_by: "oc", held_session: "ses_holder",
+    held_at: new Date().toISOString(), written_at: new Date().toISOString(), written_by: "",
+  }));
+  fs.writeFileSync(path.join(sdir(h), "s1.events.jsonl"), JSON.stringify({ key: "run:worker-r1:queued", kind: "queued", run: "worker-r1", ticket: path.join(h, "reports", "z1", "ticket.json"), out: "/x/o" }) + "\n");
+  const log = path.join(h, "board-argv.log");
+  const env = { ORCH_BOARD_BIN: path.join(HERE, "fixtures", "stub-board-watch.mjs"), STUB_BOARD_LOG: log, STUB_BOARD_BLOCK: tf, ORCH_SWEEP_EVERY_S: "300" };
+  const saved = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
+  Object.assign(process.env, env);
+  try {
+    const c = ctx();
+    const first = inHome(h, () => sweepZombies(c, 1_000_000));
+    assert.equal(first.length, 1);
+    assert.equal(first[0].ticket, "z1");
+    const again = inHome(h, () => sweepZombies(c, 1_000_000 + 10_000)); // inside the throttle: no board call
+    assert.equal(again.length, 0);
+    inHome(h, () => sweepZombies(c, 1_000_000 + 400_000)); // past the throttle: nothing working, nothing paged
   } finally {
-    if (saved) process.env.ORCH_TICKET_START_BIN = saved; else delete process.env.ORCH_TICKET_START_BIN;
+    for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
+  const calls = fs.readFileSync(log, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  assert.equal(calls.length, 1, "one watch call (second tick throttled, third had no working ticket)");
+  assert.equal(calls[0][0], "watch");
+  assert.equal(JSON.parse(fs.readFileSync(tf, "utf8")).stage, "blocked");
+  const mails = mailTo(mailbox, "ses_holder");
+  assert.equal(mails.length, 1, "holder paged exactly once");
+  assert.match(mails[0].subject, /worker-zombie z1 blocked/);
+});
+
+test("foreign-held errored run-done pages its holder once, never acts as it", async () => {
+  const h = home();
+  mkStream(h, "s1");
+  const mailbox = mkMailbox(h);
+  fs.writeFileSync(path.join(sdir(h), "s1.json"), JSON.stringify({
+    name: "s1", repo: "", plan: "", status: "active", held_by: "oc", held_session: "ses_holder",
+    held_at: new Date().toISOString(), written_at: new Date().toISOString(), written_by: "",
+  }));
+  const ev = (o) => JSON.stringify(o) + "\n";
+  fs.writeFileSync(path.join(sdir(h), "s1.events.jsonl"),
+    ev({ key: "run:worker-r1:queued", kind: "queued", run: "worker-r1", out: "/x/o", agent: "worker" }) +
+    ev({ key: "run:worker-r1:done", kind: "run-done", run: "worker-r1", agent: "worker", outcome: "error", out: "/x/o" }));
+  const paged = inHome(h, () => [...sweepForeignErrors("cc"), ...sweepForeignErrors("cc")]);
+  assert.deepEqual(paged, ["s1/run:worker-r1:done", "s1/run:worker-r1:done"].slice(0, paged.length));
+  assert.equal(mailTo(mailbox, "ses_holder").length, 1, "holder mailed once (second sweep deduped)");
+  assert.equal(inHome(h, () => sweepForeignErrors("oc")).length, 0, "own harness: left to the normal loop");
+});
+
+// Read only. The live daemon and owner may change legitimate rows during the run.
+nodeTest("home queue contains no fixture repositories", () => {
+  let queue;
+  try {
+    queue = JSON.parse(fs.readFileSync(qfile(REAL_HOME), "utf8"));
+  } catch (err) {
+    if (err.code === "ENOENT") return;
+    throw err;
+  }
+  for (const { repo } of queue.rows) {
+    if (typeof repo !== "string" || !repo) continue;
+    const relative = path.relative(os.tmpdir(), repo);
+    const underTemp = relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
+    assert.ok(!underTemp && !repo.includes("orch-d2b-"), "fixture repository leaked into home queue");
   }
 });

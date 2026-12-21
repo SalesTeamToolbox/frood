@@ -19,7 +19,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { modelAllowed, lacksDecision, isClaudeViaGo } from "./pool-health.mjs";
-import { CHAINS } from "./chains.mjs";
+import { CHAINS, PROFILES } from "./chains.mjs";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CC_ALIASES = new Set(["haiku", "sonnet", "opus", "fable", "inherit"]);
@@ -75,9 +75,8 @@ function matchesDropped(id, dropped) {
 const WORKER_ROLES = new Set(["worker", "worker-strong", "worker-nvidia", "worker-free"]);
 const CRITIC_ROLES = new Set(["critic"]);
 const CHAIN_ROLES = new Set([...WORKER_ROLES, ...CRITIC_ROLES]);
-// Known agents outside CHAINS: `--agent cc-worker` (headless Claude Code, with or without --fallback) is a valid
-// dispatch; `oc-worker --role worker` puts it first by itself when the pace is UNDER.
-export const KNOWN_NON_CHAIN_AGENTS = new Set(["cc-worker"]);
+// Subscription pins are explicit dispatch targets. Role routing picks the pace-eligible heads.
+export const KNOWN_NON_CHAIN_AGENTS = new Set([...Object.values(PROFILES.claude).flat(), ...Object.values(PROFILES.codex).flat()]);
 
 // Extract `--agent <role> --fallback <a,b,...>` chains from a doc's text, scoped to worker and critic roles.
 // The fallback value is trimmed of a trailing backtick (e.g. ``--fallback a,b,c` ``).

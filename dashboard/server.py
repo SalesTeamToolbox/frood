@@ -409,9 +409,9 @@ async def _analyze_images_with_vision_model(
 
     # Convert once to the target provider's block format.
     vision_blocks: list[dict] = []
-    for _, data in entries:
+    for block, data in entries:
         b64 = base64.b64encode(data).decode("ascii")
-        mime = _image_mime(images[len(vision_blocks)])
+        mime = _image_mime(block)
         if vision_provider == "anthropic":
             vision_blocks.append(
                 {"type": "image", "source": {"type": "base64", "data": b64, "media_type": mime}}
@@ -2016,7 +2016,20 @@ def create_app(
                 if model_id.startswith("gpt-") or model_id in ("o1", "o3"):
                     key = os.environ.get("OPENAI_API_KEY", "")
                     return ("https://api.openai.com", key, model_id) if key else None
-                # Anything with a slash → treat as NVIDIA build.nvidia.com catalog
+                if "/" in model_id:
+                    from core.model_capabilities import provider_for_model as _pfm
+
+                    if _pfm(model_id) == "opencode-go":
+                        # opencode-go/<id> → OpenCode Go gateway (OPENCODE_GO_KEY wins).
+                        from dashboard.gateway import read_go_key_sync as _go_key
+
+                        go_key = _go_key() or ""
+                        # The endpoint build below appends "/v1/chat/completions".
+                        go_base = settings.gateway_go_base_url.rstrip("/")
+                        go_base = go_base.removesuffix("/v1")
+                        upstream_id = model_id.removeprefix("opencode-go/")
+                        return (go_base, go_key, upstream_id) if go_key else None
+                # Other slash ids → NVIDIA build.nvidia.com catalog
                 if "/" in model_id:
                     key = os.environ.get("NVIDIA_API_KEY", "")
                     return ("https://integrate.api.nvidia.com", key, model_id) if key else None

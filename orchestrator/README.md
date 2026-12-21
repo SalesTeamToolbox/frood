@@ -162,11 +162,31 @@ same target (install errors out).
 | `wt-finish.mjs` | Remove a merged worktree: `node bin/wt-finish.mjs <worktree> [--base <ref>] [--delete-branch] [--dry-run] [--json]`. Kills only MCP servers whose cwd is inside it (`mcp_server.py`, `opencode-peer-mail`; decided from the program and its script argument, `ORCH_WT_MCP_PATTERNS` replaces the patterns), refuses (exit 4) when any other process holds it, refuses (exit 5) a nested worktree, an unreadable process listing, or a link it could not unlink, and unlinks every untracked symlink/junction in the tree before `git worktree remove` can follow one. |
 | `no-window.mjs` | Preloaded side-effect module: makes child processes hide their console window on Windows. |
 
-`hooks/` (Claude Code only, installed to `~/.claude/hooks`; settings wiring is not managed here):
+`hooks/` installs to `~/.claude/hooks`. Configure the events separately in each harness.
+Codex shares the peer-mail identity hook with Claude Code. After installation, merge these
+entries into `~/.codex/hooks.json`, keeping any existing hooks, and review the commands
+for trust in the Codex TUI.
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "node ~/.claude/hooks/peer-mail-session-id.js" }] }
+    ],
+    "UserPromptSubmit": [
+      { "hooks": [{ "type": "command", "command": "node ~/.claude/hooks/peer-mail-session-id.js" }] }
+    ]
+  }
+}
+```
+
+Start a new Codex session and check that its injected id appears as `[codex]` in
+`peer_sessions`. Use that id as `for_session_id` with `peer_inbox`, `peer_read` and
+`peer_ack`. The wake hook and notice relay remain Claude Code only.
 
 | Hook | Purpose |
 |---|---|
-| `peer-mail-session-id.js` | SessionStart: injects this session's peer-mail id and lists unread subjects, excluding `notice:` rows (relayed to `notices.jsonl` by peer-mail-wake.js and never waking); appends a single `(+N notices in notices.jsonl)` line when any notices were skipped. UserPromptSubmit lists unread non-notice mail only and never prints the count line. Read-only. |
+| `peer-mail-session-id.js` | SessionStart registers the peer, injects its id, lists unread subjects excluding `notice:` rows and counts skipped notices. UserPromptSubmit refreshes registration and lists only unread non-notice mail. Neither event marks mail read. |
 | `peer-mail-wake.js` | Stop hook with `{"type":"command","command":"node ~/.claude/hooks/peer-mail-wake.js","asyncRewake":true,"timeout":86400}`: polls the mailbox every `PEER_WAKE_POLL_MS`. A message whose subject starts with `notice:` (case-insensitive, after optional whitespace) never wakes — it is marked announced and appended as one JSON line `{at, id, from, subject}` to `${ORCH_HOME||~}/.config/orchestrator/notices.jsonl`. Any other unread mail prints the messages and exits 2, which wakes the idle model via asyncRewake. Single instance per session (pid file in `${ORCH_HOME||~}/.config/orchestrator/peer-wake/`), `announced` is the still-unread set (no cap), exits 0 after `PEER_WAKE_MAX_MIN`. Not read-only (writes notices.jsonl), never throws. |
 | `orchestrator-handoff.js` | SessionStart: announces a pending handoff so the owner only types `/frood-next`. UserPromptSubmit: names the session tab after the work on `/frood-next` and `/frood-gauntlet` (wire it under both events). |
 | `cross-harness-statusline.js` | Two-line statusline plus HTML/text/JSON dashboard (`--html`, `--text`, `--json`). |
@@ -207,6 +227,10 @@ Example (a consuming repo, shipped):
 
 ## Routing pools
 
+Use `bin/oc-worker.mjs --role worker` for Codex-first writing and `--role critic --writer <receipt agent>` for review. Claude Code reviews first unless Claude Code wrote the change, in which case Codex reviews first. An over-budget subscription drops out independently. Unknown pace keeps the subscription eligible. OpenCode fallbacks run Go → Zen free → Nvidia.
+
+`bin/router-health.mjs` reports both paces and effective chains. `node bin/codex-pace.mjs status --json` shows the Codex windows. Set `ORCH_POOL_PROFILE` to `codex`, `claude` or `opencode` for a single harness. Set `ORCH_SUBSCRIPTION_FIRST=0` for the previous auto policy.
+
 `rules/01-orchestrator-models.md` is the only place with model IDs, prices and allowances. Do not copy them
 elsewhere; `bin/check-routing.mjs` lints the dispatch files against it. Role agents (`agents/`; each pins its
 own model so a spawn cannot inherit the orchestrator's):
@@ -217,7 +241,7 @@ own model so a spawn cannot inherit the orchestrator's):
 | `worker` | Routine code worker: one Mandate, one worktree, tests, commit, report. |
 | `worker-strong` | Same contract, for harder tickets. |
 | `worker-nvidia` | Same contract; free tier (cannot sign off). |
-| `worker-free` | Same contract; free tier, last resort. |
+| `worker-free` | Zen free fallback before Nvidia. |
 | `critic` | One review pass of a diff against the Mandate; APPROVED or CHANGES_REQUESTED with file:line findings; never edits. |
 | `critic-free` | Free-tier critic; its APPROVED counts only via `verdict-gate --free` plus a paid or human sign-off. |
 | `senior` | Final blockers-only review of an already critic-approved diff, when a critic or the ticket asks for it. |

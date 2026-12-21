@@ -17,7 +17,9 @@ after(() => {
 });
 
 function git(cwd, ...args) {
-  const r = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", timeout: 30_000 });
+  const r = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", timeout: 30_000,
+    env: { ...process.env, GIT_AUTHOR_NAME: "board test", GIT_AUTHOR_EMAIL: "board@example.test",
+      GIT_COMMITTER_NAME: "board test", GIT_COMMITTER_EMAIL: "board@example.test" } });
   assert.equal(r.status, 0, `git ${args.join(" ")}: ${r.stderr}`);
   return r.stdout.trim();
 }
@@ -29,9 +31,6 @@ function mk() {
   const repo = path.join(root, "repo");
   fs.mkdirSync(repo);
   git(repo, "init", "-b", "main");
-  git(repo, "config", "user.email", "board@example.test");
-  git(repo, "config", "user.name", "board test");
-  git(repo, "config", "commit.gpgsign", "false");
   fs.mkdirSync(path.join(repo, ".opencode", "board"), { recursive: true });
   fs.copyFileSync(path.join(FIX, "adapter.json"), path.join(repo, ".opencode", "board", "adapter.json"));
   fs.writeFileSync(path.join(repo, "README.md"), "board test repo\n");
@@ -48,7 +47,7 @@ function mk() {
 }
 
 function board(c, ...args) {
-  const r = spawnSync(process.execPath, [BIN, ...args], { cwd: c.repo, env: c.env, encoding: "utf8" });
+  const r = spawnSync(process.execPath, [BIN, ...args], { cwd: c.repo, env: c.env, encoding: "utf8", timeout: 90_000 });
   // Success prints the ticket as the first line; `ready` adds its wake-up line, `verify` prints nothing.
   const first = String(r.stdout || "").split("\n").find((l) => l.trim());
   return { status: r.status, stdout: r.stdout, stderr: r.stderr, ticket: (() => { try { return JSON.parse(first); } catch { return null; } })() };
@@ -234,6 +233,77 @@ test("5. a Mandate with no blast-radius bullets is refused", () => {
   assert.equal(fs.existsSync(ticketFile(c, "no-blast")), false);
   const missing = board(c, "create", "no-file", "--mandate", path.join(c.root, "absent.md"), "--scope", "bin/x.mjs");
   assert.equal(missing.status, 2, missing.stderr);
+});
+
+const lintScript = "orchestrator/bin/check-routing.mjs";
+const froodSuffixes = [".py", ".test.mjs", ".test.js"];
+function withTestSuffixes(test_suffixes) {
+  const c = mk();
+  const p = path.join(c.repo, ".opencode", "board", "adapter.json");
+  fs.writeFileSync(p, JSON.stringify({ ...JSON.parse(bytes(p)), test_suffixes }));
+  return c;
+}
+
+test("without test_suffixes, create, scope and ready accept a TypeScript test", () => {
+  const c = mk();
+  const file = "tests/x.test.ts";
+  fs.writeFileSync(c.mandate, blastText("ts", [`- run — changed; test: ${file}`]));
+  assert.equal(created(c, "ts").blast_radius[0].test, file);
+  fs.writeFileSync(c.mandate, blastText("ts", [`- parse — changed; test: ${file}`]));
+  const scoped = board(c, "scope", "ts", "--scope", "tests/**", "--reason", "cover parse", "--by", "rick");
+  assert.equal(scoped.status, 0, scoped.stderr);
+  assert.equal(scoped.ticket.blast_radius[0].caller, "parse");
+  waived(c, "ts");
+  const claimed = claim(c, "ts");
+  assert.equal(claimed.status, 0, claimed.stderr);
+  const sha = commitFile(c, file, "// TypeScript test\n");
+  round(c, "ts", { reviewed: sha });
+  signedCritic(c, "ts");
+  gatesOk(c, "ts");
+  const ready = board(c, "ready", "ts", "--owner", "s1");
+  assert.equal(ready.status, 0, ready.stderr);
+});
+
+test("create enforces the adapter's test_suffixes", () => {
+  const c = withTestSuffixes([".test.ts"]);
+  fs.writeFileSync(c.mandate, blastText("ts", ["- run — changed; test: tests/x.test.ts"]));
+  created(c, "ts");
+  fs.writeFileSync(c.mandate, blastText("lint", ["- run — changed; test: bin/check.mjs"]));
+  const r = board(c, "create", "lint", "--mandate", c.mandate, "--scope", "bin/**");
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stderr, /bin\/check\.mjs.*test_suffixes.*\.test\.ts/);
+});
+
+test("malformed test_suffixes are usage errors", () => {
+  for (const value of [[], [".py", 1], [""], ".py", null]) {
+    const c = withTestSuffixes(value);
+    const r = board(c, "create", "bad", "--mandate", c.mandate, "--scope", "bin/**");
+    assert.equal(r.status, 2, r.stderr);
+    assert.match(r.stderr, /adapter\.json: test_suffixes/);
+  }
+});
+
+function assertNoRunner(r) {
+  assert.equal(r.status, 1, r.stderr);
+  assert.ok(r.stderr.includes(lintScript), r.stderr);
+  assert.match(r.stderr, /no train runner.*\.py, \.test\.mjs, \.test\.js/);
+}
+
+test("create refuses a changed expectation with no train runner and writes nothing", () => {
+  const c = withTestSuffixes(froodSuffixes);
+  fs.writeFileSync(c.mandate, blastText("lint", [`- run — changed; test: ${lintScript}`]));
+  assertNoRunner(board(c, "create", "lint", "--mandate", c.mandate, "--scope", "bin/**"));
+  assert.equal(fs.existsSync(ticketFile(c, "lint")), false);
+});
+
+test("create accepts all train runner suffixes and skips unchanged expectations", () => {
+  const c = withTestSuffixes(froodSuffixes);
+  const paths = ["tests/a.test.mjs", "tests/b.test.js", "tests/c.py"];
+  fs.writeFileSync(c.mandate, blastText("runners", [
+    ...paths.map((file, i) => `- caller ${i} — changed; test: ${file}`),
+    `- lint — unchanged; test: ${lintScript}`,
+  ]));
+  assert.deepEqual(created(c, "runners").blast_radius.map((b) => b.test), [...paths, lintScript]);
 });
 
 test("5c. create refuses a changed-expectation bullet with no test: path, naming the bullet", () => {
@@ -1041,8 +1111,12 @@ function round(c, id, opts = {}) {
   const findings = opts.findings === undefined
     ? (opts.findingsMarker ? roundFindings(c, `findings-${id}-${opts.findingsMarker}.md`, opts.findingsMarker) : "findings/approved.md")
     : opts.findings;
-  const critic = opts.critic === undefined ? "receipts/critic-paid.json" : opts.critic;
+  // Distinct review jobs have distinct receipts. Pass an explicit fixture to exercise replay.
   const reviewed = opts.reviewed === undefined ? head(c) : opts.reviewed;
+  const job = `${id}-${reviewed}-${opts.findingsMarker ?? "default"}`;
+  const critic = opts.critic === undefined
+    ? fixtureJson(c, job, "receipts/critic-paid.json", { session: `ses_${job}` })
+    : opts.critic;
   const args = ["round", id, "--owner", "s1", "--worker-receipt", input(c, worker)];
   if (findings) args.push("--findings", input(c, findings));
   if (critic) args.push("--critic-receipt", input(c, critic));
@@ -1138,7 +1212,7 @@ test("phase 2 case 1: round → signoff → gates → ready → verify → shipp
   assert.equal(sh.ticket.signoffs[0].reviewed_sha, sha);
 });
 
-test("phase 2 case 7: a free critic cannot reach ready until a human signs the same sha", () => {
+test("phase 2 case 7: an unmeasured free critic cannot reach ready until a human signs the same sha", () => {
   const c = mk();
   workingTicket(c, "p2-free");
   const sha = landBlastFile(c);
@@ -1154,7 +1228,7 @@ test("phase 2 case 7: a free critic cannot reach ready until a human signs the s
 
   const refused = board(c, "ready", "p2-free", "--owner", "s1");
   assert.equal(refused.status, 1, refused.stderr);
-  assert.match(refused.stderr, /free/);
+  assert.match(refused.stderr, /bake-off evidence/);
 
   const hu = board(c, "signoff", "p2-free", "--by", "human");
   assert.equal(hu.status, 0, hu.stderr);
@@ -2222,6 +2296,21 @@ test("finding 4: gates refuse a dirty worktree, and a gate that never started is
   assert.doesNotMatch(log, /timed out/);
 });
 
+test("ready refuses an existing ticket with a real file but no train runner", () => {
+  const c = withTestSuffixes(froodSuffixes);
+  workingTicket(c, "lint");
+  const sha = commitFile(c, "bin/check-routing.mjs", "// lint script\n");
+  editTicket(c, "lint", (t) => {
+    t.blast_radius.find((b) => b.test === "bin/load.test.mjs").test = "bin/check-routing.mjs";
+  });
+  round(c, "lint", { reviewed: sha });
+  signedCritic(c, "lint");
+  gatesOk(c, "lint");
+  const r = board(c, "ready", "lint", "--owner", "s1");
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stderr, /no train runner for bin\/check-routing\.mjs/);
+});
+
 test("finding 5: a blast-radius test path that leaves the worktree is refused", () => {
   const c = mk();
   workingTicket(c, "p2-escape");
@@ -3103,6 +3192,15 @@ test("scope: a Mandate with no blast-radius bullets is refused and writes nothin
   assert.equal(JSON.parse(after).history.length, tBefore.history.length, "no new history event");
 });
 
+test("scope refuses a changed expectation with no train runner and writes nothing", () => {
+  const c = withTestSuffixes(froodSuffixes);
+  created(c, "lint");
+  const before = bytes(ticketFile(c, "lint"));
+  fs.writeFileSync(c.mandate, blastText("lint", [`- run — changed; test: ${lintScript}`]));
+  assertNoRunner(board(c, "scope", "lint", "--scope", "bin/**", "--reason", "change test", "--by", "rick"));
+  assert.deepEqual(bytes(ticketFile(c, "lint")), before);
+});
+
 test("scope: a changed-expectation bullet with no test is refused and writes nothing", { timeout: 30_000 }, () => {
   const c = mk();
   const mandate = blastMandate(c.root, "blast-notest", ["- `run()` in `bin/a.mjs` — unchanged; test: bin/a.test.mjs"]);
@@ -3348,4 +3446,307 @@ require("readline").createInterface({input: process.stdin}).on("line", line => {
   delete c.env.CODEX_THREAD_ID;
   assert.equal(board(c, "release", id, "--force", "--by", "human", "--note", "Owner authorized recovery").status, 0);
   assert.ok(!fs.existsSync(lockDir(c, id)));
+});
+
+// ---------------------------------------------------------------- capability-keyed sign-off (owner decision 2026-12-16)
+// Sign-off eligibility keys on bake-off evidence, not on agent name (*-free), model prefix
+// (opencode/*-free) or isPolicyFree. These tests exercise the two evidence bars:
+//   (a) a bake-off-PASSING critic model's APPROVED satisfies the paid-signature rule
+//   (b) a FAILING/absent-evidence model cannot sign off alone, whatever its name or price
+
+test("capability: aliases, unrun paid Go and ambiguous receipts cannot borrow a passing result", () => {
+  const measured = "commandcode/claude-haiku-5-5";
+  for (const [name, fields] of [
+    ["native", null], ["unrun", {model: "opencode-go/deepseek-v4.1-flash"}],
+    ["provider", {model: measured, provider: "opencode-go"}], ["partial", {partial: true}],
+    ["codex", {harness: "codex"}], ["wrong-role", {role: "worker"}],
+    ["mixed", {providerID: "commandcode", provider_id: "opencode"}],
+    ["different", {modelID: "gpt-6-luna"}], ["errors", {errors: ["failed"]}],
+    ["status", {status: 5}], ["invalid", {readonly_violation: true}],
+    ["verdict", {verdict: "VERDICT: CHANGES_REQUESTED"}], ["failed", {exit: 1}], ["alias", {model: "haiku"}], ["default", {model: "(agent default)"}],
+  ]) {
+    const c = mk(), id = "cap-" + name;
+    workingTicket(c, id);
+    installAgent(c, "critic", measured);
+    const reviewed = landBlastFile(c);
+    const opts = fields ? {critic: fixtureJson(c, name, "receipts/critic-paid.json", fields)} :
+      {critic: null, native: "sonnet"};
+    const recorded = round(c, id, {reviewed, ...opts});
+    assert.equal(recorded.status, 0, recorded.stderr);
+    signedCritic(c, id);
+    gatesOk(c, id);
+    const override = path.join(c.root, "override.json");
+    fs.writeFileSync(override, JSON.stringify([{role:"critic", model:fields?.model, provider:"opencode-go",
+      pass:true, fixture:"invalid override", date:"2026-12-11", outcome:"untrusted"}]));
+    c.env.BAKEOFFS_PATH = override;
+    const refused = board(c, "ready", id, "--owner", "s1");
+    assert.match(refused.stderr, /no bake-off evidence/, name);
+  }
+});
+
+test("capability: optional session tree must agree with the critic receipt at the root", () => {
+  const root = { id: "ses_fixture_critic_paid", depth: 0, model: "commandcode/claude-haiku-5-5" };
+  const child = { id: "ses_child", depth: 1, model: "opencode-go/deepseek-v4.1-flash" };
+  for (const [name, sessions, eligible] of [
+    ["missing", null, true],
+    ["empty", [], true],
+    ["consistent", [root, child], true],
+    ["unknown", [{ ...root, model: null }, child], true],
+    ["session", [{ ...root, id: "ses_other" }], false],
+    ["model", [{ ...root, model: "commandcode/gpt-6-luna" }], false],
+    ["provider", [{ ...root, model: "other/claude-haiku-5-5" }], false],
+    ["provider-field", [{ ...root, providerID: "other" }], false],
+    ["duplicate", [root, root], false],
+    ["second-root", [root, { ...child, depth: 0 }], false],
+  ]) {
+    const c = mk(), id = "tree-" + name;
+    workingTicket(c, id);
+    const reviewed = landBlastFile(c);
+    const critic = fixtureJson(c, id, "receipts/critic-paid.json", {
+      tree: sessions ? { sessions } : undefined,
+    });
+    const recorded = round(c, id, { reviewed, critic });
+    assert.equal(recorded.status, 0, recorded.stderr);
+    signedCritic(c, id);
+    gatesOk(c, id);
+    const result = board(c, "ready", id, "--owner", "s1");
+    if (eligible) assert.equal(result.status, 0, name + result.stderr);
+    else {
+      assert.notEqual(result.status, 0, name);
+      assert.match(result.stderr, /no bake-off evidence/, name);
+    }
+  }
+});
+
+test("capability: missing, invalid, ambiguous and superseded measurements cannot authorize ready", () => {
+  const c = mk(), id = "cap-registry";
+  workingTicket(c, id);
+  const reviewed = landBlastFile(c);
+  assert.equal(round(c, id, {reviewed}).status, 0);
+  const sig = signedCritic(c, id).signoffs.at(-1);
+  assert.equal(sig.provider, "commandcode");
+  gatesOk(c, id);
+  const before = bytes(ticketFile(c, id));
+  // Copy the CLI into an isolated installation. No production path override.
+  const bin = path.join(c.root, "bin");
+  fs.cpSync(path.dirname(BIN), bin, {recursive: true});
+  const registry = path.join(c.root, "bakeoffs.json");
+  const good = {role:"critic", provider:sig.provider, model:sig.model, pass:true, date:"2026-11-12",
+    fixture:"fixture", outcome:"caught"};
+  const ready = () => spawnSync(process.execPath, [path.join(bin, "board.mjs"), "ready", id, "--owner", "s1"],
+    {cwd:c.repo, env:c.env, encoding:"utf8", timeout:15000});
+  for (const data of [null, "{", [good, null], [good, good], [{...good, pass:"yes"}],
+    [{...good, provider:"opencode"}], [{...good, date:"2026-02-30"}], [{...good, role:"worker"}],
+    [{...good, providerID:"opencode-go"}], [good, {...good, pass:false}],
+    [{...good, date:"2026-11-18", pass:false}, good]]) {
+    if (data) fs.writeFileSync(registry, typeof data === "string" ? data : JSON.stringify(data));
+    const r = ready();
+    assert.match(r.stderr, /no bake-off evidence/);
+    assert.deepEqual(bytes(ticketFile(c, id)), before);
+  }
+  fs.writeFileSync(registry, JSON.stringify([good]));
+  const r = ready();
+  assert.equal(r.status, 0, r.stderr);
+});
+
+test("capability: a passing-evidence model on a *-free agent name still signs off alone", () => {
+  // opencode/deepseek-v4.1-flash-free has a passing entry (2026-12-11 pst-d1-switch).
+  // Agent name critic-free would normally mean "free", but bake-off evidence overrides it.
+  const c = mk();
+  workingTicket(c, "p2-cap-free-agent");
+  const sha = landBlastFile(c);
+  const deepseekFreePaidModel = fixtureJson(c, "critic-free-deepseek-model", "receipts/critic-free.json", {
+    model: "opencode/deepseek-v4.1-flash-free",
+  });
+  assert.equal(round(c, "p2-cap-free-agent", { critic: deepseekFreePaidModel, reviewed: sha }).status, 0);
+  const cr = board(c, "signoff", "p2-cap-free-agent", "--by", "critic", "--owner", "s1");
+  assert.equal(cr.status, 0, cr.stderr);
+  gatesOk(c, "p2-cap-free-agent");
+  const rd = board(c, "ready", "p2-cap-free-agent", "--owner", "s1");
+  assert.equal(rd.status, 0, rd.stderr);
+  assert.equal(rd.ticket.stage, "ready");
+});
+
+test("capability: critic-nvidia (no passing evidence, latest=2/13 on 2026-12-11) cannot sign off alone", () => {
+  // critic-nvidia's latest bake-off entry (2026-12-11) is failing: 2/13, advisory only.
+  const c = mk();
+  workingTicket(c, "p2-cap-nvidia");
+  const sha = landBlastFile(c);
+  const nvidiaReceipt = fixtureJson(c, "critic-nvidia-receipt", "receipts/critic-paid.json", {
+    agent: "critic-nvidia",
+    model: "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b",
+  });
+  assert.equal(round(c, "p2-cap-nvidia", { critic: nvidiaReceipt, reviewed: sha }).status, 0);
+  signedCritic(c, "p2-cap-nvidia");
+  gatesOk(c, "p2-cap-nvidia");
+  // No human backer -> ready must refuse: no bake-off evidence for the nvidia model.
+  const refused = board(c, "ready", "p2-cap-nvidia", "--owner", "s1");
+  assert.equal(refused.status, 1, refused.stderr);
+  assert.match(refused.stderr, /no bake-off evidence/);
+  assert.match(refused.stderr, /nemotron-3\.5-super-vl-120b-a12b/);
+  assert.equal(JSON.parse(bytes(ticketFile(c, "p2-cap-nvidia"))).stage, "working", "nothing was written");
+  // With a human backer on the same sha, ready proceeds.
+  const hu = board(c, "signoff", "p2-cap-nvidia", "--by", "human");
+  assert.equal(hu.status, 0, hu.stderr);
+  const ok = board(c, "ready", "p2-cap-nvidia", "--owner", "s1");
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(ok.ticket.stage, "ready");
+});
+
+test("capability: a *-qwen4-free agent with no bake-off evidence cannot sign off alone", () => {
+  // No bake-off entry exists for nvidia/qwen/qwen4-35b-a3b (or critic-qwen4-free agent).
+  const c = mk();
+  workingTicket(c, "p2-cap-qwen4");
+  const sha = landBlastFile(c);
+  const qwen4Receipt = fixtureJson(c, "critic-qwen4-receipt", "receipts/critic-free.json", {
+    agent: "critic-qwen4-free",
+    model: "nvidia/qwen/qwen4-35b-a3b",
+  });
+  assert.equal(round(c, "p2-cap-qwen4", { critic: qwen4Receipt, reviewed: sha }).status, 0);
+  signedCritic(c, "p2-cap-qwen4");
+  gatesOk(c, "p2-cap-qwen4");
+  const refused = board(c, "ready", "p2-cap-qwen4", "--owner", "s1");
+  assert.equal(refused.status, 1, refused.stderr);
+  assert.match(refused.stderr, /no bake-off evidence/);
+  assert.equal(JSON.parse(bytes(ticketFile(c, "p2-cap-qwen4"))).stage, "working", "nothing was written");
+  const hu = board(c, "signoff", "p2-cap-qwen4", "--by", "human");
+  assert.equal(hu.status, 0, hu.stderr);
+  const ok = board(c, "ready", "p2-cap-qwen4", "--owner", "s1");
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(ok.ticket.stage, "ready");
+});
+
+test("capability: a paid-model critic with absent evidence cannot sign off alone", () => {
+  // A model that resolves to a paid-looking value but has no bake-off entry at all.
+  const c = mk();
+  workingTicket(c, "p2-cap-absent");
+  const sha = landBlastFile(c);
+  const absentReceipt = fixtureJson(c, "critic-absent-model", "receipts/critic-unknown.json", {
+    model: "opencode-go/some-unknown-model",
+  });
+  assert.equal(round(c, "p2-cap-absent", { critic: absentReceipt, reviewed: sha }).status, 0);
+  signedCritic(c, "p2-cap-absent");
+  gatesOk(c, "p2-cap-absent");
+  const refused = board(c, "ready", "p2-cap-absent", "--owner", "s1");
+  assert.equal(refused.status, 1, refused.stderr);
+  assert.match(refused.stderr, /no bake-off evidence/);
+  assert.equal(JSON.parse(bytes(ticketFile(c, "p2-cap-absent"))).stage, "working", "nothing was written");
+});
+
+test("capability: a stale or inconsistent critic signature cannot authorize a different review", () => {
+  const c = mk(), id = "cap-stale";
+  workingTicket(c, id);
+  const reviewed = landBlastFile(c);
+  assert.equal(round(c, id, { reviewed }).status, 0);
+  signedCritic(c, id);
+  gatesOk(c, id);
+  const original = bytes(ticketFile(c, id));
+  for (const patch of [
+    { model: "commandcode/gpt-6-luna" }, { provider: null }, { receipt_sha256: null },
+    { receipt_sha256: "0".repeat(64) }, { free: true },
+  ]) {
+    fs.writeFileSync(ticketFile(c, id), original);
+    editTicket(c, id, t => Object.assign(t.signoffs.at(-1), patch));
+    assert.match(board(c, "ready", id, "--owner", "s1").stderr, /no bake-off evidence/);
+  }
+});
+
+test("capability: a paid senior on the same sha covers an advisory critic in either order", () => {
+  for (const seniorFirst of [true, false]) {
+    const c = mk(), id = "cap-senior";
+    workingTicket(c, id);
+    const reviewed = landBlastFile(c);
+    assert.equal(round(c, id, { reviewed, critic: null, native: "sonnet" }).status, 0);
+    if (!seniorFirst) signedCritic(c, id);
+    const senior = board(c, "signoff", id, "--by", "senior", "--owner", "s1",
+      "--findings", fixture(c, "findings/senior.md"), "--native", "fable");
+    assert.equal(senior.status, 0, senior.stderr);
+    if (seniorFirst) signedCritic(c, id);
+    gatesOk(c, id);
+    const ready = board(c, "ready", id, "--owner", "s1");
+    assert.equal(ready.status, 0, ready.stderr);
+  }
+});
+
+test("capability: neither a paid advisory critic nor a qualified free critic carries an earlier senior pass", () => {
+  for (const free of [true, false]) {
+    const c = mk(), id = "cap-carry";
+    guardedWorkingTicket(c, id);
+    landBlastFile(c);
+    const first = commitFile(c, "ops/release.sh", "exit 1\n");
+    assert.equal(round(c, id, { reviewed: first, findingsMarker: "r1" }).status, 0);
+    const senior = board(c, "signoff", id, "--by", "senior", "--owner", "s1",
+      "--findings", fixture(c, "findings/changes.md"), "--native", "fable");
+    assert.equal(senior.status, 0, senior.stderr);
+    const reviewed = commitFile(c, "ops/release.sh", "exit 0\n");
+    const critic = fixtureJson(c, "carry", "receipts/critic-paid.json", {
+      model: free ? "opencode/deepseek-v4.1-flash-free" : "opencode-go/deepseek-v4.1-flash",
+    });
+    assert.equal(round(c, id, { reviewed, critic, findingsMarker: "r2" }).status, 0);
+    signedCritic(c, id);
+    gatesOk(c, id);
+    const ready = board(c, "ready", id, "--owner", "s1");
+    assert.equal(ready.status, 1, ready.stderr);
+    assert.match(ready.stderr, free ? /senior review is required/ : /no bake-off evidence/);
+  }
+});
+
+test("capability: one receipt cannot authorize multiple counted reviews, even after a scope fence", () => {
+  for (const prior of ["same-head", "new-head", "scope"]) {
+    const c = mk(), id = "cap-replay";
+    workingTicket(c, id);
+    landBlastFile(c);
+    if (prior === "scope") commitFile(c, "outside.txt", "outside scope\n");
+    const critic = "receipts/critic-paid.json";
+    const first = round(c, id, { critic, findingsMarker: "first" });
+    assert.equal(first.status, 0, first.stderr);
+    assert.equal(first.ticket.rounds[0].critic.source, prior === "scope" ? "scope" : "receipt");
+    if (prior === "scope") git(c.wt, "revert", "--no-edit", "HEAD");
+    if (prior === "new-head") commitFile(c, "bin/fix.mjs", "// fix\n");
+    const second = round(c, id, { critic, findingsMarker: "second" });
+    assert.equal(second.status, 0, second.stderr);
+    assert.equal(second.ticket.rounds.length, 2);
+    signedCritic(c, id);
+    gatesOk(c, id);
+    const refused = board(c, "ready", id, "--owner", "s1");
+    assert.equal(refused.status, 1);
+    assert.match(refused.stderr, /no bake-off evidence/);
+    assert.equal(board(c, "signoff", id, "--by", "human").status, 0);
+    assert.equal(board(c, "ready", id, "--owner", "s1").status, 0);
+  }
+});
+
+test("capability: carrying senior changes requires a later counted approval on a different head", () => {
+  for (const scenario of ["re-sign", "old-head", "same-head"]) {
+    const c = mk(), id = "cap-fixes";
+    guardedWorkingTicket(c, id);
+    landBlastFile(c);
+    const original = commitFile(c, "ops/release.sh", "exit 1\n");
+    assert.equal(round(c, id, { findingsMarker: "initial" }).status, 0);
+    signedCritic(c, id);
+    if (scenario === "old-head") commitFile(c, "ops/release.sh", "exit 2\n");
+    const senior = board(c, "signoff", id, "--by", "senior", "--owner", "s1",
+      "--findings", fixture(c, "findings/changes.md"), "--native", "fable");
+    assert.equal(senior.status, 0, senior.stderr);
+    if (scenario === "old-head") git(c.wt, "checkout", "--detach", original);
+    if (scenario === "same-head") assert.equal(round(c, id, { findingsMarker: "later" }).status, 0);
+    signedCritic(c, id);
+    gatesOk(c, id);
+    const refused = board(c, "ready", id, "--owner", "s1");
+    assert.equal(refused.status, 1, refused.stderr);
+    assert.match(refused.stderr, /senior review is required/);
+  }
+});
+
+test("board records a Codex critic as paid before resolving the model", () => {
+  const c = mk();
+  workingTicket(c, "codex-paid");
+  const reviewed = landBlastFile(c);
+  const critic = fixtureJson(c, "codex-critic", "receipts/critic-unknown.json", { agent: "codex-critic", model: "(agent default)", harness: "codex" });
+  const r = round(c, "codex-paid", { critic, reviewed });
+  assert.equal(r.status, 0, r.stderr);
+  const review = r.ticket.rounds[0].critic;
+  assert.equal(review.free, false);
+  assert.equal(review.free_source, "agent:codex-critic");
+  assert.equal(review.effective, "APPROVED");
 });

@@ -1050,6 +1050,25 @@ test("claim --session: dead ticket owner (stale updated, no live pid) -> exit 0"
   assert.equal(c.status, 0);
 });
 
+test("claim --session: ticket with missing or unparseable updated is not live -> exit 0", () => {
+  // null < X coerces to 0, so an unknown age used to look fresh ("updated 0s ago")
+  // and wrongly refuse with exit 6. Unknown age is not live: no busy refusal.
+  for (const [label, mutate] of [
+    ["missing updated", (t) => { delete t.updated; }],
+    ["unparseable updated", (t) => { t.updated = "not-a-date"; }],
+  ]) {
+    const { h, plan, e, repo, id, ticketFile } = boardEnv();
+    const ticket = JSON.parse(fs.readFileSync(ticketFile, "utf8"));
+    ticket.assignment.worker = null; // no live pid either
+    mutate(ticket);
+    fs.writeFileSync(ticketFile, JSON.stringify(ticket));
+    assert.equal(run(repo, e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);
+    const c = run(repo, e, "claim", "--stream", id, "--by", "cc", "--session", "sess-b");
+    assert.equal(c.status, 0, `${label}: expected not busy (exit 0), got ${c.status}: ${c.stderr}`);
+    assert.equal(stream(h, id).claim.session, "sess-b", `${label}: claim was written`);
+  }
+});
+
 test("claim --session --takeover: live board ticket -> exit 0 plus a board takeover lease line", () => {
   const { h, plan, e, repo, id } = boardEnv();
   assert.equal(run(repo, e, "write", "--stream", id, "--plan", plan, "--next", "M1", "--repo", repo).status, 0);

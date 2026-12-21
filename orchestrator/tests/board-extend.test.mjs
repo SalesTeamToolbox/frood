@@ -117,3 +117,39 @@ test("frood-orchestrator.md names the owner's board.mjs extend command", () => {
   const md = fs.readFileSync(COMMANDS_MD, "utf8");
   assert.ok(/board\.mjs extend/.test(md), "frood-orchestrator.md must name board.mjs extend");
 });
+
+// ---------------------------------------------------------------- bakeoffs.json evidence file
+const BAKEOFFS = path.join(HERE, "..", "bakeoffs.json");
+
+test("bakeoffs.json exists, parses, and seeds the three recorded bake-offs", () => {
+  assert.ok(fs.existsSync(BAKEOFFS), "bakeoffs.json must exist");
+  let data;
+  assert.doesNotThrow(() => { data = JSON.parse(fs.readFileSync(BAKEOFFS, "utf8")); }, "bakeoffs.json must be valid JSON");
+  assert.ok(Array.isArray(data) && data.length > 0, "bakeoffs.json must be a non-empty array");
+  const dates = new Set(data.map((e) => e.date));
+  for (const d of ["2026-11-12", "2026-11-18", "2026-12-11"]) {
+    assert.ok(dates.has(d), `bakeoffs.json must seed the ${d} bake-off`);
+  }
+  for (const e of data) {
+    assert.equal(e.role, "critic", `every seeded entry is a critic bake-off: ${JSON.stringify(e)}`);
+    assert.ok(e.model && typeof e.model === "string", `entry needs a model: ${JSON.stringify(e)}`);
+    assert.equal(e.provider, e.model.split("/")[0]);
+    assert.ok(e.model.includes("/"));
+    assert.ok(e.fixture && typeof e.fixture === "string", `entry needs a fixture: ${JSON.stringify(e)}`);
+    assert.equal(typeof e.pass, "boolean", `entry needs a boolean pass: ${JSON.stringify(e)}`);
+    assert.ok(e.date && typeof e.date === "string", `entry needs a date: ${JSON.stringify(e)}`);
+    assert.ok(e.outcome && typeof e.outcome === "string", `entry needs an outcome: ${JSON.stringify(e)}`);
+  }
+  // critic-nvidia has multiple entries; its latest (2026-12-11) is failing (2/13),
+  // so latest-wins means it currently has NO evidence and cannot sign off alone.
+  const nvidia = data.filter((e) => e.model === "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b");
+  assert.ok(nvidia.length > 0, "critic-nvidia must have recorded entries");
+  const nvidiaLatest = nvidia.reduce((a, b) => (a.date > b.date ? a : b));
+  assert.equal(nvidiaLatest.pass, false, "critic-nvidia's latest bake-off entry must be failing");
+  // opencode/deepseek-v4.1-flash-free has a passing entry (2026-12-11 pst-d1-switch)
+  const deepseek = data.filter((e) => e.model === "opencode/deepseek-v4.1-flash-free" && e.pass === true);
+  assert.deepEqual(data.filter(e => e.date === "2026-12-11" && e.pass).map(e => e.model),
+    ["opencode/deepseek-v4.1-flash-free"]);
+  assert.equal(data.some(e => e.model.startsWith("opencode-go/")), false, "no paid Go measurements in these fixtures");
+  assert.ok(deepseek.length > 0, "DeepSeek free must have a passing critic-bake-off entry (2026-12-11)");
+});

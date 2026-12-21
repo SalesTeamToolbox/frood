@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * peer-mail identity + inbox hook (Claude Code SessionStart + UserPromptSubmit).
+ * peer-mail identity + inbox hook (Claude Code and Codex SessionStart + UserPromptSubmit).
  * Managed in the Frood repo's orchestrator/ directory ({{ORCH_REPO}}/hooks) — edit there, then install.
  *
  * A Claude Code session has no env var with its id, so this hook reads the hook payload's
@@ -15,7 +15,7 @@
  *
  * The session is also registered so other sessions can address it. On SessionStart the hook
  * opens the mailbox READ-WRITE and upserts the `peers` row with the same semantics as
- * opencode-peer-mail `registerPeer` — first_seen kept, last_seen = now, harness "claude",
+ * opencode-peer-mail `registerPeer` — first_seen kept, last_seen = now, harness from transcript_path,
  * directory = payload cwd else the existing row's directory (kept when cwd is missing),
  * branch = `git -C <cwd> rev-parse --abbrev-ref HEAD` (2 s timeout, else the existing row's
  * branch else ""), title kept when an existing row has one, else "". The db and the `peers`
@@ -44,6 +44,14 @@ const WRITE_BUDGET_MS = 2500; // wall-clock cap on everything the registration p
 /** A wait inside the write path, clamped to what is left of the write budget. */
 function busyFor(deadline) {
   return Math.max(0, Math.min(DB_BUSY_TIMEOUT_MS, deadline - Date.now()));
+}
+
+function harnessFor(transcript) {
+  if (typeof transcript !== "string" || !transcript) return "claude";
+  const home = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
+  const relative = path.relative(home, transcript);
+  return relative && relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative)
+    ? "codex" : "claude";
 }
 
 function mailboxDb() {
@@ -150,7 +158,7 @@ function withPeersDb(fn) {
  * existing row; directory and branch fall back to the existing row's values when the new ones
  * are empty (cwd missing or git fails), so an earlier `peer_register` or SessionStart is not
  * overwritten by a later hook run with no cwd. */
-function buildPeerRow(db, id, cwd, deadline) {
+function buildPeerRow(db, id, cwd, harness, deadline) {
   const now = Date.now();
   const existing = db.prepare("SELECT * FROM peers WHERE session_id = ?").get(id);
   const directory = (typeof cwd === "string" && cwd) || existing?.directory || "";
@@ -158,7 +166,7 @@ function buildPeerRow(db, id, cwd, deadline) {
   const branch = newBranch || existing?.branch || "";
   return {
     session_id: id,
-    harness: "claude",
+    harness,
     title: existing && existing.title ? existing.title : "",
     directory,
     branch,
@@ -181,15 +189,15 @@ function writePeerRow(db, deadline, row) {
 }
 
 /** Upsert a peer row (SessionStart): registerPeer semantics — first_seen kept, last_seen refreshed. */
-function upsertPeer(id, cwd) {
+function upsertPeer(id, cwd, harness) {
   withPeersDb((db, deadline) => {
-    writePeerRow(db, deadline, buildPeerRow(db, id, cwd, deadline));
+    writePeerRow(db, deadline, buildPeerRow(db, id, cwd, harness, deadline));
   });
 }
 
 /** Refresh last_seen for an id; insert the full row when it is missing (same fields as SessionStart).
  * An existing row is touched only on last_seen. */
-function refreshPeer(id, cwd) {
+function refreshPeer(id, cwd, harness) {
   withPeersDb((db, deadline) => {
     const existing = db.prepare("SELECT * FROM peers WHERE session_id = ?").get(id);
     if (existing) {
@@ -197,7 +205,7 @@ function refreshPeer(id, cwd) {
       db.prepare("UPDATE peers SET last_seen = ? WHERE session_id = ?").run(Date.now(), id);
       return;
     }
-    writePeerRow(db, deadline, buildPeerRow(db, id, cwd, deadline));
+    writePeerRow(db, deadline, buildPeerRow(db, id, cwd, harness, deadline));
   });
 }
 
@@ -211,10 +219,11 @@ process.stdin.on("end", () => {
     const id = payload && typeof payload.session_id === "string" ? payload.session_id : null;
     if (typeof id !== "string" || !id) process.exit(0);
     const cwd = typeof payload.cwd === "string" ? payload.cwd : "";
+    const harness = harnessFor(payload.transcript_path);
 
     if (event === "UserPromptSubmit") {
       try {
-        refreshPeer(id, cwd);
+        refreshPeer(id, cwd, harness);
       } catch {
         // never break a prompt
       }
@@ -228,13 +237,13 @@ process.stdin.on("end", () => {
     // non-notice mail, plus a single notices count line when any notices were skipped
     // (printed here, never at UserPromptSubmit).
     try {
-      upsertPeer(id, cwd);
+      upsertPeer(id, cwd, harness);
     } catch {
       // never break session start
     }
     let ctx =
       `peer-mail: your session id for the peer_* messaging tools is ${id}. ` +
-      `Pass it as from_session_id / for_session_id; other sessions address you by it ([claude] in peer_sessions).`;
+      `Pass it as from_session_id / for_session_id; other sessions address you by it ([${harness}] in peer_sessions).`;
     try {
       const rows = unreadFor(id);
       const notices = noticeCount(id);

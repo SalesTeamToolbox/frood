@@ -47,6 +47,7 @@ import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
+from core.config import NVIDIA_DEFAULT_MODEL
 from dashboard.gateway_translate import (
     StreamTranslator,
     anthropic_to_openai,
@@ -66,7 +67,7 @@ DEFAULT_ZEN_BASE_URL = "https://opencode.ai/zen/v1"
 DEFAULT_ZEN_MODELS = "qwen3.6-plus-free,minimax-m2.5-free,nemotron-3-super-free,big-pickle"
 DEFAULT_NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
 DEFAULT_NVIDIA_MODELS = (
-    "minimaxai/minimax-m3.1-flash,nvidia/nemotron-3.5-lightning-30b-a3b,"
+    f"{NVIDIA_DEFAULT_MODEL},nvidia/nemotron-3.5-lightning-30b-a3b,"
     "nvidia/nemotron-3.5-super-vl-120b-a12b"
 )
 DEFAULT_GO_PACE_MAX_PCT = 90.0
