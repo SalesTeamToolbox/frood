@@ -197,6 +197,8 @@ def run_tests(project_dir, test_files=None):
 
 
 def main():
+    from hook_compat import stop_event
+
     try:
         event = json.loads(sys.stdin.read())
     except (json.JSONDecodeError, EOFError):
@@ -205,6 +207,10 @@ def main():
     if event.get("hook_event_name") != "Stop":
         sys.exit(0)
 
+    from_transcript = "tool_uses" not in event and event.get("transcript_path")
+    if from_transcript and event.get("stop_hook_active"):
+        sys.exit(0)
+    event = stop_event(event)
     project_dir = event.get("project_dir", ".")
     if sys.platform == "win32" and re.match(r"^/([a-zA-Z])/", project_dir):
         project_dir = project_dir[1].upper() + ":" + project_dir[2:]
@@ -212,6 +218,25 @@ def main():
 
     # 1. Extract what changed
     modified, created = extract_modified_files(event, project_dir)
+
+    # A transcript spans multiple turns. Never rerun suites on historical edits.
+    if from_transcript:
+        test_activity = any(
+            path.startswith("tests/") or os.path.basename(path).startswith("test_")
+            for path in modified
+        ) or any(
+            tool["tool_name"] == "Bash"
+            and re.search(
+                r"\b(pytest|unittest|make\s+(test|check))\b", tool["tool_input"].get("command", "")
+            )
+            for tool in event.get("tool_uses", [])
+        )
+        if modified and not test_activity:
+            print(
+                "[test-validator] Python edits detected. Please run the relevant tests.",
+                file=sys.stderr,
+            )
+        sys.exit(0)
 
     if not modified:
         print("[test-validator] No Python files modified — skipping tests.", file=sys.stderr)
