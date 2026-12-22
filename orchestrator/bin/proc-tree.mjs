@@ -138,6 +138,7 @@ function liveBootEpoch(root) {
 
 // Freeze the first observed epoch, including any clock steps before first use.
 // This stabilizes identity after that point. The tree sampler still needs live clock skew.
+// The user runtime directory is cleared on reboot. Readers never delete another boot's file.
 function bootEpoch(root) {
   const id = fs.readFileSync(`${root}/sys/kernel/random/boot_id`, "utf8").trim();
   if (!/^[\w-]+$/.test(id)) throw new Error("Invalid boot id");
@@ -167,16 +168,29 @@ function bootEpoch(root) {
   return read();
 }
 
-// wt-finish compares the parsed row with processStart. Translate the sampled
-// timestamp, preserving the original identity even if the pid has since been reused.
+// wt-finish parses a whole ps listing synchronously. Share the offset across
+// those rows, then discard it before the next event-loop turn.
+let psBatch;
+function listingOffset() {
+  const root = process.env.ORCH_PROC_ROOT || "/proc";
+  const dir = process.env.XDG_RUNTIME_DIR;
+  if (psBatch?.root === root && psBatch.dir === dir) return psBatch.offset;
+  let offset = 0;
+  try {
+    offset = (bootEpoch(root) - liveBootEpoch(root)) * 1000;
+  } catch { /* retain ps stamps if procfs or the runtime cache is unavailable */ }
+  psBatch = { root, dir, offset };
+  queueMicrotask(() => { psBatch = undefined; });
+  return offset;
+}
+
+// Translate the sampled timestamp, preserving the original identity even if
+// the pid has since been reused.
 export function parsePsLine(line) {
   const row = rawPsLine(line);
   if (!row || process.platform !== "linux") return row;
-  const root = process.env.ORCH_PROC_ROOT || "/proc";
-  try {
-    const offset = (bootEpoch(root) - liveBootEpoch(root)) * 1000;
-    if (offset) row.start = new Date(Date.parse(row.start) + offset).toISOString();
-  } catch { /* retain the ps stamp when procfs or the runtime cache is unavailable */ }
+  const offset = listingOffset();
+  if (offset) row.start = new Date(Date.parse(row.start) + offset).toISOString();
   return row;
 }
 
@@ -195,7 +209,8 @@ function linuxStart(pid) {
       if (Number.isSafeInteger(hz) && hz > 0) ticksPerSecond = hz;
     } catch { /* use Linux's usual 100 Hz */ }
   }
-  return new Date(bootEpoch(root) * 1000 + Number(ticks) * 1000 / ticksPerSecond).toISOString();
+  // Match ps lstart's whole seconds for exact legacy desk takeover checks.
+  return new Date((bootEpoch(root) + Math.floor(Number(ticks) / ticksPerSecond)) * 1000).toISOString();
 }
 
 // Process start time as an ISO UTC string, or null when the process is gone or the lookup fails.
