@@ -6,7 +6,7 @@ import path from "node:path";
 import { spawnSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { appendEvent, appendAck, readEvents, readAcks, readAckLines, unhandled, withStreamLock, streamTitle } from "../bin/handoff.mjs";
+import { appendEvent, appendAck, listStreams, prunedStream, pruneStream, readEvents, readAcks, readAckLines, repoFromPlan, unhandled, withStreamLock, streamTitle, writeStream } from "../bin/handoff.mjs";
 import { processStart } from "../bin/proc-tree.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -23,7 +23,7 @@ function env() {
   fs.writeFileSync(plan, "# plan\n## Handoff\nnext: M5\n");
   // h is a git repo so `handoff.mjs`'s repo scope (current repo = h's main checkout root) sees it: the
   // streams written here have empty `repo` and their plan inside h, hence are in scope when run from h.
-  spawnSync("git", ["init", "-q"], { cwd: h, stdio: "ignore" });
+  spawnSync("git", ["init", "-q"], { cwd: h, stdio: "ignore", timeout: 10000 });
   // ORCH_REPO makes the hook import this worktree's handoff.mjs, not whatever is installed in the real repo.
   return { h, plan, e: { ...process.env, ORCH_HOME: h, USERPROFILE: h, HOME: h, ORCH_REPO: REPO } };
 }
@@ -454,6 +454,136 @@ test("a CORRUPT row does not break list", () => {
   const json = JSON.parse(run(h, e, "list", "--json").stdout);
   assert.deepEqual(json.map((s) => [s.name, s.state]), [["bad", "corrupt"], ["good", "pending"]]);
   assert.equal(json[1].unhandled, 0);
+});
+
+test("repoFromPlan requires an existing absolute plan and picks the nearest adapter", (t) => {
+  const { h } = env();
+  const repo = path.join(h, "inner");
+  const plan = path.join(repo, "plans", "plan.md");
+  fs.mkdirSync(path.dirname(plan), { recursive: true });
+  fs.writeFileSync(plan, "");
+  // TMPDIR may itself be inside a board checkout. Simulate no adapters above the fixture.
+  const stat = fs.statSync;
+  t.mock.method(fs, "statSync", (file, ...args) => {
+    if (!file.startsWith(h + path.sep)) throw Object.assign(new Error("missing"), { code: "ENOENT" });
+    return stat(file, ...args);
+  });
+  assert.equal(repoFromPlan(plan), "");
+  for (const root of [h, repo]) {
+    const board = path.join(root, ".opencode", "board");
+    fs.mkdirSync(board, { recursive: true });
+    fs.writeFileSync(path.join(board, "adapter.json"), "{}");
+    assert.equal(repoFromPlan(plan), root);
+  }
+  assert.equal(repoFromPlan(path.relative(process.cwd(), plan)), "");
+  assert.equal(repoFromPlan(plan + ".missing"), "");
+});
+
+function oldDone(h, fields = {}) {
+  fs.mkdirSync(dirOf(h), { recursive: true });
+  fs.writeFileSync(jpath(h, "old"), JSON.stringify({
+    name: "old", status: "done", done_at: new Date(Date.now() - 15 * DAY).toISOString(), ...fields,
+  }));
+}
+
+test("pruneStream rechecks status and age after listing before writing a tombstone", () => {
+  const { h } = env();
+  oldDone(h);
+  withHome(h, () => {
+    const [candidate] = listStreams();
+    assert.equal(candidate.state, "done");
+    assert.ok(Date.now() - Date.parse(candidate.done_at) > 14 * DAY);
+    writeStream("old", { next: "resumed" });
+    appendAck("old", "keep");
+    pruneStream(candidate.name);
+    assert.equal(stream(h, "old").status, "active");
+    assert.equal(readAckLines("old")[0].key, "keep");
+    assert.equal(fs.existsSync(path.join(dirOf(h), ".pruned", "old.json")), false);
+
+    const recent = new Date().toISOString();
+    oldDone(h, { done_at: recent });
+    pruneStream(candidate.name);
+    assert.equal(stream(h, "old").done_at, recent);
+    assert.equal(fs.existsSync(path.join(dirOf(h), ".pruned", "old.json")), false);
+  });
+});
+
+test("pruneStream normalizes malformed metadata into a readable tombstone", () => {
+  const { h } = env();
+  oldDone(h, { repo: 42, plan: { path: "invalid" } });
+  withHome(h, () => {
+    pruneStream("old");
+    assert.equal(fs.existsSync(jpath(h, "old")), false);
+    const marker = prunedStream("old");
+    assert.ok(marker);
+    assert.equal(marker.repo, "");
+    assert.equal(marker.plan, null);
+  });
+});
+
+test("pruneStream persists a tombstone before deletion and preserves it on repeat", (t) => {
+  const { h, plan } = env();
+  const pointer = jpath(h, "old");
+  const marker = path.join(dirOf(h), ".pruned", "old.json");
+  oldDone(h, { repo: h, plan });
+  const remove = fs.rmSync;
+  let beforeRemoval;
+  t.mock.method(fs, "rmSync", (file, opts) => {
+    if (file === pointer) beforeRemoval = JSON.parse(fs.readFileSync(marker));
+    return remove(file, opts);
+  });
+  withHome(h, () => {
+    pruneStream("old");
+    const record = prunedStream("old");
+    assert.deepEqual(record, beforeRemoval);
+    assert.deepEqual(record, { name: "old", repo: h, plan, pruned_at: record.pruned_at });
+    pruneStream("old");
+    assert.deepEqual(prunedStream("old"), record);
+    fs.writeFileSync(pointer, "{}");
+    assert.equal(prunedStream("old"), null, "a reused name is live");
+  });
+});
+
+test("tombstone requires a human, note and absent pointer, and counts only newly hidden rows", () => {
+  const { h, e } = env();
+  const output = path.join(h, "output");
+  function invoke(by, note) {
+    const fd = fs.openSync(output, "w");
+    try {
+      const result = spawnSync(process.execPath, [BIN, "tombstone", "old", "--by", by, "--note", note], {
+        cwd: h, env: e, timeout: 10000, stdio: ["ignore", fd, fd],
+      });
+      assert.ifError(result.error);
+      return { status: result.status, text: fs.readFileSync(output, "utf8") };
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+  assert.equal(invoke("cc", "confirmed").status, 2);
+  assert.equal(invoke("human", " ").status, 2);
+  fs.mkdirSync(dirOf(h), { recursive: true });
+  fs.writeFileSync(jpath(h, "old"), "{");
+  assert.equal(invoke("human", "confirmed").status, 2);
+  fs.unlinkSync(jpath(h, "old"));
+  const dir = path.join(h, ".config", "orchestrator", "desk-daemon");
+  fs.mkdirSync(dir, { recursive: true });
+  const ledger = path.join(dir, "escalations.jsonl");
+  const pages = ["one", "two", "child:1", "acked"].map((key) => ({ stream: "old", key }));
+  pages.push({ stream: "live", key: "three" });
+  const bytes = pages.map((row) => JSON.stringify(row)).join("\n") + "\n";
+  fs.writeFileSync(ledger, bytes);
+  withHome(h, () => {
+    assert.equal(prunedStream("old"), null);
+    appendAck("old", "acked", "RESOLVED", { resolved: true });
+    const first = invoke("human", "confirmed");
+    assert.equal(first.status, 0, first.text);
+    assert.match(first.text, /2 pending escalation rows hidden/);
+    const record = prunedStream("old");
+    assert.deepEqual(record, { name: "old", repo: "", plan: null, pruned_at: record.pruned_at, note: "confirmed" });
+    assert.match(invoke("human", "again").text, /0 pending escalation rows hidden/);
+    assert.deepEqual(prunedStream("old"), record);
+    assert.equal(fs.readFileSync(ledger, "utf8"), bytes);
+  });
 });
 
 test("list prunes a done stream older than 14 days (all three files) and keeps younger ones", () => {

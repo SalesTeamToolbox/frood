@@ -107,7 +107,7 @@ import crypto from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
-import { appendAck, appendEvent, atomicWrite, listStreams, migrate, noteStream, orchRoot, readAckLines, readEvents, readStream, streamInScope, streamsDir, unhandled } from "./handoff.mjs";
+import { appendAck, appendEvent, atomicWrite, listStreams, migrate, noteStream, orchRoot, prunedStream, readAckLines, readEvents, readStream, repoFromPlan, streamInScope, streamsDir, unhandled } from "./handoff.mjs";
 import { gate } from "./verdict-gate.mjs";
 import { checkScope, diffFrom, matchAny } from "./scope-check.mjs";
 import { workerOutcome } from "./outcome.mjs";
@@ -1910,7 +1910,7 @@ function orphanPage(stream) {
 }
 
 // A stream with no open escalation left forgets its ledger entries, so a later escalation on it pages again.
-// An entry also goes when the claim it recorded can never page again: the stream is deleted (no pointer file),
+// An entry also goes when the claim it recorded can never page again: the stream is confirmed pruned,
 // finished or parked (nothing to resume), or the stream's current held_at differs from the entry's (a newer claim
 // re-armed paging with its own key, and the old page must not suppress anything). A live orphaned stream's current
 // entry stays, so a second poll does not page it again. `parent:<stream>:<held_at>` entries (the nested-parent
@@ -1923,8 +1923,9 @@ function pruneOrphanLedger() {
       const m = /^(?:orphan|parent):([^:]+):(.*)$/.exec(id);
       if (!m) return true; // unparseable: leave it alone, it can never match a stream either way
       const [, stream, claim] = m;
-      const s = readStream(stream); // null for a deleted stream and for an unreadable one: both are gone
-      if (!s || s.status === "done" || s.status === "parked") return false;
+      const s = readStream(stream);
+      if (!s) return !prunedStream(stream);
+      if (s.status === "done" || s.status === "parked") return false;
       if (claim !== (s.held_at ?? "unheld")) return false; // superseded claim
       return openEscalations(stream).length > 0;
     });
@@ -4790,7 +4791,7 @@ async function daemonRun(by, interval, token) {
 // Escalations the owner has not resolved yet (resolved acks clear them from `status`).
 // Rows whose board ticket is `closed`/`shipped` are dropped too — the same filter `openEscalations`
 // applies — so a shipped ticket's page stops showing up in `daemon status`.
-function pendingEscalations() {
+export function pendingEscalations() {
   let rows = [];
   try {
     rows = fs.readFileSync(daemonEscFile(), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
@@ -4799,9 +4800,11 @@ function pendingEscalations() {
   }
   return rows.filter((e) => {
     try {
+      if (String(e.key).startsWith("child:")) return false;
       if (readAckLines(e.stream).some((l) => l.key === e.key && l.resolved)) return false;
       const s = readStream(e.stream);
-      const repo = s && typeof s.repo === "string" && s.repo ? s.repo : "";
+      if (!s && prunedStream(e.stream)) return false;
+      const repo = typeof s?.repo === "string" && s.repo ? s.repo : repoFromPlan(s?.plan);
       if (ticketResolved(e.key, repo)) return false;
       return true;
     } catch {

@@ -6,8 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { driveOnce, handleEvent, sweepOrphans, sweepZombies, sweepForeignErrors } from "../bin/desk.mjs";
-import { appendAck, appendEvent, orchRoot, readAckLines, readEvents, unhandled } from "../bin/handoff.mjs";
+import { driveOnce, handleEvent, pendingEscalations, sweepOrphans, sweepZombies, sweepForeignErrors } from "../bin/desk.mjs";
+import { appendAck, appendEvent, orchRoot, pruneStream, readAckLines, readEvents, unhandled } from "../bin/handoff.mjs";
 import { processStart } from "../bin/proc-tree.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -1230,6 +1230,83 @@ test("nested: a dry run sends nothing and writes no ledger across two polls", ()
       else process.env[k] = saved[k];
     }
   }
+});
+
+function mkPrunableStream(h, name) {
+  mkStream(h, name);
+  const file = path.join(sdir(h), name + ".json");
+  const done_at = new Date(Date.now() - 15 * 86400_000).toISOString();
+  fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file)), status: "done", done_at }));
+}
+
+function seedPages(h, rows) {
+  const dir = path.join(h, ".config", "orchestrator", "desk-daemon");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "escalations.jsonl"), rows.map((row) => JSON.stringify(row)).join("\n") + "\n");
+  return dir;
+}
+
+test("pendingEscalations ignores child session records only at the key prefix", () => {
+  const h = home();
+  mkStream(h);
+  const live = { stream: "m6a", key: "run:child:1" };
+  seedPages(h, [{ stream: "m6a", key: "child:1" }, live]);
+  assert.deepEqual(inHome(h, pendingEscalations), [live]);
+});
+
+test("pendingEscalations derives an empty repo from the plan and keeps working tickets", () => {
+  const h = home();
+  mkStream(h);
+  const board = path.join(h, ".opencode", "board");
+  fs.mkdirSync(path.join(board, "tickets"), { recursive: true });
+  fs.writeFileSync(path.join(board, "adapter.json"), "{}");
+  const plan = path.join(h, ".opencode", "plan.md");
+  fs.writeFileSync(plan, "");
+  const pointer = path.join(sdir(h), "m6a.json");
+  fs.writeFileSync(pointer, JSON.stringify({ ...JSON.parse(fs.readFileSync(pointer)), plan }));
+  const rows = ["shipped", "working"].map((stage) => {
+    fs.writeFileSync(path.join(board, "tickets", stage + ".json"), JSON.stringify({ stage }));
+    return { stream: "m6a", key: "run:" + stage + "/worker" };
+  });
+  mkPrunableStream(h, "gone");
+  const live = { stream: "m6a", key: "live" };
+  seedPages(h, [...rows, live, { stream: "m6a", key: "acked" }, { stream: "m6a", key: "child:1" }, { stream: "gone", key: "old" }]);
+  inHome(h, () => {
+    appendAck("m6a", "acked", "RESOLVED", { resolved: true });
+    pruneStream("gone");
+    assert.deepEqual(pendingEscalations(), [rows[1], live]);
+  });
+});
+
+test("unreadable pointer and missing pointer keep pages and orphan history without a tombstone", () => {
+  const h = home();
+  mkPrunableStream(h, "gone");
+  fs.writeFileSync(path.join(sdir(h), "broken.json"), "{");
+  const rows = ["broken", "missing", "gone"].map((stream) => ({ stream, key: "live" }));
+  const dir = seedPages(h, rows);
+  const orphaned = rows.map(({ stream }) => "orphan:" + stream + ":unheld");
+  fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify({ orphaned }));
+  inHome(h, () => {
+    pruneStream("gone");
+    assert.deepEqual(pendingEscalations(), rows.slice(0, 2));
+    sweepOrphans();
+    assert.deepEqual(daemonState(h).orphaned, orphaned.slice(0, 2));
+  });
+});
+
+test("failed tombstone write leaves the pointer, acks and pending page intact", () => {
+  const h = home();
+  mkPrunableStream(h, "m6a");
+  fs.writeFileSync(path.join(sdir(h), ".pruned"), "blocked");
+  const rows = [{ stream: "m6a", key: "live" }];
+  seedPages(h, rows);
+  inHome(h, () => {
+    appendAck("m6a", "other");
+    assert.throws(() => pruneStream("m6a"), /EEXIST|ENOTDIR/);
+    assert.ok(fs.existsSync(path.join(sdir(h), "m6a.json")));
+    assert.equal(readAckLines("m6a").length, 1);
+    assert.deepEqual(pendingEscalations(), rows);
+  });
 });
 
 test("pendingEscalations drops a closed/shipped board ticket's escalation", () => {
