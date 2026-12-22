@@ -34,6 +34,7 @@
 //   a parent never seen alive in a sample (lived less than one interval) has no trusted orphans.
 import { spawn, execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
+import { randomUUID } from "node:crypto";
 
 const WIN = process.platform === "win32";
 const CIM =
@@ -84,7 +85,7 @@ function winOneShot() {
 }
 
 // One `ps -eo pid=,ppid=,lstart=,args=` line -> {pid, ppid, start (ISO), cmd}, or null.
-export function parsePsLine(line) {
+function rawPsLine(line) {
   const m = line.match(/^\s*(\d+)\s+(\d+)\s+(\w{3}\s+\w{3}\s+\d+\s+[\d:]+\s+\d{4})\s*(.*)$/);
   if (!m) return null;
   const d = new Date(m[3]);
@@ -118,7 +119,7 @@ function posixSample() {
         if (err) return resolve([]);
         const rows = [];
         for (const line of String(stdout).split(/\r?\n/)) {
-          const row = parsePsLine(line);
+          const row = rawPsLine(line); // watch compares against the live ps clock
           if (row) rows.push(row);
         }
         resolve(normalize(rows));
@@ -129,11 +130,97 @@ function posixSample() {
   });
 }
 
-// Process start time as an ISO UTC string, or null when the process is gone (or the lookup fails). A pid alone can be
-// recycled, so a tracked process is the same one only while pid AND start agree. Ported from board.mjs `workerStart`
-// (board.mjs keeps its own copy and is not changed); the pid is validated before it reaches the command line.
+function liveBootEpoch(root) {
+  const value = fs.readFileSync(`${root}/stat`, "utf8").match(/^btime[ \t]+(\d+)$/m)?.[1];
+  if (!(Number(value) > 0)) throw new Error("Invalid btime");
+  return Number(value);
+}
+
+// Freeze the first observed epoch, including any clock steps before first use.
+// This stabilizes identity after that point. The tree sampler still needs live clock skew.
+// The user runtime directory is cleared on reboot. Readers never delete another boot's file.
+function bootEpoch(root) {
+  const id = fs.readFileSync(`${root}/sys/kernel/random/boot_id`, "utf8").trim();
+  if (!/^[\w-]+$/.test(id)) throw new Error("Invalid boot id");
+  const dir = process.env.XDG_RUNTIME_DIR || `/run/user/${process.getuid()}`;
+  const cache = `${dir}/frood-btime-${id}`;
+  const read = () => {
+    const value = fs.readFileSync(cache, "utf8").trim();
+    if (!/^\d+$/.test(value) || !(Number(value) > 0)) throw new Error("Invalid cached btime");
+    return Number(value);
+  };
+  try {
+    return read();
+  } catch (err) {
+    if (err.code !== "ENOENT") throw err;
+  }
+  const value = String(liveBootEpoch(root));
+  // Publish a complete file without overwriting another reader's winning epoch.
+  const tmp = `${cache}.${randomUUID()}`;
+  try {
+    fs.writeFileSync(tmp, value, { flag: "wx", mode: 0o600 });
+    fs.linkSync(tmp, cache);
+  } catch (err) {
+    if (err.code !== "EEXIST") throw err;
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+  return read();
+}
+
+// wt-finish parses a whole ps listing synchronously. Share the offset across
+// those rows, then discard it before the next event-loop turn.
+let psBatch;
+function listingOffset() {
+  const root = process.env.ORCH_PROC_ROOT || "/proc";
+  const dir = process.env.XDG_RUNTIME_DIR;
+  if (psBatch?.root === root && psBatch.dir === dir) return psBatch.offset;
+  let offset = 0;
+  try {
+    offset = (bootEpoch(root) - liveBootEpoch(root)) * 1000;
+  } catch { /* retain ps stamps if procfs or the runtime cache is unavailable */ }
+  psBatch = { root, dir, offset };
+  queueMicrotask(() => { psBatch = undefined; });
+  return offset;
+}
+
+// Translate the sampled timestamp, preserving the original identity even if
+// the pid has since been reused.
+export function parsePsLine(line) {
+  const row = rawPsLine(line);
+  if (!row || process.platform !== "linux") return row;
+  const offset = listingOffset();
+  if (offset) row.start = new Date(Date.parse(row.start) + offset).toISOString();
+  return row;
+}
+
+let ticksPerSecond;
+function linuxStart(pid) {
+  const root = process.env.ORCH_PROC_ROOT || "/proc";
+  const stat = fs.readFileSync(`${root}/${pid}/stat`, "utf8");
+  // comm can contain spaces and parentheses. Field 3 follows the last ')'.
+  const end = stat.lastIndexOf(")");
+  const ticks = stat.slice(end + 1).trim().split(/\s+/)[22 - 3];
+  if (end < 0 || !/^\d+$/.test(ticks)) throw new Error("Invalid starttime");
+  if (ticksPerSecond === undefined) {
+    ticksPerSecond = 100;
+    try {
+      const hz = Number(execFileSync("getconf", ["CLK_TCK"], { timeout: 2000, stdio: ["ignore", "pipe", "ignore"] }));
+      if (Number.isSafeInteger(hz) && hz > 0) ticksPerSecond = hz;
+    } catch { /* use Linux's usual 100 Hz */ }
+  }
+  // Match ps lstart's whole seconds for exact legacy desk takeover checks.
+  return new Date((bootEpoch(root) + Math.floor(Number(ticks) / ticksPerSecond)) * 1000).toISOString();
+}
+
+// Process start time as an ISO UTC string, or null when the process is gone or the lookup fails.
 export function processStart(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return null;
+  if (process.platform === "linux") {
+    try {
+      return linuxStart(pid);
+    } catch { /* procfs or runtime cache unavailable: fall back to ps */ }
+  }
   const toIso = (raw) => {
     const d = Date.parse(String(raw).trim());
     return d > 0 ? new Date(d).toISOString() : null;
@@ -145,18 +232,17 @@ export function processStart(pid) {
           stdio: ["ignore", "pipe", "ignore"],
           windowsHide: true,
         })
-      : execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+      : execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
+          encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: process.platform === "linux" ? 5000 : 0,
+        });
     return toIso(out);
   } catch {
     return null;
   }
 }
 
-// Two process start stamps name the same process when they are within tolMs (default 3 s) of each other:
-// ps derives `lstart` from /proc boot time + uptime and truncates to whole seconds, so a live process's
-// start can read 1-2 s behind its spawn time (farther after a suspend), and a pid can be recycled. Identity
-// is pid + start-within-tolerance: clock skew never turns a live run or lock into a dead one; a start more
-// than tolMs off is a different (recycled) process.
+// Keep the 3 s tolerance for legacy and fallback ps stamps, which truncate to whole seconds
+// and can drift with the wall clock. A larger difference still indicates pid reuse.
 export function sameStart(a, b, tolMs = 3000) {
   if (a == null || b == null) return false;
   const x = Date.parse(String(a).trim());
