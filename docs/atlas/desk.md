@@ -121,16 +121,21 @@ had already handled: the escalation stayed open because nothing resolved the des
   `live` needs the parent found AND inside its window: a live pid in `~/.claude/sessions/` stays live while
   `idleMs <= wakeWindowMs()` (`PEER_WAKE_MAX_MIN`, default 1440, same var and default as the peer-mail wake hook),
   a parent with no live pid keeps the `orphanThresholdMs()` bound — a live pid alone still never suppresses the
-  owner page forever.
+  seat page forever.
 - **`desk.mjs mailClass(reason)`** classifies a raw decision line (`desk.mjs` strips one leading `ESCALATE `, matches the first token): `digest` is the allow-list (`worker-*`, `critic-*`, `agent-*`, `run-dead`, `board-round`, `findings-hashed`, `verdict-failed`, `scope-findings-failed`, `resume-unparseable`, `resume-spawn-failed`, `step-failed`, `no-ticket`, `no-session`, `review-unlinked`, `unknown-event`); `notice` is only `wakeHolder`'s outcome-`merged` branch; every other reason is `now` (question, senior, owner-signoff, rounds-exhausted, worktree-escape, merge*, push-*, shipped-failed, step2 `<what>-failed`) — unknown reasons fail open to `now`.
-- **`desk.mjs notifyHeldSession(stream, key, reason, cls)`**: mails a holder only when the stream's `held_repo` is absent (legacy holder) or equals the repo the stream lives in (empty-`repo` streams go by the plan-path rule: `held_repo` must name the plan's dir). A mismatch is not mailed: it falls through to the existing "no live holder" path (notify-send / owner page) and logs `daemon: holder <id> of <stream> is in <held_repo>, stream is in <repo>; not mailed`. The same rule gates digest-queue flush recipients (`queueRecipient`), so a holder whose `held_repo` differs never receives a digest item either. For a `now`-class reason mails the holder at once (and drains that recipient's pending digest under `Also pending:`); a `digest`-class reason from the daemon is queued in `desk-daemon/digest-queue.jsonl` instead of mailed — one item per recipient plus a separate nested-parent item — flushed once per `ORCH_DIGEST_MIN` (default 15); a desk-finished merge is `notice: desk: …` only when the holder is Claude Code (`held_by` cc), else `desk: …`. Digest bodies carry only per-item `step`/`resolve` commands (no `After you handle it:`); `now`/`notice` bodies carry it. When `held_parent` resolves to a different id the parent gets the same body under `desk: [nested <stream>]` (`notice:` prefixed when the parent is cc). Only Claude Code holders receive `notice:` subjects; OpenCode holders keep `desk: …`.
+- **`desk.mjs notifyHeldSession(stream, key, reason, cls)`**: mails a holder only when the stream's `held_repo` is absent (legacy holder) or equals the repo the stream lives in (empty-`repo` streams go by the plan-path rule: `held_repo` must name the plan's dir). A mismatch is not mailed: it falls through to the no live holder path and logs `daemon: holder <id> of <stream> is in <held_repo>, stream is in <repo>; not mailed`. The same rule gates digest-queue flush recipients (`queueRecipient`), so a holder whose `held_repo` differs never receives a digest item either. For a `now`-class reason mails the holder at once (and drains that recipient's pending digest under `Also pending:`); a `digest`-class reason from the daemon is queued in `desk-daemon/digest-queue.jsonl` instead of mailed — one item per recipient plus a separate nested-parent item — flushed once per `ORCH_DIGEST_MIN` (default 15); a desk-finished merge is `notice: desk: …` only when the holder is Claude Code (`held_by` cc), else `desk: …`. Digest bodies carry only per-item `step`/`resolve` commands (no `After you handle it:`); `now`/`notice` bodies carry it. When `held_parent` resolves to a different id the parent gets the same body under `desk: [nested <stream>]` (`notice:` prefixed when the parent is cc). Only Claude Code holders receive `notice:` subjects; OpenCode holders keep `desk: …`.
 - **`desk.mjs pageOrphanOrParent(stream)`** (from `dpage`'s orphan branch and `sweepOrphans`): when the
   stream is orphaned AND held AND its parent is live, the parent gets
   `desk: [nested <stream>] child session idle with N open escalation(s)` (open keys from
   `openEscalations`, each with its `desk.mjs resolve` command) once per claim (`parent:<stream>:<held_at>`
   ledger entry, written only after a successful send; a failed send falls through to `orphanPage`); dry
-  run sends nothing, writes nothing, logs once per process. Every other case pages the owner as today, and
+  run sends nothing, writes nothing, logs once per process. Other cases queue for the repo seat and
   `pruneOrphanLedger` prunes `parent:` entries by the same rules as `orphan:` entries.
+- **`desk.mjs seat claim|heartbeat|release|show`** (`cmdSeat`) uses the Git common root and
+  `sessionSeen` plus heartbeats. `seat show --json` includes unsent rows. `queueRecipient` holds
+  them without a live top-level session. `flushDigestQueue` sends up to 20 urgent then due digest
+  items per repo per tick. Desk-check pages Frood and can flush under the dead daemon's lock.
+  Legacy watcher and desktop fallback require `desk_desktop_notify` or `ORCH_DESKTOP_NOTIFY=1`.
 - **`desk.mjs resolve <stream> <key> --note <text>`** (`cmdResolve`) closes one open escalation with one
   resolved `RESOLVED <note>` ack (ticket copied from the decision line when it has one): after it `step`
   prints `DONE`, `daemon status` drops it, `openEscalations` drops it, `streamOrphaned` stops counting it.
@@ -170,7 +175,7 @@ stayed open and the board read "working" with no live run.
   (`still waiting: …`), holder + nested parent, class `now`. `ORCH_DRIVEN_ORPHAN_MIN` (default 30)
   after the wake and still open: when the holder session is not live, or is live but has not
   touched the stream since the wake, record `driven-stall <run> idle <age> — /frood-next <stream>`
-  in `escalations.jsonl` (so `desk resolve` can close it and the desktop notice names the stream,
+  in `escalations.jsonl` (so `desk resolve` can close it and the notice names the stream,
   the run, the idle time and the one resume command) and page through `pageOrphanOrParent`
   (once per claim, like any other orphan page).
 - **`dispatch.mjs status`** (`drivenStallFor` + the `ALIVE`/`OUT_AGE` columns): a ticket with no live

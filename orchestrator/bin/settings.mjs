@@ -6,12 +6,12 @@
 //   node bin/settings.mjs list           prints the effective settings as JSON, exit 0
 //
 // State: <ORCH_HOME || ~>/.config/orchestrator/settings.json
-//   Missing or unreadable file  -> the defaults apply (every install is on by default).
+//   Missing or unreadable file  -> the defaults apply.
 //   Corrupt file                -> the defaults apply, exit 0.
 //
 // Defaults (from code): { "archive_nested_sessions": true, "archive_finished_sessions": true,
 //                         "auto_next_module": true, "auto_push": true, "fresh_successor": true,
-//                         "repo_scoped_streams": true }
+//                         "repo_scoped_streams": true, "desk_desktop_notify": false }
 //   `install.mjs` is intentionally not edited: the default ships from here.
 //
 // Exports `getSetting(key)` for other scripts. `getSetting` always returns a
@@ -22,8 +22,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-// Known keys and their defaults. Adding a key here turns it on by default for
-// every install without touching install.mjs.
+export function desktopNotify() {
+  return process.env.ORCH_DESKTOP_NOTIFY === "1" || getSetting("desk_desktop_notify");
+}
+
+// Known keys and their defaults.
 // `repo_scoped_streams` makes `handoff.mjs show/claim/consume` and the desk's holder mail
 // only see streams of the repo the process runs in ("current repo" = the main checkout root
 // of the cwd's repo, resolved worktree-proof as the parent of `git rev-parse --path-format=absolute
@@ -33,6 +36,7 @@ import path from "node:path";
 // `list`/`list --json` views are unaffected. `settings.mjs set repo_scoped_streams false`
 // restores today's behaviour (the off switch, also noted in the orchestrator Standing rules).
 export const DEFAULTS = Object.freeze({
+  desk_desktop_notify: false,
   archive_nested_sessions: true, // archive finished nested children once their work has shipped
   archive_finished_sessions: true, // archive a finished top-level session once its stream ships; default on
   auto_next_module: true, // top-level parent starts the next module's nested session without asking

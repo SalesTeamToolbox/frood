@@ -501,6 +501,7 @@ async function pagedDesktop(h, held) {
   const saved = { ...process.env };
   delete process.env.ORCH_NO_NOTIFY;
   // This helper asserts the real desktop page path from a temp ORCH_HOME: opt in past the tmp-home guard.
+  process.env.ORCH_DESKTOP_NOTIFY = "1";
   process.env.ORCH_TEST_ALLOW_NOTIFY = "1";
   process.env.PATH = `${bin}${path.delimiter}${saved.PATH}`;
   const errs = [];
@@ -514,6 +515,8 @@ async function pagedDesktop(h, held) {
     console.error = origErr;
     process.env.PATH = saved.PATH;
     if (saved.ORCH_NO_NOTIFY !== undefined) process.env.ORCH_NO_NOTIFY = saved.ORCH_NO_NOTIFY;
+    if (saved.ORCH_DESKTOP_NOTIFY === undefined) delete process.env.ORCH_DESKTOP_NOTIFY;
+    else process.env.ORCH_DESKTOP_NOTIFY = saved.ORCH_DESKTOP_NOTIFY;
     if (saved.ORCH_TEST_ALLOW_NOTIFY === undefined) delete process.env.ORCH_TEST_ALLOW_NOTIFY;
     else process.env.ORCH_TEST_ALLOW_NOTIFY = saved.ORCH_TEST_ALLOW_NOTIFY;
   }

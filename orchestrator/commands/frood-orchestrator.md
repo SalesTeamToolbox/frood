@@ -8,6 +8,17 @@ Explicit entry to the full discipline. Plan once, then run one module per
 
 This run's arguments: $ARGUMENTS
 
+## Repo desk seat
+
+At startup, from the target repo, a top-level session runs
+`node {{ORCH_REPO}}/bin/desk.mjs seat claim --session <my-peer-mail-id>`.
+Use your own explicit peer-mail id from session startup. Never derive it. Skip this in nested sessions.
+Exit 3 names the live holder and exit 4 refuses a nested claim. Leave that seat alone.
+After claiming, run `node {{ORCH_REPO}}/bin/desk.mjs seat heartbeat --session <my-peer-mail-id>`
+at each turn's start and with every desk or board step in that repo. Read seat mail and check
+`node {{ORCH_REPO}}/bin/desk.mjs seat show` for overflow. On handoff or exit run
+`node {{ORCH_REPO}}/bin/desk.mjs seat release --session <my-peer-mail-id>`.
+
 ## 1. Discuss
 
 Assumptions with evidence, open questions, per-module definition of done.

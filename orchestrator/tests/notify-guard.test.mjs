@@ -39,8 +39,9 @@ function stubNotify() {
 // Run fn with a temp ORCH_HOME, notify-send stubbed on PATH and ORCH_NO_NOTIFY cleared, restored afterwards.
 // `allow` sets ORCH_TEST_ALLOW_NOTIFY=1, the guard's explicit test opt-in.
 function withEnv(h, st, allow, fn) {
-  const keys = ["ORCH_HOME", "ORCH_NO_NOTIFY", "ORCH_TEST_ALLOW_NOTIFY", "ORCH_DAEMON_DRY_RUN", "PATH"];
+  const keys = ["ORCH_HOME", "ORCH_NO_NOTIFY", "ORCH_DESKTOP_NOTIFY", "ORCH_TEST_ALLOW_NOTIFY", "ORCH_DAEMON_DRY_RUN", "PATH"];
   const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  process.env.ORCH_DESKTOP_NOTIFY = "1";
   delete process.env.ORCH_NO_NOTIFY;
   delete process.env.ORCH_DAEMON_DRY_RUN;
   if (allow) process.env.ORCH_TEST_ALLOW_NOTIFY = "1";

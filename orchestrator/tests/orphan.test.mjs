@@ -303,7 +303,7 @@ function stubs(printed) {
 }
 function runNotice(h, st, env = {}) {
   // ORCH_TEST_ALLOW_NOTIFY opts past the tmp-ORCH_HOME guard so these tests can assert the notice path itself.
-  return spawnSync(process.execPath, [NOTICE, "hs"], { env: { ...process.env, ORCH_HOME: h, ORCH_NO_NOTIFY: "", ORCH_TEST_ALLOW_NOTIFY: "1", PATH: `${st.bin}${path.delimiter}${process.env.PATH}`, ORCH_LAUNCH_CMD: `${st.rec} {stream} {harness}`, ...env }, encoding: "utf8" });
+  return spawnSync(process.execPath, [NOTICE, "hs"], { timeout: 10000, env: { ...process.env, ORCH_HOME: h, ORCH_NO_NOTIFY: "", ORCH_DESKTOP_NOTIFY: "1", ORCH_TEST_ALLOW_NOTIFY: "1", PATH: `${st.bin}${path.delimiter}${process.env.PATH}`, ORCH_LAUNCH_CMD: `${st.rec} {stream} {harness}`, ...env }, encoding: "utf8" });
 }
 async function waitFor(file) {
   for (let i = 0; i < 100 && !fs.existsSync(file); i++) await new Promise((r) => setTimeout(r, 50));
