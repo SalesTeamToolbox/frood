@@ -58,7 +58,8 @@ test("a recycled rootPid held by an unrelated live process: its children are nev
   assert.deepEqual(killed, []);
 });
 
-test("sample parsing: a single JSON object row, an array, garbage; POSIX lstart", () => {
+test("sample parsing: a single JSON object row, an array, garbage; POSIX lstart", (t) => {
+  startFixture(t);
   const row = { ProcessId: 5, ParentProcessId: 4, CommandLine: null, Start: "2026-01-01T00:00:00.0000000Z" };
   assert.deepEqual(parseJsonLine(JSON.stringify(row)), [{ pid: 5, ppid: 4, start: row.Start, cmd: "" }]);
   assert.equal(parseJsonLine(JSON.stringify([row, row])).length, 2);

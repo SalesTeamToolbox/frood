@@ -85,7 +85,7 @@ function winOneShot() {
 }
 
 // One `ps -eo pid=,ppid=,lstart=,args=` line -> {pid, ppid, start (ISO), cmd}, or null.
-export function parsePsLine(line) {
+function rawPsLine(line) {
   const m = line.match(/^\s*(\d+)\s+(\d+)\s+(\w{3}\s+\w{3}\s+\d+\s+[\d:]+\s+\d{4})\s*(.*)$/);
   if (!m) return null;
   const d = new Date(m[3]);
@@ -119,7 +119,7 @@ function posixSample() {
         if (err) return resolve([]);
         const rows = [];
         for (const line of String(stdout).split(/\r?\n/)) {
-          const row = parsePsLine(line);
+          const row = rawPsLine(line); // watch compares against the live ps clock
           if (row) rows.push(row);
         }
         resolve(normalize(rows));
@@ -167,16 +167,17 @@ function bootEpoch(root) {
   return read();
 }
 
-// Translate a ps snapshot to processStart's epoch without replacing an old row's
-// start with a fresh lookup of a possibly recycled pid. Both paths fall back to ps.
-export function psIdentityOffsetMs() {
-  if (process.platform !== "linux") return 0;
+// wt-finish compares the parsed row with processStart. Translate the sampled
+// timestamp, preserving the original identity even if the pid has since been reused.
+export function parsePsLine(line) {
+  const row = rawPsLine(line);
+  if (!row || process.platform !== "linux") return row;
   const root = process.env.ORCH_PROC_ROOT || "/proc";
   try {
-    return (bootEpoch(root) - liveBootEpoch(root)) * 1000;
-  } catch {
-    return 0;
-  }
+    const offset = (bootEpoch(root) - liveBootEpoch(root)) * 1000;
+    if (offset) row.start = new Date(Date.parse(row.start) + offset).toISOString();
+  } catch { /* retain the ps stamp when procfs or the runtime cache is unavailable */ }
+  return row;
 }
 
 let ticksPerSecond;

@@ -37,7 +37,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawnSync, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { parsePsLine, processStart, psIdentityOffsetMs, sameStart } from "./proc-tree.mjs";
+import { parsePsLine, processStart, sameStart } from "./proc-tree.mjs";
 
 const IS_WIN = process.platform === "win32";
 const SEP = IS_WIN ? "\\" : "/";
@@ -239,7 +239,6 @@ function winProcesses() {
 
 function posixProcesses() {
   const rows = [];
-  const offset = psIdentityOffsetMs();
   const ps = execFileSync("ps", ["-eo", "pid=,ppid=,lstart=,args="], {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "ignore"],
@@ -247,13 +246,9 @@ function posixProcesses() {
     timeout: 20_000,
     env: { ...process.env, LC_ALL: "C" },
   });
-  // A clock step during ps makes the snapshot's epoch ambiguous. Fail closed.
-  if (offset !== psIdentityOffsetMs()) return [];
   for (const line of String(ps).split(/\r?\n/)) {
     const row = parsePsLine(line);
-    if (!row) continue;
-    if (offset) row.start = new Date(Date.parse(row.start) + offset).toISOString();
-    rows.push({ ...row, cwd: null });
+    if (row) rows.push({ pid: row.pid, ppid: row.ppid, cmd: row.cmd, cwd: null, start: row.start });
   }
   if (fs.existsSync("/proc/self/cwd")) {
     for (const r of rows) {
