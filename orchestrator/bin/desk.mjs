@@ -176,6 +176,7 @@ export const digestIsEnabled = () => digestEnabled;
 // step2 <what>-failed. `mailClass` strips one leading `ESCALATE ` and matches the first token.
 const DIGEST_PREFIX = ["worker-", "critic-", "agent-"];
 const DIGEST_EXACT = new Set([
+  "hold-stalled", "queued",
   "run-dead", "board-round", "findings-hashed", "verdict-failed",
   "scope-findings-failed", "resume-unparseable", "resume-spawn-failed",
   "step-failed", "no-ticket", "no-session", "review-unlinked", "unknown-event",
@@ -492,7 +493,7 @@ function notifyHeldSession(stream, key, reason, cls = mailClass(reason), out = {
     for (const target of targets) {
       if (target === held) continue;
       let row = null;
-      const m = /^queue-(.+?)-(\d+)$/.exec(key);
+      const m = QUEUE_ROW_KEY.exec(key);
       if (m) {
         row = q.rows.find((r) => r.ticket === m[1] && String(r.enqueued_at) === m[2]);
       } else {
@@ -1430,8 +1431,7 @@ const START_LOCK_WAIT_MS = 5_000;
 const START_LOCK_POLL_MS = 50;
 // Cadence, timeout and staleness are read at use time so tests can move the clock with ORCH_* env.
 const startEveryS = () => { const n = Number(process.env.ORCH_START_EVERY_S); return Number.isFinite(n) && n > 0 ? n : 120; };
-// A HELD row backs off: the n-th consecutive hold waits startEveryS * 2^n, capped (default 4 h). Reaching the cap
-// escalates the row once (escalateRow), so a human sees it instead of it being retried forever at the queue head.
+// A HELD row backs off to the cap (default 4 h), then checks for stalled overlap blockers on each retry.
 const startBackoffCapS = () => { const n = Number(process.env.ORCH_START_BACKOFF_CAP_S); return Number.isFinite(n) && n > 0 ? n : 14400; };
 const startBackoffS = (fails) => Math.min(startBackoffCapS(), startEveryS() * 2 ** Math.min(fails, 30));
 const startTimeoutS = () => { const n = Number(process.env.ORCH_START_TIMEOUT_S); return Number.isFinite(n) && n > 0 ? n : 450; };
@@ -1511,12 +1511,12 @@ function activeRowFor(q, ticket) {
 
 // Row key for a row's own escalation: queue-<ticket>-<enqueued_at ms>.
 const rowEscalationKey = (row) => `queue-${row.ticket}-${row.enqueued_at}`;
+const QUEUE_ROW_KEY = /^queue-(.+?)-(\d+)(?::hold-[\w-]+)?$/;
 
 // Escalate a queue row once: dpage logs it to escalations.jsonl (once per key) and mails the holder plus
 // the row's notify target (via notifyHeldSession's queue-notify path). Recorded on the row's escalated
 // array so it is never sent twice. Caller must already hold the queue lock.
-function escalateRow(q, row, reason) {
-  const key = rowEscalationKey(row);
+function escalateRow(q, row, reason, key = rowEscalationKey(row)) {
   if (Array.isArray(row.escalated) && row.escalated.includes(key)) return;
   dpage(row.stream, key, reason);
   if (!Array.isArray(row.escalated)) row.escalated = [];
@@ -1529,7 +1529,7 @@ function escalateRow(q, row, reason) {
 function queueNotifyTargets(stream, key) {
   const q = readStartQueue();
   const targets = new Set();
-  const m = /^queue-(.+?)-(\d+)$/.exec(key);
+  const m = QUEUE_ROW_KEY.exec(key);
   if (m) {
     for (const r of q.rows) if (r.ticket === m[1] && String(r.enqueued_at) === m[2] && typeof r.notify === "string" && HELD_SESSION_RE.test(r.notify)) targets.add(r.notify);
   } else {
@@ -1992,6 +1992,64 @@ export function sweepMergeBoardReady() {
 
 // ---------------------------------------------------------------- start queue sweep
 
+// ticket-start consumes dispatch's JSON in the child. Only its HELD line reaches the desk.
+// dispatch lists dependencies first, without a group. Require every id to match an overlap
+// entry in order, including duplicates, so even a mixed dependency/overlap keeps its page.
+function overlapHold(line) {
+  const match = /^HELD [\w-]+ held — waiting on ([\w, -]+) \((.+)\)$/.exec(line);
+  if (!match) return null;
+  const ids = match[1].split(", ");
+  const all = [];
+  const flight = [];
+  for (const group of match[2].split(/;? (?=older queued: )/)) {
+    const parts = /^(in flight|older queued): (.+)$/.exec(group);
+    if (!parts) return null;
+    for (const entry of parts[2].split("; ")) {
+      const id = /^([\w-]+): .+/.exec(entry)?.[1];
+      if (!id) return null;
+      all.push(id);
+      if (parts[1] === "in flight") flight.push(id);
+    }
+  }
+  if (all.length !== ids.length || all.some((id, i) => id !== ids[i])) return null;
+  return { ids, flight };
+}
+
+// Older queued entries are dispatch's undispatched waiting set. Only in-flight work has
+// a stream clock. Without a dated event, measure silence from first observing this blocker.
+function holdStalls(q, row, overlap, now) {
+  const hours = Number(process.env.ORCH_HOLD_STALL_H);
+  const limit = Number.isFinite(hours) && hours > 0 ? hours : 6;
+  const stalled = [];
+  for (const id of overlap.flight) {
+    const stream = streamForTicket(row.repo, id, q.rows.filter(r => r.state === "starting" || r.state === "started"));
+    let last = -Infinity;
+    if (stream) {
+      for (const event of readEvents(stream)) {
+        const at = Date.parse(event.at);
+        if (Number.isFinite(at)) last = Math.max(last, at);
+      }
+    }
+    if (!Number.isFinite(last)) last = row.hold_since?.[id] ?? now;
+    const age = (now - last) / 3600000;
+    if (age >= limit) stalled.push({ id, hours: Math.floor(age) });
+  }
+  return stalled;
+}
+
+function checkOverlapHold(q, row, overlap, now) {
+  const stalled = holdStalls(q, row, overlap, now);
+  for (const { id, hours } of stalled) {
+    escalateRow(q, row, `hold-stalled ${row.ticket} behind ${id} (no event for ${hours} h)`,
+      `${rowEscalationKey(row)}:hold-${id}`);
+  }
+  const day = new Date(now).toISOString().slice(0, 10);
+  if (!stalled.length && row.moving_day !== day) {
+    console.log(`daemon: ${row.ticket} held behind ${overlap.ids.join(", ")} (moving)`);
+    row.moving_day = day;
+  }
+}
+
 // Reconcile a `waiting` row. Returns true when the row was modified (queue needs rewriting).
 function reconcileWaiting(q, row, now) {
   const boardFile = path.join(row.repo, ".opencode", "board", "tickets", `${row.ticket}.json`);
@@ -2011,7 +2069,8 @@ function reconcileWaiting(q, row, now) {
   }
   const staleMs = startStaleH() * 3600000;
   let modified = false;
-  if (row.enqueued_at != null && now - row.enqueued_at >= staleMs) {
+  // Only a fresh dispatch result can establish that a previously overlapping ticket still blocks us.
+  if (row.enqueued_at != null && now - row.enqueued_at >= staleMs && !overlapHold(row.hold)) {
     const key = rowEscalationKey(row);
     if (!Array.isArray(row.escalated) || !row.escalated.includes(key)) {
       const h = Math.floor((now - row.enqueued_at) / 3600000);
@@ -2158,7 +2217,7 @@ function handleStartResult(attempt, code, signal, stdout, stderr, rowSnapshot) {
       return;
     }
     if (code === 3) {
-      // HELD: stay waiting, record the reason, silent (no mail, no escalation).
+      // HELD: retain the original reason for queue output and non-overlap escalations.
       row.state = "waiting";
       row.hold = errLine || String(stderr ?? "").trim();
       row.last_try_at = now;
@@ -2168,9 +2227,16 @@ function handleStartResult(attempt, code, signal, stdout, stderr, rowSnapshot) {
       row.next_try_at = now + waitS * 1000;
       row.pid = null;
       row.attempt = null;
-      if (startEveryS() * 2 ** Math.min(row.fails, 30) >= startBackoffCapS()) {
-        const h = row.enqueued_at != null ? Math.floor((now - row.enqueued_at) / 3600000) : 0;
-        escalateRow(q, row, `queued ${h} h, still held after ${row.fails} tries: ${row.hold ?? ""}`);
+      const overlap = overlapHold(row.hold);
+      if (overlap?.flight.length) {
+        row.hold_since = Object.fromEntries(overlap.flight.map(id => [id, row.hold_since?.[id] ?? now]));
+      } else delete row.hold_since;
+      if (waitS >= startBackoffCapS()) {
+        if (overlap) checkOverlapHold(q, row, overlap, now);
+        else {
+          const h = row.enqueued_at != null ? Math.floor((now - row.enqueued_at) / 3600000) : 0;
+          escalateRow(q, row, `queued ${h} h, still held after ${row.fails} tries: ${row.hold ?? ""}`);
+        }
       }
       writeStartQueue(q);
       return;
@@ -3727,7 +3793,15 @@ function cmdQueue(opts) {
   const now = nowMs();
   for (const r of q.rows) {
     let detail, ageBase;
-    if (r.state === "waiting") { detail = r.hold ?? ""; ageBase = r.enqueued_at; }
+    if (r.state === "waiting") {
+      detail = r.hold ?? "";
+      ageBase = r.enqueued_at;
+      const overlap = overlapHold(detail);
+      if (overlap) {
+        const [stall] = holdStalls(q, r, overlap, now);
+        detail += stall ? ` (stalled: ${stall.id})` : " (moving)";
+      }
+    }
     else if (r.state === "starting") { detail = `pid ${r.pid ?? "-"}`; ageBase = r.last_try_at ?? r.enqueued_at; }
     else if (r.state === "started") { detail = r.run_dir ?? ""; ageBase = r.started_at; }
     else if (r.state === "failed") { detail = r.error ?? ""; ageBase = r.last_try_at ?? r.enqueued_at; }

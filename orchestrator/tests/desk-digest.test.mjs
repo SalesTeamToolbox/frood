@@ -133,6 +133,7 @@ const restoreEnv = (saved) => {
 
 test("mailClass: digest allow-list (EGM B)", () => {
   const digest = [
+    "hold-stalled t1 behind t2 (no event for 6 h)", "ESCALATE queued 8 h, still held",
     "ESCALATE worker-timeout /x/out.md", "ESCALATE worker-error /x/out.md",
     "ESCALATE worker-unknown /x/out.md", "ESCALATE worker-timeout /x/out.md",
     "ESCALATE run-dead /x/out.md", "ESCALATE board-round /x/out.md",
@@ -148,6 +149,7 @@ test("mailClass: digest allow-list (EGM B)", () => {
   ];
   for (const r of digest) assert.equal(mailClass(r), "digest", r);
   const now = [
+    "queued-extra t1", "hold-stalled-extra t1",
     "ESCALATE question /x/out.md", "ESCALATE senior /x/findings.md",
     "ESCALATE owner-signoff /x/findings.md", "ESCALATE rounds-exhausted /x/out.md",
     "ESCALATE worktree-escape /x/out.md", "ESCALATE unreviewed-merge t9",
