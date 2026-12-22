@@ -884,6 +884,11 @@ handler: orchestrator/tests/support/run-tmp.mjs (preloaded by orchestrator/packa
 decides: every orchestrator `npm test` run and every pytest session writes its temp dirs under one private root (TMPDIR) that is removed at exit; when ORCH_HOME is unset it also pins a private scratch ORCH_HOME for the whole run (under the same TMPDIR root) so no test can reach the real home through `ORCH_HOME || os.homedir()` (the m6a leak class); a root older than 6 h left by a killed run is swept at the next start
 trap: a bare `node --test <file>` outside the train (targeted worker runs) and worktrees on pre-b1bb3217 branches still write to the real /tmp; the hourly frood-tmp-sweep timer removes their leftovers after 6 h
 
+### Orchestrator test safety (real-home-guard)
+handler: orchestrator/tests/support/real-home-guard.mjs (preloaded by orchestrator/package.json, Makefile ORCH_NODE_CMD and orchestrator/bin/affected-tests.mjs), orchestrator/bin/desk.mjs assertSafeDeskWrite
+decides: private HOME and ORCH_HOME keep fallback paths and child processes in scratch space. With ORCH_TEST_RUN=1 the desk rejects queue and daemon state writes under ORCH_REAL_HOME.
+trap: bare node --test skips the preload. Check orchestrator/tests/zz-real-home-canary.test.mjs with the runner flags.
+
 ### /tmp sweep (frood-tmp-sweep)
 handler: orchestrator/ops/workstation/tmp-sweep.mjs sweep / selectEntries (frood-tmp-sweep.service + .timer, hourly; installed by orchestrator/bin/install.mjs installWorkstation)
 decides: which top-level /tmp entries are removed — own uid, dir or regular file (never a symlink/socket), name in PATTERNS and not in DENY, not held open or as cwd by a live own-uid process, entry and everything to depth 2 untouched for 6 h; tmp-sweep.off pauses it; --dry-run; one JSON line per run in ~/.local/state/frood-workstation/tmp-sweep.log

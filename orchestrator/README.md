@@ -259,8 +259,10 @@ with the `/frood-next` command. Refreshing the table: `/frood-model-router-refre
 npm test
 ```
 
-Runs `node --import ./bin/no-window.mjs --import ./tests/support/run-tmp.mjs --test --test-isolation=none "tests/**/*.test.mjs"`. Tests use a temp
-`ORCH_HOME`, so they never touch the real installed files.
+### Test safety
+
+For focused runs use `node --import ./bin/no-window.mjs --import ./tests/support/run-tmp.mjs --import ./tests/support/real-home-guard.mjs --test --test-isolation=none tests/zz-real-home-canary.test.mjs`.
+The guard gives tests and their children a private home even after a fixture unsets `ORCH_HOME`.
 
 Machine rule: agents run at BelowNormal priority and only one heavy run at a time (the laptop is shared by
 every agent and was hard-restarted once by parallel suites). Never raise priority to speed a run up.

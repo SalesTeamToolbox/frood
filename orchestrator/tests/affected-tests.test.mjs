@@ -18,6 +18,7 @@ const CLI = path.join(HERE, "..", "bin", "affected-tests.mjs");
 const REAL_LOCK = path.join(HERE, "..", "ops", "workstation", "suite-lock.sh");
 const REAL_NOWINDOW = path.join(HERE, "..", "bin", "no-window.mjs");
 const REAL_RUNTMP = path.join(HERE, "..", "tests", "support", "run-tmp.mjs");
+const REAL_GUARD = path.join(HERE, "support", "real-home-guard.mjs");
 
 const CLEAN = [];
 after(() => {
@@ -342,6 +343,7 @@ test("--run executes the selection under the lock and returns its exit code", { 
     "orchestrator/bin/no-window.mjs": fs.readFileSync(REAL_NOWINDOW, "utf8"),
     "orchestrator/ops/workstation/suite-lock.sh": fs.readFileSync(REAL_LOCK, "utf8"),
     "orchestrator/tests/support/run-tmp.mjs": fs.readFileSync(REAL_RUNTMP, "utf8"),
+    "orchestrator/tests/support/real-home-guard.mjs": fs.readFileSync(REAL_GUARD, "utf8"),
     "orchestrator/tests/smoke.test.mjs":
       'import test from "node:test";\nimport assert from "node:assert/strict";\n' +
       'import "../bin/moda.mjs";\ntest("smoke", () => assert.equal(1, 2));\n',
@@ -384,6 +386,7 @@ test("--run uses the full timeout from half the files without expanding the sele
   const d = mkrepo({
     "orchestrator/bin/no-window.mjs": fs.readFileSync(REAL_NOWINDOW, "utf8"),
     "orchestrator/tests/support/run-tmp.mjs": fs.readFileSync(REAL_RUNTMP, "utf8"),
+    "orchestrator/tests/support/real-home-guard.mjs": fs.readFileSync(REAL_GUARD, "utf8"),
     "orchestrator/tests/a.test.mjs": "",
     "orchestrator/tests/b.test.mjs": "",
     "orchestrator/tests/c.test.mjs": "",
@@ -410,6 +413,7 @@ test("--run reports a possible timeout, returns 124 and releases the lock", () =
     "orchestrator/bin/no-window.mjs": fs.readFileSync(REAL_NOWINDOW, "utf8"),
     "orchestrator/ops/workstation/suite-lock.sh": fs.readFileSync(REAL_LOCK, "utf8"),
     "orchestrator/tests/support/run-tmp.mjs": fs.readFileSync(REAL_RUNTMP, "utf8"),
+    "orchestrator/tests/support/real-home-guard.mjs": fs.readFileSync(REAL_GUARD, "utf8"),
     "orchestrator/tests/slow.test.mjs":
       'import test from "node:test";\ntest("slow", () => new Promise(resolve => setTimeout(resolve, 5000)));\n',
   });
@@ -448,6 +452,7 @@ test("--json --run: JSON goes to stderr, stdout carries only the run's own outpu
     "orchestrator/bin/no-window.mjs": fs.readFileSync(REAL_NOWINDOW, "utf8"),
     "orchestrator/ops/workstation/suite-lock.sh": fs.readFileSync(REAL_LOCK, "utf8"),
     "orchestrator/tests/support/run-tmp.mjs": fs.readFileSync(REAL_RUNTMP, "utf8"),
+    "orchestrator/tests/support/real-home-guard.mjs": fs.readFileSync(REAL_GUARD, "utf8"),
     "orchestrator/bin/moda.mjs": "export const moda = 1;\n",
     "orchestrator/tests/smoke.test.mjs":
       'import test from "node:test";\nimport assert from "node:assert/strict";\nimport "../bin/moda.mjs";\ntest("smoke", () => assert.equal(1, 1));\n',

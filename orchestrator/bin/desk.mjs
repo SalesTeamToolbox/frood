@@ -1494,7 +1494,19 @@ function readStartQueue() {
   return { schema: START_QUEUE_SCHEMA, rows: [] };
 }
 export { readStartQueue };
-function writeStartQueue(q) { atomicWrite(startQueueFile(), JSON.stringify(q, null, 2) + "\n"); }
+export function assertSafeDeskWrite(file) {
+  const { ORCH_TEST_RUN, ORCH_REAL_HOME } = process.env;
+  if (ORCH_TEST_RUN !== "1" || !ORCH_REAL_HOME) return;
+  const rel = path.relative(ORCH_REAL_HOME, file);
+  if (rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel)) {
+    throw new Error(`refusing to write real orchestrator state from a test run: ${file}`);
+  }
+}
+function writeStartQueue(q) {
+  const file = startQueueFile();
+  assertSafeDeskWrite(file);
+  atomicWrite(file, JSON.stringify(q, null, 2) + "\n");
+}
 export { writeStartQueue };
 
 // Newest row for a ticket (last in file order). Null when none.
@@ -1593,8 +1605,10 @@ export function readDaemonState() {
   return { retries: {}, paged: [], pagedIds: [], errors: {}, orphaned: [], driven: {} };
 }
 function writeDaemonState(s) {
-  fs.mkdirSync(daemonDir(), { recursive: true });
-  atomicWrite(daemonStateFile(), JSON.stringify(s));
+  const file = daemonStateFile();
+  assertSafeDeskWrite(file);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  atomicWrite(file, JSON.stringify(s));
 }
 
 // One identity for a ledger entry — an escalation or a completion wake-up: the stream AND the key,
