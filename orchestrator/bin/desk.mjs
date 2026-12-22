@@ -225,11 +225,17 @@ function writeDigestQueue(items) {
 }
 
 // Resolve the recipient (+ `--by`) for a queue item at flush time, re-reading the stream file.
-// Returns { to, by } or null when the stream has no live holder (item is dropped).
+// Watcher notices have an explicit recipient. Holder and parent items follow the live lease.
 function queueRecipient(item) {
   try {
     const s = readStream(item.stream);
     if (!s || codexStream(s)) return null;
+    // The orphan ledger already counted this notice as sent. Its destination is the
+    // watcher who owned the lock at enqueue, independent of the missing stream lease.
+    if (item.watcher !== undefined) {
+      if (typeof item.watcher !== "string" || !HELD_SESSION_RE.test(item.watcher)) return null;
+      return { to: item.watcher, by: s.held_by === "cc" ? "cc" : "oc" };
+    }
     // EGM H: an item whose stream has no live holder any more is dropped — the orphan path
     // pages the owner and the escalation is already in escalations.jsonl / `desk status`.
     if (streamOrphaned(item.stream).orphaned) return null;
@@ -258,13 +264,13 @@ function queueItemResolved(item) {
   } catch { return false; }
 }
 
-// Group queue items by recipient, dropping resolved and holder-less items.
+// Group queue items by recipient, dropping resolved items and those without a recipient.
 function groupByRecipient(items) {
   const groups = new Map();
   for (const it of items) {
     if (queueItemResolved(it)) continue;
     const rc = queueRecipient(it);
-    if (!rc) continue; // no live holder: drop
+    if (!rc) continue;
     let g = groups.get(rc.to);
     if (!g) { g = { by: rc.by, items: [] }; groups.set(rc.to, g); }
     g.items.push(it);
@@ -273,8 +279,7 @@ function groupByRecipient(items) {
 }
 
 // Digest body for one recipient: one line per item plus its exact resolve command. `by` is
-// the recipient's harness (cc/oc) re-read at flush time; queue items store only {at, stream,
-// key, reason, parent} — nothing is persisted on them (EGM H).
+// the harness (cc/oc) re-read at flush time.
 function digestBody(items, by) {
   return items.map((it) => {
     const line = `${it.stream}/${it.key}: ${it.reason}`;
@@ -323,8 +328,8 @@ export function flushDigestQueue(forceAll = false) {
 // Collect this recipient's pending digest items (and their `Also pending:` body lines) from
 // `items` without mutating the queue: resolved items and items belonging to another recipient
 // stay in `rest`; `mine` holds this recipient's items as {it, by} pairs. The caller decides when
-// to drop `mine` (only after its mail actually sends — EGM #2). Nothing is persisted on the
-// items themselves: queue items store only {at, stream, key, reason, parent} (EGM H).
+// to drop `mine` (only after its mail actually sends — EGM #2). Holder and parent
+// destinations are resolved at flush time. Only orphan notices store a watcher session.
 function pendingDigestItems(recipient, items) {
   const mine = [], rest = [];
   for (const it of items) {
@@ -1878,7 +1883,7 @@ function orphanPage(stream) {
       // and a queued mail counts as mailed — no desktop notice follows.
       if (cls === "digest" && digestIsEnabled()) {
         const items = readDigestQueue();
-        for (const e of escalations) items.push({ at: nowMs(), stream, key: e.key, reason: e.reason, parent: false });
+        for (const e of escalations) items.push({ at: nowMs(), stream, key: e.key, reason: e.reason, parent: false, watcher: owner.session });
         writeDigestQueue(items);
         console.log(`daemon: orphaned stream ${stream}: queued desk watcher digest ${owner.session}`);
         return true;
