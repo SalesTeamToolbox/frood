@@ -107,14 +107,14 @@ function mkTicket(h, slug = "t1", over = {}) {
 const gitRepo = () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orch-dgit-"));
   CLEAN.push(dir);
-  const g = (...args) => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8" }).trim();
+  const g = (...args) => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", timeout: 10000 }).trim();
   g("init", "-b", "main");
   g("config", "user.email", "daemon@example.com");
   g("config", "user.name", "daemon");
   fs.writeFileSync(path.join(dir, "a.txt"), "a\n");
   g("add", "a.txt");
   g("commit", "-m", "base");
-  return { dir, head: g("rev-parse", "HEAD") };
+  return { dir, head: g("rev-parse", "HEAD"), g };
 };
 const evQ = (run, out, ticket, agent = "worker") => ({ key: `run:${run}:queued`, kind: "queued", run, out, agent, ticket, pid: process.pid, pid_start: processStart(process.pid), at: at() });
 const evDone = (run, out, agent = "worker", over = {}) => ({ key: `run:${run}:done`, kind: "run-done", run, out, agent, exit: 0, outcome: "done", at: at(), ...over });
@@ -1841,7 +1841,7 @@ test("old-shape round: source=scope with no fenced_source and no findings is nei
 for (const [name, board] of [
   ["ready", { stage: "ready" }],
   ["shipped", { stage: "shipped" }],
-  ["signed-off", { stage: "working", signoffs: [{ by: "human", model: null, free: false, free_source: null, reviewed_sha: "abc1234", at: "2026-11-27T00:00:00.000Z", invalidated_by: null }] }],
+  ["signed-off-unreadable", { stage: "working", signoffs: [{ by: "human", model: null, free: false, free_source: null, reviewed_sha: "abc1234", at: "2026-11-27T00:00:00.000Z", invalidated_by: null }] }],
 ]) {
   test(`doResume on a ${name} ticket does nothing (board-final)`, async () => {
     const h = home();
@@ -1868,13 +1868,73 @@ for (const [name, board] of [
     try {
       const handled = await inHome(h, async () => await desk.driveOnce({ lastPoll: null, printed: new Set() }, {}));
       assert.ok(handled.length >= 1, JSON.stringify(handled));
-      for (const row of handled) assert.equal(row.outcome, "board-final", JSON.stringify(handled));
+      for (const row of handled) {
+        assert.equal(row.outcome, "board-final", JSON.stringify(handled));
+        if (name === "signed-off-unreadable") assert.match(row.detail, /HEAD unreadable/);
+      }
       assert.ok(!fs.existsSync(argvLog), "no worker resumed, no critic spawned");
       assert.ok(!fs.existsSync(path.join(runDir, "worker-r2.md")), "no resume out written");
       assert.ok(!fs.existsSync(path.join(h, ".config", "orchestrator", "desk-daemon", "escalations.jsonl")), "no page");
     } finally {
       restoreEnv(saved, keys);
     }
+  });
+}
+
+for (const action of ["critic", "resume"]) {
+  test(`${action}: a live signoff blocks only until HEAD moves`, async (t) => {
+    const h = home();
+    mkStream(h);
+    const { dir: worktree, head: reviewed_sha, g } = gitRepo();
+    const repo = mkBoardTicket(h, "t1", { signoffs: [{ reviewed_sha, invalidated_by: null }] });
+    const ticket = mkTicket(h, "t1", { repo, worktree });
+    const runDir = path.dirname(ticket.report);
+    const out = path.join(runDir, "worker-r1.md");
+    const findings = path.join(runDir, "findings-r1.md");
+    const run = "t1/worker-r1";
+    const key = action === "critic" ? `run:${run}:done` : `verdict:${run}`;
+    fs.writeFileSync(out, "done\n");
+    const stub = path.join(h, "stub-oc-worker.mjs");
+    const argvLog = path.join(h, "argv.log");
+    const handoff = path.resolve(HERE, "../bin/handoff.mjs");
+    fs.writeFileSync(stub, `import fs from "node:fs";
+import path from "node:path";
+import { appendEvent } from ${JSON.stringify(handoff)};
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(argvLog)}, JSON.stringify(args) + "\\n");
+const out = args[args.indexOf("--out") + 1];
+const run = "t1/" + path.basename(out, ".md");
+appendEvent(args[args.indexOf("--stream") + 1], { key: "run:" + run + ":queued", kind: "queued", run, out, at: new Date().toISOString() });
+`);
+    const env = { ORCH_OC_WORKER: stub, ORCH_AWAIT_QUEUED_MS: "5000", ORCH_NO_NOTIFY: "1", ORCH_DAEMON_DRY_RUN: "0" };
+    const keys = Object.keys(env);
+    const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+    t.after(() => restoreEnv(saved, keys));
+    Object.assign(process.env, env);
+    const desk = await import(`../bin/desk.mjs?moved=${action}`);
+    const logs = [];
+    t.mock.method(console, "log", (line) => logs.push(line));
+    await inHome(h, async () => {
+      appendEvent("m6a", evQ(run, out, path.join(runDir, "ticket.json")));
+      appendEvent("m6a", evDone(run, out, "worker", { session: "ses_W1" }));
+      if (action === "resume") {
+        appendEvent("m6a", { key, kind: "verdict", run, at: at(), effective: "CHANGES_REQUESTED", senior: false, findings, reviewed_sha });
+      }
+      const handle = () => desk.handleEvent("m6a", key);
+      for (let i = 0; i < 2; i++) assert.equal((await handle()).outcome, "board-final");
+      assert.deepEqual(logs.filter((line) => line.startsWith("daemon: board-final")), [
+        `daemon: board-final m6a ${key}: board t1 has a signoff at ${reviewed_sha}`,
+      ]);
+      assert.ok(!fs.existsSync(argvLog));
+      g("commit", "--allow-empty", "-m", "post-signoff fix");
+      const head = g("rev-parse", "HEAD");
+      const result = await handle();
+      assert.equal(result.outcome, action, JSON.stringify(result));
+      assert.ok(logs.some((line) => line.includes(reviewed_sha) && line.includes(head)));
+      const args = JSON.parse(fs.readFileSync(argvLog, "utf8"));
+      assert.equal(args[args.indexOf("--out") + 1], action === "critic" ? findings : path.join(runDir, "worker-r2.md"));
+      if (action === "resume") assert.equal(args[args.indexOf("--session") + 1], "ses_W1");
+    });
   });
 }
 

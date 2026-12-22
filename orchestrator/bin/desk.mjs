@@ -2748,9 +2748,8 @@ export function sessionDriven(stream, ticketPath) {
   return { driven: false, why: "" };
 }
 
-// Board-final: the run's board ticket reached `ready`/`shipped`/`closed`, or it carries a live (not
-// invalidated by a later round) signoff record — resuming or re-criticising it would replay settled work
-// (2026-11-27: a resume committed onto a signed-off branch). Never throws: no board ticket reads as open.
+// A fix can move HEAD before the next board round invalidates the previous signoff.
+// Keep settled work protected unless we can confirm HEAD moved.
 function boardFinalOf(ticket) {
   try {
     const b = boardTicketFor(ticket);
@@ -2759,13 +2758,35 @@ function boardFinalOf(ticket) {
     if (b.stage === "ready" || b.stage === "shipped" || b.stage === "closed") {
       return { final: true, why: `board ${slug} is ${b.stage}` };
     }
-    if (Array.isArray(b.signoffs) && b.signoffs.some((s) => s && typeof s === "object" && s.invalidated_by == null)) {
-      return { final: true, why: `board ${slug} has a signoff` };
+    const live = Array.isArray(b.signoffs) ? b.signoffs.filter((s) => s && typeof s === "object" && s.invalidated_by == null) : [];
+    if (live.length) {
+      let head;
+      try {
+        if (ticket.worktree) head = git(ticket.worktree, ["rev-parse", "HEAD"]).trim();
+      } catch {
+        // An unreadable worktree cannot establish that the signoff is stale.
+      }
+      if (!head) return { final: true, why: `board ${slug} has a signoff (HEAD unreadable)` };
+      if (live.some((s) => s.reviewed_sha === head)) return { final: true, why: `board ${slug} has a signoff at ${head}` };
+      return { final: false, why: `board ${slug} signoff at ${live.at(-1).reviewed_sha}, HEAD at ${head}` };
     }
   } catch {
     // fall through to not final
   }
   return { final: false, why: "" };
+}
+
+const boardFinalLogged = new Set();
+function logBoardDecision(stream, key, decision) {
+  if (!decision.why) return;
+  if (!decision.final) {
+    console.log(`daemon: stale-signoff ${stream} ${key}: ${decision.why}`);
+    return;
+  }
+  const id = wakeId(stream, key);
+  if (boardFinalLogged.has(id)) return;
+  boardFinalLogged.add(id);
+  console.log(`daemon: board-final ${stream} ${key}: ${decision.why}`);
 }
 
 // Findings-hashed: the board already recorded this exact findings file — a round whose critic's
@@ -4395,9 +4416,8 @@ async function doCritic(stream, key, events, ticketPath, out, findings, round) {
     dpage(stream, key, `no-ticket ${ticketPath}`);
     return { stream, key, line: "", outcome: "paged" };
   }
-  // Board-final: the ticket is ready/shipped/closed or signed off — nothing left to criticise.
-  // No spawn, no page: the settled ticket stays settled.
   const final = boardFinalOf(ticket);
+  logBoardDecision(stream, key, final);
   if (final.final) return { stream, key, line: "", outcome: "board-final", detail: final.why };
   // Findings-hashed: the board already recorded this exact findings file. Neither the scope-fence
   // write below nor the critic launch may touch it. Page once and write nothing.
@@ -4507,10 +4527,9 @@ async function awaitQueued(stream, run, timeoutMs = Number(process.env.ORCH_AWAI
 // The resume line is re-derived by step, so the daemon only spawns what is not already queued (no duplicates even
 // when the ack replays before oc-worker writes its queued event).
 async function doResume(stream, key, events, cmd) {
-  // Board-final: the ticket is ready/shipped/closed or signed off — a resume would replay settled work
-  // (2026-11-27: a resume committed onto a signed-off branch). No spawn, no page.
   const resumeTicket = resumeTicketPath(cmd);
   const resumeFinal = resumeTicket ? boardFinalOf(readTicket(resumeTicket)) : { final: false, why: "" };
+  logBoardDecision(stream, key, resumeFinal);
   if (resumeFinal.final) return { stream, key, line: "", outcome: "board-final", detail: resumeFinal.why };
   const m = /--out ([\s\S]+) --session /.exec(cmd);
   let rrun = null;
