@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
 import { watch, parseJsonLine, parsePsLine, processStart, killPid, procState, isZombie, sameStart } from "../bin/proc-tree.mjs";
 
@@ -300,8 +303,54 @@ test("sweep: a stale-ppid row (older than the tracked parent it points at) is ne
   assert.ok(trees.every((t) => t === false));
 });
 
-test("processStart: this process has a start time, a pid that does not exist does not", () => {
+function startFixture(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "proc-start-"));
+  const root = path.join(dir, "proc");
+  const saved = { XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR, ORCH_PROC_ROOT: process.env.ORCH_PROC_ROOT };
+  t.after(() => {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  process.env.XDG_RUNTIME_DIR = dir;
+  process.env.ORCH_PROC_ROOT = root;
+  return root;
+}
+
+test("processStart: Linux freezes btime through suspend and refreshes it on reboot", { skip: process.platform !== "linux" }, (t) => {
+  const root = startFixture(t);
+  fs.mkdirSync(`${root}/sys/kernel/random`, { recursive: true });
+  fs.mkdirSync(`${root}/4242`);
+  const bootId = `${root}/sys/kernel/random/boot_id`;
+  fs.writeFileSync(bootId, "boot-a\n");
+  fs.writeFileSync(`${root}/stat`, `cpu 1 2 3\nbtime ${T0 / 1000}\nprocesses 42\n`);
+  const hz = Number(execFileSync("getconf", ["CLK_TCK"], { timeout: 2000, stdio: ["ignore", "pipe", "ignore"] }));
+  const setTicks = (ticks) => fs.writeFileSync(`${root}/4242/stat`, `4242 (a ) b) S ${"0 ".repeat(18)}${ticks} 123\n`);
+  setTicks(5 * hz);
+  assert.equal(processStart(4242), iso(5));
+  fs.writeFileSync(`${root}/stat`, `btime ${T0 / 1000 + 9}\n`);
+  assert.equal(processStart(4242), iso(5));
+  setTicks(15 * hz);
+  assert.equal(processStart(4242), iso(15), "pid reuse still changes the stamp");
+  fs.writeFileSync(bootId, "boot-b\n");
+  assert.equal(processStart(4242), iso(24));
+});
+
+test("processStart: missing procfs falls back to ps", { skip: process.platform !== "linux" }, (t) => {
+  startFixture(t);
+  const raw = execFileSync("ps", ["-o", "lstart=", "-p", String(ME)], {
+    encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"],
+  });
+  assert.equal(processStart(ME), new Date(raw.trim()).toISOString());
+});
+
+test("processStart: this process has a start time, a pid that does not exist does not", (t) => {
+  startFixture(t);
+  delete process.env.ORCH_PROC_ROOT;
   const start = processStart(process.pid);
+  assert.equal(processStart(process.pid), start);
   assert.match(String(start), /^\d{4}-\d{2}-\d{2}T[\d:.]+Z$/, `unexpected start time ${start}`);
   assert.equal(processStart(999999), null);
   assert.equal(processStart(0), null);
