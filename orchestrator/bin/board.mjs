@@ -96,7 +96,7 @@ import { gate } from "./verdict-gate.mjs";
 import { suiteLockState } from "./suite-lock-state.mjs";
 import { agentModel, isPolicyFree } from "./pool-health.mjs";
 import { matchAny, DENY, checkScope, diffFrom } from "./scope-check.mjs";
-import { sameStart } from "./proc-tree.mjs"; // process-start identity with a 3 s tolerance (design B7)
+import { processStart as workerStart, sameStart } from "./proc-tree.mjs";
 import { ROUND_CAP, EXTEND_CAP, lapIndex, lapFloor, lapCounted, roundCap } from "./round-cap.mjs";
 class Refuse extends Error {} // exit 1: a rule said no, nothing was written
 class Usage extends Error {} // exit 2: usage, schema, or missing file
@@ -166,34 +166,6 @@ const alive = (pid) => {
     return e.code === "EPERM";
   }
 };
-// Process start time as ISO UTC (design B7), so a recycled pid cannot pass for the old worker. win32 asks
-// PowerShell; elsewhere `ps -o lstart=`. A lookup that fails is not an error: `started` stays null and liveness
-// falls back to pid existence alone. The pid is validated before it reaches the command line.
-function workerStart(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return null;
-  const toIso = (raw) => {
-    const d = Date.parse(String(raw).trim());
-    return d > 0 ? new Date(d).toISOString() : null;
-  };
-  try {
-    if (process.platform === "win32") {
-      const ps = "(Get-Process -Id " + pid + ").StartTime.ToUniversalTime().ToString('o')";
-      const out = execFileSync("powershell", ["-NoProfile", "-Command", ps], {
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "ignore"],
-        windowsHide: true,
-      });
-      return toIso(out);
-    }
-    const out = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    return toIso(out);
-  } catch {
-    return null;
-  }
-}
 const mtimeNewer = (p, cutoffMs) => {
   try {
     return fs.statSync(p).mtimeMs > cutoffMs;
