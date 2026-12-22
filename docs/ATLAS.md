@@ -518,7 +518,9 @@ decides: the critic round for a re-dispatched worker run (max of resume acks, wo
 trap: the desk records its critic verdicts as board rounds (cmdVerdict/verdictFlow via recordBoardRound, once per reviewed sha; a refusal becomes `ESCALATE board-round` and the desk takes no further action, never retrying); decideStep and doMerge escalate senior on anything but a clean guarded check, so a diff touching guarded_paths/egm_paths without a live senior or human signoff at the reviewed sha never merges (`ESCALATE senior <findings> (guarded: <path>)`, doMerge pages `merge-guarded <path>`); a `UNREQUESTED — none found` blast line is NO tag (verdict-gate gate(): the whole remainder after the tag must be none/none found), so it neither approves nor requests changes; a timed-out/stalled worker-nvidia/worker-free run-done resumes on the same session indefinitely
 (unlimited backoff, no `--timeout-min 60` total budget, no second-timeout escalation).
 For a working board ticket with an owner, timeout, drop and revision resumes pass `--ticket` and `--owner`
-so the board tracks the resumed worker's pid and output. A refused attach queues first, then the desk
+so the board tracks the resumed worker's pid and output. Owners outside the supported single-token
+character set (including whitespace and shell metacharacters) trigger `resume-unsupported-owner`
+before the desk emits a command. A refused attach queues first, then the desk
 matches the sessionless error to the resume command and escalates `resume-spawn-failed`. A retryable Nvidia
 failure with NO session (pre-output drop/provider-error/timeout) reruns the ORIGINAL prompt on the SAME
 agent with the same unlimited backoff, and a chain-level guard never lets a retryable Nvidia result take a

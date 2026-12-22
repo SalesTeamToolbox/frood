@@ -236,6 +236,10 @@ for (const revision of [false, true]) {
     assert.equal(resume(), plain);
     board("working", null);
     assert.equal(resume(), plain);
+    for (const owner of ["desk owner", " ", "desk\nowner", "desk;echo", "$(echo owner)", "desk'owner", "--agent"]) {
+      board("working", owner);
+      assert.equal(resume(), "ESCALATE resume-unsupported-owner t1");
+    }
     board("working", "desk-owner");
     const action = resume();
     assert.match(action, / --ticket t1 --owner desk-owner /);
