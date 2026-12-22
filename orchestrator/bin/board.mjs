@@ -2163,7 +2163,8 @@ function liveWorker(root, t, adapter, nowMs) {
 }
 function awaitingOwner(t) {
   if (t.stage !== "working") return null;
-  const round = t.rounds.findLast((r) => r.counted);
+  const floor = lapFloor(t);
+  const round = t.rounds.findLast((r) => r.counted && r.n > floor);
   if (!round?.reviewed_sha) return null;
   if (t.signoffs.some((s) => !s.invalidated_by && s.reviewed_sha === round.reviewed_sha)) return "gates/ready";
   return ["APPROVED_FREE", "APPROVED"].includes(round.critic?.effective) ? "signoff" : null;

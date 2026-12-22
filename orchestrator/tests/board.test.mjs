@@ -2451,6 +2451,30 @@ test("27. attach records the running worker's pid, process start time and output
   assert.equal(board(c, "attach", "p3-queued", "--owner", "s1", "--pid", String(process.pid), "--out", out).status, 1, "attach is working-only");
 });
 
+test("watch ignores the previous lap's approval immediately after reopen", () => {
+  const c = mk();
+  const id = "watch-reopen";
+  atReady(c, id);
+  const reopened = board(c, "reopen", id, "--owner", "s1", "--harness", "claude",
+    "--note", "train failed and the worker needs to fix the branch");
+  assert.equal(reopened.status, 0, reopened.stderr);
+  assert.match(board(c, "status").stdout, /^watch-reopen\tworking\ts1\t/m);
+
+  const start = Date.now();
+  const sweep = (minutes) => {
+    const r = board(c, "watch", "--now", new Date(start + minutes * 60_000).toISOString());
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(bytes(ticketFile(c, id)));
+  };
+  const first = sweep(120);
+  assert.equal(first.stage, "working");
+  assert.equal(first.assignment.missed_sweeps, 1);
+  const second = sweep(121);
+  assert.equal(second.stage, "blocked");
+  assert.equal(second.blocked.reason, "stale");
+  assert.equal(fs.existsSync(lockDir(c, id)), false);
+});
+
 test("watch records each owner step once, then resumes counting misses after changes requested", () => {
   const c = mk();
   const id = "watch-owner";

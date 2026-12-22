@@ -340,7 +340,8 @@ the wake-up line; the orchestrator sends it), per-repo `WORKER_SLOTS` (machine-w
   lookup fails, pid existence alone). `watch`: not live (worker dead/absent AND out_path/heartbeat older than `stale_minutes`) ⇒
   `missed_sweeps += 1`; live ⇒ `missed_sweeps = 0`; a sweep more than `stale_minutes` after the previous one (`.watch.json`) changes
   nothing but the timestamp. `missed_sweeps >= 2` ⇒ blocked `stale`. `--now <iso>` overrides the clock (tests).
-  **Owner waits (B7).** A live signoff matching the newest counted round's `reviewed_sha` means
+  **Owner waits (B7).** Only counted rounds in the current lap qualify. After `reopen`, ordinary
+  worker liveness applies until a fresh review. A live signoff matching the newest counted round's `reviewed_sha` means
   the ticket awaits gates/ready. Without that signoff, an effective `APPROVED_FREE` or `APPROVED`
   means it awaits signoff. Reset missed sweeps to zero and record `awaiting owner (signoff)` or
   `awaiting owner (gates/ready)` once per change. If the last non-watch history entry is older than
