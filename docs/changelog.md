@@ -10,10 +10,28 @@
 - **Budget guardrails**: one senior pass per ticket, Sonnet for Mandate sessions, Haiku for EGM reviewers, a context-size guard, and a pace gate for subagents.
 - **Experimental**: VS Code Copilot runner over the Agent Host Protocol (milestone 1: transport, host selection, runner CLI).
 - **Workstation guards** (Linux): priority guard, box-wide suite lock, worker slot caps.
+- **Codex as a first-class harness**: `bash setup.sh` writes `.codex/config.toml` and `.codex/hooks.json`; hooks
+  understand Codex payloads (`apply_patch` edits, no `CLAUDE_PROJECT_DIR`); Stop hooks learn from Claude Code and Codex
+  transcripts via `hook_compat.load_session`; Codex sessions get a peer-mail id; native Codex stream leases, board
+  ticket ownership and review evidence; `oc-worker` commits for sandboxed Codex writers.
+- **Subscription-first routing**: Codex writes and Claude Code reviews first (crossed when Claude Code wrote it), with
+  OpenCode Go → Zen free → NVIDIA as the fallback; per-run (`ORCH_POOL_PROFILE`) and per-stream (`handoff.mjs pool`)
+  pool profiles.
+- **Desk housekeeping**: zombie-ticket sweep, least-recently-tried start queue with backoff, escalation ledger pruning,
+  and `handoff.mjs tombstone` for streams that are already gone.
+- **Board**: sign-off eligibility comes from critic bake-off evidence (`orchestrator/bakeoffs.json`) instead of price or
+  name; per-repo `test_suffixes` for blast-radius tests; worker fences for `branch-switched` and `done-uncommitted`.
+- **Models**: Qwen4 agents on NVIDIA (`worker-qwen4-free`, `critic-qwen4-free`, `scout-qwen4-free`, vision-capable) and
+  the opt-in Kaggle box (`worker-kaggle`, `critic-kaggle`).
 
 ### Changed
 - Docs corrected to match the code: the MCP server registers 6 tools and serves 27 skills as prompts (earlier docs said 41-59 tools and 43-46 skills); five direct providers rather than nine; Opus 5.5 is vision-capable, so no vision helper is needed for a Claude orchestrator.
 - `CONTRIBUTING.md` and `ROADMAP.md` rewritten to describe what exists.
+- Gateway: chat-completions tool passthrough routes through `provider_for_model` (an `opencode-go/*` id no longer goes
+  to NVIDIA), vision delegation writes one description per image, and the launcher no longer sets
+  `CLAUDE_CODE_MAX_CONTEXT_TOKENS`.
+- An expired Claude Code login is booked as an auth failure, not a usage limit, so it no longer holds every Claude role
+  down for an hour.
 
 ## [v1.1.0] — Skills Migration & Orchestrator Integration
 

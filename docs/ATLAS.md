@@ -893,6 +893,20 @@ trap: a new test temp prefix is not swept until it is added to PATTERNS
 handler: ops/frood_service.py install / render_unit; ops/systemd/frood.service
 decides: how the unit is filled (render_unit replaces @REPO@/@PYTHON@/@PORT@/@PATH@/@LOG@), active unit with changed content restarts and unchanged content prints already-running (no port probe), inactive unit with a busy port enables without starting (names the port), restart on failure 5 times in 300 s then reset-failed clears the failed state, log path from FROOD_SERVICE_LOG or ~/.local/state/frood/frood-http.log
 
+## Codex harness
+
+### Codex project setup (setup.sh codex-config)
+handler: scripts/setup_helpers.py generate_codex_config (`python3 scripts/setup_helpers.py codex-config <project_dir>`, called by setup.sh as a nonfatal step); _codex_toml, _codex_hooks, _codex_owned
+decides: what Codex loads for this project — `.codex/config.toml` gets `[mcp_servers.frood]` (and all its subtables) regenerated on every run with the project venv's python, auto-approval only for frood_memory / frood_context / frood_knowledge; `.codex/hooks.json` gets the allowlisted `.claude/hooks/` scripts run directly (credential-sync.py excluded), replacing only commands it owns (a complete `.claude/hooks` or `.codex/hooks` path component, or a matching script name) and keeping other commands in mixed groups; linked output paths are refused
+sibling traps: Codex hook payloads and Stop transcripts
+trap: Codex skips unapproved hooks silently (the security gate included) and loads `.codex/` only for a trusted project; the desktop app's external-agent import rewrites `.codex/hooks.json`, so rerun setup after one
+
+### Codex hook payloads and Stop transcripts
+handler: .claude/hooks/hook_compat.py edited_paths / patch_paths (edit hooks: security-gate.py, format-on-write.py, cc-memory-sync.py); load_session / stop_event (Stop hooks: learning-engine.py, session-handoff.py, test-validator.py, memory-learn.py, knowledge-learn.py, effectiveness-learn.py)
+decides: which files an edit touched (Claude `file_path`, or every Add/Update/Delete/Move path in a Codex `apply_patch` patch, resolved against the payload `cwd`), and what a Stop hook learns from — explicit `tool_uses` / `tool_results` / `messages` in the payload win (even empty); otherwise load_session reads the last 2 MiB of `transcript_path` (Claude message blocks or Codex response items and item_completed records), keeping at most 128 tool calls and 20 messages, skipping failed patches and malformed lines, and `project_dir` falls back to the payload `cwd`
+sibling traps: Codex project setup (setup.sh codex-config)
+trap: the window is a tail, so edits early in a long session can fall outside it and successive Stops can overlap; tool results carry call metadata only, never tool output
+
 ## CLI
 
 ### /frood learn (frood-learn)

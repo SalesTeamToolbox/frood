@@ -41,7 +41,7 @@ with a demolition order, the next provider is already in your hand.
 | **🧠 Memory** — *Deep Thought, but faster* | ONNX embeddings and Qdrant (embedded or server), falling back to plain files. Learnings are extracted, quarantined, validated, then injected into later sessions — memories surface *before* the model thinks. | ⭐⭐⭐⭐⭐ |
 | **🔌 MCP server** — *the Sub-Etha Sens-O-Matic* | Six small tools for Claude Code, OpenCode, Cursor or any MCP client, plus 27 skills served as prompts. | ⭐⭐⭐⭐ |
 | **🐟 Claude Code gateway** — *the Babel Fish* | Runs Claude Code on Go, Zen or NVIDIA models by translating Anthropic Messages to OpenAI chat and back. Strict routing: the model you pick is the model you get. | ⭐⭐⭐⭐⭐ |
-| **🛸 Orchestrator** — *the Heart of Gold's crew* | One session plans and judges, cheap headless workers write code, a critic reviews, a ticket board and a release train ship it. From Claude Code or OpenCode. | ⭐⭐⭐⭐ |
+| **🛸 Orchestrator** — *the Heart of Gold's crew* | One session plans and judges, headless workers write code (Codex and Claude Code subscriptions first, OpenCode as the fallback), a critic from the other model family reviews, and a ticket board and release train ship it. Works from Claude Code, Codex or OpenCode. | ⭐⭐⭐⭐ |
 | **📊 Dashboard** — *the bridge* | A web UI on `localhost:8000` for providers, memory, tools, skills and reports, with bcrypt login, JWT sessions and rate limiting. | ⭐⭐⭐⭐ |
 
 ---
@@ -82,9 +82,9 @@ cp .env.example .env
 docker compose up -d             # http://localhost:8000
 ```
 
-### Codex
+### Codex — *a second Babel Fish, for the other ear*
 
-Run `bash setup.sh` in your checkout. It writes the local MCP server to `.codex/config.toml`
+Frood now treats Codex as a full member of the crew, not a stowaway. Run `bash setup.sh` in your checkout. It writes the local MCP server to `.codex/config.toml`
 and registers hooks in `.codex/hooks.json` using the project's virtual environment.
 The CLI works without a desktop import.
 
@@ -107,6 +107,19 @@ script name. It runs the tracked scripts directly and excludes `credential-sync.
 Linux and macOS are supported. Windows setup uses `.venv/Scripts/python.exe` and
 is untested. To uninstall the project integration, back up any personal settings
 in the project's `.codex/` directory, then delete that directory.
+
+**What the hooks see under Codex.** Codex speaks a slightly different dialect, so
+`.claude/hooks/hook_compat.py` translates. Hook commands fall back to the session's
+working directory when `CLAUDE_PROJECT_DIR` is unset, because Codex never sets it. An `apply_patch` edit
+counts as an edit to every file the patch touches, so the security gate and the
+formatters see it. The Stop hooks (learning, handoff, test validation, memory) read the
+session's own transcript through `hook_compat.load_session`, whether Claude Code or Codex
+wrote it. Before this they read payload keys that neither harness sends, and learned
+exactly nothing, rather like Arthur's first day on the Heart of Gold.
+
+**Peer-mail.** A Codex session gets a peer-mail id from the same identity hook as Claude
+Code and is listed as `[codex]` in `peer_sessions`. See
+[the orchestrator README](orchestrator/README.md#layout) for the hook entry.
 
 ---
 
@@ -260,8 +273,32 @@ in Claude Code can finish in OpenCode and back. Model choices per role live in o
 anything touching auth, billing or money need an Elephant-Goldfish review. No trigger means a *waiver with a reason* —
 never a silent skip.
 
-> *Mostly harmless: it never pushes, merges or deploys without the train, and a free model can never sign off on its
-> own work.*
+**Subscriptions first, hitchhiking second.** Workers and critics now run on the Codex and Claude Code subscriptions
+before anything else. Codex writes first and Claude Code reviews first (the other way round when Claude Code wrote the
+change), so every review crosses model families. A subscription that is burning through its weekly allowance drops out
+on its own. Only when both are burning does the crew stick out a thumb for OpenCode: Go, then Zen free, then NVIDIA.
+`ORCH_POOL_PROFILE=codex|claude|opencode` pins a run to one harness, `handoff.mjs pool` pins a whole stream, and
+`ORCH_SUBSCRIPTION_FIRST=0` brings back the old order.
+
+**Codex on the bridge.** A Codex session can own a stream lease and a board ticket natively, and its review evidence
+is recorded against the exact commit it reviewed (`orchestrator/bin/codex-evidence.mjs`). Codex writers run in a
+read-only git sandbox, so `oc-worker` makes the commit for them, including when the worker reports BLOCKED only
+because it could not write the git index.
+
+**The desk tidies up after itself.** It sweeps zombie tickets (a `working` ticket whose worker died now goes to
+`blocked` without anyone asking). The start queue tries the row it tried least recently first, so a few held tickets
+can no longer starve the rest. Escalations for streams that were pruned, shipped or closed stop counting as pending,
+and `handoff.mjs tombstone <stream> --by human --note …` retires a stream that is already gone. Like Hotblack
+Desiato, it can spend a year dead without bothering anyone.
+
+**Fences.** A worker that switches branch (`branch-switched`) or says DONE but leaves its edits uncommitted
+(`done-uncommitted`) fails its run instead of going to the critic. The board refuses a blast-radius test the train
+cannot run, using the suffixes in each repo's own `adapter.json` (`test_suffixes`), so Frood's own runner list no
+longer blocks a repo whose tests are vitest `.test.ts` files.
+
+> *Mostly harmless: it never pushes, merges or deploys without the train, and price does not decide who signs off.
+> Capability does. A critic's APPROVED counts as a sign-off only when that model's latest critic bake-off in
+> `orchestrator/bakeoffs.json` passed. Without that, the sha needs a qualified critic, a paid senior or a human.*
 
 It is the most opinionated part of the repo: it assumes git worktrees, is Linux-first (systemd units, a priority guard
 and a box-wide suite lock so agents can share one laptop), and is happy to let a desk daemon watch your streams. Read
@@ -337,7 +374,8 @@ vulnerability? Email security@salesteamtoolbox.com rather than opening a public 
 | | |
 |---|---|
 | **Solid** | Router, memory, dashboard, MCP server, gateway and launcher, tray app (Linux). All have tests. |
-| **Opinionated** | The orchestrator. Powerful, built for the maintainer's workflow, Linux-first. |
+| **Opinionated** | The orchestrator. Powerful, built for the maintainer's workflow, Linux-first. Codex and Claude Code are both first-class harnesses now. |
+| **Opt-in** | The Kaggle box: `worker-kaggle` and `critic-kaggle` on your own Qwen notebook, used only when its health probe answers (`--kaggle` wakes it). |
 | **Experimental** | Copilot workers over VS Code's Agent Host Protocol (milestone 1: a runner CLI; nothing dispatches to it yet). |
 | **Not built** | Image, video and audio generation routes; per-project spend caps; a community PR service (so `/frood-learn --propose` does not work yet). See the [roadmap](ROADMAP.md). |
 
@@ -394,6 +432,11 @@ gracefully. Contributions welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) and
 - **Deep Thought** — the memory. It takes less than 7.5 million years to answer.
 - **Marvin** — any worker on a free tier, handed a one-line fix. *"Here I am, brain the size of a planet…"*
 - **Vogons** — provider outages, rate limits and 429s. Do not read their poetry.
+- **Hotblack Desiato** — a tombstoned stream: spending a year dead, and the desk has stopped paging about it.
+- **The Total Perspective Vortex** — the critic bake-off. It shows a model exactly how many bugs it missed, and
+  a model that comes out of it sane gets to sign off.
+- **Zaphod's second head** — Codex. Same ship, different opinions: one head writes and the other reviews, so neither
+  gets to grade its own homework.
 - **42** — still the answer. We are still working on the question.
 
 </details>

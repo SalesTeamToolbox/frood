@@ -17,11 +17,12 @@ Requires Node >= 22 (`package.json` `engines`). Two npm dependencies, both only 
  board  bin/board.mjs            tickets + locks in <repo>/.opencode/board/; records and
         |                        verifies evidence, never runs work
         v
- workers                         bin/oc-worker.mjs  (headless OpenCode agent run)
-        |                        or the Claude Code `worker` agent
+ workers                         bin/oc-worker.mjs  (headless Codex, Claude Code or OpenCode run;
+        |                        subscriptions first, OpenCode as the fallback)
         v
  critic review loop              critic findings -> bin/verdict-gate.mjs (mechanical verdict)
-        |                        free models never sign off (APPROVED_FREE needs a paid/human sign-off)
+        |                        a critic signs off only if its latest bake-off passed (bakeoffs.json);
+        |                        otherwise a paid senior or a human must sign
         v
  the consuming repo's train      (e.g. ops/train.sh) -- the only ship path
                                  (board verify before boarding, board shipped after deploy)
@@ -48,6 +49,7 @@ tabs by hand.
 | Orchestrate | `/frood-orchestrator`, `/frood-gauntlet` | Discuss, write a plan, then run each module: worker, critic loop, optional senior, board, train. |
 | Tickets | `/frood-ticket`, `bin/board.mjs` | A Mandate plus a board ticket plus a plan stream, so another session can pick it up with `/frood-next`. |
 | Streams | `/frood-next`, `/frood-handback`, `bin/handoff.mjs` | A stream is leased to a harness. Handoffs survive `/clear`. Streams are repo-scoped by default (`repo_scoped_streams`). |
+| Codex | `bin/handoff.mjs --by codex`, `bin/codex-evidence.mjs`, `bin/codex-pace.mjs` | Codex owns stream leases and board tickets natively; its review evidence is bound to the reviewed sha; its weekly windows feed the pace. Project setup (`.codex/`) comes from `bash setup.sh`. |
 | Desk | `/frood-desk`, `bin/desk.mjs`, `ops/systemd/` | One watcher follows every stream: wakes holders, relays verdicts, merges signed-off tickets, pages the owner for escalations. |
 | Gates | `bin/verdict-gate.mjs`, `bin/scope-check.mjs`, `bin/merged-gate.mjs` | Mechanical verdicts, blast-radius scope checks, merged-tree gate before a push. |
 | Train | `bin/train-batch.mjs` | Ship every ready ticket with one suite run (scratch merge, serial fallback on red). |
@@ -158,12 +160,17 @@ same target (install errors out).
 | `verdict-gate.mjs` | Mechanical verdict for critic findings: needs a VERDICT line and a BLAST RADIUS section; a blast line whose FIRST word is UNREQUESTED (any case) forces CHANGES_REQUESTED; unchanged/intended as the first word followed by a separator or end of line does not count; old-format lines use the separator walk plus the no-dash fail safe; any `[blocker]`/`[major]` finding forces CHANGES_REQUESTED — except a numbered recap referencing a prior finding (`r<N> finding <M>` / `r<N>#<M>`) with an uppercase `FIXED`/`RESOLVED` and no negation, which counts as resolved; and a line re-listed as `fixed`/`resolved` right after the first status separator with no negation after it, which also counts as resolved —; `--free` turns APPROVED into APPROVED_FREE. Exit 0 approved, 1 changes, 2 invalid. |
 | `pool-health.mjs` | Library: which models are down (quota, unavailable), stored in `~/.config/orchestrator/pool-health.json`; also reads the provider policy in `~/.config/orchestrator/providers.json`. Shared by `oc-worker` and `router-health`. |
 | `router-health.mjs` | Self-correcting routing check: per role chain, which agent to dispatch first and why others were skipped; `--probe` / `--probe-all` live probes; `--if-stale <hours>`; `--decide <provider> routed\|ignored\|free-only --allow "<glob>,..."` records an owner provider decision. Never promotes a model outside its chains. |
-| `handoff.mjs` | Module-boundary handoff for `/clear` then `/frood-next`: `write`, `show`, `consume`, `claim`, `release`. Pointer in `~/.config/orchestrator/handoff.json`, stale after 72 h; the prose lives in the plan file's `## Handoff` section. Repo-scoped: `show`/`claim`/`consume` only see streams of the main checkout root of the cwd's repo (`repo_scoped_streams`, default true, resolved worktree-proof via `git rev-parse --git-common-dir`); `show --stream <n>`, `claim`, `consume` of a foreign repo's stream exit 7 (`/frood-ticket <repo> <task>` then stop); `claim` records `held_repo`. `list`/`list --json` keep the global view. `--all-repos` on `show` lists everything (read-only). |
+| `chains.mjs` | The one source of every role chain (`CHAINS`) and the pool profiles (`PROFILES`: `auto`, `claude`, `codex`, `opencode`). `ORCH_SUBSCRIPTION_FIRST=0` falls back to the OpenCode-only order. |
+| `codex-pace.mjs` | Codex weekly pace from local usage metadata (`status --json`); an over-budget Codex drops out of the subscription heads. |
+| `codex-evidence.mjs` | Reads local Codex history without starting a turn, and binds a Codex review to the sha it reviewed. |
+| `kaggle-probe.mjs`, `kaggle-wake.mjs` | The opt-in Kaggle box: a health probe that inserts `worker-kaggle` / `critic-kaggle` only while the box answers, and `--kaggle` to wake it. |
+| `handoff.mjs` | Module-boundary handoff for `/clear` then `/frood-next`: `write`, `show`, `consume`, `claim`, `release`, `note`, `ack`, `done`, `child`, `pool --stream <n> <auto\|claude\|opencode>` (pins the stream's `pool_profile`) and `tombstone <name> --by human --note <text>` (records a stream that is already gone, so its escalations stop counting). `claim`/`release` take `--by cc\|oc\|codex`; Codex also needs `--session <thread UUID>`. Pointer in `~/.config/orchestrator/handoff.json`, stale after 72 h; the prose lives in the plan file's `## Handoff` section. Repo-scoped: `show`/`claim`/`consume` only see streams of the main checkout root of the cwd's repo (`repo_scoped_streams`, default true, resolved worktree-proof via `git rev-parse --git-common-dir`); `show --stream <n>`, `claim`, `consume` of a foreign repo's stream exit 7 (`/frood-ticket <repo> <task>` then stop); `claim` records `held_repo`. `list`/`list --json` keep the global view. `--all-repos` on `show` lists everything (read-only). |
 | `wt-finish.mjs` | Remove a merged worktree: `node bin/wt-finish.mjs <worktree> [--base <ref>] [--delete-branch] [--dry-run] [--json]`. Kills only MCP servers whose cwd is inside it (`mcp_server.py`, `opencode-peer-mail`; decided from the program and its script argument, `ORCH_WT_MCP_PATTERNS` replaces the patterns), refuses (exit 4) when any other process holds it, refuses (exit 5) a nested worktree, an unreadable process listing, or a link it could not unlink, and unlinks every untracked symlink/junction in the tree before `git worktree remove` can follow one. |
 | `no-window.mjs` | Preloaded side-effect module: makes child processes hide their console window on Windows. |
 
 `hooks/` installs to `~/.claude/hooks`. Configure the events separately in each harness.
-Codex shares the peer-mail identity hook with Claude Code. After installation, merge these
+(Frood's project hooks under `.claude/hooks/` are a different set: `bash setup.sh` registers them for Codex in the
+project's `.codex/hooks.json`.) Codex shares the peer-mail identity hook with Claude Code. After installation, merge these
 entries into `~/.codex/hooks.json`, keeping any existing hooks, and review the commands
 for trust in the Codex TUI.
 
@@ -195,8 +202,8 @@ Start a new Codex session and check that its injected id appears as `[codex]` in
 
 ## Per-repo adapter: `.opencode/board/adapter.json`
 
-The board needs one committed file per repo. Missing file = exit 2; every key below is required
-(`bin/board.mjs` validates them on load; `docs/designs/board.md` has the schema).
+The board needs one committed file per repo. Missing file = exit 2; every key below is required except
+`test_suffixes` (`bin/board.mjs` validates them on load; `docs/designs/board.md` has the schema).
 
 | Key | Type | Used by `bin/board.mjs` as |
 |---|---|---|
@@ -206,6 +213,7 @@ The board needs one committed file per repo. Missing file = exit 2; every key be
 | `egm_paths` | array of globs | A ticket scope matching any glob adds the `data-model` EGM trigger, so EGM approval is required before `claim`. |
 | `guarded_paths` | array of globs | A scope (at create) or changed file (at `round`, from `git diff --name-only <base_sha> HEAD`) matching any glob makes senior review required. |
 | `stale_minutes` | number > 0 | Liveness threshold for `watch` and for breaking a stale ticket lock; must exceed the oc-worker timeout. |
+| `test_suffixes` | optional non-empty array of strings | File suffixes this repo's train can run (Frood: `.py`, `.test.mjs`, `.test.js`). When set, `create`, `scope` and `ready` refuse a changed-expectation blast-radius test without one of them. When absent, only a missing test path is refused, so a vitest repo is not held to Frood's runner. |
 
 Example (a consuming repo, shipped):
 
@@ -215,7 +223,8 @@ Example (a consuming repo, shipped):
 
 ### How to add a repo
 
-1. Commit `.opencode/board/adapter.json` with the six keys above.
+1. Commit `.opencode/board/adapter.json` with the six required keys above (plus `test_suffixes` if your train runs
+   only some file types).
 2. Optionally add an `ops/board.sh` shim in the consuming repo that forwards to this repo's `bin/board.mjs` (`node <orchestrator>/bin/board.mjs "$@"`); Frood itself calls the script directly.
 3. Wire the consuming repo's train (Frood's own is `ops/train.sh`): `board verify <id> --sha <branch head>` at boarding
    and on each lap, refusing on non-zero; `board shipped <id> --sha <sha>` after a verified deploy. When the train
@@ -242,6 +251,11 @@ own model so a spawn cannot inherit the orchestrator's):
 | `worker-strong` | Same contract, for harder tickets. |
 | `worker-nvidia` | Same contract; free tier (cannot sign off). |
 | `worker-free` | Zen free fallback before Nvidia. |
+| `worker-qwen4-free`, `critic-qwen4-free`, `scout-qwen4-free` | Qwen4 35B A3B on Nvidia, $0 and vision-capable; the critic sits behind the bake-off-proven `critic-free`. |
+| `critic-go` | Go-hosted paid critic (DeepSeek), right behind `critic` in the OpenCode part of the chain; its verdicts count normally. |
+| `worker-kaggle`, `critic-kaggle` | Opt-in Kaggle box; in no static chain, inserted only while its probe answers. |
+| `codex-worker`, `codex-worker-strong`, `codex-critic` | Codex subscription heads, run by `oc-worker` (not files in `agents/`); model from `codex.models` in `usage-limits.json`, else the Codex CLI default. |
+| `cc-worker`, `cc-worker-strong`, `cc-critic`, `cc-senior` | Headless Claude Code subscription heads, run by `oc-worker`. |
 | `critic` | One review pass of a diff against the Mandate; APPROVED or CHANGES_REQUESTED with file:line findings; never edits. |
 | `critic-free` | Free-tier critic; its APPROVED counts only via `verdict-gate --free` plus a paid or human sign-off. |
 | `senior` | Final blockers-only review of an already critic-approved diff, when a critic or the ticket asks for it. |
@@ -285,6 +299,23 @@ The two harnesses legitimately differ in three places:
 Streams and `desk-watch.lock` are harness-agnostic, so a stream started in one harness is finished by a desk in the other — one desk at a time across both.
 
 OC commands now install to `~/.config/opencode/commands/`; the legacy singular `command/` copies are removed by install (and backed up).
+
+## Desk housekeeping — *so the owner does not have to*
+
+On 2026-12-16 the owner asked why a zombie ticket needed a human to close it. Fair question. The desk daemon now does
+the chores itself:
+
+- **Zombie sweep.** Each tick (throttled by `ORCH_SWEEP_EVERY_S`) runs `board.mjs watch`: a `working` ticket whose
+  worker is dead, with stale output and a stale heartbeat, goes to `blocked` after two sweeps, and the stream holder
+  gets one page.
+- **A fair start queue.** `sweepStartQueue` starts the row it tried least recently (never-tried rows first), and a
+  held row backs off (`ORCH_START_EVERY_S * 2^fails`, capped at `ORCH_START_BACKOFF_CAP_S`). A handful of held tickets
+  can no longer starve everything queued behind them.
+- **An honest escalation ledger.** `desk status` stops counting escalations for child records, resolved acks,
+  confirmed prunes and tickets that are shipped or closed. Pruning a done stream (more than 14 days old) writes a
+  tombstone under `streams/.pruned/` before deleting the pointer. A stream that vanished another way can be
+  tombstoned by hand: `handoff.mjs tombstone <name> --by human --note <why>`. A live pointer always wins over an old
+  tombstone, so reusing a stream name cannot hide its pages.
 
 ## Off-switches
 

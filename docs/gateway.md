@@ -67,7 +67,8 @@ The launcher’s Opus tier can point to a different model, so check the selected
 On `/llm/chat/completions`, `/llm/v1/chat/completions`, `/llm/v1/messages` and `/v1/messages`, Frood checks
 the model against `core/model_capabilities.py`. Recognized vision models receive images directly. For text-only
 models, set `VISION_DELEGATION_ENABLED=true` and list permitted providers in `VISION_DELEGATION_PROVIDERS`.
-A permitted vision model can then describe current-turn images for the original model. Set `VISION_MODEL` to
+A permitted vision model can then describe current-turn images for the original model, one description per
+image, each labelled `[image N: …]` where the image was. Set `VISION_MODEL` to
 request a specific describing model. Delegation defaults to off. The strict `/gw` routes skip this preprocessing.
 
 For OpenCode there is also an in-process plugin, [`plugins/frood-vision`](../plugins/frood-vision/README.md), that
