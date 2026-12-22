@@ -506,7 +506,10 @@ function notifyHeldSession(stream, key, reason, cls = mailClass(reason), out = {
       }
       if (!row) continue;
       if (!Array.isArray(row.escalated)) row.escalated = [];
-      const ledgerKey = `notify:${target}:${stream}:${key}`;
+      // Keep the real escalation key in the message and resolve command. Only delivery
+      // dedupe distinguishes the four scheduled reminders from the initial page.
+      const prefix = extra?.repage ? `repage:${extra.repage}:` : "";
+      const ledgerKey = `${prefix}notify:${target}:${stream}:${key}`;
       if (row.escalated.includes(ledgerKey)) continue;
       const notice = extra?.shippedRow && noticeAllowed(target);
       if (sendDeskMail(target, notice ? "notice: " + subject : subject, body)) {
@@ -2352,9 +2355,14 @@ function hoursMs(value, fallback) {
 
 function trainRepo() {
   // isDeskRepo identifies this checkout, even when no queue row or active stream remains.
-  const root = process.env.ORCH_DESK_REPO_ROOT || REPO_ROOT;
-  const top = spawnSync("git", ["-C", root, "rev-parse", "--show-toplevel"], { encoding: "utf8", timeout: 10000 });
-  const repo = top.status === 0 ? top.stdout.trim() : path.resolve(root);
+  // Locate the checkout without starting Git on disabled, paused or claimed ticks.
+  const root = path.resolve(process.env.ORCH_DESK_REPO_ROOT || REPO_ROOT);
+  let repo = root;
+  while (!fs.existsSync(path.join(repo, ".git"))) {
+    const parent = path.dirname(repo);
+    if (parent === repo) { repo = root; break; }
+    repo = parent;
+  }
   const slug = path.basename(repo).replace(/[^a-zA-Z0-9_.-]/g, "-");
   const board = path.join(repo, ".opencode", "board");
   let adapter;
@@ -2374,26 +2382,45 @@ function printTrainStatus() {
   console.log("auto-train", target.slug, trainStatus(target, readDaemonState()));
 }
 
-function eligibleTrainTickets({ repo, board, adapter }, state) {
-  const git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8", timeout: 10000 });
-  if (!capStatus(repo, "train").ok || git("branch", "--show-current").trim() !== baseBranch(adapter)
-      || git("rev-parse", "--path-format=absolute", "--git-dir").trim() !== git("rev-parse", "--path-format=absolute", "--git-common-dir").trim()
-      || git("status", "--porcelain", "--untracked-files=no").trim()) return [];
+function eligibleTrainTickets({ repo, board, adapter }, state, ctx) {
+  const deferred = ctx.trainVerifyAfter ??= new Map();
+  for (const [key, until] of deferred) if (until <= nowMs()) deferred.delete(key);
   const failed = fs.existsSync(failedPath()) ? JSON.parse(fs.readFileSync(failedPath(), "utf8")) : {};
   const wait = hoursMs(process.env.ORCH_AUTO_TRAIN_BACKOFF_H, 1);
-  const tickets = [];
-  for (const name of fs.readdirSync(path.join(board, "tickets"))) {
+  const candidates = [];
+  for (const name of fs.readdirSync(path.join(board, "tickets")).sort()) {
     if (!name.endsWith(".json")) continue;
     const id = name.slice(0, -5);
     const t = boardTicketFor({ repo, ticket: id });
     if (t?.stage !== "ready" || t.id !== id || !Array.isArray(t.signoffs)) continue;
     const sha = signedSha(t);
     if (!sha || failed[id] === sha) continue;
-    const prev = state.autoTrainAttempts[`${id}@${sha}`];
-    if (prev && (prev.attempts >= 2 || (prev.attempts && nowMs() - prev.last_started_at < wait))) continue;
+    const key = `${id}@${sha}`;
+    const prev = state.autoTrainAttempts[key];
+    if (prev && (prev.attempts >= 2 || nowMs() - prev.last_started_at < wait)) continue;
+    if (!deferred.has(key)) candidates.push({ id, sha });
+  }
+  if (!candidates.length || !isDeskRepo(repo, process.env.ORCH_DESK_REPO_ROOT || REPO_ROOT)
+      || !capStatus(repo, "train").ok) return [];
+  const git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8", timeout: 10000 });
+  if (git("branch", "--show-current").trim() !== baseBranch(adapter)
+      || git("rev-parse", "--path-format=absolute", "--git-dir").trim() !== git("rev-parse", "--path-format=absolute", "--git-common-dir").trim()
+      || git("status", "--porcelain", "--untracked-files=no").trim()) return [];
+
+  // Keep normal fast batches together. After two seconds, defer further checks to
+  // the next tick. Only one in-flight verify can overrun that budget (30 s timeout).
+  const tickets = [];
+  const deadline = performance.now() + 2000;
+  // Rotate past the last check so repeated slow failures cannot starve later ids.
+  const start = Math.max(0, candidates.findIndex(t => t.id > ctx.trainVerifyCursor));
+  for (let i = 0; i < candidates.length; i++) {
+    const { id, sha } = candidates[(start + i) % candidates.length];
+    ctx.trainVerifyCursor = id;
     const v = spawnSync(process.execPath, [process.env.ORCH_BOARD_BIN || BOARD_BIN, "verify", id, "--sha", sha],
       { cwd: repo, encoding: "utf8", timeout: 30000 });
     if (v.status === 0) tickets.push({ id, sha });
+    else deferred.set(`${id}@${sha}`, nowMs() + 60000);
+    if (performance.now() >= deadline) break;
   }
   return tickets;
 }
@@ -2486,10 +2513,10 @@ function finishTrain({ slug, repo }, claim) {
   }
   for (const { id, sha } of tickets) {
     const key = `${id}@${sha}`;
-    if (rc === 3) continue;
-    const attempts = (state.autoTrainAttempts[key]?.attempts ?? 0) + 1;
+    // A refusal observes backoff without spending either counted attempt.
+    const attempts = (state.autoTrainAttempts[key]?.attempts ?? 0) + (rc === 3 ? 0 : 1);
     state.autoTrainAttempts[key] = { attempts, last_started_at: started_at, last_rc: rc };
-    if (!landed.has(id) && attempts === 2) pages.push(`auto-train-gave-up ${id} ${sha} ${rc}`);
+    if (rc !== 3 && !landed.has(id) && attempts === 2) pages.push(`auto-train-gave-up ${id} ${sha} ${rc}`);
   }
   writeDaemonState(state);
   for (const page of pages) trainPage(page);
@@ -2511,8 +2538,8 @@ export function sweepAutoTrain(ctx = {}) {
   const state = readDaemonState();
   const claim = state.autoTrain[target.slug];
   if (claim) return finishTrain(target, claim);
-  if (trainStatus(target, state) !== "idle" || !isDeskRepo(target.repo, process.env.ORCH_DESK_REPO_ROOT || REPO_ROOT)) return;
-  const tickets = eligibleTrainTickets(target, state);
+  if (trainStatus(target, state) !== "idle") return;
+  const tickets = eligibleTrainTickets(target, state, ctx);
   if (tickets.length) startTrain(target, tickets);
 }
 
@@ -2541,8 +2568,9 @@ export function sweepRepage() {
     if (!sha) continue;
     const owner = board.assignment?.owner || stream;
     const text = `${reason.split(" ")[0]} ${slug} reviewed ${sha} — board.mjs signoff ${slug} --by human --owner ${owner}`;
-    if (!notifyHeldSession(stream, key, text, "now") || streamOrphaned(stream).orphaned) notifyDesktop(text);
-    state.repage[id] = { count: (prev?.count ?? 0) + 1, last_paged_at: nowMs() };
+    const count = (prev?.count ?? 0) + 1;
+    if (!notifyHeldSession(stream, key, text, "now", {}, { repage: count }) || streamOrphaned(stream).orphaned) notifyDesktop(text);
+    state.repage[id] = { count, last_paged_at: nowMs() };
     writeDaemonState(state);
   }
 }

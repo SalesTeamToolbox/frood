@@ -11,9 +11,11 @@ Use `daemon auto-train --pause <repo>` to prevent new starts and `--resume <repo
 a pause or failure after investigation. The repo can be the checkout path or its directory name.
 `ORCH_AUTO_TRAIN=0` disables the entire sweep, including reconciliation.
 
-Refusals cost no attempt. Each signed revision gets two counted attempts, separated by
+Refusals observe the same backoff without costing an attempt. Each signed revision gets two counted attempts, separated by
 `ORCH_AUTO_TRAIN_BACKOFF_H` hours (default 1). The batch's failed.json still excludes red
-revisions. Investigate any push failure before resuming. Only the owner can handle a public-guard
+revisions. The daemon defers failed verifications for one minute per signed revision. It stops
+starting checks after two seconds per pass, allowing the current check its 30-second timeout.
+Investigate any push failure before resuming. Only the owner can handle a public-guard
 block at a terminal. An active unit older than two hours pages once and keeps its claim.
 
 Open owner-signoff and senior requests get up to four reminders at intervals of

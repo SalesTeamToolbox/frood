@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { driveOnce, handleEvent, pendingEscalations, sweepOrphans, sweepZombies, sweepForeignErrors } from "../bin/desk.mjs";
 import { appendAck, appendEvent, orchRoot, pruneStream, readAckLines, readEvents, unhandled } from "../bin/handoff.mjs";
 import { processStart } from "../bin/proc-tree.mjs";
-import { sweepRepage, readDaemonState } from "../bin/desk.mjs";
+import { sweepRepage, readDaemonState, writeStartQueue, notifyHeldSession } from "../bin/desk.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BIN = path.join(HERE, "..", "bin", "desk.mjs");
@@ -1128,7 +1128,19 @@ test("nested: an idle holder with no parent still orphan-pages; a live holder st
   }
 });
 
-test("nested: a live-pid parent idle 3 h gets the parent mail and no orphan page", () => {
+// Exercise the default 24-hour window even when the invoking session disables
+// parent wakes. A zero window makes a just-written timestamp race the next ms.
+function defaultParentWakeWindow(t) {
+  const saved = process.env.PEER_WAKE_MAX_MIN;
+  delete process.env.PEER_WAKE_MAX_MIN;
+  t.after(() => {
+    if (saved === undefined) delete process.env.PEER_WAKE_MAX_MIN;
+    else process.env.PEER_WAKE_MAX_MIN = saved;
+  });
+}
+
+test("nested: a live-pid parent idle 3 h gets the parent mail and no orphan page", t => {
+  defaultParentWakeWindow(t);
   const h = home();
   nestedHeld(h, "m6a", { parent: "local_awake3" });
   const mailbox = path.join(h, ".local", "share", "opencode-peer-mail", "mailbox.db");
@@ -1154,7 +1166,8 @@ test("nested: a live-pid parent idle 3 h gets the parent mail and no orphan page
   }
 });
 
-test("nested: a parent idle 25 h (past the wake window) does not suppress the orphan page", () => {
+test("nested: a parent idle 25 h (past the wake window) does not suppress the orphan page", t => {
+  defaultParentWakeWindow(t);
   const h = home();
   const mailbox = path.join(h, ".local", "share", "opencode-peer-mail", "mailbox.db");
   const dir = path.join(h, ".claude", "sessions");
@@ -1179,7 +1192,8 @@ test("nested: a parent idle 25 h (past the wake window) does not suppress the or
   }
 });
 
-test("nested: a failed parent send falls through to the orphan page and writes no parent: entry", () => {
+test("nested: a failed parent send falls through to the orphan page and writes no parent: entry", t => {
+  defaultParentWakeWindow(t);
   const h = home();
   nestedHeld(h, "m6a", { parent: "ghost-parent" });
   // no mailbox at all: every send fails — but the parent still reads as live via its session file
@@ -1447,6 +1461,45 @@ const withDriver = (h, slug, driver) => {
   const tp = path.join(h, "reports", slug, "ticket.json");
   fs.writeFileSync(tp, JSON.stringify({ ...JSON.parse(fs.readFileSync(tp, "utf8")), driver }));
 };
+
+test("signoff reminders mail both holder and queue target, retaining the original resolve key", t => {
+  const h = home();
+  const saved = { ...process.env };
+  const env = { ORCH_SIGNOFF_REPAGE_H: "1", ORCH_NO_NOTIFY: "1", ORCH_DAEMON_DRY_RUN: "0",
+    FROOD_REPORTS_ROOT: path.join(h, "reports"), ORCH_NOW_MS: String(Date.now()) };
+  t.after(() => restoreEnv(saved, Object.keys(env)));
+  Object.assign(process.env, env);
+  inHome(h, () => {
+    const repo = mkBoardTicket(h, "task", { assignment: { owner: "team" } });
+    const mailbox = mkMailbox(h);
+    mkStream(h);
+    const stream = "m6a", key = "verdict:task/worker-r1", sha = "d".repeat(40);
+    fs.writeFileSync(path.join(sdir(h), stream + ".json"), JSON.stringify({
+      name: stream, repo, status: "active", held_by: "cc", held_session: "holder", held_at: at(), written_at: at(),
+    }));
+    appendEvent(stream, { kind: "verdict", key, reviewed_sha: sha });
+    const dir = path.join(h, ".config/orchestrator/desk-daemon");
+    fs.mkdirSync(dir, { recursive: true });
+    writeStartQueue({ schema: 1, rows: [{ stream, repo, ticket: "task", state: "started", notify: "observer" }] });
+    const reason = "senior /findings";
+    const start = +env.ORCH_NOW_MS;
+    fs.writeFileSync(path.join(dir, "escalations.jsonl"), JSON.stringify({
+      stream, key, reason, at: new Date(start).toISOString(),
+    }) + "\n");
+    notifyHeldSession(stream, key, reason, "now");
+    for (let i = 1; i <= 5; i++) {
+      process.env.ORCH_NOW_MS = String(start + i * 3600000 + 1);
+      sweepRepage();
+      sweepRepage();
+      for (const target of ["holder", "observer"]) {
+        const mail = mailTo(mailbox, target);
+        assert.equal(mail.length, 1 + Math.min(i, 4), target);
+        assert.ok(mail.at(-1).body.includes(sha));
+        assert.ok(mail.at(-1).body.includes("resolve m6a " + key + " --note"));
+      }
+    }
+  });
+});
 
 test("signoff re-pages bypass orphan dedupe, respect open tickets, interval and cap", t => {
   const h = home();

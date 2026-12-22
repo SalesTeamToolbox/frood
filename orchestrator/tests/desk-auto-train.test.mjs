@@ -42,7 +42,9 @@ function fixture(t) {
     ORCH_AUTO_TRAIN_BACKOFF_H: "1", STUB_RC: "live", ACTIVE: "active", VERIFY: "0",
   });
   fs.writeFileSync(process.env.ORCH_BOARD_BIN, `
+    import fs from "node:fs";
     const [cmd,id,flag,sha] = process.argv.slice(2);
+    fs.appendFileSync(process.env.ORCH_HOME + "/verified", id + "\\n");
     if(cmd !== "verify" || !id || flag !== "--sha" || sha.length !== 40) process.exit(2);
     process.exit(Number(process.env.VERIFY));`);
   fs.writeFileSync(process.env.ORCH_SYSTEMD_RUN, `#!/bin/sh
@@ -126,14 +128,51 @@ test("opt in, global and local switches, cap, branch, tracked changes and verify
   assert.equal(calls().length, 1);
 });
 
-test("refusals retry immediately, conflict backs off and caps per sha, failed map excludes red", t => {
+test("disabled and paused ticks including status never spawn git", async t => {
+  const { home, adapter, repo } = fixture(t);
+  fs.writeFileSync(path.join(home, "git"), '#!/bin/sh\necho called >> "$ORCH_HOME/git-calls"\nexit 1\n', { mode: 0o755 });
+  adapter(false);
+  sweepAutoTrain();
+  adapter(true);
+  assert.equal(await main(["daemon", "auto-train", "--pause", repo]), 0);
+  sweepAutoTrain();
+  await main(["daemon", "status"]);
+  assert.ok(!fs.existsSync(path.join(home, "git-calls")));
+});
+
+test("slow verify yields to the next tick and failures cool down per signed sha", t => {
+  const { home, ready, advance, calls } = fixture(t);
+  ready("y");
+  let time = 0;
+  t.mock.method(performance, "now", () => time += 3000);
+  const ctx = {};
+  const verified = () => fs.readFileSync(path.join(home, "verified"), "utf8").trim().split("\n");
+  process.env.VERIFY = "1";
+  sweepAutoTrain(ctx);
+  assert.deepEqual(verified(), ["x"]);
+  sweepAutoTrain(ctx);
+  sweepAutoTrain(ctx);
+  assert.deepEqual(verified(), ["x", "y"]);
+  ready("x", "c".repeat(40));
+  sweepAutoTrain(ctx);
+  assert.deepEqual(verified(), ["x", "y", "x"]);
+  advance(0.02);
+  process.env.VERIFY = "0";
+  sweepAutoTrain(ctx);
+  assert.deepEqual(verified(), ["x", "y", "x", "y"]);
+  assert.equal(calls().length, 1);
+});
+
+test("refusals back off without counting, conflict caps per sha, failed map excludes red", t => {
   const { calls, run, advance, ready, logs, write } = fixture(t);
   run(3);
-  advance(0.001);
+  sweepAutoTrain();
+  assert.equal(calls().length, 1);
+  advance();
   run(3);
-  assert.deepEqual(readDaemonState().autoTrainAttempts, {});
+  assert.equal(readDaemonState().autoTrainAttempts["x@" + sha].attempts, 0);
   assert.equal(logs(), "");
-  advance(0.001);
+  advance();
   run(1);
   assert.match(logs(), /auto-train-red x first line/);
   assert.doesNotMatch(logs(), /second line/);
