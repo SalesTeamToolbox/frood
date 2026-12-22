@@ -292,6 +292,7 @@ const ADAPTER_RULES = [
   ["guarded_paths", isGlobs, "an array of globs"],
   ["stale_minutes", (v) => typeof v === "number" && v > 0, "a positive number"],
   ["gate_timeout_minutes", (v) => v === undefined || (typeof v === "number" && v > 0), "a positive number (optional)"],
+  ["awaiting_owner_hours", (v) => v === undefined || (Number.isFinite(v) && v > 0), "a positive number (optional)"],
 ];
 function readAdapter(root) {
   const p = path.join(boardDir(root), "adapter.json");
@@ -2160,6 +2161,13 @@ function liveWorker(root, t, adapter, nowMs) {
   const hb = Date.parse(readLock(root, t.id)?.heartbeat ?? "");
   return hb > cutoff;
 }
+function awaitingOwner(t) {
+  if (t.stage !== "working") return null;
+  const round = t.rounds.findLast((r) => r.counted);
+  if (!round?.reviewed_sha) return null;
+  if (t.signoffs.some((s) => !s.invalidated_by && s.reviewed_sha === round.reviewed_sha)) return "gates/ready";
+  return ["APPROVED_FREE", "APPROVED"].includes(round.critic?.effective) ? "signoff" : null;
+}
 // One ticket in a sweep, written under the global lock like every other ticket write. `--expect-epoch` does not
 // apply: one ticket's epoch cannot describe a sweep over every ticket. The start-time query is a sub-second
 // process lookup that is part of the check the lock protects, never a gate or a git command. A live sweep that
@@ -2172,22 +2180,32 @@ function sweepWrite(ctx, id, nowMs) {
     // Session-driven jobs have no attached worker PID. Only an explicit
     // release may transfer their assignment, including after sleep.
     if (t.assignment.harness === "codex") return null;
-    const live = liveWorker(ctx.root, t, ctx.adapter, nowMs);
     const from = t.stage;
-    if (live) {
+    const step = awaitingOwner(t);
+    let note;
+    if (step) {
+      note = `awaiting owner (${step})`;
+      const lastAction = t.history.findLast((h) => h.cmd !== "watch");
+      const idle = nowMs - Date.parse(lastAction?.at ?? t.created);
+      if (idle > (ctx.adapter.awaiting_owner_hours ?? 72) * 3_600_000) {
+        blockTicket(t, "stale-awaiting", note);
+      } else {
+        if (t.assignment.missed_sweeps === 0 && t.history.findLast((h) => h.cmd === "watch")?.note === note) return null;
+        t.assignment.missed_sweeps = 0;
+      }
+    } else if (liveWorker(ctx.root, t, ctx.adapter, nowMs)) {
       if (t.assignment.missed_sweeps === 0) return null;
       t.assignment.missed_sweeps = 0;
+      note = "live";
     } else {
-      t.assignment.missed_sweeps = (t.assignment.missed_sweeps ?? 0) + 1;
-    }
-    const missed = t.assignment.missed_sweeps;
-    if (!live && missed >= 2) {
-      // Two sweeps in a row with no evidence: the worker is gone. Leaving `working` drops the lock (B9).
-      blockTicket(t, "stale", `no live worker pid, output or heartbeat on ${missed} sweeps`);
+      const missed = (t.assignment.missed_sweeps ?? 0) + 1;
+      t.assignment.missed_sweeps = missed;
+      note = `missed_sweeps ${missed}`;
+      if (missed >= 2) blockTicket(t, "stale", `no live worker pid, output or heartbeat on ${missed} sweeps`);
     }
     t.epoch += 1;
     t.updated = now();
-    t.history.push({ at: t.updated, cmd: "watch", from, to: t.stage, by: null, note: live ? "live" : `missed_sweeps ${missed}` });
+    t.history.push({ at: t.updated, cmd: "watch", from, to: t.stage, by: null, note });
     validateTicket(t, id);
     atomicWrite(ctx.root, id, t);
     if (t.stage !== "working") dropLock(ctx.root, id);
@@ -2234,14 +2252,15 @@ function ticketFiles(root) {
 }
 // A corrupt ticket is listed and skipped; it never blocks the other tickets.
 const CORRUPT = { stage: "CORRUPT", owner: null, age_min: null, rounds: 0, cost: 0, egm: null, signoff: null };
-function statusRow(t, id) {
+function statusRow(t, id, json) {
+  const step = json ? null : awaitingOwner(t);
   const s = t.signoffs.filter((x) => !x.invalidated_by).pop();
   const age_min = Math.max(0, Math.round((Date.now() - Date.parse(t.created)) / 60_000));
   const rounds = t.rounds.filter((r) => r.counted);
   const cost = Number(rounds.reduce((a, r) => a + (r.cost || 0), 0).toFixed(6));
   return {
     id,
-    stage: t.stage,
+    stage: step ? `working (awaiting owner: ${step === "gates/ready" ? "gates" : step})` : t.stage,
     owner: t.assignment?.owner ?? null,
     age_min,
     rounds: rounds.length,
@@ -2262,7 +2281,7 @@ function cmdStatus(ctx) {
     } catch {
       t = null;
     }
-    rows.push(t ? statusRow(t, id) : { id, ...CORRUPT });
+    rows.push(t ? statusRow(t, id, ctx.o.json === true) : { id, ...CORRUPT });
   }
   rows.sort((a, b) => a.id.localeCompare(b.id));
   if (ctx.o.json === true) return console.log(JSON.stringify(rows));

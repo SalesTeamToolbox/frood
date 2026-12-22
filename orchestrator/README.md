@@ -195,7 +195,7 @@ Start a new Codex session and check that its injected id appears as `[codex]` in
 
 ## Per-repo adapter: `.opencode/board/adapter.json`
 
-The board needs one committed file per repo. Missing file = exit 2; every key below is required
+The board needs one committed file per repo. Missing file = exit 2. Keys are required unless marked optional
 (`bin/board.mjs` validates them on load; `docs/designs/board.md` has the schema).
 
 | Key | Type | Used by `bin/board.mjs` as |
@@ -206,6 +206,7 @@ The board needs one committed file per repo. Missing file = exit 2; every key be
 | `egm_paths` | array of globs | A ticket scope matching any glob adds the `data-model` EGM trigger, so EGM approval is required before `claim`. |
 | `guarded_paths` | array of globs | A scope (at create) or changed file (at `round`, from `git diff --name-only <base_sha> HEAD`) matching any glob makes senior review required. |
 | `stale_minutes` | number > 0 | Liveness threshold for `watch` and for breaking a stale ticket lock; must exceed the oc-worker timeout. |
+| `awaiting_owner_hours` | number > 0, optional | Hours since the last action other than `watch` before a ticket waiting for signoff or gates/ready blocks as `stale-awaiting`. Defaults to 72. |
 
 Example (a consuming repo, shipped):
 
@@ -215,7 +216,7 @@ Example (a consuming repo, shipped):
 
 ### How to add a repo
 
-1. Commit `.opencode/board/adapter.json` with the six keys above.
+1. Commit `.opencode/board/adapter.json` with the six required keys above.
 2. Optionally add an `ops/board.sh` shim in the consuming repo that forwards to this repo's `bin/board.mjs` (`node <orchestrator>/bin/board.mjs "$@"`); Frood itself calls the script directly.
 3. Wire the consuming repo's train (Frood's own is `ops/train.sh`): `board verify <id> --sha <branch head>` at boarding
    and on each lap, refusing on non-zero; `board shipped <id> --sha <sha>` after a verified deploy. When the train
