@@ -814,6 +814,7 @@ decides: which headless worker run belongs to which ticket, its oc-worker state 
 sibling traps: the pane loads only when `CLAUDE_CODE_PLUGIN_DIRS` in `~/.claude/settings.json` env names `~/.claude/frood-mods/workers-panel`; the `pace:` line is the first stdout line of `orchestrator/bin/cc-pace.mjs` run with no arguments ('Claude weekly pace' section), skipped when that file is absent
 
 ### desk daemon systemd units
+trap: orchestrator/bin/desk.mjs driveOnce calls sweepAutoTrain and sweepRepage after the start queue. Open owner-signoff and senior requests repeat every ORCH_SIGNOFF_REPAGE_H hours (default 3), at most four times, until resolution, a newer live signoff or ready/shipped/closed. Reminders bypass orphan dedupe and never append escalations.
 handler: orchestrator/ops/systemd/orchestrator-desk-daemon.service; orchestrator/ops/systemd/orchestrator-desk-check.service; orchestrator/ops/systemd/install.mjs
 decides: install.mjs fills @PATH@ at install time (node's directory first, then opencode and claude directories when found, mise shims, then system dirs, de-duplicated and existing-only) and both service templates carry `Environment=PATH=@PATH@`, so the desk daemon and check launched by systemd --user can spawn opencode and claude despite systemd's default user PATH; the daemon unit runs `daemon _run --wait-lock`, so a live hand-started desk makes the unit wait (one log line per owner pid) and take over when that copy exits instead of failing with exit 3 for good; the unit never uses `--takeover`
 
@@ -852,6 +853,7 @@ trap: not called from desk.mjs doMerge (synchronous daemon loop; make check can 
 
 ### train-batch (batched train)
 handler: orchestrator/bin/train-batch.mjs
+trap: the desk daemon starts verified ready tickets in a detached unit only with adapter auto_train true. ORCH_AUTO_TRAIN=0 disables the sweep. Use desk.mjs daemon auto-train --pause or --resume with the repo. Each batch marker has ticket id batch-<pid> and excludes only itself from the train cap.
 decides: which ready tickets land together — every `ready` ticket (or --ticket ids), oldest `created` first, each merged by signed-off sha into one scratch tree at the base HEAD, one locked run (adapter gates + tests/test_atlas.py + each ticket's ops/train.sh), verify-before-ff-land then shipped per ticket, one push; the atlas pytest step alone runs with the account's real home from the passwd database (os.userInfo().homedir, never os.homedir()) so a redirected HOME cannot hide pytest, while every other step keeps the inherited environment; a red batch falls back to serial singles, a conflict drops the ticket, a red ticket stays `ready` with its sha in train-batch/failed.json
 sibling traps: ops/train.sh step 2 (pinned tests), orchestrator parallel dispatch
 trap: lands only when main did not move during the run; a conflict drops the ticket (it stays `ready`); the batch marker `.opencode/board/trains/batch-<pid>.json` counts as a running train so single departures refuse while it is held

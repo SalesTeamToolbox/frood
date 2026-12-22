@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { driveOnce, handleEvent, pendingEscalations, sweepOrphans, sweepZombies, sweepForeignErrors } from "../bin/desk.mjs";
 import { appendAck, appendEvent, orchRoot, pruneStream, readAckLines, readEvents, unhandled } from "../bin/handoff.mjs";
 import { processStart } from "../bin/proc-tree.mjs";
+import { sweepRepage, readDaemonState } from "../bin/desk.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BIN = path.join(HERE, "..", "bin", "desk.mjs");
@@ -1446,6 +1447,47 @@ const withDriver = (h, slug, driver) => {
   const tp = path.join(h, "reports", slug, "ticket.json");
   fs.writeFileSync(tp, JSON.stringify({ ...JSON.parse(fs.readFileSync(tp, "utf8")), driver }));
 };
+
+test("signoff re-pages bypass orphan dedupe, respect open tickets, interval and cap", t => {
+  const h = home();
+  const saved = { ...process.env };
+  t.after(() => restoreEnv(saved, ["ORCH_NOW_MS", "ORCH_SIGNOFF_REPAGE_H", "ORCH_NO_NOTIFY",
+    "ORCH_TEST_ALLOW_NOTIFY", "FROOD_REPORTS_ROOT", "ORCH_DAEMON_DRY_RUN"]));
+  Object.assign(process.env, { ORCH_SIGNOFF_REPAGE_H: "1", ORCH_NO_NOTIFY: "0", ORCH_TEST_ALLOW_NOTIFY: "0",
+    FROOD_REPORTS_ROOT: path.join(h, "reports"), ORCH_DAEMON_DRY_RUN: "0" });
+  const log = t.mock.method(console, "log", () => {});
+  inHome(h, () => {
+    const dir = path.join(h, ".config", "orchestrator", "desk-daemon");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify({ orphaned: ["m6a"] }));
+    mkStream(h);
+    const now = Date.now(), sha = "e".repeat(40);
+    const rows = ["open", "other", "resolved", "signed", "ready", "shipped", "senior"].map(slug => {
+      const repo = mkBoardTicket(h, slug, { assignment: { owner: "team" },
+        stage: ["ready", "shipped"].includes(slug) ? slug : "review",
+        signoffs: slug === "signed" ? [{ by: "human", at: new Date(now + 20).toISOString() }] : [] });
+      const run = slug + "/worker-r1", key = "verdict:" + run;
+      appendEvent("m6a", { kind: "queued", key: "run:" + run + ":queued", ticket: path.join(h, "reports", slug, "ticket.json") });
+      mkTicket(h, slug, { repo });
+      appendEvent("m6a", { kind: "verdict", key, reviewed_sha: sha });
+      if (slug === "resolved") appendAck("m6a", key, "done", { resolved: true });
+      return { stream: "m6a", key, at: new Date(now).toISOString(),
+        reason: slug === "other" ? "question" : slug === "senior" ? "senior" : "owner-signoff" };
+    });
+    const file = path.join(dir, "escalations.jsonl");
+    const original = rows.map(r => JSON.stringify(r)).join("\n") + "\n";
+    fs.writeFileSync(file, original);
+    for (let i = 0; i <= 5; i++) {
+      process.env.ORCH_NOW_MS = String(now + i * 3600000 + 1);
+      sweepRepage();
+      sweepRepage();
+      assert.equal(log.mock.callCount(), 2 * Math.min(i, 4));
+    }
+    assert.match(log.mock.calls[0].arguments[0], new RegExp(sha + " .*board.mjs signoff open --by human --owner team"));
+    assert.deepEqual(Object.values(readDaemonState().repage).map(r => r.count), [4, 4]);
+    assert.equal(fs.readFileSync(file, "utf8"), original);
+  });
+});
 const restoreEnv = (saved, keys) => {
   for (const k of keys) {
     if (saved[k] === undefined) delete process.env[k];

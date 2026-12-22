@@ -466,7 +466,7 @@ test("live train marker: exit 3, nothing created", () => {
 
 // While a batch runs (gate sleeps), `dispatch.mjs cap --kind train --exclude <t>`
 // exits 1; after the green exit the marker and scratch are gone.
-test("while a batch runs, dispatch cap --kind train refuses; afterwards all clean", async () => {
+test("while a batch runs, dispatch cap and a second batch refuse; afterwards all clean", async () => {
   const root = makeRepo();
   const ctx = makeEnv();
   try {
@@ -474,7 +474,7 @@ test("while a batch runs, dispatch cap --kind train refuses; afterwards all clea
     const sha = branchTip(root, "br-slow", { "slow.txt": "s\n" });
     writeTicket(root, "t-slow", sha, "2026-11-25T00:00:00Z");
     const child = spawn(process.execPath, [BIN, "--repo", root, "--no-push"], {
-      encoding: "utf8", env: ctx.env,
+      encoding: "utf8", env: ctx.env, timeout: 120000,
     });
     let out = "", err = "";
     child.stdout.on("data", (d) => { out += d; });
@@ -495,11 +495,12 @@ test("while a batch runs, dispatch cap --kind train refuses; afterwards all clea
     assert.ok(marker, `batch marker appeared while running (out: ${out}, err: ${err})`);
     const cap = spawnSync(process.execPath, [DISPATCH, "cap", "--kind", "train", "--exclude", "t-slow", "--repo", root],
       { encoding: "utf8", timeout: 60000, env: ctx.env });
+    const second = batch(ctx.env, root, ["--no-push"]);
+    const remaining = trainsEntries(root);
+    const end = await done;
     assert.equal(cap.status, 1, `cap refuses during a batch: ${cap.stdout}\n${cap.stderr}`);
-    const end = await Promise.race([
-      done,
-      new Promise((_, rej) => setTimeout(() => { try { child.kill("SIGKILL"); } catch {} rej(new Error("batch did not finish in 120 s")); }, 120000)),
-    ]);
+    assert.equal(second.status, 3, second.stderr);
+    assert.deepEqual(remaining, [marker]);
     assert.equal(end.code, 0, `batch exits 0 (out: ${out}, err: ${err})`);
     assert.deepEqual(trainsEntries(root), [], "batch marker removed");
     assert.equal(worktreeCount(root), 1, "scratch worktree removed");

@@ -522,7 +522,8 @@ test("status: watch line first, then rows per stream and run; --json carries str
   assert.equal(lines[3], "  worker-r1  worker  running  12m");
   assert.equal(lines[4], "  worker-r2  worker  dead  5m");
   assert.equal(lines[5], "  worker-r3  worker  verdict CHANGES_REQUESTED  3m");
-  assert.equal(lines.length, 6, "watch line + slots line + stream + 3 runs; a done stream is not listed");
+  assert.match(lines[6], /^auto-train \S+ /);
+  assert.equal(lines.length, 7, "watch, slots, stream, 3 runs and train status, no done stream");
   const j = JSON.parse(cli(h, ["status", "--json"], env).stdout);
   assert.deepEqual(j.watch, null, "no lock dir means no watch owner");
   assert.deepEqual(j.streams.map((s) => s.name), ["m6a"]);
@@ -1138,7 +1139,7 @@ test("status survives a throwing migrate: stderr names it and the command still 
   const r = cli(h, ["status"]);
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stderr, /^desk: migrate failed: /m);
-  assert.match(r.stdout, /^watch none — no desk watcher holds the lock\nslots \d+\/\d+ \(fixed\)\n$/);
+  assert.match(r.stdout, /^watch none — no desk watcher holds the lock\nslots \d+\/\d+ \(fixed\)\nauto-train \S+ .+\n$/);
 });
 
 test("manifest: commands/frood-desk.md installs to both harnesses, and install --check sees it", () => {
@@ -1996,6 +1997,19 @@ test("dpage: a Claude Code holder is mailed, not paged; the desktop gets only wh
 
 const ddirOf = (h) => path.join(h, ".config", "orchestrator", "desk-daemon");
 const stateOf = (h) => JSON.parse(fs.readFileSync(path.join(ddirOf(h), "state.json"), "utf8"));
+test("daemon ledger migration preserves auto-train and signoff timers on disk", () => {
+  const h = home();
+  const fields = { autoTrain: { demo: { unit: "u" } }, autoTrainAttempts: { "a@b": { attempts: 1 } },
+    autoTrainPaused: { demo: true }, repage: { "demo\0key": { count: 2, last_paged_at: 50 } } };
+  fs.mkdirSync(ddirOf(h), { recursive: true });
+  fs.writeFileSync(path.join(ddirOf(h), "state.json"), JSON.stringify({ ...fields, paged: ["demo\0key"] }));
+  const state = inHome(h, undefined, () => readDaemonState());
+  assert.deepEqual(stateOf(h).pagedIds, ["demo\0key"]);
+  for (const k of Object.keys(fields)) {
+    assert.deepEqual(state[k], fields[k]);
+    assert.deepEqual(stateOf(h)[k], fields[k]);
+  }
+});
 const escRows = (h) => {
   try {
     return fs.readFileSync(path.join(ddirOf(h), "escalations.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
@@ -2353,7 +2367,8 @@ test("status: board tickets holding a session are listed after the streams; abse
   put("t-held", "working", { owner: "s1", session: "sess-9" });
   put("t-wait", "queued", { owner: null, session: "sess-7" });
   const lines = run(["status"]).stdout.split("\n").filter(Boolean);
-  assert.deepEqual(lines.slice(2), ["ticket t-held  working  session sess-9  owner s1", "ticket t-wait  queued  session sess-7"]); // lines[0]=watch, lines[1]=slots
+  assert.match(lines.at(-1), /^auto-train \S+ /);
+  assert.deepEqual(lines.slice(2, -1), ["ticket t-held  working  session sess-9  owner s1", "ticket t-wait  queued  session sess-7"]); // lines[0]=watch, lines[1]=slots
   assert.deepEqual(JSON.parse(run(["status", "--json"]).stdout).tickets.map((t) => t.id), ["t-held", "t-wait"]);
 });
 
