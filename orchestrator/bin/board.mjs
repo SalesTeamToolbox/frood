@@ -166,7 +166,6 @@ const alive = (pid) => {
     return e.code === "EPERM";
   }
 };
-
 const mtimeNewer = (p, cutoffMs) => {
   try {
     return fs.statSync(p).mtimeMs > cutoffMs;

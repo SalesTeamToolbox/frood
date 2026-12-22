@@ -338,6 +338,24 @@ test("processStart: Linux freezes btime through suspend and refreshes it on rebo
   assert.equal(processStart(4242), iso(24));
 });
 
+test("wt-finish: a ps holder matches the frozen start after a 10 s clock step", { skip: process.platform !== "linux" }, async (t) => {
+  const { listProcesses, killHolder } = await import("../bin/wt-finish.mjs");
+  startFixture(t);
+  delete process.env.ORCH_PROC_ROOT;
+  // Keep the real ps snapshot and simulate a cache created before the clock advanced.
+  const id = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+  const live = Number(fs.readFileSync("/proc/stat", "utf8").match(/^btime (\d+)$/m)[1]);
+  fs.writeFileSync(path.join(process.env.XDG_RUNTIME_DIR, `frood-btime-${id}`), String(live - 10));
+  const holder = listProcesses().find((row) => row.pid === ME);
+  assert.ok(holder);
+  const killed = [];
+  const deps = { kill: (pid) => { killed.push(pid); return true; } };
+  assert.equal(killHolder(holder, deps), true);
+  const older = new Date(Date.parse(holder.start) - 10_000).toISOString();
+  assert.equal(killHolder({ ...holder, start: older }, deps), false);
+  assert.deepEqual(killed, [ME]);
+});
+
 test("processStart: missing procfs falls back to ps", { skip: process.platform !== "linux" }, (t) => {
   startFixture(t);
   const raw = execFileSync("ps", ["-o", "lstart=", "-p", String(ME)], {

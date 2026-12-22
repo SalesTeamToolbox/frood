@@ -130,7 +130,14 @@ function posixSample() {
   });
 }
 
-// Freeze the epoch for identity checks only. The ps sampler above still needs live clock skew.
+function liveBootEpoch(root) {
+  const value = fs.readFileSync(`${root}/stat`, "utf8").match(/^btime[ \t]+(\d+)$/m)?.[1];
+  if (!(Number(value) > 0)) throw new Error("Invalid btime");
+  return Number(value);
+}
+
+// Freeze the first observed epoch, including any clock steps before first use.
+// This stabilizes identity after that point. The tree sampler still needs live clock skew.
 function bootEpoch(root) {
   const id = fs.readFileSync(`${root}/sys/kernel/random/boot_id`, "utf8").trim();
   if (!/^[\w-]+$/.test(id)) throw new Error("Invalid boot id");
@@ -146,8 +153,7 @@ function bootEpoch(root) {
   } catch (err) {
     if (err.code !== "ENOENT") throw err;
   }
-  const value = fs.readFileSync(`${root}/stat`, "utf8").match(/^btime[ \t]+(\d+)$/m)?.[1];
-  if (!(Number(value) > 0)) throw new Error("Invalid btime");
+  const value = String(liveBootEpoch(root));
   // Publish a complete file without overwriting another reader's winning epoch.
   const tmp = `${cache}.${randomUUID()}`;
   try {
@@ -159,6 +165,18 @@ function bootEpoch(root) {
     fs.rmSync(tmp, { force: true });
   }
   return read();
+}
+
+// Translate a ps snapshot to processStart's epoch without replacing an old row's
+// start with a fresh lookup of a possibly recycled pid. Both paths fall back to ps.
+export function psIdentityOffsetMs() {
+  if (process.platform !== "linux") return 0;
+  const root = process.env.ORCH_PROC_ROOT || "/proc";
+  try {
+    return (bootEpoch(root) - liveBootEpoch(root)) * 1000;
+  } catch {
+    return 0;
+  }
 }
 
 let ticksPerSecond;
