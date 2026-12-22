@@ -82,6 +82,32 @@ cp .env.example .env
 docker compose up -d             # http://localhost:8000
 ```
 
+### Codex
+
+Run `bash setup.sh` in your checkout. It writes the local MCP server to `.codex/config.toml`
+and registers hooks in `.codex/hooks.json` using the project's virtual environment.
+The CLI works without a desktop import.
+
+1. Trust this project in Codex so it loads the project files.
+2. Review and approve Frood's hooks in the Codex TUI before using `codex exec`.
+   It silently skips unapproved hooks, including the security gate. Approve them again
+   whenever a Frood update changes them.
+3. In the desktop app, turn off external-agent import for this repository or rerun
+   `bash setup.sh` after an import.
+
+Setup requests automatic approval only for `frood_memory`, `frood_context` and
+`frood_knowledge`. All other tools keep Codex's normal approval rules. Versions
+without per-tool approval support may still prompt and block headless calls.
+
+Each run replaces `[mcp_servers.frood]` and all its subtables, including comments
+inside them. Keep custom settings and comments in separate tables. Setup replaces
+hook commands that reference `.claude/hooks/`, `.codex/hooks/` or a matching hook
+script name. It runs the tracked scripts directly and excludes `credential-sync.py`.
+
+Linux and macOS are supported. Windows setup uses `.venv/Scripts/python.exe` and
+is untested. To uninstall the project integration, back up any personal settings
+in the project's `.codex/` directory, then delete that directory.
+
 ---
 
 ## 🔌 Plug Frood into your harness (MCP) — *Hello, computer*

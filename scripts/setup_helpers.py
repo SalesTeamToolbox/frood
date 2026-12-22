@@ -6,6 +6,7 @@ probes. All JSON config manipulation happens here — never in bash.
 
 Callable as a module (import) or via CLI subcommands:
     python3 scripts/setup_helpers.py mcp-config <project_dir> [<ssh_alias>]
+    python3 scripts/setup_helpers.py codex-config <project_dir>
     python3 scripts/setup_helpers.py register-hooks <project_dir>
     python3 scripts/setup_helpers.py health <project_dir>
 
@@ -14,10 +15,13 @@ Uses only Python stdlib — no external dependencies required.
 
 import json
 import os
+import shlex
 import subprocess
 import sys
+import tomllib
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 
 def _venv_python(project_dir: str) -> str:
@@ -898,6 +902,166 @@ def read_hook_metadata(hook_path: str) -> list:
     return [{"event": ev, "matcher": matcher, "timeout": timeout} for ev in events]
 
 
+CODEX_HOOKS = (
+    "cc-memory-sync.py",
+    "cleanup-orphans.py",
+    "context-loader.py",
+    "conversation-accumulator.py",
+    "effectiveness-learn.py",
+    "format-on-write.py",
+    "knowledge-learn.py",
+    "learning-engine.py",
+    "memory-learn.py",
+    "memory-recall.py",
+    "memory-repair.py",
+    "proactive-inject.py",
+    "security-gate.py",
+    "security-monitor.py",
+    "session-handoff.py",
+    "test-validator.py",
+)
+
+
+def _toml_str(v: str) -> str:
+    return (
+        '"'
+        + "".join(
+            f"\\u{ord(c):04X}" if c in '\\"' or ord(c) < 32 or ord(c) == 127 else c for c in v
+        )
+        + '"'
+    )
+
+
+def _without_frood_tables(source: str) -> str:
+    """Keep unrelated lines verbatim, including their original line endings."""
+    kept = []
+    owned = False
+    offset = 0
+    for line in source.splitlines(keepends=True):
+        if line.lstrip().startswith("["):
+            try:
+                header = tomllib.loads(line)
+                # A header-shaped line inside a multiline string or array
+                # has an incomplete document before it.
+                tomllib.loads(source[:offset])
+            except tomllib.TOMLDecodeError:
+                pass
+            else:
+                servers = header.get("mcp_servers")
+                owned = isinstance(servers, dict) and "frood" in servers
+        if not owned:
+            kept.append(line)
+        offset += len(line)
+    return "".join(kept)
+
+
+def _codex_toml(project_dir: str, source: str) -> tuple[str, dict]:
+    entry = _make_frood_entry(project_dir, _venv_python(project_dir))
+    entry["cwd"] = project_dir
+    entry["tools"] = {
+        name: {"approval_mode": "approve"}
+        for name in ("frood_memory", "frood_context", "frood_knowledge")
+    }
+    lines = [
+        "[mcp_servers.frood]",
+        f"command = {_toml_str(entry['command'])}",
+        "args = [" + ", ".join(map(_toml_str, entry["args"])) + "]",
+        f"cwd = {_toml_str(project_dir)}",
+        "",
+        "[mcp_servers.frood.env]",
+    ]
+    lines.extend(f"{key} = {_toml_str(value)}" for key, value in entry["env"].items())
+    for name in entry["tools"]:
+        lines.extend(["", f"[mcp_servers.frood.tools.{name}]", 'approval_mode = "approve"'])
+    prefix = _without_frood_tables(source)
+    if prefix and not prefix.endswith("\n"):
+        prefix += "\n"
+    return prefix + "\n".join(lines) + "\n", entry
+
+
+def _codex_owned(command: str, scripts: set[str]) -> bool:
+    normalized = command.replace("\\", "/")
+    lexer = shlex.shlex(normalized, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        words = list(lexer)
+    except ValueError:
+        words = normalized.split()
+    for word in words:
+        # Anchor relative and absolute hook directories at a path boundary.
+        path = "/" + word
+        if "/.claude/hooks/" in path or "/.codex/hooks/" in path:
+            return True
+        if word.rsplit("/", 1)[-1] in scripts:
+            return True
+    return False
+
+
+def _codex_hooks(project_dir: str, config: dict) -> dict:
+    directory = Path(project_dir) / ".claude" / "hooks"
+    scripts = {path.name for path in directory.glob("*.py") if path.is_file()}
+    hooks = config.setdefault("hooks", {})
+    for event, groups in list(hooks.items()):
+        retained = []
+        for group in groups:
+            entries = group["hooks"]
+            remaining = [
+                item for item in entries if not _codex_owned(item.get("command", ""), scripts)
+            ]
+            if remaining or not entries:
+                retained.append({**group, "hooks": remaining})
+        if retained or not groups:
+            hooks[event] = retained
+        else:
+            del hooks[event]
+
+    prefix = f"cd {shlex.quote(project_dir)} && {shlex.quote(_venv_python(project_dir))}"
+    for filename in CODEX_HOOKS:
+        if filename not in scripts:
+            continue
+        for reg in read_hook_metadata(str(directory / filename)):
+            command = {
+                "type": "command",
+                "command": f"{prefix} .claude/hooks/{filename}",
+                "timeout": reg["timeout"],
+            }
+            group = {"hooks": [command]}
+            if reg["matcher"]:
+                group["matcher"] = reg["matcher"]
+            for event in reg["event"].split("|"):
+                hooks.setdefault(event.strip(), []).append(group)
+    return config
+
+
+def generate_codex_config(project_dir: str) -> None:
+    """Regenerate project-local Codex settings without following links out of the project."""
+    project_dir = os.path.abspath(project_dir)
+    directory = Path(project_dir) / ".codex"
+    config = directory / "config.toml"
+    hooks = directory / "hooks.json"
+    for path in (directory, config, hooks):
+        if path.is_symlink() or (path.is_file() and path.stat().st_nlink > 1):
+            raise ValueError(f"refusing linked path {path}")
+
+    try:
+        source = config.read_bytes().decode() if config.exists() else ""
+        tomllib.loads(source)
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ValueError(f"{config} is not valid TOML; left unchanged") from exc
+
+    content, entry = _codex_toml(project_dir, source)
+    # Check for conflicting inline or dotted definitions before touching either file.
+    if tomllib.loads(content)["mcp_servers"]["frood"] != entry:
+        raise ValueError(f"conflicting Frood settings in {config}")
+    existing = json.loads(hooks.read_bytes()) if hooks.exists() else {}
+    updated = _codex_hooks(project_dir, existing)
+    directory.mkdir(exist_ok=True)
+    config.write_bytes(content.encode())
+    assert tomllib.loads(config.read_bytes().decode())["mcp_servers"]["frood"] == entry
+    hooks.write_bytes((json.dumps(updated, indent=2) + "\n").encode())
+
+
 # ---------------------------------------------------------------------------
 # generate_mcp_config
 # ---------------------------------------------------------------------------
@@ -1284,6 +1448,14 @@ if __name__ == "__main__":
         ssh_alias = sys.argv[3] if len(sys.argv) > 3 else None
         generate_mcp_config(project_dir, ssh_alias)
 
+    elif cmd == "codex-config":
+        if len(sys.argv) != 3:
+            sys.exit(f"Usage: {sys.argv[0]} codex-config <project_dir>")
+        try:
+            generate_codex_config(sys.argv[2])
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            sys.exit(f"codex-config: {exc}")
+
     elif cmd == "register-hooks":
         if len(sys.argv) < 3:
             print(f"Usage: {sys.argv[0]} register-hooks <project_dir>")
@@ -1342,6 +1514,6 @@ if __name__ == "__main__":
 
     else:
         print(
-            f"Usage: {sys.argv[0]} {{mcp-config|register-hooks|health|claude-md|generate-claude-md}} <project_dir> [options]"
+            f"Usage: {sys.argv[0]} {{mcp-config|codex-config|register-hooks|health|claude-md|generate-claude-md}} <project_dir> [options]"
         )
         sys.exit(1)
