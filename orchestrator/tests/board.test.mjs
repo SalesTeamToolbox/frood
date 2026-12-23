@@ -2451,6 +2451,98 @@ test("27. attach records the running worker's pid, process start time and output
   assert.equal(board(c, "attach", "p3-queued", "--owner", "s1", "--pid", String(process.pid), "--out", out).status, 1, "attach is working-only");
 });
 
+test("watch ignores the previous lap's approval immediately after reopen", () => {
+  const c = mk();
+  const id = "watch-reopen";
+  atReady(c, id);
+  const reopened = board(c, "reopen", id, "--owner", "s1", "--harness", "claude",
+    "--note", "train failed and the worker needs to fix the branch");
+  assert.equal(reopened.status, 0, reopened.stderr);
+  assert.match(board(c, "status").stdout, /^watch-reopen\tworking\ts1\t/m);
+
+  const start = Date.now();
+  const sweep = (minutes) => {
+    const r = board(c, "watch", "--now", new Date(start + minutes * 60_000).toISOString());
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(bytes(ticketFile(c, id)));
+  };
+  const first = sweep(120);
+  assert.equal(first.stage, "working");
+  assert.equal(first.assignment.missed_sweeps, 1);
+  const second = sweep(121);
+  assert.equal(second.stage, "blocked");
+  assert.equal(second.blocked.reason, "stale");
+  assert.equal(fs.existsSync(lockDir(c, id)), false);
+});
+
+test("watch records each owner step once, then resumes counting misses after changes requested", () => {
+  const c = mk();
+  const id = "watch-owner";
+  workingTicket(c, id);
+  landBlastFile(c);
+  let minute = 120;
+  const start = Date.now();
+  const sweep = () => {
+    const r = board(c, "watch", "--now", new Date(start + minute++ * 60_000).toISOString());
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(bytes(ticketFile(c, id)));
+  };
+  assert.equal(sweep().assignment.missed_sweeps, 1);
+  const review = round(c, id, { critic: "receipts/critic-free.json" });
+  assert.equal(review.status, 0, review.stderr);
+  for (const step of ["signoff", "gates/ready"]) {
+    if (step === "gates/ready") signedCritic(c, id);
+    const label = step === "signoff" ? "signoff" : "gates";
+    assert.ok(board(c, "status").stdout.includes(`working (awaiting owner: ${label})`));
+    assert.equal(JSON.parse(board(c, "status", "--json").stdout)[0].stage, "working");
+    const first = sweep();
+    assert.equal(first.stage, "working");
+    assert.equal(first.assignment.missed_sweeps, 0);
+    assert.equal(first.history.at(-1).note, `awaiting owner (${step})`);
+    assert.deepEqual(sweep(), first);
+    assert.deepEqual(sweep(), first);
+  }
+  const changes = round(c, id, { findings: "findings/changes.md" });
+  assert.equal(changes.status, 0, changes.stderr);
+  assert.equal(sweep().assignment.missed_sweeps, 1);
+  assert.equal(sweep().blocked.reason, "stale");
+});
+
+test("watch expires owner waits from the last non-watch action at default and custom limits", () => {
+  for (const hours of [72, 3]) {
+    const c = mk();
+    const id = "watch-expiry";
+    workingTicket(c, id);
+    landBlastFile(c);
+    const review = round(c, id);
+    assert.equal(review.status, 0, review.stderr);
+    let ticket = review.ticket;
+    if (hours === 3) {
+      ticket = signedCritic(c, id);
+      const file = path.join(c.repo, ".opencode", "board", "adapter.json");
+      const adapter = JSON.parse(bytes(file));
+      for (const value of ["3", 0, -1, hours]) {
+        fs.writeFileSync(file, JSON.stringify({ ...adapter, awaiting_owner_hours: value }));
+        if (value !== hours) {
+          const bad = board(c, "status");
+          assert.equal(bad.status, 2);
+          assert.match(bad.stderr, /awaiting_owner_hours/);
+        }
+      }
+    }
+    const limit = Date.parse(ticket.history.at(-1).at) + hours * 3_600_000;
+    for (const offset of [0, 1000]) {
+      const r = board(c, "watch", "--now", new Date(limit + offset).toISOString());
+      assert.equal(r.status, 0, r.stderr);
+      ticket = JSON.parse(bytes(ticketFile(c, id)));
+      assert.equal(ticket.stage, offset ? "blocked" : "working");
+    }
+    assert.equal(ticket.blocked.reason, "stale-awaiting");
+    assert.equal(ticket.blocked.note, hours === 3 ? "awaiting owner (gates/ready)" : "awaiting owner (signoff)");
+    assert.equal(fs.existsSync(lockDir(c, id)), false);
+  }
+});
+
 test("18. watch: stale once stays working, twice blocks; a live pid is never blocked; a slept sweep only records", () => {
   const t0 = Date.now();
   const at = (min) => new Date(t0 + min * 60_000).toISOString();
