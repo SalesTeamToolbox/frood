@@ -1,16 +1,10 @@
 #!/usr/bin/env node
-// Unattended desk trigger (runs lockless from a systemd user timer): page the owner when events
-// are unhandled and nobody is driving them. Unresolved ESCALATE acks do NOT page here: they are a
-// session's job (the daemon peer-mails the holder once per escalation, via its pagedIds ledger), so
-// the owner is paged only when no agent can act.
-//
+// Unattended desk trigger. Page the Frood seat for unhandled events with no live watcher.
+// The daemon handles unresolved escalations separately.
 //   node desk-check.mjs
 //
 // Exit: 0 nothing pending, or a live watcher is already driving; 1 paged (pending work with no
-//   live owner); 2 usage or IO failure. Paging = stdout page text + `notify-send` (best effort;
-//   skipped when ORCH_NO_NOTIFY=1, which tests set). The trigger never takes the lock and never
-//   decides anything: opening a /frood-desk (or starting the daemon) is the human's job.
-//
+//   live owner). When the daemon is dead, flush seat items under the watch lock.
 //   Per-tick extras (each silent, each in its own try/catch, none changes output or exit code):
 //   goResetProbeTick (G1: one detached `router-health --probe` on the first tick after a Go
 //   reset; spawn errors swallowed), goUsageTick (G3b: one throttled Go usage snapshot per
@@ -22,7 +16,8 @@ import { fileURLToPath } from "node:url";
 import fs from "node:fs";
 import path from "node:path";
 import { listStreams } from "./handoff.mjs";
-import { statusRows, watchInfo } from "./desk.mjs";
+import { checkSeatPages, notifyRefusedUnderTmp, statusRows, watchInfo } from "./desk.mjs";
+import { desktopNotify } from "./settings.mjs";
 import { readService, syncAllStreamTitles } from "./session-title.mjs";
 import { importStatusline, importAppSnapshot } from "./cc-usage.mjs";
 import { handoverNotifyTick } from "./cc-handover-notify.mjs";
@@ -34,10 +29,10 @@ import { goPaceNow, writeGoPace } from "./go-pace-run.mjs";
 import { measure, level, readState, writeState, shouldRunNotify, notifyNow, notifyParts } from "./session-pressure.mjs";
 
 function notify(text) {
-  if (process.env.ORCH_NO_NOTIFY === "1") return;
+  if (process.env.ORCH_NO_NOTIFY === "1" || notifyRefusedUnderTmp()) return;
   try {
     // Critical: mako keeps these until dismissed — a one-shot page must not scroll away unseen.
-    execFileSync("notify-send", ["-u", "critical", "orchestrator desk", text], { stdio: "ignore", windowsHide: true });
+    execFileSync("notify-send", ["-u", "critical", "orchestrator desk", text], { stdio: "ignore", windowsHide: true, timeout: 5000 });
   } catch {
     // paging is best effort: a missing notifier must not fail the check
   }
@@ -349,11 +344,13 @@ export async function main(argv) {
     // Go pace: computed once per tick into go-pace-state.json (G4b); silent, never changes output or exit code.
     try { goPaceTick(); } catch {}
     const r = check();
+    const desktop = desktopNotify();
     let code = r.code;
     if (r.code === 1) {
       console.log(r.text);
-      notify(r.text);
+      if (desktop) notify(r.text);
     }
+    await checkSeatPages(desktop ? undefined : r.text);
     // Session-pressure notice: best effort, never changes desk-check output or exit codes.
     try {
       const m = measure();

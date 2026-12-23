@@ -14,6 +14,17 @@ lists available free fallback models (e.g. Nvidia free-only models) for graceful
 
 This run's arguments: $ARGUMENTS
 
+## Repo desk seat
+
+At startup, from the target repo, a top-level session runs
+`node {{ORCH_REPO}}/bin/desk.mjs seat claim --session <my-peer-mail-id>`.
+Use your own explicit peer-mail id from session startup. Never derive it. Skip this in nested sessions.
+Exit 3 names the live holder and exit 4 refuses a nested claim. Leave that seat alone.
+After claiming, run `node {{ORCH_REPO}}/bin/desk.mjs seat heartbeat --session <my-peer-mail-id>`
+at each turn's start and with every desk or board step in that repo. Read seat mail and check
+`node {{ORCH_REPO}}/bin/desk.mjs seat show` for overflow. On handoff or exit run
+`node {{ORCH_REPO}}/bin/desk.mjs seat release --session <my-peer-mail-id>`.
+
 ## 1. Show the streams
 
 Check `node {{ORCH_REPO}}/bin/desk.mjs daemon status` for the automatic batch train.
@@ -21,6 +32,7 @@ Only desk repos with `auto_train: true` opt in. Use `daemon auto-train --pause <
 hold new batches and `daemon auto-train --resume <repo>` after investigating a stop.
 Never retry a public-guard block. Leave it to the owner at a terminal.
 Open owner-signoff and senior requests repeat at most four times, three hours apart by default.
+Train pages and unreachable reminders arrive as seat mail.
 
 `node {{ORCH_REPO}}/bin/desk.mjs status`
 

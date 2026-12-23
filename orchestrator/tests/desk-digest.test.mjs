@@ -179,6 +179,7 @@ for (const reason of ["hold-stalled t1 behind b1 (no event for 6 h)", "queued 8 
     try {
       delete process.env.ORCH_NO_NOTIFY;
       delete process.env.ORCH_TEST_ALLOW_NOTIFY;
+      process.env.ORCH_DESKTOP_NOTIFY = "1"; // the desk-watcher fallback is opt-in
       process.env.ORCH_DIGEST_MIN = "15";
       setDigestEnabled(true);
       const now = Date.now();

@@ -548,6 +548,7 @@ async function pagedDesktop(h, held) {
   const saved = { ...process.env };
   delete process.env.ORCH_NO_NOTIFY;
   // This helper asserts the real desktop page path from a temp ORCH_HOME: opt in past the tmp-home guard.
+  process.env.ORCH_DESKTOP_NOTIFY = "1";
   process.env.ORCH_TEST_ALLOW_NOTIFY = "1";
   process.env.PATH = `${bin}${path.delimiter}${saved.PATH}`;
   const errs = [];
@@ -561,6 +562,8 @@ async function pagedDesktop(h, held) {
     console.error = origErr;
     process.env.PATH = saved.PATH;
     if (saved.ORCH_NO_NOTIFY !== undefined) process.env.ORCH_NO_NOTIFY = saved.ORCH_NO_NOTIFY;
+    if (saved.ORCH_DESKTOP_NOTIFY === undefined) delete process.env.ORCH_DESKTOP_NOTIFY;
+    else process.env.ORCH_DESKTOP_NOTIFY = saved.ORCH_DESKTOP_NOTIFY;
     if (saved.ORCH_TEST_ALLOW_NOTIFY === undefined) delete process.env.ORCH_TEST_ALLOW_NOTIFY;
     else process.env.ORCH_TEST_ALLOW_NOTIFY = saved.ORCH_TEST_ALLOW_NOTIFY;
   }
@@ -1551,8 +1554,8 @@ test("signoff re-pages bypass orphan dedupe, respect open tickets, interval and 
   const h = home();
   const saved = { ...process.env };
   t.after(() => restoreEnv(saved, ["ORCH_NOW_MS", "ORCH_SIGNOFF_REPAGE_H", "ORCH_NO_NOTIFY",
-    "ORCH_TEST_ALLOW_NOTIFY", "FROOD_REPORTS_ROOT", "ORCH_DAEMON_DRY_RUN"]));
-  Object.assign(process.env, { ORCH_SIGNOFF_REPAGE_H: "1", ORCH_NO_NOTIFY: "0", ORCH_TEST_ALLOW_NOTIFY: "0",
+    "ORCH_TEST_ALLOW_NOTIFY", "FROOD_REPORTS_ROOT", "ORCH_DAEMON_DRY_RUN", "ORCH_DESKTOP_NOTIFY"]));
+  Object.assign(process.env, { ORCH_DESKTOP_NOTIFY: "1", ORCH_SIGNOFF_REPAGE_H: "1", ORCH_NO_NOTIFY: "0", ORCH_TEST_ALLOW_NOTIFY: "0",
     FROOD_REPORTS_ROOT: path.join(h, "reports"), ORCH_DAEMON_DRY_RUN: "0" });
   const log = t.mock.method(console, "log", () => {});
   inHome(h, () => {
@@ -1585,6 +1588,38 @@ test("signoff re-pages bypass orphan dedupe, respect open tickets, interval and 
     assert.match(log.mock.calls[0].arguments[0], new RegExp(sha + " .*board.mjs signoff open --by human --owner team"));
     assert.deepEqual(Object.values(readDaemonState().repage).map(r => r.count), [4, 4]);
     assert.equal(fs.readFileSync(file, "utf8"), original);
+  });
+});
+test("with desktop notices off, an unreachable sign-off reminder waits for the repo seat in full", t => {
+  const h = home();
+  const saved = { ...process.env };
+  t.after(() => restoreEnv(saved, ["ORCH_NOW_MS", "ORCH_SIGNOFF_REPAGE_H", "FROOD_REPORTS_ROOT",
+    "ORCH_DAEMON_DRY_RUN", "ORCH_DESKTOP_NOTIFY"]));
+  Object.assign(process.env, { ORCH_SIGNOFF_REPAGE_H: "1", ORCH_DAEMON_DRY_RUN: "0", ORCH_DESKTOP_NOTIFY: "0",
+    FROOD_REPORTS_ROOT: path.join(h, "reports") });
+  t.mock.method(console, "log", () => {});
+  inHome(h, () => {
+    const dir = path.join(h, ".config", "orchestrator", "desk-daemon");
+    fs.mkdirSync(dir, { recursive: true });
+    mkStream(h);
+    const now = Date.now(), sha = "f".repeat(40), owner = "team-" + "o".repeat(80);
+    const repo = mkBoardTicket(h, "task", { assignment: { owner } });
+    mkTicket(h, "task", { repo });
+    const key = "verdict:task/worker-r1";
+    appendEvent("m6a", { kind: "queued", key: "run:task/worker-r1:queued", ticket: path.join(h, "reports", "task", "ticket.json") });
+    appendEvent("m6a", { kind: "verdict", key, reviewed_sha: sha });
+    fs.writeFileSync(path.join(dir, "escalations.jsonl"),
+      JSON.stringify({ stream: "m6a", key, reason: "owner-signoff", at: new Date(now).toISOString() }) + "\n");
+    const queue = () => fs.readFileSync(path.join(dir, "digest-queue.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+    for (let i = 1; i <= 2; i++) {
+      process.env.ORCH_NOW_MS = String(now + i * 3600000 + 1);
+      sweepRepage();
+      assert.equal(queue().length, 1, "the newest reminder replaces the unsent one");
+      assert.equal(queue()[0].at, now + i * 3600000 + 1);
+    }
+    assert.equal(queue()[0].full, true);
+    assert.ok(queue()[0].seat);
+    assert.match(queue()[0].reason, new RegExp(`${sha} .*board.mjs signoff task --by human --owner ${owner}$`));
   });
 });
 const restoreEnv = (saved, keys) => {

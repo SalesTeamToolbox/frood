@@ -2,6 +2,9 @@
 // The desk: a flat-context /frood-desk session watches its streams (bin/handoff.mjs) through this CLI.
 //
 //   node desk.mjs status [--json]
+//   node desk.mjs seat claim --session <id> [--repo <dir>] [--parent <id>] [--force]
+//   node desk.mjs seat heartbeat|release --session <id> [--repo <dir>]
+//   node desk.mjs seat show [--repo <dir>] [--json]
 //   node desk.mjs models
 //   node desk.mjs watch --events [--interval 30] [--once] [--takeover] [--until-event <sec>] [--by cc|oc]
 //   node desk.mjs daemon start [--interval 30] [--by cc|oc] [--takeover] | daemon _run (internal) [--wait-lock] | daemon stop | daemon status
@@ -45,18 +48,11 @@
 //   exits 0 once the waiter is up). `daemon stop` SIGTERMs a live daemon (3 when a live
 //   session holds the lock instead), clears a stale one. `daemon status` prints the `watch` line plus pending
 //   escalations. The driver executes ACTION lines itself (critic prompt + headless oc-worker, detached resume,
-//   board-verified ff-merge path) and pages once per ESCALATE (escalations.jsonl + notify-send). ORCH_DAEMON_DRY_RUN=1 logs
-//   every action instead of spawning anything.
-//   A judgment call is peer-mailed to the stream's holding session instead of the user (`notifyHeldSession`),
-//   whichever harness holds it (an OpenCode `ses_…` id or a Claude Code peer-mail id), with the notify-send
-//   page kept only for when no mail went out: no session holds the stream, or its mailbox cannot be written.
-//   Orphaned streams: an open escalation on a stream nobody live is working (unheld, or the holder's session silent
-//   past ORCH_ORPHAN_MIN, default 60) pages the owner ONCE per stream per claim (`orphaned` ledger in state.json) with a
-//   desktop notice whose "Resolve in new session" action opens a terminal on `/frood-next <stream>`
-//   (orphan-notice.mjs, ORCH_LAUNCH_CMD overrides the command). When the stream is held by a nested
-//   session whose parent is live (`handoff.mjs claim --parent`), the parent is peer-mailed instead
-//   (`parent:<stream>:<held_at>` ledger entry) and the owner is never paged for it. See orphan.mjs for
-//   the detection rules (`resolvePeerSession`, `parentSession`) and `pageOrphanOrParent` for the fork.
+//   board-verified ff-merge path) and records escalations once per key. ORCH_DAEMON_DRY_RUN=1
+//   rehearses the actions. The holder and nested parent receive peer-mail. Orphan pages fall
+//   back to the repo's top-level seat via digest-queue.jsonl, even for urgent items. A live
+//   parent still receives the nested wake-up once per claim. Legacy watch-owner mail and
+//   desktop notices require desk_desktop_notify or ORCH_DESKTOP_NOTIFY=1.
 //   That same wake-up also fires when a
 //   ticket reaches a terminal state the owner should hear about through that session — `ESCALATE merge`
 //   (ready, or merged by the daemon itself), `ESCALATE senior`, `ESCALATE owner-signoff` — so the owner never
@@ -112,7 +108,7 @@ import { appendAck, appendEvent, atomicWrite, listStreams, migrate, noteStream, 
 import { gate } from "./verdict-gate.mjs";
 import { checkScope, diffFrom, matchAny } from "./scope-check.mjs";
 import { workerOutcome } from "./outcome.mjs";
-import { holderSession, openEscalations, orphanLedgerKey, parentSession, resolvePeerSession, streamOrphaned, ticketResolved } from "./orphan.mjs";
+import { holderSession, openEscalations, orphanLedgerKey, parentSession, resolvePeerSession, sessionSeen, streamOrphaned, ticketResolved } from "./orphan.mjs";
 export { streamOrphaned } from "./orphan.mjs";
 import { killPid, processStart, isZombie, sameStart } from "./proc-tree.mjs";
 import { agentModel, isPolicyFree, isDown, modelAllowed, policyReason } from "./pool-health.mjs";
@@ -125,6 +121,9 @@ import { activeRuns } from "./oc-worker.mjs";
 import { capStatus } from "./dispatch.mjs";
 import { baseBranch, failedPath, signedSha } from "./train-batch.mjs";
 import { ROUND_CAP, EXTEND_CAP, lapIndex, lapFloor, lapCounted, roundCap } from "./round-cap.mjs";
+
+import { orchDir } from "./usage.mjs";
+import { desktopNotify } from "./settings.mjs";
 
 const NEXT_CUT = 80;
 const DEFAULT_INTERVAL_S = 30;
@@ -196,6 +195,110 @@ export function mailClass(reason) {
   return "now";
 }
 
+// ---------------------------------------------------------------- repo seats
+
+function repoKey(dir) {
+  const git = spawnSync("git", ["-C", dir, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+    { encoding: "utf8", timeout: 5000 });
+  if (git.status === 0 && git.stdout?.trim()) {
+    const root = path.dirname(git.stdout.trim());
+    return realPath(root) ?? root;
+  }
+  // Preserve the target of a temporarily unavailable checkout.
+  return realPath(dir) ?? path.resolve(dir);
+}
+
+const froodSeat = () => repoKey(path.dirname(REPO_ROOT));
+function seatRoot(stream, key) {
+  const events = eventsOf(stream);
+  const file = events.get(`run:${runOfKey(key)}:queued`)?.ticket ?? events.get(key)?.ticket;
+  const ticketRepo = file && readTicket(file)?.repo;
+  return ticketRepo ? repoKey(ticketRepo) : froodSeat();
+}
+
+function seatFile(root) {
+  const hash = crypto.createHash("sha1").update(root).digest("hex").slice(0, 12);
+  return path.join(orchDir(), "seats", hash + ".json");
+}
+
+function readSeat(root) {
+  try {
+    const seat = JSON.parse(fs.readFileSync(seatFile(root), "utf8"));
+    return seat.root === root && seat.session && HELD_SESSION_RE.test(seat.session) ? seat : null;
+  } catch { return null; }
+}
+
+function seatLive(seat) {
+  if (!seat) return false;
+  const min = Number(process.env.ORCH_SEAT_LIVE_MIN);
+  const heartbeat = typeof seat.heartbeat_at === "number" ? seat.heartbeat_at : Date.parse(seat.heartbeat_at);
+  const seen = Math.max(sessionSeen(seat.session) ?? -Infinity, Number.isFinite(heartbeat) ? heartbeat : -Infinity);
+  return nowMs() - seen <= (Number.isFinite(min) && min >= 0 ? min : 120) * 60000;
+}
+
+// Serialize short file mutations only. Mail delivery runs outside this lock.
+function exclusive(file, fn) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const lock = file + ".lock";
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    try {
+      fs.writeFileSync(lock, String(process.pid), { flag: "wx" });
+      break;
+    } catch (e) {
+      if (e.code !== "EEXIST" || Date.now() >= deadline) throw e;
+      try {
+        const pid = Number(fs.readFileSync(lock, "utf8"));
+        if (pid > 0 && !runIsLive({ pid })) fs.unlinkSync(lock);
+      } catch {}
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+    }
+  }
+  try { return fn(); } finally { fs.unlinkSync(lock); }
+}
+
+function cmdSeat({ args = [], repo = process.cwd(), session, parent, force, json, by }) {
+  const [action] = args;
+  if (args.length !== 1 || !["claim", "heartbeat", "release", "show"].includes(action)) throw Error("expected seat claim|heartbeat|release|show");
+  const root = repoKey(repo);
+  if (action === "show") {
+    const seat = readSeat(root);
+    const live = seatLive(seat);
+    const queued = readDigestQueue().filter(it => it.seat === root);
+    if (json) console.log(JSON.stringify({ root, seat, live, queued }));
+    else {
+      console.log(`${root}: ${seat?.session ?? "unclaimed"} (${live ? "live" : "inactive"}), ${queued.length} queued`);
+      for (const it of queued) console.log(seatLine(it));
+    }
+    return 0;
+  }
+  if (!session || !HELD_SESSION_RE.test(session)) throw Error("expected --session <peer-mail id>");
+  if (action === "claim" && (parent !== undefined || listStreams().some(s => s.held_session === session && s.held_parent))) {
+    console.error("desk: nested sessions cannot claim a seat");
+    return 4;
+  }
+  const file = seatFile(root);
+  let previous;
+  const result = exclusive(file, () => {
+    const old = readSeat(root);
+    const mine = old?.session === session;
+    if (!mine && (action !== "claim" || (!force && seatLive(old)))) {
+      console.error(`desk: seat for ${root} held by ${old?.session ?? "nobody"}`);
+      return 3;
+    }
+    if (action === "release") fs.unlinkSync(file);
+    else {
+      const now = new Date(nowMs()).toISOString();
+      const seat = mine ? old : { root, session, by: by ?? (session.startsWith("ses_") ? "oc" : "cc"), claimed_at: now };
+      atomicWrite(file, JSON.stringify({ ...seat, heartbeat_at: now }) + "\n");
+      if (!mine) previous = old?.session;
+    }
+    return 0;
+  });
+  if (previous) sendDeskMail(previous, `desk: seat for ${path.basename(root)} moved to ${session}`, root);
+  return result;
+}
+
 // ---------------------------------------------------------------- digest queue
 
 // Queue file lives next to the daemon state: ${ORCH_HOME||~}/.config/orchestrator/desk-daemon/.
@@ -227,9 +330,95 @@ function writeDigestQueue(items) {
   fs.renameSync(tmp, f); // atomic: tmp + rename
 }
 
+function mutateDigest(fn) {
+  const update = () => writeDigestQueue(fn(readDigestQueue()));
+  return DAEMON_DRY() ? update() : exclusive(digestQueueFile(), update);
+}
+
+// Remove only rows seen in the snapshot. A concurrent enqueue during peer-mail IO survives.
+function removeDigest(rows) {
+  if (!rows.length) return;
+  const counts = new Map();
+  for (const row of rows) {
+    const id = JSON.stringify(row);
+    counts.set(id, (counts.get(id) ?? 0) + 1);
+  }
+  mutateDigest(items => items.filter(row => {
+    const id = JSON.stringify(row);
+    if (!counts.get(id)) return true;
+    counts.set(id, counts.get(id) - 1);
+    return false;
+  }));
+}
+
+function limitSeats(items) {
+  const repos = new Map();
+  const drop = new Set();
+  for (const item of items) {
+    if (!item.seat) continue;
+    if (nowMs() - item.at >= 7 * 86400000) {
+      console.log(`daemon: seat item expired ${item.stream}/${item.key} for ${item.seat}`);
+      drop.add(item);
+      continue;
+    }
+    if (!repos.has(item.seat)) repos.set(item.seat, new Map());
+    const seen = repos.get(item.seat);
+    const id = JSON.stringify([item.stream, item.key]);
+    if (seen.has(id)) drop.add(item);
+    else seen.set(id, item);
+  }
+  for (const seen of repos.values()) {
+    if (seen.size <= 200) continue;
+    const sorted = [...seen.values()].sort((a,b) => (a.class === "now") - (b.class === "now") || a.at - b.at);
+    for (const item of sorted.slice(0, sorted.length - 200)) drop.add(item);
+  }
+  return items.filter(it => !drop.has(it));
+}
+
+function queueSeat(stream, escalations, fresh) {
+  const repo = readStream(stream)?.repo;
+  const root = repo && repoKey(repo);
+  const at = nowMs();
+  const rows = escalations.map(({ key, reason }) => ({
+    at, stream, key, reason, seat: root || seatRoot(stream, key), class: mailClass(reason),
+    notified: fresh?.key === key ? fresh.notified : [],
+  }));
+  if (rows.length) mutateDigest(items => limitSeats(items.concat(rows)));
+}
+
+function seatLine(it) {
+  const resolve = it.check ? "open a /frood-desk" :
+    `node ${SELF_BIN} resolve ${it.stream} ${it.key} --note "<what you did>"`;
+  // `full` keeps a page whose text carries a command the reader has to run.
+  return `${it.stream}/${it.key}: ${String(it.reason).split("\n")[0].slice(0, it.full ? 600 : 150)}\nResolve with: ${resolve}`;
+}
+
+// With desktop notices off (the default), auto-train pages and sign-off reminders wait for the repo's seat.
+// The newest text replaces an unsent row for the same (stream, key). Never throws: the callers have
+// already saved their once-only state and may have more to record.
+function seatNotice(item) {
+  try {
+    mutateDigest(items => limitSeats([...items.filter(it =>
+      it.seat !== item.seat || it.stream !== item.stream || it.key !== item.key), item]));
+  } catch (e) {
+    console.error("daemon: cannot queue seat notice:", item.reason, e.message);
+  }
+}
+
 // Resolve the recipient (+ `--by`) for a queue item at flush time, re-reading the stream file.
 // Watcher notices have an explicit recipient. Holder and parent items follow the live lease.
-function queueRecipient(item) {
+// "hold" keeps a seat item with no live seat; null drops the item.
+function queueRecipient(item, seats) {
+  if (item.seat) {
+    if (!seats.has(item.seat)) {
+      const seat = readSeat(item.seat);
+      seats.set(item.seat, seatLive(seat) ? seat : null);
+    }
+    const seat = seats.get(item.seat);
+    if (!seat) return "hold";
+    if (item.notified?.includes(seat.session)) return null;
+    return { to: seat.session, by: seat.by };
+  }
   try {
     const s = readStream(item.stream);
     if (!s || codexStream(s)) return null;
@@ -261,24 +450,30 @@ function queueRecipient(item) {
 
 // Is an escalation key already resolved (its ack is resolved)? Dropped from the queue before flush.
 function queueItemResolved(item) {
+  if (item.seat && ticketResolved(item.key, item.seat)) return true;
   try {
     const lines = readAckLines(item.stream);
     return lines.some((l) => l.key === item.key && l.resolved);
   } catch { return false; }
 }
 
-// Group queue items by recipient, dropping resolved items and those without a recipient.
-function groupByRecipient(items) {
-  const groups = new Map();
+// Keep seat batches separate from holder digests, even for the same recipient.
+function groupByRecipient(items, kept, scope) {
+  const groups = new Map(), seats = new Map();
   for (const it of items) {
-    if (queueItemResolved(it)) continue;
-    const rc = queueRecipient(it);
+    if ((scope === "seats" && !it.seat) || (scope === "holders" && it.seat)) {
+      kept.add(it);
+      continue;
+    }
+    if (!it.check && queueItemResolved(it)) continue;
+    const rc = queueRecipient(it, seats);
+    if (rc === "hold") { kept.add(it); continue; }
     if (!rc) continue;
-    let g = groups.get(rc.to);
-    if (!g) { g = { by: rc.by, items: [] }; groups.set(rc.to, g); }
-    g.items.push(it);
+    const id = it.seat ?? rc.to;
+    if (!groups.has(id)) groups.set(id, { ...rc, seat: it.seat, items: [] });
+    groups.get(id).items.push(it);
   }
-  return groups;
+  return groups.values();
 }
 
 // Digest body for one recipient: one line per item plus its exact resolve command. `by` is
@@ -292,40 +487,46 @@ function digestBody(items, by) {
 }
 
 // Flush the digest queue: one mail per recipient whose oldest item is at least ORCH_DIGEST_MIN
-// old (0 = every tick). `forceAll` (daemon's first tick) flushes every group regardless of age.
+// old (0 = every tick). The daemon's first tick forces holder groups only.
 // Items resolved before the flush are dropped. The queue is rewritten atomically after each
 // successful send; a failed send keeps its items for the next tick.
 // At-least-once: a crash between send and rewrite re-sends that digest once (accepted — documented).
 export function flushDigestQueue(forceAll = false) {
-  if (!digestEnabled) return; // only the daemon flushes (EGM F)
+  if (digestEnabled) flushQueue(forceAll, "all");
+}
+
+function flushQueue(forceAll, scope) {
   const items = readDigestQueue();
-  const groups = groupByRecipient(items);
-  if (groups.size === 0) {
-    if (items.length) writeDigestQueue([]); // every queued item was resolved or lost its holder
-    return;
-  }
-  const now = nowMs();
-  const min = digestMin();
-  const kept = [];
-  for (const [to, g] of groups) {
-    const oldest = Math.min(...g.items.map((it) => it.at));
-    const ageMin = (now - oldest) / 60000;
-    const ready = forceAll || min === 0 || ageMin >= min;
-    if (!ready) { kept.push(...g.items); continue; }
+  const pending = scope === "holders" ? items : limitSeats(items);
+  const kept = new Set();
+  for (const { to, by, seat, items: batch } of groupByRecipient(pending, kept, scope)) {
+    const oldest = Math.min(...batch.filter(it => it.class !== "now").map(it => it.at));
+    const ready = (!seat && forceAll) || !digestMin() || nowMs() - oldest >= digestMin() * 60000;
+    const due = batch.filter(it => ready || it.class === "now");
+    if (!ready) for (const it of batch) if (it.class !== "now") kept.add(it);
+    if (!due.length) continue;
     if (DAEMON_DRY()) {
-      // EGM J: a rehearsal writes no queue file and sends nothing — it says what it would send.
-      console.log(`daemon: DRY would send digest to ${to} (${g.items.length} items)`);
+      console.log(`daemon: DRY would send digest to ${to} (${due.length} items)`);
       continue;
     }
-    const subject = `desk: digest — ${g.items.length} escalation(s) on ${[...new Set(g.items.map((it) => it.stream))].join(", ")}`;
-    const body = `${g.items.length} queued desk escalation(s) for ${to}:\n${digestBody(g.items, g.by)}`;
-    if (sendDeskMail(to, subject, body)) {
-      // sent: do not keep (rewritten below without them)
+    let subject, body;
+    if (seat) {
+      due.sort((a,b) => (b.class === "now") - (a.class === "now"));
+      subject = `desk: ${due.length} items for ${path.basename(seat)}`;
+      body = due.slice(0, 20).map(seatLine).join("\n");
+      if (due.length > 20) body += `\n+${due.length - 20} more (desk.mjs seat show)`;
     } else {
-      kept.push(...g.items); // failed send: keep for the next tick
+      subject = `desk: digest — ${due.length} escalation(s) on ${[...new Set(due.map(it => it.stream))].join(", ")}`;
+      body = `${due.length} queued desk escalation(s) for ${to}:\n${digestBody(due, by)}`;
+    }
+    if (!sendDeskMail(to, subject, body)) {
+      for (const it of due) kept.add(it);
+    } else if (seat) {
+      console.log(`daemon: seat mail sent to ${to} for ${seat} (${due.length} due)`);
+      for (const it of due.slice(20)) kept.add(it);
     }
   }
-  writeDigestQueue(kept);
+  removeDigest(items.filter(it => !kept.has(it)));
 }
 
 // Collect this recipient's pending digest items (and their `Also pending:` body lines) from
@@ -336,6 +537,7 @@ export function flushDigestQueue(forceAll = false) {
 function pendingDigestItems(recipient, items) {
   const mine = [], rest = [];
   for (const it of items) {
+    if (it.seat) { rest.push(it); continue; }
     if (queueItemResolved(it)) continue; // resolved before the flush: dropped, not mailed
     const rc = queueRecipient(it);
     if (rc && rc.to === recipient) mine.push({ it, by: rc.by });
@@ -555,10 +757,11 @@ function notifyHeldSession(stream, key, reason, cls = mailClass(reason), out = {
   // mailing at once instead of throwing out of dpage/notifyHeldSession (EGM #3).
   if (cls === "digest" && digestEnabled) {
     try {
-      const items = readDigestQueue();
-      items.push({ at: nowMs(), stream, key, reason, parent: false });
-      if (parent && parent !== toSession) items.push({ at: nowMs(), stream, key, reason, parent: true });
-      writeDigestQueue(items);
+      mutateDigest(items => {
+        items.push({ at: nowMs(), stream, key, reason, parent: false });
+        if (parent && parent !== toSession) items.push({ at: nowMs(), stream, key, reason, parent: true });
+        return items;
+      });
       out.queued = true; // only once the write landed: a throw below falls back to mailing at once
       return true;
     } catch (e) {
@@ -596,11 +799,11 @@ function notifyHeldSession(stream, key, reason, cls = mailClass(reason), out = {
     // creates a spurious queue file.
     const drainedAny = child.mine.length > 0 || parentP.mine.length > 0;
     if (drainedAny && (mailed || parentMailed)) {
-      let keep = parentP.rest;
-      if (!mailed) keep.push(...child.mine.map(({ it }) => it));
-      if (!parentMailed) keep.push(...parentP.mine.map(({ it }) => it));
-      writeDigestQueue(keep);
+      if (mailed) removeDigest(child.mine.map(({ it }) => it));
+      if (parentMailed) removeDigest(parentP.mine.map(({ it }) => it));
     }
+    if (mailed) out.notified?.push(toSession);
+    if (parentMailed) out.notified?.push(parent);
     return mailed || parentMailed;
   }
   const mailed = sendDeskMail(toSession, childSubject, body);
@@ -848,6 +1051,36 @@ async function takeLock(interval, takeover, by, extra) {
   return { code: 2, msg: "desk-watch: cannot take the lock" };
 }
 
+// desk-check is the only substitute flusher. A stuck but still running daemon
+// may be mid-send, so leave its lock alone and only append or mail the page.
+function pageDeskCheck(text) {
+  console.error("desk-check: desktop notice skipped (seat routing)");
+  const seat = froodSeat();
+  const item = { seat, stream: "desk-check", key: "watch", reason: text, check: true, class: "now", at: nowMs() };
+  const holder = readSeat(seat);
+  if (!DAEMON_DRY() && seatLive(holder) && sendDeskMail(holder.session, "desk: " + text, seatLine(item))) {
+    removeDigest(readDigestQueue().filter(it => it.stream === "desk-check" && it.seat === seat));
+    console.error(`desk-check: seat mail sent to ${holder.session}`);
+  } else mutateDigest(items => limitSeats([...items, item]));
+}
+
+export async function checkSeatPages(text) {
+  if (watchInfo().state === "live") return;
+  const owner = readOwner();
+  if (owner && runIsLive(owner)) {
+    if (text) pageDeskCheck(text);
+    return;
+  }
+  const got = await takeLock(DEFAULT_INTERVAL_S, false, null, { kind: "desk-check", session: null });
+  if (!got.token) return;
+  try {
+    if (text) pageDeskCheck(text);
+    flushQueue(false, "seats");
+  } finally {
+    if (readOwner()?.token === got.token) fs.rmSync(lockPath(), { recursive: true, force: true });
+  }
+}
+
 // ---------------------------------------------------------------- watch
 
 const BY = new Set(["cc", "oc"]);
@@ -860,7 +1093,8 @@ const usage = () =>
   "       desk.mjs merge-check <stream> <worker-run>\n" +
   "       desk.mjs enqueue <ticket-id> --stream <name> [--repo <path>] [--role worker|worker-strong] [--merge train|ff] [--notify <session>]\n" +
   "       desk.mjs dequeue <ticket-id>\n" +
-  "       desk.mjs queue [--json]";
+  "       desk.mjs queue [--json]\n" +
+  "       desk.mjs seat claim|heartbeat|release --session <id> [--repo <dir>] [--parent <id>] [--force] | seat show [--repo <dir>] [--json]";
 
 async function cmdWatch(opts) {
   if (!opts.events) {
@@ -1752,21 +1986,19 @@ export function dpage(stream, key, reason) {
   // is queued for the daemon to flush instead of mailed now; `queued` counts as mailed (EGM G).
   // `merge-needs-board` (a verdict escalation) mails only the stream's current held_session: one
   // recipient, not the holder plus its nested parent.
-  const info = { singleRecipient: String(reason ?? "").startsWith("merge-needs-board") };
+  const info = { notified: [], singleRecipient: String(reason ?? "").startsWith("merge-needs-board") };
   const mailed = notifyHeldSession(stream, key, reason, mailClass(reason), info);
-  // The one desktop path: a stream nobody live is working (unheld, or its holder gone quiet) gets the
-  // once-per-stream notice with a "Resolve in new session" action. A live holder keeps peer-mail only.
-  // A stream whose idle child still has a live nested parent wakes the parent instead of the owner.
-  // The orphan branch runs first: an orphaned stream still pages at once even when its escalation
-  // was queued (EGM E).
+  // A queued holder digest may be dropped if the stream is orphaned at flush.
+  // Route that escalation through the parent or seat as well.
   if (streamOrphaned(stream).orphaned) {
-    pageOrphanOrParent(stream);
+    pageOrphanOrParent(stream, { key, notified: info.notified });
     return;
   }
   if (info.queued) return; // no desktop notice and no "left for holder" for a queued item (EGM G)
   // A missing, done or parked stream has no session to resume (/frood-next refuses it): plain page, no action.
   const cur = readStream(stream);
   if (!cur || cur.status === "done" || cur.status === "parked") {
+    if (!desktopEnabled()) queueSeat(stream, [{ key, reason }], { key, notified: info.notified });
     notifyDesktop(text);
     return;
   }
@@ -1794,7 +2026,14 @@ export function notifyRefusedUnderTmp() {
 }
 
 // A plain critical notice (no action) for an escalation no session can resume. dpage's ledger makes it once per key.
+let tickDesktop;
+const desktopEnabled = () => tickDesktop ?? desktopNotify();
+
 function notifyDesktop(text) {
+  if (!desktopEnabled()) {
+    console.log("daemon: desktop notice skipped (seat routing)");
+    return;
+  }
   if (process.env.ORCH_NO_NOTIFY === "1" || DAEMON_DRY()) return;
   if (notifyRefusedUnderTmp()) {
     console.log(`daemon: notify-send refused (ORCH_HOME under tmp): ${text}`);
@@ -1821,7 +2060,7 @@ const parentLedgerKey = (name, s) => `parent:${name}:${s?.held_at ?? "unheld"}`;
  *  with the open keys and each key's `desk.mjs resolve` command. The entry is written only after a
  *  successful send; a failed send falls through to orphanPage (the owner is paged). A dry run sends
  *  nothing and writes no ledger, logging once per process instead. */
-export function pageOrphanOrParent(stream) {
+export function pageOrphanOrParent(stream, fresh) {
   if (codexStream(readStream(stream))) return false;
   let isOrphaned = false;
   try {
@@ -1842,7 +2081,7 @@ export function pageOrphanOrParent(stream) {
     try {
       state = readDaemonState();
     } catch {
-      return orphanPage(stream);
+      return orphanPage(stream, fresh);
     }
     let cur = null;
     try {
@@ -1862,18 +2101,18 @@ export function pageOrphanOrParent(stream) {
     const body =
       `child session idle with ${keys.length} open escalation(s) on stream ${stream}:\n` +
       keys.map((k) => `  ${k}: node ${SELF_BIN} resolve ${stream} ${k} --note "<what you did>"`).join("\n");
-    if (!sendDeskMail(parent.id, subject, body)) return orphanPage(stream);
+    if (!sendDeskMail(parent.id, subject, body)) return orphanPage(stream, fresh);
     state.orphaned.push(id);
     writeDaemonState(state);
     return true;
   }
-  return orphanPage(stream);
+  return orphanPage(stream, fresh);
 }
 
 // Page the owner once per stream per claim about an orphaned stream. The ledger (`orphaned` in state.json, key
 // `orphan:<stream>:<held_at|unheld>`) means N escalations on one dead stream page once and a new claim re-arms it.
 // Dry-run and ORCH_NO_NOTIFY log instead of spawning; a dry run writes no ledger entry. Returns true when it paged.
-function orphanPage(stream) {
+function orphanPage(stream, fresh) {
   try {
     // One filtered count for the whole page path: openEscalations drops escalations whose board ticket is
     // closed or shipped. A stream that lost its last open escalation between streamOrphaned's check and
@@ -1883,7 +2122,10 @@ function orphanPage(stream) {
     if (!escalations.length) return false;
     const state = readDaemonState();
     const id = orphanLedgerKey(stream);
-    if (state.orphaned.includes(id)) return false;
+    const alreadyPaged = state.orphaned.includes(id);
+    // The ledger suppresses repeat sweeps. New dpage keys still need their own queue rows.
+    const desktop = desktopEnabled();
+    if (alreadyPaged && (!fresh || desktop)) return false;
     if (DAEMON_DRY()) {
       if (!dryOrphanLogged.has(id)) {
         dryOrphanLogged.add(id);
@@ -1891,8 +2133,14 @@ function orphanPage(stream) {
       }
       return false;
     }
+    if (!desktop) {
+      queueSeat(stream, alreadyPaged ? escalations.filter(e => e.key === fresh.key) : escalations, fresh);
+      console.log("daemon: desktop notice skipped (seat routing)");
+      if (alreadyPaged) return false;
+    }
     state.orphaned.push(id);
     writeDaemonState(state);
+    if (!desktop) return true;
     if (process.env.ORCH_NO_NOTIFY === "1") {
       console.log(`daemon: orphaned stream ${stream} (notify suppressed)`);
       return true;
@@ -1913,9 +2161,8 @@ function orphanPage(stream) {
       // Digest-class mail is queued like any other desk digest (EGM F): one item per open escalation,
       // and a queued mail counts as mailed — no desktop notice follows.
       if (cls === "digest" && digestIsEnabled()) {
-        const items = readDigestQueue();
-        for (const e of escalations) items.push({ at: nowMs(), stream, key: e.key, reason: e.reason, parent: false, watcher: owner.session });
-        writeDigestQueue(items);
+        mutateDigest(items => items.concat(escalations.map(e =>
+          ({ at: nowMs(), stream, key: e.key, reason: e.reason, parent: false, watcher: owner.session }))));
         console.log(`daemon: orphaned stream ${stream}: queued desk watcher digest ${owner.session}`);
         return true;
       }
@@ -2510,9 +2757,11 @@ function eligibleTrainTickets({ repo, board, adapter }, state, ctx) {
   return tickets;
 }
 
-function trainPage(text) {
+function trainPage(repo, text) {
   console.log(text);
-  notifyDesktop(text);
+  if (desktopEnabled()) return notifyDesktop(text);
+  const key = crypto.createHash("sha1").update(text).digest("hex").slice(0, 12);
+  seatNotice({ at: nowMs(), stream: "auto-train", key, reason: text, seat: repoKey(repo), class: "now", check: true, full: true });
 }
 
 function startTrain({ repo, slug }, tickets) {
@@ -2564,7 +2813,7 @@ function finishTrain({ slug, repo }, claim) {
         const state = readDaemonState();
         state.autoTrain[slug].stuck = true;
         writeDaemonState(state);
-        trainPage("auto-train-stuck " + unit);
+        trainPage(repo, "auto-train-stuck " + unit);
       }
       return;
     }
@@ -2604,7 +2853,7 @@ function finishTrain({ slug, repo }, claim) {
     if (rc !== 3 && !landed.has(id) && attempts === 2) pages.push(`auto-train-gave-up ${id} ${sha} ${rc}`);
   }
   writeDaemonState(state);
-  for (const page of pages) trainPage(page);
+  for (const page of pages) trainPage(repo, page);
   for (const t of tickets) {
     if (landed.has(t.id)) {
       try { recordTrainLanding(repo, t); } catch (e) { console.error(unit, t.id, e.message); }
@@ -2654,7 +2903,12 @@ export function sweepRepage() {
     const owner = board.assignment?.owner || stream;
     const text = `${reason.split(" ")[0]} ${slug} reviewed ${sha} — board.mjs signoff ${slug} --by human --owner ${owner}`;
     const count = (prev?.count ?? 0) + 1;
-    if (!notifyHeldSession(stream, key, text, "now", {}, { repage: count }) || streamOrphaned(stream).orphaned) notifyDesktop(text);
+    const out = { notified: [] };
+    if (!notifyHeldSession(stream, key, text, "now", out, { repage: count }) || streamOrphaned(stream).orphaned) {
+      if (desktopEnabled()) notifyDesktop(text);
+      else seatNotice({ at: nowMs(), stream, key, reason: text, seat: repoKey(s?.repo || repo), class: "now",
+        notified: out.notified, full: true });
+    }
     state.repage[id] = { count, last_paged_at: nowMs() };
     writeDaemonState(state);
   }
@@ -5075,6 +5329,7 @@ export async function driveOnce(ctx, opts = {}) {
   const lines = [];
   poll({ by: opts.by, interval: opts.interval ?? DEFAULT_INTERVAL_S, lastPoll: ctx.lastPoll ?? null, printed: ctx.printed ?? new Set(), out: (l) => lines.push(l), err: () => {} });
   ctx.lastPoll = Date.now();
+  tickDesktop = desktopNotify();
   try {
     for (const line of lines) {
       const m = /^EVENT (\S+) (\S+) (\S+)/.exec(line);
@@ -5093,9 +5348,10 @@ export async function driveOnce(ctx, opts = {}) {
     try { sweepForeignErrors(opts.by); } catch {}
     return handled;
   } finally {
-    if (digestEnabled) {
-      try { flushDigestQueue(); } catch {} // a throwing handler must not skip the flush
+    if (digestEnabled && (!opts.token || readOwner()?.token === opts.token)) {
+      try { flushDigestQueue(opts.firstTick); } catch (e) { console.error("daemon: digest flush failed", e.message); }
     }
+    tickDesktop = undefined;
     writeStatus(); // status.json: daemon-written once per tick, never throws out of the tick
   }
 }
@@ -5145,23 +5401,20 @@ async function daemonRun(by, interval, token) {
     if (!owner || owner.token !== token) return 0; // fenced: someone else owns the lock now
     writeOwner(token, nowMs(), by, { kind: "daemon", session: null, log: daemonLogFile() });
     try {
-      await driveOnce(ctx, { by, interval });
+      await driveOnce(ctx, { by, interval, firstTick, token });
     } catch (e) {
       console.error(`daemon: poll failed: ${e.message}`);
     }
-    // The daemon flushes its whole queue regardless of age on its first tick after start.
-    if (firstTick) {
-      firstTick = false;
-      try { flushDigestQueue(true); } catch {}
-    }
+    firstTick = false;
     for (let i = 0; i < interval * 2 && !stopping; i++) await asleep(500);
     if (stopping) break;
   }
   try {
-    if (readOwner()?.token === token) fs.rmSync(lockPath(), { recursive: true, force: true });
+    if (readOwner()?.token === token) {
+      try { flushQueue(false, "holders"); } catch {}
+      if (readOwner()?.token === token) fs.rmSync(lockPath(), { recursive: true, force: true });
+    }
   } catch {}
-  // Best-effort flush on SIGTERM / `daemon stop` before exit.
-  try { flushDigestQueue(); } catch {}
   setDigestEnabled(false);
   return 0;
 }
@@ -5478,6 +5731,11 @@ function parse(argv, { allowArgs = false, cmd = null } = {}) {
     else if (allowArgs && k === "--findings") opts.findings = argv[++i];
     else if (allowArgs && cmd === "resolve" && k === "--note") opts.note = argv[++i];
     else if (cmd === "enqueue" && k === "--stream") opts.stream = argv[++i];
+    else if (cmd === "seat" && k === "--force") opts.force = true;
+    else if (cmd === "seat" && ["--repo", "--session", "--parent"].includes(k)) {
+      if (!argv[i+1] || argv[i+1].startsWith("--")) throw Error("missing value for " + k);
+      opts[k.slice(2)] = argv[++i];
+    }
     else if (cmd === "enqueue" && k === "--repo") opts.repo = argv[++i];
     else if (cmd === "enqueue" && k === "--role") opts.role = argv[++i];
     else if (cmd === "enqueue" && k === "--notify") opts.notify = argv[++i];
@@ -5502,7 +5760,8 @@ export async function main(argv) {
   const allowArgs = cmd === "step" || cmd === "resolve" || cmd === "verdict" || cmd === "merge-check" || cmd === "daemon" || cmd === "enqueue" || cmd === "dequeue" || cmd === "queue";
   let opts;
   try {
-    opts = parse(rest, { allowArgs, cmd });
+    opts = parse(rest, { allowArgs: allowArgs || cmd === "seat", cmd });
+    if (cmd === "seat") return cmdSeat(opts);
   } catch (e) {
     console.error(`desk: ${e.message}`);
     return 2;

@@ -92,6 +92,18 @@ test("one live claim batches two tickets, stuck and missing rc page once", t => 
   assert.equal(calls().length, 1);
 });
 
+test("with desktop notices off, train pages wait for the repo seat", t => {
+  const { home, repo, run, advance } = fixture(t);
+  process.env.ORCH_DESKTOP_NOTIFY = "0";
+  run(1);
+  advance();
+  run(1);
+  const queued = fs.readFileSync(path.join(home, ".config", "orchestrator", "desk-daemon", "digest-queue.jsonl"), "utf8")
+    .trim().split("\n").map(JSON.parse);
+  assert.deepEqual(queued.map(it => it.reason.split(" ")[0]), ["auto-train-red", "auto-train-gave-up"]);
+  assert.ok(queued.every(it => it.seat === fs.realpathSync(repo) && it.class === "now"));
+});
+
 test("opt in, global and local switches, cap, branch, tracked changes and verify gate", async t => {
   const { adapter, board, write, git, repo, calls, logs } = fixture(t);
   adapter(undefined);

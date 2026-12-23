@@ -17,6 +17,8 @@ revisions. The daemon defers failed verifications for one minute per signed revi
 starting checks after two seconds per pass, allowing the current check its 30-second timeout.
 Investigate any push failure before resuming. Only the owner can handle a public-guard
 block at a terminal. An active unit older than two hours pages once and keeps its claim.
+Train pages, and sign-off reminders that reach no holder or sit on an orphaned stream, wait for the repo's
+orchestrator seat. They are desktop notices only when `desk_desktop_notify` is on.
 
 Open owner-signoff and senior requests get up to four reminders at intervals of
 `ORCH_SIGNOFF_REPAGE_H` hours (default 3). A resolved ack, newer live signoff, or ready,
@@ -70,7 +72,7 @@ tabs by hand.
 | Orchestrate | `/frood-orchestrator`, `/frood-gauntlet` | Discuss, write a plan, then run each module: worker, critic loop, optional senior, board, train. |
 | Tickets | `/frood-ticket`, `bin/board.mjs` | A Mandate plus a board ticket plus a plan stream, so another session can pick it up with `/frood-next`. |
 | Streams | `/frood-next`, `/frood-handback`, `bin/handoff.mjs` | A stream is leased to a harness. Handoffs survive `/clear`. Streams are repo-scoped by default (`repo_scoped_streams`). |
-| Desk | `/frood-desk`, `bin/desk.mjs`, `ops/systemd/` | One watcher follows every stream: wakes holders, relays verdicts, merges signed-off tickets, pages the owner for escalations. |
+| Desk | `/frood-desk`, `bin/desk.mjs`, `ops/systemd/` | One watcher follows every stream: wakes holders, relays verdicts, merges signed-off tickets, routes orphan escalations to the repo seat. |
 | Gates | `bin/verdict-gate.mjs`, `bin/scope-check.mjs`, `bin/merged-gate.mjs` | Mechanical verdicts, blast-radius scope checks, merged-tree gate before a push. |
 | Train | `bin/train-batch.mjs` | Ship every ready ticket with one suite run (scratch merge, serial fallback on red). |
 | Routing | `rules/01-orchestrator-models.md`, `bin/router-health.mjs`, `bin/pool-health.mjs` | Role agents pin their models. Health probes pick the first healthy agent per role and skip models that are down. |
@@ -300,6 +302,21 @@ A stream is leased to a harness (`cc` or `oc`), not to a session: `/frood-next <
 the other harness holds it, `/frood-next` asks the owner and takes it over only on a yes; the other side's `write`, `note`
 and the `/frood-orchestrator` lease guard then refuse it. `/frood-handback <n>` writes the handoff, stops this harness's desk
 watcher and releases the stream to the other harness, which picks it up with `/frood-next <n>`.
+
+### Repo desk seat
+
+The top-level orchestrator is the interface for desk notices. The owner chose to let even urgent
+items wait when no session is available. Holder and nested-parent mail still go directly to them.
+Use `node orchestrator/bin/desk.mjs seat claim --session <peer-mail-id> [--repo <dir>]`
+from a top-level session. Linked worktrees share the main checkout's seat. Use `seat heartbeat`
+and `seat release` with the same flags. A live holder blocks takeover unless you use `--force`.
+Activity in peer-mail, OpenCode or a heartbeat keeps a seat live for `ORCH_SEAT_LIVE_MIN` (120 by default).
+
+`seat show [--repo <dir>] [--json]` lists the holder and unsent items. The daemon batches up to
+20 per tick, urgent first. Digests wait for `ORCH_DIGEST_MIN`. The queue keeps 200 per repo,
+evicting oldest digests first, and expires entries after seven days. Read delivered mail in the
+session inbox. To restore watcher and desktop paging use `settings.mjs set desk_desktop_notify true`
+or `ORCH_DESKTOP_NOTIFY=1`.
 
 The two harnesses legitimately differ in three places:
 
