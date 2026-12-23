@@ -1,5 +1,29 @@
 # orchestrator
 
+## Desk train and sign-off reminders
+
+The daemon starts a detached user service for verified ready tickets only on its own clean base
+checkout with `"auto_train": true` in `.opencode/board/adapter.json`. It checks the train cap
+and batches eligible tickets once per pass. Logs and exit codes live under
+`$ORCH_HOME/.config/orchestrator/desk-daemon/autotrain/` (default home directory).
+Use `node orchestrator/bin/desk.mjs daemon status` to check the unit or stop reason.
+Use `daemon auto-train --pause <repo>` to prevent new starts and `--resume <repo>` to clear
+a pause or failure after investigation. The repo can be the checkout path or its directory name.
+`ORCH_AUTO_TRAIN=0` disables the entire sweep, including reconciliation.
+
+Refusals observe the same backoff without costing an attempt. Each signed revision gets two counted attempts, separated by
+`ORCH_AUTO_TRAIN_BACKOFF_H` hours (default 1). The batch's failed.json still excludes red
+revisions. The daemon defers failed verifications for one minute per signed revision. It stops
+starting checks after two seconds per pass, allowing the current check its 30-second timeout.
+Investigate any push failure before resuming. Only the owner can handle a public-guard
+block at a terminal. An active unit older than two hours pages once and keeps its claim.
+Train pages, and sign-off reminders that reach no holder or sit on an orphaned stream, wait for the repo's
+orchestrator seat. They are desktop notices only when `desk_desktop_notify` is on.
+
+Open owner-signoff and senior requests get up to four reminders at intervals of
+`ORCH_SIGNOFF_REPAGE_H` hours (default 3). A resolved ack, newer live signoff, or ready,
+shipped or closed ticket ends reminders.
+
 One versioned source for the cross-harness orchestrator (Claude Code + OpenCode) on this machine: slash
 commands, the routing rule, role agents, board and worker scripts, session hooks, and the installer that
 renders them into each harness's config directory. It lives at `orchestrator/` in the Frood repo; edit there,

@@ -133,6 +133,7 @@ const restoreEnv = (saved) => {
 
 test("mailClass: digest allow-list (EGM B)", () => {
   const digest = [
+    "hold-stalled t1 behind t2 (no event for 6 h)", "ESCALATE queued 8 h, still held",
     "ESCALATE worker-timeout /x/out.md", "ESCALATE worker-error /x/out.md",
     "ESCALATE worker-unknown /x/out.md", "ESCALATE worker-timeout /x/out.md",
     "ESCALATE run-dead /x/out.md", "ESCALATE board-round /x/out.md",
@@ -148,6 +149,7 @@ test("mailClass: digest allow-list (EGM B)", () => {
   ];
   for (const r of digest) assert.equal(mailClass(r), "digest", r);
   const now = [
+    "queued-extra t1", "hold-stalled-extra t1",
     "ESCALATE question /x/out.md", "ESCALATE senior /x/findings.md",
     "ESCALATE owner-signoff /x/findings.md", "ESCALATE rounds-exhausted /x/out.md",
     "ESCALATE worktree-escape /x/out.md", "ESCALATE unreviewed-merge t9",
@@ -162,6 +164,48 @@ test("mailClass: digest allow-list (EGM B)", () => {
   ];
   for (const r of now) assert.equal(mailClass(r), "now", r);
 });
+
+for (const reason of ["hold-stalled t1 behind b1 (no event for 6 h)", "queued 8 h, still held after 7 tries: HELD t1 egm is pending"]) {
+  test(`orphan digest delivers ${reason.split(" ")[0]} to the desk watcher exactly once`, () => {
+    const h = home();
+    mkStream(h, "unheld", null, null);
+    mkMailbox(h);
+    const lock = path.join(h, ".config", "orchestrator", "desk-watch.lock");
+    fs.mkdirSync(lock);
+    fs.writeFileSync(path.join(lock, "owner"), JSON.stringify({
+      pid: process.pid, session: "ses_watcher", by: "oc", at: new Date().toISOString(),
+    }));
+    const saved = { ...process.env };
+    try {
+      delete process.env.ORCH_NO_NOTIFY;
+      delete process.env.ORCH_TEST_ALLOW_NOTIFY;
+      process.env.ORCH_DESKTOP_NOTIFY = "1"; // the desk-watcher fallback is opt-in
+      process.env.ORCH_DIGEST_MIN = "15";
+      setDigestEnabled(true);
+      const now = Date.now();
+      const key = reason.startsWith("queued") ? "queue-t1-100" : "queue-t1-100:hold-b1";
+      inHome(h, now, () => {
+        dpage("unheld", key, reason);
+        assert.equal(readQueue(h).length, 1);
+        flushDigestQueue();
+        assert.equal(allMail(mailboxPath(h)).length, 0);
+      });
+      inHome(h, now + 15 * 60000, () => {
+        flushDigestQueue();
+        dpage("unheld", key, reason);
+        flushDigestQueue(true);
+      });
+      const mail = mailTo(mailboxPath(h), "ses_watcher");
+      assert.equal(mail.length, 1);
+      assert.match(mail[0].subject, /^desk: digest/);
+      assert.ok(mail[0].body.includes(`unheld/${key}: ${reason}`));
+      assert.equal(readQueue(h).length, 0);
+    } finally {
+      setDigestEnabled(false);
+      restoreEnv(saved);
+    }
+  });
+}
 
 // ---------------------------------------------------------------- EGM I: ORCH_DIGEST_MIN parsing
 

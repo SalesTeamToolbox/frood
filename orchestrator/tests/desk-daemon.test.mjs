@@ -6,9 +6,10 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { driveOnce, handleEvent, pendingEscalations, sweepOrphans, sweepZombies, sweepForeignErrors } from "../bin/desk.mjs";
+import { decideStep, driveOnce, handleEvent, pendingEscalations, sweepOrphans, sweepZombies, sweepForeignErrors } from "../bin/desk.mjs";
 import { appendAck, appendEvent, orchRoot, pruneStream, readAckLines, readEvents, unhandled } from "../bin/handoff.mjs";
 import { processStart } from "../bin/proc-tree.mjs";
+import { sweepRepage, readDaemonState, writeStartQueue, notifyHeldSession } from "../bin/desk.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BIN = path.join(HERE, "..", "bin", "desk.mjs");
@@ -209,6 +210,52 @@ test("driveOnce: a finished critic run becomes a verdict and its run-done leaves
     else process.env.ORCH_NO_NOTIFY = saved.ORCH_NO_NOTIFY;
   }
 });
+
+for (const revision of [false, true]) {
+  test(`resume attachment: ${revision ? "revision" : "timeout"} uses only a working board owner`, () => {
+    const h = home();
+    const t = mkTicket(h, "t1", { repo: h });
+    const dir = path.dirname(t.report);
+    const tp = path.join(dir, "ticket.json");
+    const run = "t1/worker-r1";
+    const out = path.join(dir, "worker-r1.md");
+    const queued = evQ(run, out, tp, "worker-free");
+    const done = evDone(run, out, "worker-free", {
+      session: "ses_worker", ...(revision ? {} : { exit: "timeout", outcome: "timeout" }),
+    });
+    const verdict = { key: `verdict:${run}`, kind: "verdict", effective: "CHANGES_REQUESTED", findings: path.join(dir, "findings-r1.md") };
+    const events = new Map((revision ? [queued, done, verdict] : [queued, done]).map(e => [e.key, e]));
+    const key = revision ? verdict.key : done.key;
+    const resume = () => decideStep("m6a", key, events, []).action;
+    const plain = resume();
+    assert.match(plain, revision ? /^ACTION resume-worker .* --agent worker-free / : /^ACTION resume-worker .* --role worker /);
+    assert.doesNotMatch(plain, / --(ticket|owner)\b/);
+    const file = path.join(h, ".opencode", "board", "tickets", "t1.json");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const board = (stage, owner) => fs.writeFileSync(file, JSON.stringify({ stage, assignment: { owner }, rounds: [] }));
+    board("queued", "old-owner");
+    assert.equal(resume(), plain);
+    board("working", null);
+    assert.equal(resume(), plain);
+    for (const owner of ["desk owner", " ", "desk\nowner", "desk;echo", "$(echo owner)", "desk'owner", "--agent"]) {
+      board("working", owner);
+      assert.equal(resume(), "ESCALATE resume-unsupported-owner t1");
+    }
+    board("working", "desk-owner");
+    const action = resume();
+    assert.match(action, / --ticket t1 --owner desk-owner /);
+
+    // A refused attach writes queued then run-done before exiting 7, without a session.
+    const next = path.join(dir, "worker-r2.md");
+    const q = evQ("t1/worker-r2", next, tp, "worker-free");
+    const failure = evDone(q.run, next, q.agent, { exit: "error", outcome: "error", session: null });
+    events.set(q.key, q);
+    events.set(failure.key, failure);
+    const ack = { key, ticket: "t1", action };
+    assert.equal(decideStep("m6a", failure.key, events, [ack]).action, `ESCALATE resume-spawn-failed ${next}`);
+    assert.equal(decideStep("m6a", failure.key, events, []).action, `ESCALATE worker-error ${next}`);
+  });
+}
 
 test("driveOnce (dry): a timed-out worker-nvidia run resumes on a fresh out with the mandate prompt", async () => {
   const h = home();
@@ -1130,7 +1177,19 @@ test("nested: an idle holder with no parent still orphan-pages; a live holder st
   }
 });
 
-test("nested: a live-pid parent idle 3 h gets the parent mail and no orphan page", () => {
+// Exercise the default 24-hour window even when the invoking session disables
+// parent wakes. A zero window makes a just-written timestamp race the next ms.
+function defaultParentWakeWindow(t) {
+  const saved = process.env.PEER_WAKE_MAX_MIN;
+  delete process.env.PEER_WAKE_MAX_MIN;
+  t.after(() => {
+    if (saved === undefined) delete process.env.PEER_WAKE_MAX_MIN;
+    else process.env.PEER_WAKE_MAX_MIN = saved;
+  });
+}
+
+test("nested: a live-pid parent idle 3 h gets the parent mail and no orphan page", t => {
+  defaultParentWakeWindow(t);
   const h = home();
   nestedHeld(h, "m6a", { parent: "local_awake3" });
   const mailbox = path.join(h, ".local", "share", "opencode-peer-mail", "mailbox.db");
@@ -1156,7 +1215,8 @@ test("nested: a live-pid parent idle 3 h gets the parent mail and no orphan page
   }
 });
 
-test("nested: a parent idle 25 h (past the wake window) does not suppress the orphan page", () => {
+test("nested: a parent idle 25 h (past the wake window) does not suppress the orphan page", t => {
+  defaultParentWakeWindow(t);
   const h = home();
   const mailbox = path.join(h, ".local", "share", "opencode-peer-mail", "mailbox.db");
   const dir = path.join(h, ".claude", "sessions");
@@ -1181,7 +1241,8 @@ test("nested: a parent idle 25 h (past the wake window) does not suppress the or
   }
 });
 
-test("nested: a failed parent send falls through to the orphan page and writes no parent: entry", () => {
+test("nested: a failed parent send falls through to the orphan page and writes no parent: entry", t => {
+  defaultParentWakeWindow(t);
   const h = home();
   nestedHeld(h, "m6a", { parent: "ghost-parent" });
   // no mailbox at all: every send fails — but the parent still reads as live via its session file
@@ -1449,6 +1510,118 @@ const withDriver = (h, slug, driver) => {
   const tp = path.join(h, "reports", slug, "ticket.json");
   fs.writeFileSync(tp, JSON.stringify({ ...JSON.parse(fs.readFileSync(tp, "utf8")), driver }));
 };
+
+test("signoff reminders mail both holder and queue target, retaining the original resolve key", t => {
+  const h = home();
+  const saved = { ...process.env };
+  const env = { ORCH_SIGNOFF_REPAGE_H: "1", ORCH_NO_NOTIFY: "1", ORCH_DAEMON_DRY_RUN: "0",
+    FROOD_REPORTS_ROOT: path.join(h, "reports"), ORCH_NOW_MS: String(Date.now()) };
+  t.after(() => restoreEnv(saved, Object.keys(env)));
+  Object.assign(process.env, env);
+  inHome(h, () => {
+    const repo = mkBoardTicket(h, "task", { assignment: { owner: "team" } });
+    const mailbox = mkMailbox(h);
+    mkStream(h);
+    const stream = "m6a", key = "verdict:task/worker-r1", sha = "d".repeat(40);
+    fs.writeFileSync(path.join(sdir(h), stream + ".json"), JSON.stringify({
+      name: stream, repo, status: "active", held_by: "cc", held_session: "holder", held_at: at(), written_at: at(),
+    }));
+    appendEvent(stream, { kind: "verdict", key, reviewed_sha: sha });
+    const dir = path.join(h, ".config/orchestrator/desk-daemon");
+    fs.mkdirSync(dir, { recursive: true });
+    writeStartQueue({ schema: 1, rows: [{ stream, repo, ticket: "task", state: "started", notify: "observer" }] });
+    const reason = "senior /findings";
+    const start = +env.ORCH_NOW_MS;
+    fs.writeFileSync(path.join(dir, "escalations.jsonl"), JSON.stringify({
+      stream, key, reason, at: new Date(start).toISOString(),
+    }) + "\n");
+    notifyHeldSession(stream, key, reason, "now");
+    for (let i = 1; i <= 5; i++) {
+      process.env.ORCH_NOW_MS = String(start + i * 3600000 + 1);
+      sweepRepage();
+      sweepRepage();
+      for (const target of ["holder", "observer"]) {
+        const mail = mailTo(mailbox, target);
+        assert.equal(mail.length, 1 + Math.min(i, 4), target);
+        assert.ok(mail.at(-1).body.includes(sha));
+        assert.ok(mail.at(-1).body.includes("resolve m6a " + key + " --note"));
+      }
+    }
+  });
+});
+
+test("signoff re-pages bypass orphan dedupe, respect open tickets, interval and cap", t => {
+  const h = home();
+  const saved = { ...process.env };
+  t.after(() => restoreEnv(saved, ["ORCH_NOW_MS", "ORCH_SIGNOFF_REPAGE_H", "ORCH_NO_NOTIFY",
+    "ORCH_TEST_ALLOW_NOTIFY", "FROOD_REPORTS_ROOT", "ORCH_DAEMON_DRY_RUN", "ORCH_DESKTOP_NOTIFY"]));
+  Object.assign(process.env, { ORCH_DESKTOP_NOTIFY: "1", ORCH_SIGNOFF_REPAGE_H: "1", ORCH_NO_NOTIFY: "0", ORCH_TEST_ALLOW_NOTIFY: "0",
+    FROOD_REPORTS_ROOT: path.join(h, "reports"), ORCH_DAEMON_DRY_RUN: "0" });
+  const log = t.mock.method(console, "log", () => {});
+  inHome(h, () => {
+    const dir = path.join(h, ".config", "orchestrator", "desk-daemon");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify({ orphaned: ["m6a"] }));
+    mkStream(h);
+    const now = Date.now(), sha = "e".repeat(40);
+    const rows = ["open", "other", "resolved", "signed", "ready", "shipped", "senior"].map(slug => {
+      const repo = mkBoardTicket(h, slug, { assignment: { owner: "team" },
+        stage: ["ready", "shipped"].includes(slug) ? slug : "review",
+        signoffs: slug === "signed" ? [{ by: "human", at: new Date(now + 20).toISOString() }] : [] });
+      const run = slug + "/worker-r1", key = "verdict:" + run;
+      appendEvent("m6a", { kind: "queued", key: "run:" + run + ":queued", ticket: path.join(h, "reports", slug, "ticket.json") });
+      mkTicket(h, slug, { repo });
+      appendEvent("m6a", { kind: "verdict", key, reviewed_sha: sha });
+      if (slug === "resolved") appendAck("m6a", key, "done", { resolved: true });
+      return { stream: "m6a", key, at: new Date(now).toISOString(),
+        reason: slug === "other" ? "question" : slug === "senior" ? "senior" : "owner-signoff" };
+    });
+    const file = path.join(dir, "escalations.jsonl");
+    const original = rows.map(r => JSON.stringify(r)).join("\n") + "\n";
+    fs.writeFileSync(file, original);
+    for (let i = 0; i <= 5; i++) {
+      process.env.ORCH_NOW_MS = String(now + i * 3600000 + 1);
+      sweepRepage();
+      sweepRepage();
+      assert.equal(log.mock.callCount(), 2 * Math.min(i, 4));
+    }
+    assert.match(log.mock.calls[0].arguments[0], new RegExp(sha + " .*board.mjs signoff open --by human --owner team"));
+    assert.deepEqual(Object.values(readDaemonState().repage).map(r => r.count), [4, 4]);
+    assert.equal(fs.readFileSync(file, "utf8"), original);
+  });
+});
+test("with desktop notices off, an unreachable sign-off reminder waits for the repo seat in full", t => {
+  const h = home();
+  const saved = { ...process.env };
+  t.after(() => restoreEnv(saved, ["ORCH_NOW_MS", "ORCH_SIGNOFF_REPAGE_H", "FROOD_REPORTS_ROOT",
+    "ORCH_DAEMON_DRY_RUN", "ORCH_DESKTOP_NOTIFY"]));
+  Object.assign(process.env, { ORCH_SIGNOFF_REPAGE_H: "1", ORCH_DAEMON_DRY_RUN: "0", ORCH_DESKTOP_NOTIFY: "0",
+    FROOD_REPORTS_ROOT: path.join(h, "reports") });
+  t.mock.method(console, "log", () => {});
+  inHome(h, () => {
+    const dir = path.join(h, ".config", "orchestrator", "desk-daemon");
+    fs.mkdirSync(dir, { recursive: true });
+    mkStream(h);
+    const now = Date.now(), sha = "f".repeat(40), owner = "team-" + "o".repeat(80);
+    const repo = mkBoardTicket(h, "task", { assignment: { owner } });
+    mkTicket(h, "task", { repo });
+    const key = "verdict:task/worker-r1";
+    appendEvent("m6a", { kind: "queued", key: "run:task/worker-r1:queued", ticket: path.join(h, "reports", "task", "ticket.json") });
+    appendEvent("m6a", { kind: "verdict", key, reviewed_sha: sha });
+    fs.writeFileSync(path.join(dir, "escalations.jsonl"),
+      JSON.stringify({ stream: "m6a", key, reason: "owner-signoff", at: new Date(now).toISOString() }) + "\n");
+    const queue = () => fs.readFileSync(path.join(dir, "digest-queue.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+    for (let i = 1; i <= 2; i++) {
+      process.env.ORCH_NOW_MS = String(now + i * 3600000 + 1);
+      sweepRepage();
+      assert.equal(queue().length, 1, "the newest reminder replaces the unsent one");
+      assert.equal(queue()[0].at, now + i * 3600000 + 1);
+    }
+    assert.equal(queue()[0].full, true);
+    assert.ok(queue()[0].seat);
+    assert.match(queue()[0].reason, new RegExp(`${sha} .*board.mjs signoff task --by human --owner ${owner}$`));
+  });
+});
 const restoreEnv = (saved, keys) => {
   for (const k of keys) {
     if (saved[k] === undefined) delete process.env[k];

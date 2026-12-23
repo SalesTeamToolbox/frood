@@ -43,7 +43,7 @@ function mk() {
   const noBlast = path.join(root, "mandate-no-blast.md");
   fs.copyFileSync(path.join(FIX, "mandate-no-blast.md"), noBlast);
   // BOARD_GATE_TIMEOUT_MS: a stalled gate spawn fails in seconds instead of the production 20-minute cap.
-  return { root, repo, wt, mandate, noBlast, env: { ...process.env, ORCH_HOME: path.join(root, "orch-home"), BOARD_GATE_TIMEOUT_MS: "60000" } };
+  return { root, repo, wt, mandate, noBlast, env: { ...process.env, XDG_RUNTIME_DIR: root, ORCH_HOME: path.join(root, "orch-home"), BOARD_GATE_TIMEOUT_MS: "60000" } };
 }
 
 function board(c, ...args) {
@@ -2545,7 +2545,26 @@ test("18. watch: stale once stays working, twice blocks; a live pid is never blo
   assert.equal(board(c4, "watch", "--now", "not-a-time").status, 2, "--now must be an ISO timestamp");
 });
 
-test("sweep: a live worker whose ps start is within 3 s of started stays live; 10 s off is a missed sweep", () => {
+test("sweep: attach and watch share a Linux boot epoch across a clock step", { skip: process.platform !== "linux" }, () => {
+  const c = mk();
+  workingTicket(c, "sweep-boot");
+  const proc = c.env.ORCH_PROC_ROOT = path.join(c.root, "proc");
+  fs.mkdirSync(path.join(proc, "sys/kernel/random"), { recursive: true });
+  fs.writeFileSync(path.join(proc, "sys/kernel/random/boot_id"), "boot-a\n");
+  fs.mkdirSync(path.join(proc, String(process.pid)));
+  fs.writeFileSync(path.join(proc, String(process.pid), "stat"), `${process.pid} (worker) S ${"0 ".repeat(18)}0\n`);
+  fs.writeFileSync(path.join(proc, "stat"), "btime 1700000000\n");
+  const attached = board(c, "attach", "sweep-boot", "--owner", "s1", "--pid", String(process.pid), "--out", path.join(c.root, "worker.md"));
+  assert.equal(attached.status, 0, attached.stderr);
+  const worker = () => JSON.parse(bytes(ticketFile(c, "sweep-boot"))).assignment;
+  assert.equal(worker().worker.started, new Date(1700000000000).toISOString());
+  fs.writeFileSync(path.join(proc, "stat"), "btime 1700000010\n");
+  const watch = board(c, "watch", "--now", new Date(Date.now() + 120 * 60_000).toISOString());
+  assert.equal(watch.status, 0, watch.stderr);
+  assert.equal(worker().missed_sweeps, 0);
+});
+
+test("sweep: a live worker whose start is within 3 s of started stays live; 10 s off is a missed sweep", () => {
   const t0 = Date.now();
   const at = (min) => new Date(t0 + min * 60_000).toISOString();
   const c = mk();
@@ -2553,7 +2572,7 @@ test("sweep: a live worker whose ps start is within 3 s of started stays live; 1
   const out = path.join(c.root, "out", "worker-r1.md");
   assert.equal(board(c, "attach", "sweep-start", "--owner", "s1", "--pid", String(process.pid), "--out", out).status, 0);
   const started = JSON.parse(bytes(ticketFile(c, "sweep-start"))).assignment.worker.started;
-  assert.ok(started, "attach recorded this process's ps start time");
+  assert.ok(started, "attach recorded this process's start time");
 
   // (a) 1 s off: sameStart keeps the worker live, no missed sweep recorded
   editTicket(c, "sweep-start", (t) => { t.assignment.worker.started = new Date(Date.parse(started) + 1000).toISOString(); });

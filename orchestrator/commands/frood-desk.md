@@ -27,6 +27,13 @@ at each turn's start and with every desk or board step in that repo. Read seat m
 
 ## 1. Show the streams
 
+Check `node {{ORCH_REPO}}/bin/desk.mjs daemon status` for the automatic batch train.
+Only desk repos with `auto_train: true` opt in. Use `daemon auto-train --pause <repo>` to
+hold new batches and `daemon auto-train --resume <repo>` after investigating a stop.
+Never retry a public-guard block. Leave it to the owner at a terminal.
+Open owner-signoff and senior requests repeat at most four times, three hours apart by default.
+Train pages and unreachable reminders arrive as seat mail.
+
 `node {{ORCH_REPO}}/bin/desk.mjs status`
 
 Show it as is: a leading `watch ...` line naming the desk-watch lock owner (live or stale — a stale lock is

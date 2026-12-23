@@ -8,6 +8,7 @@
 //   node desk.mjs models
 //   node desk.mjs watch --events [--interval 30] [--once] [--takeover] [--until-event <sec>] [--by cc|oc]
 //   node desk.mjs daemon start [--interval 30] [--by cc|oc] [--takeover] | daemon _run (internal) [--wait-lock] | daemon stop | daemon status
+//   node desk.mjs daemon auto-train --pause <repo> | --resume <repo>
 //   node desk.mjs step <stream> <key> [--by cc|oc]
 //   node desk.mjs resolve <stream> <key> --note "<what you did>" [--by cc|oc]
 //   node desk.mjs verdict <stream> <run> --findings <path>
@@ -117,6 +118,8 @@ import { readCodexPace } from "./codex-pace.mjs";
 import { paceChain, readPace } from "./pace-read.mjs";
 import { statusLine as paceStatusLine } from "./cc-pace.mjs";
 import { activeRuns } from "./oc-worker.mjs";
+import { capStatus } from "./dispatch.mjs";
+import { baseBranch, failedPath, signedSha } from "./train-batch.mjs";
 import { ROUND_CAP, EXTEND_CAP, lapIndex, lapFloor, lapCounted, roundCap } from "./round-cap.mjs";
 
 import { orchDir } from "./usage.mjs";
@@ -175,6 +178,7 @@ export const digestIsEnabled = () => digestEnabled;
 // step2 <what>-failed. `mailClass` strips one leading `ESCALATE ` and matches the first token.
 const DIGEST_PREFIX = ["worker-", "critic-", "agent-"];
 const DIGEST_EXACT = new Set([
+  "hold-stalled", "queued",
   "run-dead", "board-round", "findings-hashed", "verdict-failed",
   "scope-findings-failed", "resume-unparseable", "resume-spawn-failed",
   "step-failed", "no-ticket", "no-session", "review-unlinked", "unknown-event",
@@ -385,11 +389,25 @@ function queueSeat(stream, escalations, fresh) {
 function seatLine(it) {
   const resolve = it.check ? "open a /frood-desk" :
     `node ${SELF_BIN} resolve ${it.stream} ${it.key} --note "<what you did>"`;
-  return `${it.stream}/${it.key}: ${String(it.reason).split("\n")[0].slice(0, 150)}\nResolve with: ${resolve}`;
+  // `full` keeps a page whose text carries a command the reader has to run.
+  return `${it.stream}/${it.key}: ${String(it.reason).split("\n")[0].slice(0, it.full ? 600 : 150)}\nResolve with: ${resolve}`;
+}
+
+// With desktop notices off (the default), auto-train pages and sign-off reminders wait for the repo's seat.
+// The newest text replaces an unsent row for the same (stream, key). Never throws: the callers have
+// already saved their once-only state and may have more to record.
+function seatNotice(item) {
+  try {
+    mutateDigest(items => limitSeats([...items.filter(it =>
+      it.seat !== item.seat || it.stream !== item.stream || it.key !== item.key), item]));
+  } catch (e) {
+    console.error("daemon: cannot queue seat notice:", item.reason, e.message);
+  }
 }
 
 // Resolve the recipient (+ `--by`) for a queue item at flush time, re-reading the stream file.
-// Returns { to, by } or null when the stream has no live holder (item is dropped).
+// Watcher notices have an explicit recipient. Holder and parent items follow the live lease.
+// "hold" keeps a seat item with no live seat; null drops the item.
 function queueRecipient(item, seats) {
   if (item.seat) {
     if (!seats.has(item.seat)) {
@@ -404,6 +422,12 @@ function queueRecipient(item, seats) {
   try {
     const s = readStream(item.stream);
     if (!s || codexStream(s)) return null;
+    // The orphan ledger already counted this notice as sent. Its destination is the
+    // watcher who owned the lock at enqueue, independent of the missing stream lease.
+    if (item.watcher !== undefined) {
+      if (typeof item.watcher !== "string" || !HELD_SESSION_RE.test(item.watcher)) return null;
+      return { to: item.watcher, by: s.held_by === "cc" ? "cc" : "oc" };
+    }
     // EGM H: an item whose stream has no live holder any more is dropped — the orphan path
     // pages the owner and the escalation is already in escalations.jsonl / `desk status`.
     if (streamOrphaned(item.stream).orphaned) return null;
@@ -453,8 +477,7 @@ function groupByRecipient(items, kept, scope) {
 }
 
 // Digest body for one recipient: one line per item plus its exact resolve command. `by` is
-// the recipient's harness (cc/oc) re-read at flush time; queue items store only {at, stream,
-// key, reason, parent} — nothing is persisted on them (EGM H).
+// the harness (cc/oc) re-read at flush time.
 function digestBody(items, by) {
   return items.map((it) => {
     const line = `${it.stream}/${it.key}: ${it.reason}`;
@@ -509,8 +532,8 @@ function flushQueue(forceAll, scope) {
 // Collect this recipient's pending digest items (and their `Also pending:` body lines) from
 // `items` without mutating the queue: resolved items and items belonging to another recipient
 // stay in `rest`; `mine` holds this recipient's items as {it, by} pairs. The caller decides when
-// to drop `mine` (only after its mail actually sends — EGM #2). Nothing is persisted on the
-// items themselves: queue items store only {at, stream, key, reason, parent} (EGM H).
+// to drop `mine` (only after its mail actually sends — EGM #2). Holder and parent
+// destinations are resolved at flush time. Only orphan notices store a watcher session.
 function pendingDigestItems(recipient, items) {
   const mine = [], rest = [];
   for (const it of items) {
@@ -671,26 +694,33 @@ function notifyHeldSession(stream, key, reason, cls = mailClass(reason), out = {
   // return value and `out` are exactly what the held path below produces (false for an unheld stream).
   try {
     const q = readStartQueue();
-    const targets = queueNotifyTargets(stream, key);
+    const targets = extra?.shippedRow ? [extra.shippedRow.notify] : queueNotifyTargets(stream, key);
     const held = s && typeof s.held_session === "string" && s.held_session ? s.held_session : null;
     const by = (s && s.held_by === "cc") ? "cc" : "oc";
     const subject = `desk: ${reason}`;
-    const body = `${reason}\n\nStream: ${stream}\nEvent: ${key}\nResolve with:\n  node ${SELF_BIN} step ${stream} ${key} --by ${by}\nAfter you handle it: node ${SELF_BIN} resolve ${stream} ${key} --note "<what you did>"\n`;
+    const body = extra?.shippedRow ? reason : `${reason}\n\nStream: ${stream}\nEvent: ${key}\nResolve with:\n  node ${SELF_BIN} step ${stream} ${key} --by ${by}\nAfter you handle it: node ${SELF_BIN} resolve ${stream} ${key} --note "<what you did>"\n`;
     let changed = false;
     for (const target of targets) {
       if (target === held) continue;
       let row = null;
-      const m = /^queue-(.+?)-(\d+)$/.exec(key);
-      if (m) {
+      const m = QUEUE_ROW_KEY.exec(key);
+      if (extra?.shippedRow) {
+        row = q.rows.find(r => r.repo === extra.shippedRow.repo && r.ticket === extra.shippedRow.ticket &&
+          r.enqueued_at === extra.shippedRow.enqueued_at && r.notify === target);
+      } else if (m) {
         row = q.rows.find((r) => r.ticket === m[1] && String(r.enqueued_at) === m[2]);
       } else {
         row = q.rows.find((r) => r.stream === stream && r.notify === target && (r.state === "starting" || r.state === "started"));
       }
       if (!row) continue;
       if (!Array.isArray(row.escalated)) row.escalated = [];
-      const ledgerKey = `notify:${target}:${stream}:${key}`;
+      // Keep the real escalation key in the message and resolve command. Only delivery
+      // dedupe distinguishes the four scheduled reminders from the initial page.
+      const prefix = extra?.repage ? `repage:${extra.repage}:` : "";
+      const ledgerKey = `${prefix}notify:${target}:${stream}:${key}`;
       if (row.escalated.includes(ledgerKey)) continue;
-      if (sendDeskMail(target, subject, body)) {
+      const notice = extra?.shippedRow && noticeAllowed(target);
+      if (sendDeskMail(target, notice ? "notice: " + subject : subject, body)) {
         row.escalated.push(ledgerKey);
         changed = true;
       }
@@ -1029,7 +1059,7 @@ function pageDeskCheck(text) {
   const item = { seat, stream: "desk-check", key: "watch", reason: text, check: true, class: "now", at: nowMs() };
   const holder = readSeat(seat);
   if (!DAEMON_DRY() && seatLive(holder) && sendDeskMail(holder.session, "desk: " + text, seatLine(item))) {
-    removeDigest(readDigestQueue().filter(it => it.check && it.seat === seat));
+    removeDigest(readDigestQueue().filter(it => it.stream === "desk-check" && it.seat === seat));
     console.error(`desk-check: seat mail sent to ${holder.session}`);
   } else mutateDigest(items => limitSeats([...items, item]));
 }
@@ -1602,6 +1632,7 @@ function cmdStatus(opts) {
       }
     }
   } catch {}
+  printTrainStatus();
   return 0;
 }
 
@@ -1650,8 +1681,7 @@ const START_LOCK_WAIT_MS = 5_000;
 const START_LOCK_POLL_MS = 50;
 // Cadence, timeout and staleness are read at use time so tests can move the clock with ORCH_* env.
 const startEveryS = () => { const n = Number(process.env.ORCH_START_EVERY_S); return Number.isFinite(n) && n > 0 ? n : 120; };
-// A HELD row backs off: the n-th consecutive hold waits startEveryS * 2^n, capped (default 4 h). Reaching the cap
-// escalates the row once (escalateRow), so a human sees it instead of it being retried forever at the queue head.
+// A HELD row backs off to the cap (default 4 h), then checks for stalled overlap blockers on each retry.
 const startBackoffCapS = () => { const n = Number(process.env.ORCH_START_BACKOFF_CAP_S); return Number.isFinite(n) && n > 0 ? n : 14400; };
 const startBackoffS = (fails) => Math.min(startBackoffCapS(), startEveryS() * 2 ** Math.min(fails, 30));
 const startTimeoutS = () => { const n = Number(process.env.ORCH_START_TIMEOUT_S); return Number.isFinite(n) && n > 0 ? n : 450; };
@@ -1731,12 +1761,12 @@ function activeRowFor(q, ticket) {
 
 // Row key for a row's own escalation: queue-<ticket>-<enqueued_at ms>.
 const rowEscalationKey = (row) => `queue-${row.ticket}-${row.enqueued_at}`;
+const QUEUE_ROW_KEY = /^queue-(.+?)-(\d+)(?::hold-[\w-]+)?$/;
 
 // Escalate a queue row once: dpage logs it to escalations.jsonl (once per key) and mails the holder plus
 // the row's notify target (via notifyHeldSession's queue-notify path). Recorded on the row's escalated
 // array so it is never sent twice. Caller must already hold the queue lock.
-function escalateRow(q, row, reason) {
-  const key = rowEscalationKey(row);
+function escalateRow(q, row, reason, key = rowEscalationKey(row)) {
   if (Array.isArray(row.escalated) && row.escalated.includes(key)) return;
   dpage(row.stream, key, reason);
   if (!Array.isArray(row.escalated)) row.escalated = [];
@@ -1749,7 +1779,7 @@ function escalateRow(q, row, reason) {
 function queueNotifyTargets(stream, key) {
   const q = readStartQueue();
   const targets = new Set();
-  const m = /^queue-(.+?)-(\d+)$/.exec(key);
+  const m = QUEUE_ROW_KEY.exec(key);
   if (m) {
     for (const r of q.rows) if (r.ticket === m[1] && String(r.enqueued_at) === m[2] && typeof r.notify === "string" && HELD_SESSION_RE.test(r.notify)) targets.add(r.notify);
   } else {
@@ -1790,11 +1820,17 @@ const startWaitMs = () => {
 };
 const DAEMON_DRY = () => process.env.ORCH_DAEMON_DRY_RUN === "1";
 
+function sweepState(s = {}) {
+  return Object.fromEntries(["repage", "autoTrain", "autoTrainAttempts", "autoTrainPaused"].map(k =>
+    [k, s[k] && typeof s[k] === "object" && !Array.isArray(s[k]) ? s[k] : {}]));
+}
+
 export function readDaemonState() {
   try {
     const s = JSON.parse(fs.readFileSync(daemonStateFile(), "utf8"));
     if (s && typeof s === "object") {
       const st = { retries: s.retries ?? {}, paged: Array.isArray(s.paged) ? s.paged : [], pagedIds: Array.isArray(s.pagedIds) ? s.pagedIds : [], errors: s.errors ?? {}, orphaned: Array.isArray(s.orphaned) ? s.orphaned : [], driven: s.driven && typeof s.driven === "object" && !Array.isArray(s.driven) ? s.driven : {} };
+      Object.assign(st, sweepState(s));
       // Loop-stay ids sit in `paged` already stream-scoped. Adopt them on EVERY read, before the
       // pre-schema upgrade below: the two changes can board in either order, and the file dpage-scope
       // writes already has `pagedIds`, so the once-only upgrade would never run for it.
@@ -1810,7 +1846,7 @@ export function readDaemonState() {
       return st;
     }
   } catch {}
-  return { retries: {}, paged: [], pagedIds: [], errors: {}, orphaned: [], driven: {} };
+  return { retries: {}, paged: [], pagedIds: [], errors: {}, orphaned: [], driven: {}, ...sweepState() };
 }
 function writeDaemonState(s) {
   fs.mkdirSync(daemonDir(), { recursive: true });
@@ -1990,7 +2026,7 @@ function notifyDesktop(text) {
     return;
   }
   try {
-    execFileSync("notify-send", ["-u", "critical", "orchestrator desk", text], { stdio: "ignore", windowsHide: true, timeout: 5000 });
+    execFileSync("notify-send", ["-u", "critical", "orchestrator desk", text], { stdio: "ignore", windowsHide: true, timeout: 10000 });
   } catch {}
 }
 
@@ -2112,7 +2148,7 @@ function orphanPage(stream, fresh) {
       // and a queued mail counts as mailed — no desktop notice follows.
       if (cls === "digest" && digestIsEnabled()) {
         mutateDigest(items => items.concat(escalations.map(e =>
-          ({ at: nowMs(), stream, key: e.key, reason: e.reason, parent: false }))));
+          ({ at: nowMs(), stream, key: e.key, reason: e.reason, parent: false, watcher: owner.session }))));
         console.log(`daemon: orphaned stream ${stream}: queued desk watcher digest ${owner.session}`);
         return true;
       }
@@ -2225,6 +2261,64 @@ export function sweepMergeBoardReady() {
 
 // ---------------------------------------------------------------- start queue sweep
 
+// ticket-start consumes dispatch's JSON in the child. Only its HELD line reaches the desk.
+// dispatch lists dependencies first, without a group. Require every id to match an overlap
+// entry in order, including duplicates, so even a mixed dependency/overlap keeps its page.
+function overlapHold(line) {
+  const match = /^HELD [\w-]+ held — waiting on ([\w, -]+) \((.+)\)$/.exec(line);
+  if (!match) return null;
+  const ids = match[1].split(", ");
+  const all = [];
+  const flight = [];
+  for (const group of match[2].split(/;? (?=older queued: )/)) {
+    const parts = /^(in flight|older queued): (.+)$/.exec(group);
+    if (!parts) return null;
+    for (const entry of parts[2].split("; ")) {
+      const id = /^([\w-]+): .+/.exec(entry)?.[1];
+      if (!id) return null;
+      all.push(id);
+      if (parts[1] === "in flight") flight.push(id);
+    }
+  }
+  if (all.length !== ids.length || all.some((id, i) => id !== ids[i])) return null;
+  return { ids, flight };
+}
+
+// Older queued entries are dispatch's undispatched waiting set. Only in-flight work has
+// a stream clock. Without a dated event, measure silence from first observing this blocker.
+function holdStalls(q, row, overlap, now) {
+  const hours = Number(process.env.ORCH_HOLD_STALL_H);
+  const limit = Number.isFinite(hours) && hours > 0 ? hours : 6;
+  const stalled = [];
+  for (const id of overlap.flight) {
+    const stream = streamForTicket(row.repo, id, q.rows.filter(r => r.state === "starting" || r.state === "started"));
+    let last = -Infinity;
+    if (stream) {
+      for (const event of readEvents(stream)) {
+        const at = Date.parse(event.at);
+        if (Number.isFinite(at)) last = Math.max(last, at);
+      }
+    }
+    if (!Number.isFinite(last)) last = row.hold_since?.[id] ?? now;
+    const age = (now - last) / 3600000;
+    if (age >= limit) stalled.push({ id, hours: Math.floor(age) });
+  }
+  return stalled;
+}
+
+function checkOverlapHold(q, row, overlap, now) {
+  const stalled = holdStalls(q, row, overlap, now);
+  for (const { id, hours } of stalled) {
+    escalateRow(q, row, `hold-stalled ${row.ticket} behind ${id} (no event for ${hours} h)`,
+      `${rowEscalationKey(row)}:hold-${id}`);
+  }
+  const day = new Date(now).toISOString().slice(0, 10);
+  if (!stalled.length && row.moving_day !== day) {
+    console.log(`daemon: ${row.ticket} held behind ${overlap.ids.join(", ")} (moving)`);
+    row.moving_day = day;
+  }
+}
+
 // Reconcile a `waiting` row. Returns true when the row was modified (queue needs rewriting).
 function reconcileWaiting(q, row, now) {
   const boardFile = path.join(row.repo, ".opencode", "board", "tickets", `${row.ticket}.json`);
@@ -2244,7 +2338,8 @@ function reconcileWaiting(q, row, now) {
   }
   const staleMs = startStaleH() * 3600000;
   let modified = false;
-  if (row.enqueued_at != null && now - row.enqueued_at >= staleMs) {
+  // Only a fresh dispatch result can establish that a previously overlapping ticket still blocks us.
+  if (row.enqueued_at != null && now - row.enqueued_at >= staleMs && !overlapHold(row.hold)) {
     const key = rowEscalationKey(row);
     if (!Array.isArray(row.escalated) || !row.escalated.includes(key)) {
       const h = Math.floor((now - row.enqueued_at) / 3600000);
@@ -2391,7 +2486,7 @@ function handleStartResult(attempt, code, signal, stdout, stderr, rowSnapshot) {
       return;
     }
     if (code === 3) {
-      // HELD: stay waiting, record the reason, silent (no mail, no escalation).
+      // HELD: retain the original reason for queue output and non-overlap escalations.
       row.state = "waiting";
       row.hold = errLine || String(stderr ?? "").trim();
       row.last_try_at = now;
@@ -2401,9 +2496,16 @@ function handleStartResult(attempt, code, signal, stdout, stderr, rowSnapshot) {
       row.next_try_at = now + waitS * 1000;
       row.pid = null;
       row.attempt = null;
-      if (startEveryS() * 2 ** Math.min(row.fails, 30) >= startBackoffCapS()) {
-        const h = row.enqueued_at != null ? Math.floor((now - row.enqueued_at) / 3600000) : 0;
-        escalateRow(q, row, `queued ${h} h, still held after ${row.fails} tries: ${row.hold ?? ""}`);
+      const overlap = overlapHold(row.hold);
+      if (overlap?.flight.length) {
+        row.hold_since = Object.fromEntries(overlap.flight.map(id => [id, row.hold_since?.[id] ?? now]));
+      } else delete row.hold_since;
+      if (waitS >= startBackoffCapS()) {
+        if (overlap) checkOverlapHold(q, row, overlap, now);
+        else {
+          const h = row.enqueued_at != null ? Math.floor((now - row.enqueued_at) / 3600000) : 0;
+          escalateRow(q, row, `queued ${h} h, still held after ${row.fails} tries: ${row.hold ?? ""}`);
+        }
       }
       writeStartQueue(q);
       return;
@@ -2562,6 +2664,240 @@ function streamForTicket(repo, slug, rows) {
     } catch {}
   }
   return null;
+}
+
+function hoursMs(value, fallback) {
+  const n = Number(value);
+  return (value && Number.isFinite(n) && n >= 0 ? n : fallback) * 3600000;
+}
+
+function trainRepo() {
+  // isDeskRepo identifies this checkout, even when no queue row or active stream remains.
+  // Locate the checkout without starting Git on disabled, paused or claimed ticks.
+  const root = path.resolve(process.env.ORCH_DESK_REPO_ROOT || REPO_ROOT);
+  let repo = root;
+  while (!fs.existsSync(path.join(repo, ".git"))) {
+    const parent = path.dirname(repo);
+    if (parent === repo) { repo = root; break; }
+    repo = parent;
+  }
+  const slug = path.basename(repo).replace(/[^a-zA-Z0-9_.-]/g, "-");
+  const board = path.join(repo, ".opencode", "board");
+  let adapter;
+  try { adapter = JSON.parse(fs.readFileSync(path.join(board, "adapter.json"), "utf8")); } catch {}
+  return { repo, slug, board, adapter };
+}
+
+function trainStatus({ slug, adapter }, state) {
+  if (state.autoTrain[slug]) return "running " + state.autoTrain[slug].unit;
+  if (state.autoTrainPaused[slug] === "failed") return "stopped after failure";
+  if (state.autoTrainPaused[slug]) return "paused";
+  return process.env.ORCH_AUTO_TRAIN === "0" || adapter?.auto_train !== true ? "off" : "idle";
+}
+
+function printTrainStatus() {
+  const target = trainRepo();
+  console.log("auto-train", target.slug, trainStatus(target, readDaemonState()));
+}
+
+function eligibleTrainTickets({ repo, board, adapter }, state, ctx) {
+  const deferred = ctx.trainVerifyAfter ??= new Map();
+  for (const [key, until] of deferred) if (until <= nowMs()) deferred.delete(key);
+  const failed = fs.existsSync(failedPath()) ? JSON.parse(fs.readFileSync(failedPath(), "utf8")) : {};
+  const wait = hoursMs(process.env.ORCH_AUTO_TRAIN_BACKOFF_H, 1);
+  const candidates = [];
+  for (const name of fs.readdirSync(path.join(board, "tickets")).sort()) {
+    if (!name.endsWith(".json")) continue;
+    const id = name.slice(0, -5);
+    const t = boardTicketFor({ repo, ticket: id });
+    if (t?.stage !== "ready" || t.id !== id || !Array.isArray(t.signoffs)) continue;
+    const sha = signedSha(t);
+    if (!sha || failed[id] === sha) continue;
+    const key = `${id}@${sha}`;
+    const prev = state.autoTrainAttempts[key];
+    if (prev && (prev.attempts >= 2 || nowMs() - prev.last_started_at < wait)) continue;
+    if (!deferred.has(key)) candidates.push({ id, sha });
+  }
+  if (!candidates.length || !isDeskRepo(repo, process.env.ORCH_DESK_REPO_ROOT || REPO_ROOT)
+      || !capStatus(repo, "train").ok) return [];
+  const git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8", timeout: 10000 });
+  if (git("branch", "--show-current").trim() !== baseBranch(adapter)
+      || git("rev-parse", "--path-format=absolute", "--git-dir").trim() !== git("rev-parse", "--path-format=absolute", "--git-common-dir").trim()
+      || git("status", "--porcelain", "--untracked-files=no").trim()) return [];
+
+  // Keep normal fast batches together. After two seconds, defer further checks to
+  // the next tick. Only one in-flight verify can overrun that budget (30 s timeout).
+  const tickets = [];
+  const deadline = performance.now() + 2000;
+  // Rotate past the last check so repeated slow failures cannot starve later ids.
+  const start = Math.max(0, candidates.findIndex(t => t.id > ctx.trainVerifyCursor));
+  for (let i = 0; i < candidates.length; i++) {
+    const { id, sha } = candidates[(start + i) % candidates.length];
+    ctx.trainVerifyCursor = id;
+    const v = spawnSync(process.execPath, [process.env.ORCH_BOARD_BIN || BOARD_BIN, "verify", id, "--sha", sha],
+      { cwd: repo, encoding: "utf8", timeout: 30000 });
+    if (v.status === 0) tickets.push({ id, sha });
+    else deferred.set(`${id}@${sha}`, nowMs() + 60000);
+    if (performance.now() >= deadline) break;
+  }
+  return tickets;
+}
+
+function trainPage(repo, text) {
+  console.log(text);
+  if (desktopEnabled()) return notifyDesktop(text);
+  const key = crypto.createHash("sha1").update(text).digest("hex").slice(0, 12);
+  seatNotice({ at: nowMs(), stream: "auto-train", key, reason: text, seat: repoKey(repo), class: "now", check: true, full: true });
+}
+
+function startTrain({ repo, slug }, tickets) {
+  // Verification may have taken a while. Respect an intervening pause.
+  const state = readDaemonState();
+  if (state.autoTrainPaused[slug] || state.autoTrain[slug]) return;
+  const started_at = nowMs();
+  const unit = `frood-autotrain-${slug}-${started_at}`;
+  const out = path.join(daemonDir(), "autotrain", unit);
+  fs.mkdirSync(path.dirname(out), { recursive: true });
+  state.autoTrain[slug] = { unit, started_at, tickets, out, rc_path: out + ".rc" };
+  writeDaemonState(state);
+  const bin = process.env.ORCH_TRAIN_BATCH_BIN || path.join(REPO_ROOT, "bin", "train-batch.mjs");
+  const quote = s => "'" + s.replaceAll("'", "'\\''") + "'";
+  const flags = tickets.map(t => "--ticket " + quote(t.id)).join(" ");
+  const cmd = `node ${quote(bin)} --repo ${quote(repo)} ${flags} --json > ${quote(out + ".json")} 2> ${quote(out + ".err")}; echo $? > ${quote(out + ".rc")}`;
+  const launch = spawnSync(process.env.ORCH_SYSTEMD_RUN || "systemd-run",
+    ["--user", "--collect", "--unit=" + unit, "-p", "Nice=10", "--setenv=PATH=" + process.env.PATH,
+      "--setenv=HOME=" + process.env.HOME,
+      ...(process.env.FROOD_REPORTS_ROOT ? ["--setenv=FROOD_REPORTS_ROOT=" + process.env.FROOD_REPORTS_ROOT] : []),
+      "--", "sh", "-c", cmd],
+    { encoding: "utf8", timeout: 30000 });
+  // Even on timeout the unit could have started. Reconcile through systemctl next tick.
+  if (launch.status !== 0) console.error(unit, launch.error?.message || launch.stderr);
+}
+
+function recordTrainLanding(repo, { id, sha }) {
+  const rows = readStartQueue().rows.slice().reverse();
+  const stream = streamForTicket(repo, id, rows);
+  if (!stream) return console.log("auto-train shipped without stream", id, sha);
+  const key = `shipped:${id}@${sha}`;
+  if (appendEvent(stream, { key, kind: "shipped", ticket: id, sha, by: "auto-train" })) {
+    // This is a receipt. Without an ack the next poll escalates it as an unknown event.
+    appendAck(stream, key, "shipped by auto-train", { ticket: id });
+    const row = rows.find(r => r.repo === repo && r.ticket === id && r.stream === stream);
+    const body = `auto-train shipped ${id} ${sha}`;
+    if (row?.notify) withQueueLock(() => notifyHeldSession(stream, key, body, "notice", {}, { shippedRow: row, body }));
+  }
+}
+
+function finishTrain({ slug, repo }, claim) {
+  const { rc_path, out, unit, started_at, tickets } = claim;
+  const ctl = (...args) => spawnSync("systemctl", ["--user", ...args], { encoding: "utf8", timeout: 10000 });
+  let rc = "no-rc", detail = "";
+  if (!fs.existsSync(rc_path)) {
+    const active = ctl("is-active", unit);
+    if (active.status === 0 || active.stdout?.trim() === "active") {
+      if (nowMs() - started_at >= 7200000 && !claim.stuck) {
+        const state = readDaemonState();
+        state.autoTrain[slug].stuck = true;
+        writeDaemonState(state);
+        trainPage(repo, "auto-train-stuck " + unit);
+      }
+      return;
+    }
+    const show = ctl("show", unit, "-p", "ActiveState,Result,ExecMainStatus");
+    detail = unit + " " + (show.stdout || show.stderr || show.error?.message || "").trim();
+  }
+  // The unit might have exited between the existence check and is-active.
+  if (fs.existsSync(rc_path)) {
+    const raw = fs.readFileSync(rc_path, "utf8").trim();
+    rc = /^\d+$/.test(raw) ? Number(raw) : "invalid-rc";
+    try { detail = fs.readFileSync(out + ".err", "utf8").split(/\r?\n/)[0]; } catch {}
+  }
+  const landed = new Set();
+  if (rc === 0 || rc === 1) {
+    try {
+      const summary = JSON.parse(fs.readFileSync(out + ".json", "utf8"));
+      for (const id of summary.tickets.landed) landed.add(id);
+    } catch (e) { console.error(unit, e.message); }
+  }
+  const pages = [];
+  const state = readDaemonState();
+  delete state.autoTrain[slug];
+  if (rc === 1) {
+    const ids = tickets.filter(t => !landed.has(t.id)).map(t => t.id);
+    pages.push(`auto-train-red ${ids.join(",")} ${detail}`);
+  } else if (rc !== 0 && rc !== 3) {
+    state.autoTrainPaused[slug] = "failed";
+    pages.push(rc === 6
+      ? "auto-train-push-failed: do not retry; if the .err shows a public-guard BLOCK, the owner handles it at a terminal " + detail
+      : `auto-train-failed ${rc} ${detail}`);
+  }
+  for (const { id, sha } of tickets) {
+    const key = `${id}@${sha}`;
+    // A refusal observes backoff without spending either counted attempt.
+    const attempts = (state.autoTrainAttempts[key]?.attempts ?? 0) + (rc === 3 ? 0 : 1);
+    state.autoTrainAttempts[key] = { attempts, last_started_at: started_at, last_rc: rc };
+    if (rc !== 3 && !landed.has(id) && attempts === 2) pages.push(`auto-train-gave-up ${id} ${sha} ${rc}`);
+  }
+  writeDaemonState(state);
+  for (const page of pages) trainPage(repo, page);
+  for (const t of tickets) {
+    if (landed.has(t.id)) {
+      try { recordTrainLanding(repo, t); } catch (e) { console.error(unit, t.id, e.message); }
+    }
+  }
+}
+
+export function sweepAutoTrain(ctx = {}) {
+  if (DAEMON_DRY()) return console.log("dry run: sweepAutoTrain");
+  if (process.env.ORCH_AUTO_TRAIN === "0") {
+    if (!ctx.trainDisabledLogged) console.log("auto-train disabled by ORCH_AUTO_TRAIN=0");
+    ctx.trainDisabledLogged = true;
+    return;
+  }
+  const target = trainRepo();
+  const state = readDaemonState();
+  const claim = state.autoTrain[target.slug];
+  if (claim) return finishTrain(target, claim);
+  if (trainStatus(target, state) !== "idle") return;
+  const tickets = eligibleTrainTickets(target, state, ctx);
+  if (tickets.length) startTrain(target, tickets);
+}
+
+export function sweepRepage() {
+  if (DAEMON_DRY()) return console.log("dry run: sweepRepage");
+  const interval = hoursMs(process.env.ORCH_SIGNOFF_REPAGE_H, 3);
+  for (const { stream, key, reason, at } of pendingEscalations()) {
+    if (!/^(owner-signoff|senior)\b/.test(reason)) continue;
+    const id = wakeId(stream, key);
+    const state = readDaemonState();
+    const prev = state.repage[id];
+    const opened = Date.parse(at);
+    if (!Number.isFinite(opened) || prev?.count >= 4 || nowMs() - (prev?.last_paged_at ?? opened) < interval) continue;
+    const s = readStream(stream);
+    const events = eventsOf(stream);
+    const run = runOfKey(key);
+    const queued = events.get(`run:${run}:queued`);
+    const ticket = queued?.ticket && readTicket(queued.ticket);
+    const slug = ticket?.ticket || slugOfKey(key) || slugOfEvent(queued);
+    const repo = ticket?.repo || s?.repo || repoFromPlan(s?.plan);
+    const board = boardTicketFor({ repo, ticket: slug });
+    if (!board || ["ready", "shipped", "closed"].includes(board.stage)) continue;
+    if (board.signoffs?.some(x => x && !x.invalidated_by && Date.parse(x.at) > opened)) continue;
+    const sha = [events.get(key)?.reviewed_sha, reason.match(/\b[a-f0-9]{40}\b/i)?.[0],
+      board.rounds?.findLast(r => r?.reviewed_sha)?.reviewed_sha].find(v => /^[a-f0-9]{40}$/i.test(v));
+    if (!sha) continue;
+    const owner = board.assignment?.owner || stream;
+    const text = `${reason.split(" ")[0]} ${slug} reviewed ${sha} — board.mjs signoff ${slug} --by human --owner ${owner}`;
+    const count = (prev?.count ?? 0) + 1;
+    const out = { notified: [] };
+    if (!notifyHeldSession(stream, key, text, "now", out, { repage: count }) || streamOrphaned(stream).orphaned) {
+      if (desktopEnabled()) notifyDesktop(text);
+      else seatNotice({ at: nowMs(), stream, key, reason: text, seat: repoKey(s?.repo || repo), class: "now",
+        notified: out.notified, full: true });
+    }
+    state.repage[id] = { count, last_paged_at: nowMs() };
+    writeDaemonState(state);
+  }
 }
 
 // Throttled liveness sweep: `board.mjs watch` per repo with active streams or live queue rows (two sweeps in a row
@@ -2981,9 +3317,8 @@ export function sessionDriven(stream, ticketPath) {
   return { driven: false, why: "" };
 }
 
-// Board-final: the run's board ticket reached `ready`/`shipped`/`closed`, or it carries a live (not
-// invalidated by a later round) signoff record — resuming or re-criticising it would replay settled work
-// (2026-11-27: a resume committed onto a signed-off branch). Never throws: no board ticket reads as open.
+// A fix can move HEAD before the next board round invalidates the previous signoff.
+// Keep settled work protected unless we can confirm HEAD moved.
 function boardFinalOf(ticket) {
   try {
     const b = boardTicketFor(ticket);
@@ -2992,13 +3327,35 @@ function boardFinalOf(ticket) {
     if (b.stage === "ready" || b.stage === "shipped" || b.stage === "closed") {
       return { final: true, why: `board ${slug} is ${b.stage}` };
     }
-    if (Array.isArray(b.signoffs) && b.signoffs.some((s) => s && typeof s === "object" && s.invalidated_by == null)) {
-      return { final: true, why: `board ${slug} has a signoff` };
+    const live = Array.isArray(b.signoffs) ? b.signoffs.filter((s) => s && typeof s === "object" && s.invalidated_by == null) : [];
+    if (live.length) {
+      let head;
+      try {
+        if (ticket.worktree) head = git(ticket.worktree, ["rev-parse", "HEAD"]).trim();
+      } catch {
+        // An unreadable worktree cannot establish that the signoff is stale.
+      }
+      if (!head) return { final: true, why: `board ${slug} has a signoff (HEAD unreadable)` };
+      if (live.some((s) => s.reviewed_sha === head)) return { final: true, why: `board ${slug} has a signoff at ${head}` };
+      return { final: false, why: `board ${slug} signoff at ${live.at(-1).reviewed_sha}, HEAD at ${head}` };
     }
   } catch {
     // fall through to not final
   }
   return { final: false, why: "" };
+}
+
+const boardFinalLogged = new Set();
+function logBoardDecision(stream, key, decision) {
+  if (!decision.why) return;
+  if (!decision.final) {
+    console.log(`daemon: stale-signoff ${stream} ${key}: ${decision.why}`);
+    return;
+  }
+  const id = wakeId(stream, key);
+  if (boardFinalLogged.has(id)) return;
+  boardFinalLogged.add(id);
+  console.log(`daemon: board-final ${stream} ${key}: ${decision.why}`);
 }
 
 // Findings-hashed: the board already recorded this exact findings file — a round whose critic's
@@ -3194,6 +3551,21 @@ function criticReviewedRun(lines, events, slug, findings) {
   return null;
 }
 
+function resumeAction(ticket, selector, prompt, next, session, stream) {
+  const board = boardTicketFor(ticket);
+  const owner = board?.assignment?.owner;
+  let attach = "";
+  if (board?.stage === "working" && owner) {
+    // The interactive shell and daemon tokenizer interpret quoting differently.
+    // Only emit literal, single-token identifiers that cannot introduce options.
+    const literal = (s) => typeof s === "string" && /^[a-zA-Z0-9_@./:+][a-zA-Z0-9_@./:+-]*$/.test(s);
+    if (!literal(ticket.ticket)) return "ESCALATE resume-unsupported-ticket";
+    if (!literal(owner)) return `ESCALATE resume-unsupported-owner ${ticket.ticket}`;
+    attach = ` --ticket ${ticket.ticket} --owner ${owner}`;
+  }
+  return `ACTION resume-worker node ${OC_WORKER} ${selector} --dir ${ticket.worktree} --prompt ${prompt} --report ${ticket.report}${attach} --out ${next} --session ${session} --stream ${stream}`;
+}
+
 // One decision line for one event. Pure: reads the stream files and ticket.json only; the caller acks it.
 export function decideStep(stream, key, events, lines) {
   const run = runOfKey(key);
@@ -3258,6 +3630,13 @@ export function decideStep(stream, key, events, lines) {
     const workerRound = m ? Number(m[1]) : round;
     const wagent = ev.agent;
     const wsession = done?.session ?? null;
+    // oc-worker queues before attach. A refusal (exit 7) leaves a sessionless error
+    // like other launch exceptions, so match the resumed out against the desk's ack.
+    if (!wsession && ev.exit === "error" && lines.some((l) =>
+      l.ticket === slug && l.action?.startsWith("ACTION resume-worker ") &&
+      l.action.includes(` --out ${out} --session `))) {
+      return { action: `ESCALATE resume-spawn-failed ${out}`, ticket: slug };
+    }
     // An Nvidia worker hop (worker-nvidia, worker-qwen4-free — anything pinned to an `nvidia/*` model,
     // read from the installed agent so a new Nvidia sibling needs no edit here) and worker-free resume.
     const codex = /^codex-worker(?:-strong)?$/.test(wagent);
@@ -3274,9 +3653,8 @@ export function decideStep(stream, key, events, lines) {
         // nextOutTaken(nr) checks worker-r<nr+1>.md, so the fresh slot is r<nr+1> (never the timed-out run's own out).
         // The prompt is the Mandate: it always exists, and step stays pure (an interactive desk runs this verbatim).
         const next = path.join(runDir, `worker-r${nr + 1}.md`);
-        const prompt = ticket.mandate;
-        const cmd = `node ${OC_WORKER} ${codex ? `--agent ${wagent}` : "--role worker"} --dir ${ticket.worktree} --prompt ${prompt} --report ${ticket.report} --out ${next} --session ${wsession} --stream ${stream}`;
-        return { action: `ACTION resume-worker ${cmd}`, ticket: slug };
+        const selector = codex ? `--agent ${wagent}` : "--role worker";
+        return { action: resumeAction(ticket, selector, ticket.mandate, next, wsession, stream), ticket: slug };
       }
     }
     return { action: `ESCALATE worker-${ev.outcome ?? "unknown"} ${out}`, ticket: slug };
@@ -3341,8 +3719,7 @@ export function decideStep(stream, key, events, lines) {
           if (r >= max) return { action: `ESCALATE rounds-exhausted ${findings}`, ticket: slug };
         }
         const next = path.join(runDir, `worker-r${r + 1}.md`);
-        const cmd = `node ${OC_WORKER} --agent ${agent} --dir ${ticket.worktree} --prompt ${findings} --report ${ticket.report} --out ${next} --session ${wsession} --stream ${stream}`;
-        return { action: `ACTION resume-worker ${cmd}`, ticket: slug };
+        return { action: resumeAction(ticket, `--agent ${agent}`, findings, next, wsession, stream), ticket: slug };
       }
       if (!wrun) return { action: `ESCALATE review-unlinked ${findings} (critic run outside the step flow: say which worker run it reviewed)`, ticket: slug };
       if (!wsession) return { action: `ESCALATE no-session ${out}`, ticket: slug };
@@ -3960,7 +4337,15 @@ function cmdQueue(opts) {
   const now = nowMs();
   for (const r of q.rows) {
     let detail, ageBase;
-    if (r.state === "waiting") { detail = r.hold ?? ""; ageBase = r.enqueued_at; }
+    if (r.state === "waiting") {
+      detail = r.hold ?? "";
+      ageBase = r.enqueued_at;
+      const overlap = overlapHold(detail);
+      if (overlap) {
+        const [stall] = holdStalls(q, r, overlap, now);
+        detail += stall ? ` (stalled: ${stall.id})` : " (moving)";
+      }
+    }
     else if (r.state === "starting") { detail = `pid ${r.pid ?? "-"}`; ageBase = r.last_try_at ?? r.enqueued_at; }
     else if (r.state === "started") { detail = r.run_dir ?? ""; ageBase = r.started_at; }
     else if (r.state === "failed") { detail = r.error ?? ""; ageBase = r.last_try_at ?? r.enqueued_at; }
@@ -4628,9 +5013,8 @@ async function doCritic(stream, key, events, ticketPath, out, findings, round) {
     dpage(stream, key, `no-ticket ${ticketPath}`);
     return { stream, key, line: "", outcome: "paged" };
   }
-  // Board-final: the ticket is ready/shipped/closed or signed off — nothing left to criticise.
-  // No spawn, no page: the settled ticket stays settled.
   const final = boardFinalOf(ticket);
+  logBoardDecision(stream, key, final);
   if (final.final) return { stream, key, line: "", outcome: "board-final", detail: final.why };
   // Findings-hashed: the board already recorded this exact findings file. Neither the scope-fence
   // write below nor the critic launch may touch it. Page once and write nothing.
@@ -4740,10 +5124,9 @@ async function awaitQueued(stream, run, timeoutMs = Number(process.env.ORCH_AWAI
 // The resume line is re-derived by step, so the daemon only spawns what is not already queued (no duplicates even
 // when the ack replays before oc-worker writes its queued event).
 async function doResume(stream, key, events, cmd) {
-  // Board-final: the ticket is ready/shipped/closed or signed off — a resume would replay settled work
-  // (2026-11-27: a resume committed onto a signed-off branch). No spawn, no page.
   const resumeTicket = resumeTicketPath(cmd);
   const resumeFinal = resumeTicket ? boardFinalOf(readTicket(resumeTicket)) : { final: false, why: "" };
+  logBoardDecision(stream, key, resumeFinal);
   if (resumeFinal.final) return { stream, key, line: "", outcome: "board-final", detail: resumeFinal.why };
   const m = /--out ([\s\S]+) --session /.exec(cmd);
   let rrun = null;
@@ -4945,6 +5328,8 @@ export async function driveOnce(ctx, opts = {}) {
     sweepOrphans();
     try { sweepMergeBoardReady(); } catch {} // resolve verdict keys whose board is ready/shipped
     try { await sweepStartQueue(ctx); } catch {} // never throws out of the tick
+    try { sweepAutoTrain(ctx); } catch (e) { console.error("auto-train:", e.message); }
+    try { sweepRepage(); } catch (e) { console.error("repage:", e.message); }
     sweepZombies(ctx); // throttled; never throws
     try { sweepForeignErrors(opts.by); } catch {}
     return handled;
@@ -5092,6 +5477,20 @@ async function waitForLock(interval, by) {
 
 async function cmdDaemon(opts) {
   const [sub2] = opts.args ?? [];
+  if (sub2 === "auto-train") {
+    const target = trainRepo();
+    if (!opts.trainRepo || opts.args.length !== 1 ||
+        (opts.trainRepo !== target.slug && path.resolve(opts.trainRepo) !== target.repo)) {
+      console.error("usage: desk.mjs daemon auto-train --pause|--resume " + target.slug);
+      return 2;
+    }
+    const state = readDaemonState();
+    if (opts.pause) state.autoTrainPaused[target.slug] ||= true;
+    else delete state.autoTrainPaused[target.slug];
+    writeDaemonState(state);
+    console.log("auto-train", target.slug, trainStatus(target, state));
+    return 0;
+  }
   if (opts.interval !== undefined && !(opts.interval > 0)) {
     console.error("desk: --interval must be a positive number of seconds");
     return 2;
@@ -5219,6 +5618,7 @@ async function cmdDaemon(opts) {
   if (sub2 === "status") {
     const info = watchInfo();
     console.log(watchLine(info));
+    printTrainStatus();
     const pending = pendingEscalations();
     console.log(pending.length ? `escalations pending: ${pending.length}` : "escalations pending: 0");
     for (const e of pending.slice(-5)) console.log(`  ${e.at} ${e.stream} ${e.key} ${e.reason}`);
@@ -5306,6 +5706,11 @@ function parse(argv, { allowArgs = false, cmd = null } = {}) {
     else if (k === "--watch") opts.watch = true;
     else if (k === "--takeover") opts.takeover = true;
     else if (k === "--wait-lock") opts.waitLock = true;
+    else if (cmd === "daemon" && (k === "--pause" || k === "--resume")) {
+      if (opts.pause !== undefined) throw new Error("choose --pause or --resume");
+      opts.pause = k === "--pause";
+      opts.trainRepo = argv[++i];
+    }
     else if (k === "--interval") opts.interval = Number(argv[++i]);
     else if (k === "--by") opts.by = argv[++i];
     else if (k === "--until-event") opts.untilEvent = Number(argv[++i]);
