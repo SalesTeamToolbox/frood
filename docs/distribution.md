@@ -14,6 +14,7 @@ The MCP server registers six tools. Everything else under `tools/` was retired f
 | Item | Verdict | Reason |
 |---|---|---|
 | Codex project setup | KEEP | `bash setup.sh` writes `.codex/config.toml` and `.codex/hooks.json`. Trust the project and approve hooks in the Codex TUI on first use and whenever they change. Disable desktop external-agent import for the repo or rerun setup after import. |
+| Codex hook compatibility (`.claude/hooks/hook_compat.py`) | KEEP | Lets the same project hooks read Codex payloads (`apply_patch` edits, the payload `cwd`) and lets the Stop hooks learn from Claude Code and Codex transcripts. |
 | `memory_tool`, `knowledge_tool`, `context_assembler`, `behaviour_tool`, `node_sync`, `python_exec` | KEEP | The registered MCP tools. |
 | `base`, `registry`, `context`, `plugin_loader`, `cron`, `__init__` | KEEP | Imported by `frood.py`, `mcp_registry.py` and the tests. |
 | `security_analyzer`, `security_audit` | KEEP | Imported by `core/security_scanner.py` (dashboard security scan). |
@@ -45,6 +46,8 @@ The MCP server registers six tools. Everything else under `tools/` was retired f
 | `.claude/commands/frood-board`, `-cc`, `-egm`, `-health`, `-peer-mail`, `-setup`, `-train` | KEEP | Thin wrappers over shipped scripts. |
 | `.claude/commands/frood-deploy` | PRIVATE | Delegates to `orchestrator/ops/deploy`, which is not in the repo. |
 | `.claude/commands/mcp-activate`, `mcp-deactivate`, `mcp-status` | REMOVE | Claude Code has `/mcp` natively. |
+| `orchestrator/agents/worker-kaggle.md`, `critic-kaggle.md`, `orchestrator/bin/kaggle-*.mjs`, `kq-*.mjs` | KEEP, *flag* | Opt-in and probe-gated: unused unless you run your own Kaggle Qwen box. Built for the maintainer's notebook. |
+| `orchestrator/bakeoffs.json` | KEEP | Critic bake-off records. The board reads them to decide which critic models may sign off. |
 | `plugins/frood-vision` | KEEP | OpenCode vision plugin, documented in `docs/gateway.md`. |
 | `agents/profiles/*` | KEEP, *flag* | Agent profiles for the dashboard; not reviewed in depth. |
 
