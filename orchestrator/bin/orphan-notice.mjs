@@ -24,6 +24,7 @@ import path from "node:path";
 import { orchRoot, readStream } from "./handoff.mjs";
 import { openEscalations, holderSession } from "./orphan.mjs";
 import { effectiveLaunch } from "./launch-config.mjs";
+import { desktopNotify } from "./settings.mjs";
 
 const NAME_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const ID_PREFIX = 8;
@@ -115,6 +116,10 @@ export function notifyRefusedUnderTmp() {
 }
 
 export function main(stream) {
+  if (!desktopNotify()) {
+    console.log("orphan-notice: desktop notice skipped (seat routing)");
+    return;
+  }
   try {
     if (process.env.ORCH_NO_NOTIFY === "1" || !NAME_RE.test(String(stream))) return;
     const s = readStream(stream);

@@ -178,6 +178,7 @@ test("list prints the effective settings as JSON", () => {
       archive_finished_sessions: true,
       auto_next_module: true,
       auto_push: true,
+      desk_desktop_notify: false,
       fresh_successor: true,
       repo_scoped_streams: true,
     });

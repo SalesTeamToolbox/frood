@@ -114,7 +114,7 @@ export function openEscalations(stream) {
 }
 
 // A session's newest sign of life in the two session stores, or null when it is in neither.
-function sessionSeen(session) {
+export function sessionSeen(session) {
   let seen = null;
   const bump = (t) => {
     if (typeof t === "number" && Number.isFinite(t)) seen = seen === null || t > seen ? t : seen;
