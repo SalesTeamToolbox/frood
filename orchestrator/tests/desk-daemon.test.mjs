@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { driveOnce, handleEvent, pendingEscalations, sweepOrphans, sweepZombies, sweepForeignErrors } from "../bin/desk.mjs";
+import { decideStep, driveOnce, handleEvent, pendingEscalations, sweepOrphans, sweepZombies, sweepForeignErrors } from "../bin/desk.mjs";
 import { appendAck, appendEvent, orchRoot, pruneStream, readAckLines, readEvents, unhandled } from "../bin/handoff.mjs";
 import { processStart } from "../bin/proc-tree.mjs";
 import { sweepRepage, readDaemonState, writeStartQueue, notifyHeldSession } from "../bin/desk.mjs";
@@ -210,6 +210,52 @@ test("driveOnce: a finished critic run becomes a verdict and its run-done leaves
     else process.env.ORCH_NO_NOTIFY = saved.ORCH_NO_NOTIFY;
   }
 });
+
+for (const revision of [false, true]) {
+  test(`resume attachment: ${revision ? "revision" : "timeout"} uses only a working board owner`, () => {
+    const h = home();
+    const t = mkTicket(h, "t1", { repo: h });
+    const dir = path.dirname(t.report);
+    const tp = path.join(dir, "ticket.json");
+    const run = "t1/worker-r1";
+    const out = path.join(dir, "worker-r1.md");
+    const queued = evQ(run, out, tp, "worker-free");
+    const done = evDone(run, out, "worker-free", {
+      session: "ses_worker", ...(revision ? {} : { exit: "timeout", outcome: "timeout" }),
+    });
+    const verdict = { key: `verdict:${run}`, kind: "verdict", effective: "CHANGES_REQUESTED", findings: path.join(dir, "findings-r1.md") };
+    const events = new Map((revision ? [queued, done, verdict] : [queued, done]).map(e => [e.key, e]));
+    const key = revision ? verdict.key : done.key;
+    const resume = () => decideStep("m6a", key, events, []).action;
+    const plain = resume();
+    assert.match(plain, revision ? /^ACTION resume-worker .* --agent worker-free / : /^ACTION resume-worker .* --role worker /);
+    assert.doesNotMatch(plain, / --(ticket|owner)\b/);
+    const file = path.join(h, ".opencode", "board", "tickets", "t1.json");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const board = (stage, owner) => fs.writeFileSync(file, JSON.stringify({ stage, assignment: { owner }, rounds: [] }));
+    board("queued", "old-owner");
+    assert.equal(resume(), plain);
+    board("working", null);
+    assert.equal(resume(), plain);
+    for (const owner of ["desk owner", " ", "desk\nowner", "desk;echo", "$(echo owner)", "desk'owner", "--agent"]) {
+      board("working", owner);
+      assert.equal(resume(), "ESCALATE resume-unsupported-owner t1");
+    }
+    board("working", "desk-owner");
+    const action = resume();
+    assert.match(action, / --ticket t1 --owner desk-owner /);
+
+    // A refused attach writes queued then run-done before exiting 7, without a session.
+    const next = path.join(dir, "worker-r2.md");
+    const q = evQ("t1/worker-r2", next, tp, "worker-free");
+    const failure = evDone(q.run, next, q.agent, { exit: "error", outcome: "error", session: null });
+    events.set(q.key, q);
+    events.set(failure.key, failure);
+    const ack = { key, ticket: "t1", action };
+    assert.equal(decideStep("m6a", failure.key, events, [ack]).action, `ESCALATE resume-spawn-failed ${next}`);
+    assert.equal(decideStep("m6a", failure.key, events, []).action, `ESCALATE worker-error ${next}`);
+  });
+}
 
 test("driveOnce (dry): a timed-out worker-nvidia run resumes on a fresh out with the mandate prompt", async () => {
   const h = home();

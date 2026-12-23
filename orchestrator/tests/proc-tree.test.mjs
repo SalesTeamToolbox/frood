@@ -1,9 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawn, execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawn, spawnSync, execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { watch, parseJsonLine, parsePsLine, processStart, killPid, procState, isZombie, sameStart } from "../bin/proc-tree.mjs";
 
-// All samples are injected: no real process is ever killed except in the smoke test, which only touches its own.
+// Only the smoke and takeover tests kill real processes, and only their own children.
 const T0 = Date.parse("2026-01-01T00:00:00.000Z");
 const iso = (offsetS) => new Date(T0 + offsetS * 1000).toISOString();
 const P = (pid, ppid, offsetS, cmd = "") => ({ pid, ppid, start: iso(offsetS), cmd });
@@ -55,7 +59,8 @@ test("a recycled rootPid held by an unrelated live process: its children are nev
   assert.deepEqual(killed, []);
 });
 
-test("sample parsing: a single JSON object row, an array, garbage; POSIX lstart", () => {
+test("sample parsing: a single JSON object row, an array, garbage; POSIX lstart", (t) => {
+  startFixture(t);
   const row = { ProcessId: 5, ParentProcessId: 4, CommandLine: null, Start: "2026-01-01T00:00:00.0000000Z" };
   assert.deepEqual(parseJsonLine(JSON.stringify(row)), [{ pid: 5, ppid: 4, start: row.Start, cmd: "" }]);
   assert.equal(parseJsonLine(JSON.stringify([row, row])).length, 2);
@@ -300,8 +305,130 @@ test("sweep: a stale-ppid row (older than the tracked parent it points at) is ne
   assert.ok(trees.every((t) => t === false));
 });
 
-test("processStart: this process has a start time, a pid that does not exist does not", () => {
+function startFixture(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "proc-start-"));
+  const root = path.join(dir, "proc");
+  const saved = { XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR, ORCH_PROC_ROOT: process.env.ORCH_PROC_ROOT };
+  t.after(() => {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  process.env.XDG_RUNTIME_DIR = dir;
+  process.env.ORCH_PROC_ROOT = root;
+  return root;
+}
+
+test("processStart: Linux freezes btime through suspend and refreshes it on reboot", { skip: process.platform !== "linux" }, (t) => {
+  const root = startFixture(t);
+  fs.mkdirSync(`${root}/sys/kernel/random`, { recursive: true });
+  fs.mkdirSync(`${root}/4242`);
+  const bootId = `${root}/sys/kernel/random/boot_id`;
+  fs.writeFileSync(bootId, "boot-a\n");
+  fs.writeFileSync(`${root}/stat`, `cpu 1 2 3\nbtime ${T0 / 1000}\nprocesses 42\n`);
+  const hz = Number(execFileSync("getconf", ["CLK_TCK"], { timeout: 2000, stdio: ["ignore", "pipe", "ignore"] }));
+  const setTicks = (ticks) => fs.writeFileSync(`${root}/4242/stat`, `4242 (a ) b) S ${"0 ".repeat(18)}${ticks} 123\n`);
+  setTicks(6 * hz - 1); // ps truncates even the last tick of a second
+  assert.equal(processStart(4242), iso(5));
+  fs.writeFileSync(`${root}/stat`, `btime ${T0 / 1000 + 9}\n`);
+  assert.equal(processStart(4242), iso(5));
+  setTicks(15 * hz);
+  assert.equal(processStart(4242), iso(15), "pid reuse still changes the stamp");
+  fs.writeFileSync(bootId, "boot-b\n");
+  assert.equal(processStart(4242), iso(24));
+});
+
+test("watch: raw samples agree even when processStart is 2 s behind", { skip: process.platform !== "linux" }, async (t) => {
+  const root = startFixture(t);
+  fs.mkdirSync(`${root}/sys/kernel/random`, { recursive: true });
+  fs.writeFileSync(`${root}/sys/kernel/random/boot_id`, "boot-watch");
+  fs.mkdirSync(`${root}/4242`);
+  fs.writeFileSync(`${root}/4242/stat`, `4242 (child) S ${"0 ".repeat(18)}0\n`);
+  fs.writeFileSync(`${root}/stat`, `btime ${T0 / 1000}\n`);
+  assert.equal(processStart(4242), iso(0));
+  fs.writeFileSync(`${root}/stat`, `btime ${T0 / 1000 + 2}\n`);
+  const child = P(4242, 100, 2);
+  for (const delta of [0, 1]) {
+    const { w, killed } = harness([[P(100, 1, 0), child], [P(4242, 1, 2 + delta)]]);
+    await w.observe();
+    await w.sweep();
+    assert.deepEqual(killed, delta === 0 ? [4242] : [], "only exact sample-to-sample matches are swept");
+  }
+});
+
+test("desk takeover recognizes a legacy whole-second ps owner", { skip: process.platform !== "linux", timeout: 20000 }, async (t) => {
+  startFixture(t);
+  delete process.env.ORCH_PROC_ROOT;
+  const home = process.env.XDG_RUNTIME_DIR;
+  const lock = path.join(home, ".config/orchestrator/desk-watch.lock");
+  fs.mkdirSync(lock, { recursive: true });
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 15000)"], { stdio: "ignore", timeout: 15000 });
+  const exited = new Promise((resolve) => child.once("exit", (_, signal) => resolve(signal)));
+  try {
+    const raw = execFileSync("ps", ["-o", "lstart=", "-p", String(child.pid)], {
+      stdio: ["ignore", "pipe", "ignore"], encoding: "utf8", timeout: 2000, env: { ...process.env, LC_ALL: "C" },
+    });
+    const pid_start = new Date(raw.trim()).toISOString();
+    assert.equal(processStart(child.pid), pid_start);
+    fs.writeFileSync(path.join(lock, "owner"), JSON.stringify({ pid: child.pid, pid_start, token: "old", at: iso(0) }));
+    const desk = fileURLToPath(new URL("../bin/desk.mjs", import.meta.url));
+    const run = spawnSync(process.execPath, [desk, "watch", "--events", "--takeover", "--until-event", "0.1"], {
+      env: { ...process.env, ORCH_HOME: home }, stdio: "ignore", timeout: 5000,
+    });
+    assert.equal(run.status, 4, "the replacement acquired the empty desk and timed out waiting for events");
+    assert.equal(await exited, "SIGKILL");
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await exited;
+  }
+});
+
+test("parsePsLine shares one epoch offset across rows and refreshes it next turn", { skip: process.platform !== "linux" }, async (t) => {
+  const root = startFixture(t);
+  fs.mkdirSync(`${root}/sys/kernel/random`, { recursive: true });
+  fs.writeFileSync(`${root}/sys/kernel/random/boot_id`, "boot-rows");
+  fs.writeFileSync(`${root}/stat`, `btime ${T0 / 1000}\n`);
+  const row = (pid) => parsePsLine(`${pid} 1 Fri Nov 13 10:00:00 2026 bash`);
+  const first = row(101);
+  fs.writeFileSync(`${root}/stat`, `btime ${T0 / 1000 + 10}\n`);
+  assert.equal(row(102).start, first.start);
+  await Promise.resolve();
+  assert.equal(Date.parse(row(101).start), Date.parse(first.start) - 10000);
+});
+
+test("wt-finish: a ps holder matches the frozen start after a 10 s clock step", { skip: process.platform !== "linux" }, async (t) => {
+  const { listProcesses, killHolder } = await import("../bin/wt-finish.mjs");
+  startFixture(t);
+  delete process.env.ORCH_PROC_ROOT;
+  // Keep the real ps snapshot and simulate a cache created before the clock advanced.
+  const id = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+  const live = Number(fs.readFileSync("/proc/stat", "utf8").match(/^btime (\d+)$/m)[1]);
+  fs.writeFileSync(path.join(process.env.XDG_RUNTIME_DIR, `frood-btime-${id}`), String(live - 10));
+  const holder = listProcesses().find((row) => row.pid === ME);
+  assert.ok(holder);
+  const killed = [];
+  const deps = { kill: (pid) => { killed.push(pid); return true; } };
+  assert.equal(killHolder(holder, deps), true);
+  const older = new Date(Date.parse(holder.start) - 10_000).toISOString();
+  assert.equal(killHolder({ ...holder, start: older }, deps), false);
+  assert.deepEqual(killed, [ME]);
+});
+
+test("processStart: missing procfs falls back to ps", { skip: process.platform !== "linux" }, (t) => {
+  startFixture(t);
+  const raw = execFileSync("ps", ["-o", "lstart=", "-p", String(ME)], {
+    encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"],
+  });
+  assert.equal(processStart(ME), new Date(raw.trim()).toISOString());
+});
+
+test("processStart: this process has a start time, a pid that does not exist does not", (t) => {
+  startFixture(t);
+  delete process.env.ORCH_PROC_ROOT;
   const start = processStart(process.pid);
+  assert.equal(processStart(process.pid), start);
   assert.match(String(start), /^\d{4}-\d{2}-\d{2}T[\d:.]+Z$/, `unexpected start time ${start}`);
   assert.equal(processStart(999999), null);
   assert.equal(processStart(0), null);

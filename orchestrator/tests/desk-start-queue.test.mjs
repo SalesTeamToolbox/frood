@@ -15,10 +15,10 @@ import { fileURLToPath } from "node:url";
 const SAVED_OC_WORKER = process.env.ORCH_OC_WORKER;
 process.env.ORCH_OC_WORKER = path.join(os.tmpdir(), `orch-no-oc-worker-d2b-${process.pid}.mjs`);
 const {
+  main,
   sweepStartQueue,
   queueMergeFor,
   notifyHeldSession,
-  queueNotifyTargets,
   withQueueLock,
   readStartQueue,
   writeStartQueue,
@@ -45,6 +45,7 @@ const REAL_HOME = os.homedir();
 // home in place through child result handling, even if an assertion throws mid-start.
 const ctxs = [];
 const PINNED = ["ORCH_HOME", "ORCH_NO_NOTIFY", "ORCH_NOW_MS", "ORCH_TICKET_START_BIN",
+  "ORCH_START_BACKOFF_CAP_S", "ORCH_HOLD_STALL_H",
   "FAKE_START_CTRL", "FAKE_START_ARGV_LOG"];
 const test = (name, fn) => nodeTest(name, async (t) => {
   const saved = Object.fromEntries(PINNED.map((k) => [k, process.env[k]]));
@@ -1340,14 +1341,13 @@ test("doMerge: train queue row -> merge-train page, main sha unchanged", async (
 
 // ticket-start.test.mjs covers the real EGM check. Exercise its HELD response via the fake.
 test("contract: EGM pending keeps the queued ticket waiting", async () => {
+  process.env.ORCH_START_BACKOFF_CAP_S = "240";
   const h = home();
-  const repo = gitRepo();
-  mkBoardTicket(repo.dir, "t1");
+  mkBoardTicket(h, "t1");
   mkStream(h);
   setStart(h, { exit: 3, stderr: "HELD t1 egm is pending" });
-  inHome(h, () => {
-    const r = cliLines(h, ["enqueue", "t1", "--stream", "s1", "--repo", repo.dir]);
-    assert.equal(r.status, 0, r.stderr);
+  await inHome(h, async () => {
+    assert.equal(await main(["enqueue", "t1", "--stream", "s1", "--repo", h]), 0);
   });
   // The wrapper must still pin the fake after inHome returns.
   assert.equal(process.env.ORCH_TICKET_START_BIN, FAKE_START);
@@ -1358,6 +1358,7 @@ test("contract: EGM pending keeps the queued ticket waiting", async () => {
   const [row] = qread(h).rows;
   assert.equal(row.state, "waiting");
   assert.match(row.hold, /egm is pending/);
+  assert.match(JSON.parse(escLines(h)[0]).reason, /^queued 0 h, still held after 1 tries: HELD t1 egm is pending$/);
 });
 
 // ----------------------------------------------------------------------- backoff, zombie sweep, foreign errored runs
@@ -1387,6 +1388,90 @@ test("backoff: a younger row is attempted while an older HELD row is in backoff"
   const rows = qread(h).rows;
   assert.equal(rows.find((x) => x.ticket === "t1").fails, 1);
   assert.ok(rows.find((x) => x.ticket === "t1").next_try_at > Number(process.env.ORCH_NOW_MS));
+});
+
+test("backoff: moving overlaps stay quiet past stale age, then page once per silent blocker", async (t) => {
+  const h = home();
+  const mailbox = mkMailbox(h);
+  const dir = path.join(h, "repo");
+  const hour = 3600000;
+  const now = Date.parse("2026-12-19T01:00:00Z");
+  process.env.ORCH_START_BACKOFF_CAP_S = "240";
+  delete process.env.ORCH_HOLD_STALL_H;
+  mkBoardTicket(dir, "t1");
+  mkBoardTicket(dir, "older");
+  mkStream(h);
+  const reason = "HELD t1 held — waiting on b1, b2, older (in flight: b1: both edit f; b2: both edit g older queued: older: both edit h)";
+  setStart(h, { exit: 3, stderr: reason });
+  const log = t.mock.method(console, "log", () => {});
+  await inHome(h, async () => {
+    const rows = [
+      waitRow("t1", dir, { enqueued_at: now - 23 * hour, last_try_at: null, notify: "ses_owner" }),
+      waitRow("older", dir, { enqueued_at: now, next_try_at: now + 12 * hour }),
+    ];
+    for (const id of ["b1", "b2"]) {
+      mkStream(h, id);
+      mkBoardTicket(dir, id, { stage: "working" });
+      rows.push({ ...waitRow(id, dir, { stream: id, enqueued_at: now }), state: "started" });
+      fs.writeFileSync(path.join(sdir(h), id + ".events.jsonl"),
+        JSON.stringify({ key: "progress", at: new Date(now).toISOString() }) + "\n");
+    }
+    writeStartQueue({ schema: 1, rows });
+    const tick = async () => {
+      const c = ctx();
+      await sweepStartQueue(c);
+      await awaitStart(c);
+    };
+    await tick();
+    advance(hour);
+    await tick();
+    assert.deepEqual(escLines(h), []);
+    assert.equal(log.mock.calls.filter(c => c.arguments[0] === "daemon: t1 held behind b1, b2, older (moving)").length, 1);
+    const queueLine = async () => {
+      const index = log.mock.calls.length;
+      assert.equal(await main(["queue"]), 0);
+      return log.mock.calls[index].arguments[0];
+    };
+    assert.ok((await queueLine()).includes(reason + " (moving)"));
+    advance(5 * hour);
+    assert.ok((await queueLine()).includes(reason + " (stalled: b1)"));
+    await tick();
+    advance(hour);
+    await tick();
+    const pages = escLines(h).map(line => JSON.parse(line));
+    assert.deepEqual(pages.map(p => p.reason), [
+      "hold-stalled t1 behind b1 (no event for 6 h)",
+      "hold-stalled t1 behind b2 (no event for 6 h)",
+    ]);
+    assert.equal(mailTo(mailbox, "ses_owner").length, 2);
+  }, now);
+});
+
+test("backoff: overlap groups distinguish older queued work from dependencies and undated streams", async () => {
+  const h = home();
+  mkStream(h);
+  mkBoardTicket(h, "t1");
+  process.env.ORCH_START_BACKOFF_CAP_S = "240";
+  process.env.ORCH_HOLD_STALL_H = "1";
+  await inHome(h, async () => {
+    assert.equal(await main(["enqueue", "t1", "--stream", "s1", "--repo", h]), 0);
+    const retry = async (why) => {
+      setStart(h, { exit: 3, stderr: "HELD t1 held — waiting on " + why });
+      advance(3600000);
+      const c = ctx();
+      await sweepStartQueue(c);
+      await awaitStart(c);
+    };
+    await retry("older (older queued: older: both edit f)");
+    await retry("busy (in flight: busy: both edit f)");
+    assert.deepEqual(escLines(h), []);
+    await retry("busy (in flight: busy: both edit f)");
+    await retry("dep, busy (in flight: busy: both edit f)");
+    assert.deepEqual(escLines(h).map(line => JSON.parse(line).reason), [
+      "hold-stalled t1 behind busy (no event for 1 h)",
+      "queued 4 h, still held after 4 tries: HELD t1 held — waiting on dep, busy (in flight: busy: both edit f)",
+    ]);
+  }, Date.parse("2026-12-19T01:00:00Z"));
 });
 
 test("backoff: a HELD row escalates once when its backoff reaches the cap", async () => {
