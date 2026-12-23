@@ -3053,6 +3053,21 @@ function criticReviewedRun(lines, events, slug, findings) {
   return null;
 }
 
+function resumeAction(ticket, selector, prompt, next, session, stream) {
+  const board = boardTicketFor(ticket);
+  const owner = board?.assignment?.owner;
+  let attach = "";
+  if (board?.stage === "working" && owner) {
+    // The interactive shell and daemon tokenizer interpret quoting differently.
+    // Only emit literal, single-token identifiers that cannot introduce options.
+    const literal = (s) => typeof s === "string" && /^[a-zA-Z0-9_@./:+][a-zA-Z0-9_@./:+-]*$/.test(s);
+    if (!literal(ticket.ticket)) return "ESCALATE resume-unsupported-ticket";
+    if (!literal(owner)) return `ESCALATE resume-unsupported-owner ${ticket.ticket}`;
+    attach = ` --ticket ${ticket.ticket} --owner ${owner}`;
+  }
+  return `ACTION resume-worker node ${OC_WORKER} ${selector} --dir ${ticket.worktree} --prompt ${prompt} --report ${ticket.report}${attach} --out ${next} --session ${session} --stream ${stream}`;
+}
+
 // One decision line for one event. Pure: reads the stream files and ticket.json only; the caller acks it.
 export function decideStep(stream, key, events, lines) {
   const run = runOfKey(key);
@@ -3117,6 +3132,13 @@ export function decideStep(stream, key, events, lines) {
     const workerRound = m ? Number(m[1]) : round;
     const wagent = ev.agent;
     const wsession = done?.session ?? null;
+    // oc-worker queues before attach. A refusal (exit 7) leaves a sessionless error
+    // like other launch exceptions, so match the resumed out against the desk's ack.
+    if (!wsession && ev.exit === "error" && lines.some((l) =>
+      l.ticket === slug && l.action?.startsWith("ACTION resume-worker ") &&
+      l.action.includes(` --out ${out} --session `))) {
+      return { action: `ESCALATE resume-spawn-failed ${out}`, ticket: slug };
+    }
     // An Nvidia worker hop (worker-nvidia, worker-qwen4-free — anything pinned to an `nvidia/*` model,
     // read from the installed agent so a new Nvidia sibling needs no edit here) and worker-free resume.
     const codex = /^codex-worker(?:-strong)?$/.test(wagent);
@@ -3133,9 +3155,8 @@ export function decideStep(stream, key, events, lines) {
         // nextOutTaken(nr) checks worker-r<nr+1>.md, so the fresh slot is r<nr+1> (never the timed-out run's own out).
         // The prompt is the Mandate: it always exists, and step stays pure (an interactive desk runs this verbatim).
         const next = path.join(runDir, `worker-r${nr + 1}.md`);
-        const prompt = ticket.mandate;
-        const cmd = `node ${OC_WORKER} ${codex ? `--agent ${wagent}` : "--role worker"} --dir ${ticket.worktree} --prompt ${prompt} --report ${ticket.report} --out ${next} --session ${wsession} --stream ${stream}`;
-        return { action: `ACTION resume-worker ${cmd}`, ticket: slug };
+        const selector = codex ? `--agent ${wagent}` : "--role worker";
+        return { action: resumeAction(ticket, selector, ticket.mandate, next, wsession, stream), ticket: slug };
       }
     }
     return { action: `ESCALATE worker-${ev.outcome ?? "unknown"} ${out}`, ticket: slug };
@@ -3200,8 +3221,7 @@ export function decideStep(stream, key, events, lines) {
           if (r >= max) return { action: `ESCALATE rounds-exhausted ${findings}`, ticket: slug };
         }
         const next = path.join(runDir, `worker-r${r + 1}.md`);
-        const cmd = `node ${OC_WORKER} --agent ${agent} --dir ${ticket.worktree} --prompt ${findings} --report ${ticket.report} --out ${next} --session ${wsession} --stream ${stream}`;
-        return { action: `ACTION resume-worker ${cmd}`, ticket: slug };
+        return { action: resumeAction(ticket, `--agent ${agent}`, findings, next, wsession, stream), ticket: slug };
       }
       if (!wrun) return { action: `ESCALATE review-unlinked ${findings} (critic run outside the step flow: say which worker run it reviewed)`, ticket: slug };
       if (!wsession) return { action: `ESCALATE no-session ${out}`, ticket: slug };
