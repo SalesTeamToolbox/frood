@@ -892,6 +892,11 @@ handler: orchestrator/tests/support/run-tmp.mjs (preloaded by orchestrator/packa
 decides: every orchestrator `npm test` run and every pytest session writes its temp dirs under one private root (TMPDIR) that is removed at exit; when ORCH_HOME is unset it also pins a private scratch ORCH_HOME for the whole run (under the same TMPDIR root) so no test can reach the real home through `ORCH_HOME || os.homedir()` (the m6a leak class); a root older than 6 h left by a killed run is swept at the next start
 trap: `affected-tests.mjs --run` preloads run-tmp on both lock paths. Bare `node --test <file>` outside the train and older worktrees can still write to the real /tmp. The hourly sweep removes eligible leftovers after 6 h.
 
+### Orchestrator test safety (real-home-guard)
+handler: orchestrator/tests/support/real-home-guard.mjs (preloaded by orchestrator/package.json, Makefile ORCH_NODE_CMD and orchestrator/bin/affected-tests.mjs), orchestrator/bin/desk.mjs assertSafeDeskWrite
+decides: private HOME and ORCH_HOME keep fallback paths and child processes in scratch space. With ORCH_TEST_RUN=1 the desk rejects queue and daemon state writes under ORCH_REAL_HOME.
+trap: bare node --test skips the preload. Check orchestrator/tests/zz-real-home-canary.test.mjs with the runner flags.
+
 ### /tmp sweep (frood-tmp-sweep)
 handler: orchestrator/ops/workstation/tmp-sweep.mjs sweep / selectEntries (frood-tmp-sweep.service + .timer, hourly; installed by orchestrator/bin/install.mjs installWorkstation)
 decides: top-level /tmp files and directories must match PATTERNS, pass DENY and be untouched through depth 2 for over 6 h. A separate pass inside own-uid pytest-of-* directories removes only numeric pytest-N directories untouched through depth 2 for over 24 h, excluding the pytest-current target. Both passes skip symlinks, other owners and paths held open or used as cwd by live own-uid processes. tmp-sweep.off pauses both. --dry-run logs candidates. ~/.local/state/frood-workstation/tmp-sweep.log records pytest_removed separately.

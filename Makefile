@@ -7,7 +7,7 @@ PIP := $(VENV)/bin/pip
 PYTEST := $(VENV)/bin/python -m pytest
 RUFF := $(VENV)/bin/ruff
 ORCH_NODE ?= 0
-ORCH_NODE_CMD = cd orchestrator && timeout 1200 node --import ./bin/no-window.mjs --test --test-isolation=none "tests/**/*.test.mjs"
+ORCH_NODE_CMD = cd orchestrator && timeout 1200 node --import ./bin/no-window.mjs --import ./tests/support/real-home-guard.mjs --test --test-isolation=none "tests/**/*.test.mjs"
 
 help:  ## Show this help message
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | \

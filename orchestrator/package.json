@@ -8,7 +8,7 @@
     "ws": "8.18.3"
   },
   "scripts": {
-    "test": "node --import ./bin/no-window.mjs --import ./tests/support/run-tmp.mjs --test --test-isolation=none \"tests/**/*.test.mjs\"",
+    "test": "node --import ./bin/no-window.mjs --import ./tests/support/run-tmp.mjs --import ./tests/support/real-home-guard.mjs --test --test-isolation=none \"tests/**/*.test.mjs\"",
     "install-harness": "node bin/install.mjs",
     "check": "node bin/install.mjs --check"
   },

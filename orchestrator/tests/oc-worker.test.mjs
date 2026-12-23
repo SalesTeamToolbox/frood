@@ -14,6 +14,8 @@ import { installFixtureGuard, fixtureChildren, reapFixtureChildren } from "./fix
 installFixtureGuard();
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+// Both /tmp and the sandbox HOME under it are allowed by the fence.
+const outsideRoot = HERE.startsWith("/tmp/") ? "/var/tmp" : HERE;
 const BIN = path.join(HERE, "..", "bin", "oc-worker.mjs");
 const BOARD = path.join(HERE, "..", "bin", "board.mjs");
 const FAKE = path.join(HERE, "fixtures", "fake-opencode.mjs");
@@ -195,8 +197,8 @@ test("timeout kills the run and exits 4", () => {
 test("fence: attempted-only escape (no completed write) leaves exit and status unchanged, not 5", () => {
   const dir = tmp();
   CLEAN.push(dir);
-  // outside every allowed root (/tmp is allowed, homedir is not)
-  const outside = fs.mkdtempSync(path.join(os.homedir(), ".wtf-oc-escape-"));
+  // outside every allowed root (including the sandbox home)
+  const outside = fs.mkdtempSync(path.join(outsideRoot, ".wtf-oc-escape-"));
   CLEAN.push(outside);
   const target = path.join(outside, "attempted.txt");
   fs.writeFileSync(target, "original\n");
@@ -3460,8 +3462,8 @@ test("A1: SIGTERM during the resume wait writes a killed receipt and one run-don
 test("fence: a post-settle SIGTERM keeps an escaped-worktree run at status 5", async () => {
   const dir = tmp();
   CLEAN.push(dir);
-  // outside every allowed root (/tmp is allowed, homedir is not)
-  const outside = fs.mkdtempSync(path.join(os.homedir(), ".wtf-oc-escape-"));
+  // outside every allowed root (including the sandbox home)
+  const outside = fs.mkdtempSync(path.join(outsideRoot, ".wtf-oc-escape-"));
   CLEAN.push(outside);
   const target = path.join(outside, "escaped.txt");
   fs.writeFileSync(target, "original\n");
