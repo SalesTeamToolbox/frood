@@ -554,7 +554,12 @@ run_test_file() {
       child_pid=$!
       ;;
     *.test.mjs|*.test.js)
-      ( scrub_provider_env; exec env TMPDIR="$train_tmp" TMP="$train_tmp" TEMP="$train_tmp" timeout -k 10 "$TRAIN_NODE_TIMEOUT" node --test "$f" ) >>"$node_test_log" 2>&1 < /dev/null &
+      local guard="$repo_root/orchestrator/tests/support/real-home-guard.mjs"
+      local -a node_args=()
+      if [[ ${f#./} == orchestrator/tests/* && -f "$guard" ]]; then
+        node_args=(--import "$guard")
+      fi
+      ( scrub_provider_env; exec env TMPDIR="$train_tmp" TMP="$train_tmp" TEMP="$train_tmp" timeout -k 10 "$TRAIN_NODE_TIMEOUT" node "${node_args[@]}" --test "$f" ) >>"$node_test_log" 2>&1 < /dev/null &
       child_pid=$!
       ;;
   esac

@@ -848,6 +848,7 @@ trap: never start the launcher inside the notify unit: with the default KillMode
 
 ### ops/train.sh step 2 (pinned tests)
 handler: ops/train.sh
+Only Node tests under `orchestrator/tests/` preload `orchestrator/tests/support/real-home-guard.mjs` when that file exists in the checkout under test.
 decides: which tests the train runs for a ticket (python convention → board ticket blast_radius test → Mandate tests: line) or refuses it with exit 1; venv-first rule — pytest and ruff run from the checkout's .venv/bin/ when executable, else python3 / ruff on PATH; PATH is never changed; the pytest child always runs with the account's real home from the passwd database (a redirected HOME would hide the user site-packages where pytest lives) while the train's own HOME usage stays unchanged; test gate under the box-wide suite lock; receipt suite_lock / suite_lock_wait_s
 trap: the train holds a marker `.opencode/board/trains/<ticket>.json` (pid + /proc starttime, written via temp + ln, a live same-ticket marker refuses with exit 4) from before lint until every exit (EXIT/TERM/INT/HUP remove only its own marker); a stale pid, a reused pid, or junk never counts — `dispatch.mjs cap --kind train` ignores (never deletes) it
 

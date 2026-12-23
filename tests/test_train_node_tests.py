@@ -200,6 +200,38 @@ class TestPythonConvention:
         assert (reports_root / ticket / "pytest.log").exists()
 
 
+@pytest.mark.parametrize(
+    "path, guard_present, expected",
+    [
+        ("orchestrator/tests/x.test.mjs", True, "guarded"),
+        ("orchestrator/tests/x.test.mjs", False, "plain"),
+        ("other/x.test.mjs", True, "plain"),
+    ],
+)
+def test_node_home_guard(tmp_path, path, guard_present, expected):
+    ticket = "home-guard"
+    bin_dir = tmp_path / "bin"
+    make_stub_ruff(bin_dir)
+    files = {
+        path: (
+            'import assert from "node:assert/strict";\n'
+            f'assert.equal(globalThis.trainGuard ?? "plain", "{expected}");\n'
+        ),
+    }
+    if guard_present:
+        files["orchestrator/tests/support/real-home-guard.mjs"] = (
+            'globalThis.trainGuard = "guarded";\n'
+        )
+    repo = make_fixture(
+        tmp_path,
+        ticket,
+        tracked_files=files,
+        untracked_files={f".opencode/reports/{ticket}/mandate.md": f"tests: {path}\n"},
+    )
+    res = run_train(repo, ticket, bin_dir, tmp_path / "reports")
+    assert res.returncode == 0, res.stderr
+
+
 class TestBoardTicket:
     def test_node_passing_from_board_ticket(self, tmp_path):
         ticket = "node-ticket"
@@ -286,12 +318,17 @@ class TestBoardTicket:
         bin_dir = tmp_path / "bin"
         make_stub_ruff(bin_dir)
         reports_root = tmp_path / "reports"
+        record_run = (
+            'import { appendFileSync } from "node:fs";\n'
+            'import { basename } from "node:path";\n'
+            'appendFileSync("runs.txt", basename(process.argv[1]) + "\\n");\n'
+        )
         repo = make_fixture(
             tmp_path,
             ticket,
             tracked_files={
-                "orchestrator/tests/a.test.mjs": PASS_NODE,
-                "orchestrator/tests/b.test.mjs": PASS_NODE,
+                "orchestrator/tests/a.test.mjs": record_run,
+                "orchestrator/tests/b.test.mjs": record_run,
             },
             untracked_files={
                 ".opencode/board/tickets/node-ticket.json": (
@@ -313,9 +350,7 @@ class TestBoardTicket:
         assert receipt["tests_source"] == "board-ticket"
         # each file run once, de-duplicated, array order
         assert receipt["tests"] == "orchestrator/tests/a.test.mjs,orchestrator/tests/b.test.mjs"
-        # node-test.log contains both tests (each ran once -> two "ok" lines at minimum)
-        log = (reports_root / ticket / "node-test.log").read_text()
-        assert log.count("ok") >= 2 or "passes" in log
+        assert (repo / "runs.txt").read_text().splitlines() == ["a.test.mjs", "b.test.mjs"]
 
     def test_malformed_ticket_json(self, tmp_path):
         ticket = "node-ticket"
