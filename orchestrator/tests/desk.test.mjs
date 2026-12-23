@@ -691,7 +691,7 @@ test("step: verdict rows — round after two resumes, exhausted, no-session, sen
   const resume = (stream, dir, round) =>
     `ACTION resume-worker node ${OC_WORKER} --agent worker --dir ${fwd(dir)} ` +
     `--prompt ${fwd(path.join(dir, `findings-r${round}.md`))} --report ${fwd(path.join(dir, "report.md"))} ` +
-    `--out ${fwd(path.join(dir, `worker-r${round + 1}.md`))} --session ses_1 --stream ${stream}`;
+    `--ticket t8 --owner s1 --out ${fwd(path.join(dir, `worker-r${round + 1}.md`))} --session ses_1 --stream ${stream}`;
   const finishRun = (h, stream, dir, run, round, over = {}) =>
     inHome(h, undefined, () => {
       appendEvent(stream, evQueued(run, dir));
@@ -771,7 +771,7 @@ test("step: worker-nvidia timed-out run resumes with --role worker --session, fr
   const line = cliLines(h, ["step", name, "run:worker-r1:done"]).lines[0];
   assert.equal(
     line,
-    `ACTION resume-worker node ${OC_WORKER} --role worker --dir ${fwd(runDir)} --prompt ${fwd(path.join(runDir, "mandate.md"))} --report ${fwd(path.join(runDir, "report.md"))} --out ${fwd(path.join(runDir, "worker-r2.md"))} --session ses_nvidia --stream ${name}`,
+    `ACTION resume-worker node ${OC_WORKER} --role worker --dir ${fwd(runDir)} --prompt ${fwd(path.join(runDir, "mandate.md"))} --report ${fwd(path.join(runDir, "report.md"))} --ticket t8 --owner s1 --out ${fwd(path.join(runDir, "worker-r2.md"))} --session ses_nvidia --stream ${name}`,
   );
   assert.ok(!line.includes("--fallback"), "no hand-typed paid-first fallback");
   assert.ok(!line.includes("worker-prompt-r1"), "prompt is the Mandate, never the unwritten worker-prompt-r1.md");
@@ -797,7 +797,7 @@ test("step: a timed-out worker-nvidia run resumes on a fresh out, never DONE on 
     appendEvent(name, evDone("worker-r1", runDir, { agent: "worker-nvidia", outcome: "timeout", session: "ses_nvidia" }));
   });
   const first = cliLines(h, ["step", name, "run:worker-r1:done"]).lines[0];
-  assert.match(first, new RegExp(`^ACTION resume-worker node ${OC_WORKER} --role worker --dir ${fwd(runDir)} --prompt ${fwd(path.join(runDir, "mandate.md"))} --report ${fwd(path.join(runDir, "report.md"))} --out ${fwd(path.join(runDir, "worker-r2.md"))} --session ses_nvidia --stream ${name}$`));
+  assert.equal(first, `ACTION resume-worker node ${OC_WORKER} --role worker --dir ${fwd(runDir)} --prompt ${fwd(path.join(runDir, "mandate.md"))} --report ${fwd(path.join(runDir, "report.md"))} --ticket t8 --owner s1 --out ${fwd(path.join(runDir, "worker-r2.md"))} --session ses_nvidia --stream ${name}`);
   // Replay: the fresh out worker-r2.md has no queued event, so effectPresent is false and the stored line
   // repeats (not DONE, not resume-inflight) — doResume would spawn it.
   const second = cliLines(h, ["step", name, "run:worker-r1:done"]).lines[0];
@@ -828,7 +828,7 @@ test("step: CHANGES_REQUESTED on worker-nvidia resumes same agent + session, no 
   const line = cliLines(h, ["step", name, "verdict:worker-r1"]).lines[0];
   assert.equal(
     line,
-    `ACTION resume-worker node ${OC_WORKER} --agent worker-nvidia --dir ${fwd(runDir)} --prompt ${fwd(path.join(runDir, "findings-r1.md"))} --report ${fwd(path.join(runDir, "report.md"))} --out ${fwd(path.join(runDir, "worker-r2.md"))} --session ses_nvidia --stream ${name}`,
+    `ACTION resume-worker node ${OC_WORKER} --agent worker-nvidia --dir ${fwd(runDir)} --prompt ${fwd(path.join(runDir, "findings-r1.md"))} --report ${fwd(path.join(runDir, "report.md"))} --ticket t8 --owner s1 --out ${fwd(path.join(runDir, "worker-r2.md"))} --session ses_nvidia --stream ${name}`,
   );
   assert.ok(!line.includes("--fallback"), "same agent, no hand-typed fallback");
 });
@@ -1035,7 +1035,7 @@ test("prefixed run ids: critic, verdict, resume and the next key all carry <tick
   assert.equal(
     cliLines(h, ["step", name, `verdict:${run}`]).lines[0],
     `ACTION resume-worker node ${OC_WORKER} --agent worker --dir ${fwd(runDir)} --prompt ${fwd(path.join(runDir, "findings-r1.md"))} ` +
-      `--report ${fwd(path.join(runDir, "report.md"))} --out ${fwd(path.join(runDir, "worker-r2.md"))} --session ses_1 --stream ${name}`,
+      `--report ${fwd(path.join(runDir, "report.md"))} --ticket t8 --owner s1 --out ${fwd(path.join(runDir, "worker-r2.md"))} --session ses_1 --stream ${name}`,
   );
   // the resume's own key is <ticket>/worker-r2: the desk recognises it as the effect of its line
   inHome(h, undefined, () => appendEvent(name, evQueued(`${ticket.ticket}/worker-r2`, runDir, "worker", { out: fwd(path.join(runDir, "worker-r2.md")) })));
