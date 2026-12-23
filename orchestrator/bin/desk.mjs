@@ -5,6 +5,7 @@
 //   node desk.mjs models
 //   node desk.mjs watch --events [--interval 30] [--once] [--takeover] [--until-event <sec>] [--by cc|oc]
 //   node desk.mjs daemon start [--interval 30] [--by cc|oc] [--takeover] | daemon _run (internal) [--wait-lock] | daemon stop | daemon status
+//   node desk.mjs daemon auto-train --pause <repo> | --resume <repo>
 //   node desk.mjs step <stream> <key> [--by cc|oc]
 //   node desk.mjs resolve <stream> <key> --note "<what you did>" [--by cc|oc]
 //   node desk.mjs verdict <stream> <run> --findings <path>
@@ -121,6 +122,8 @@ import { readCodexPace } from "./codex-pace.mjs";
 import { paceChain, readPace } from "./pace-read.mjs";
 import { statusLine as paceStatusLine } from "./cc-pace.mjs";
 import { activeRuns } from "./oc-worker.mjs";
+import { capStatus } from "./dispatch.mjs";
+import { baseBranch, failedPath, signedSha } from "./train-batch.mjs";
 import { ROUND_CAP, EXTEND_CAP, lapIndex, lapFloor, lapCounted, roundCap } from "./round-cap.mjs";
 
 const NEXT_CUT = 80;
@@ -489,26 +492,33 @@ function notifyHeldSession(stream, key, reason, cls = mailClass(reason), out = {
   // return value and `out` are exactly what the held path below produces (false for an unheld stream).
   try {
     const q = readStartQueue();
-    const targets = queueNotifyTargets(stream, key);
+    const targets = extra?.shippedRow ? [extra.shippedRow.notify] : queueNotifyTargets(stream, key);
     const held = s && typeof s.held_session === "string" && s.held_session ? s.held_session : null;
     const by = (s && s.held_by === "cc") ? "cc" : "oc";
     const subject = `desk: ${reason}`;
-    const body = `${reason}\n\nStream: ${stream}\nEvent: ${key}\nResolve with:\n  node ${SELF_BIN} step ${stream} ${key} --by ${by}\nAfter you handle it: node ${SELF_BIN} resolve ${stream} ${key} --note "<what you did>"\n`;
+    const body = extra?.shippedRow ? reason : `${reason}\n\nStream: ${stream}\nEvent: ${key}\nResolve with:\n  node ${SELF_BIN} step ${stream} ${key} --by ${by}\nAfter you handle it: node ${SELF_BIN} resolve ${stream} ${key} --note "<what you did>"\n`;
     let changed = false;
     for (const target of targets) {
       if (target === held) continue;
       let row = null;
       const m = QUEUE_ROW_KEY.exec(key);
-      if (m) {
+      if (extra?.shippedRow) {
+        row = q.rows.find(r => r.repo === extra.shippedRow.repo && r.ticket === extra.shippedRow.ticket &&
+          r.enqueued_at === extra.shippedRow.enqueued_at && r.notify === target);
+      } else if (m) {
         row = q.rows.find((r) => r.ticket === m[1] && String(r.enqueued_at) === m[2]);
       } else {
         row = q.rows.find((r) => r.stream === stream && r.notify === target && (r.state === "starting" || r.state === "started"));
       }
       if (!row) continue;
       if (!Array.isArray(row.escalated)) row.escalated = [];
-      const ledgerKey = `notify:${target}:${stream}:${key}`;
+      // Keep the real escalation key in the message and resolve command. Only delivery
+      // dedupe distinguishes the four scheduled reminders from the initial page.
+      const prefix = extra?.repage ? `repage:${extra.repage}:` : "";
+      const ledgerKey = `${prefix}notify:${target}:${stream}:${key}`;
       if (row.escalated.includes(ledgerKey)) continue;
-      if (sendDeskMail(target, subject, body)) {
+      const notice = extra?.shippedRow && noticeAllowed(target);
+      if (sendDeskMail(target, notice ? "notice: " + subject : subject, body)) {
         row.escalated.push(ledgerKey);
         changed = true;
       }
@@ -1388,6 +1398,7 @@ function cmdStatus(opts) {
       }
     }
   } catch {}
+  printTrainStatus();
   return 0;
 }
 
@@ -1575,11 +1586,17 @@ const startWaitMs = () => {
 };
 const DAEMON_DRY = () => process.env.ORCH_DAEMON_DRY_RUN === "1";
 
+function sweepState(s = {}) {
+  return Object.fromEntries(["repage", "autoTrain", "autoTrainAttempts", "autoTrainPaused"].map(k =>
+    [k, s[k] && typeof s[k] === "object" && !Array.isArray(s[k]) ? s[k] : {}]));
+}
+
 export function readDaemonState() {
   try {
     const s = JSON.parse(fs.readFileSync(daemonStateFile(), "utf8"));
     if (s && typeof s === "object") {
       const st = { retries: s.retries ?? {}, paged: Array.isArray(s.paged) ? s.paged : [], pagedIds: Array.isArray(s.pagedIds) ? s.pagedIds : [], errors: s.errors ?? {}, orphaned: Array.isArray(s.orphaned) ? s.orphaned : [], driven: s.driven && typeof s.driven === "object" && !Array.isArray(s.driven) ? s.driven : {} };
+      Object.assign(st, sweepState(s));
       // Loop-stay ids sit in `paged` already stream-scoped. Adopt them on EVERY read, before the
       // pre-schema upgrade below: the two changes can board in either order, and the file dpage-scope
       // writes already has `pagedIds`, so the once-only upgrade would never run for it.
@@ -1595,7 +1612,7 @@ export function readDaemonState() {
       return st;
     }
   } catch {}
-  return { retries: {}, paged: [], pagedIds: [], errors: {}, orphaned: [], driven: {} };
+  return { retries: {}, paged: [], pagedIds: [], errors: {}, orphaned: [], driven: {}, ...sweepState() };
 }
 function writeDaemonState(s) {
   fs.mkdirSync(daemonDir(), { recursive: true });
@@ -1770,7 +1787,7 @@ function notifyDesktop(text) {
     return;
   }
   try {
-    execFileSync("notify-send", ["-u", "critical", "orchestrator desk", text], { stdio: "ignore", windowsHide: true });
+    execFileSync("notify-send", ["-u", "critical", "orchestrator desk", text], { stdio: "ignore", windowsHide: true, timeout: 10000 });
   } catch {}
 }
 
@@ -2400,6 +2417,233 @@ function streamForTicket(repo, slug, rows) {
     } catch {}
   }
   return null;
+}
+
+function hoursMs(value, fallback) {
+  const n = Number(value);
+  return (value && Number.isFinite(n) && n >= 0 ? n : fallback) * 3600000;
+}
+
+function trainRepo() {
+  // isDeskRepo identifies this checkout, even when no queue row or active stream remains.
+  // Locate the checkout without starting Git on disabled, paused or claimed ticks.
+  const root = path.resolve(process.env.ORCH_DESK_REPO_ROOT || REPO_ROOT);
+  let repo = root;
+  while (!fs.existsSync(path.join(repo, ".git"))) {
+    const parent = path.dirname(repo);
+    if (parent === repo) { repo = root; break; }
+    repo = parent;
+  }
+  const slug = path.basename(repo).replace(/[^a-zA-Z0-9_.-]/g, "-");
+  const board = path.join(repo, ".opencode", "board");
+  let adapter;
+  try { adapter = JSON.parse(fs.readFileSync(path.join(board, "adapter.json"), "utf8")); } catch {}
+  return { repo, slug, board, adapter };
+}
+
+function trainStatus({ slug, adapter }, state) {
+  if (state.autoTrain[slug]) return "running " + state.autoTrain[slug].unit;
+  if (state.autoTrainPaused[slug] === "failed") return "stopped after failure";
+  if (state.autoTrainPaused[slug]) return "paused";
+  return process.env.ORCH_AUTO_TRAIN === "0" || adapter?.auto_train !== true ? "off" : "idle";
+}
+
+function printTrainStatus() {
+  const target = trainRepo();
+  console.log("auto-train", target.slug, trainStatus(target, readDaemonState()));
+}
+
+function eligibleTrainTickets({ repo, board, adapter }, state, ctx) {
+  const deferred = ctx.trainVerifyAfter ??= new Map();
+  for (const [key, until] of deferred) if (until <= nowMs()) deferred.delete(key);
+  const failed = fs.existsSync(failedPath()) ? JSON.parse(fs.readFileSync(failedPath(), "utf8")) : {};
+  const wait = hoursMs(process.env.ORCH_AUTO_TRAIN_BACKOFF_H, 1);
+  const candidates = [];
+  for (const name of fs.readdirSync(path.join(board, "tickets")).sort()) {
+    if (!name.endsWith(".json")) continue;
+    const id = name.slice(0, -5);
+    const t = boardTicketFor({ repo, ticket: id });
+    if (t?.stage !== "ready" || t.id !== id || !Array.isArray(t.signoffs)) continue;
+    const sha = signedSha(t);
+    if (!sha || failed[id] === sha) continue;
+    const key = `${id}@${sha}`;
+    const prev = state.autoTrainAttempts[key];
+    if (prev && (prev.attempts >= 2 || nowMs() - prev.last_started_at < wait)) continue;
+    if (!deferred.has(key)) candidates.push({ id, sha });
+  }
+  if (!candidates.length || !isDeskRepo(repo, process.env.ORCH_DESK_REPO_ROOT || REPO_ROOT)
+      || !capStatus(repo, "train").ok) return [];
+  const git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8", timeout: 10000 });
+  if (git("branch", "--show-current").trim() !== baseBranch(adapter)
+      || git("rev-parse", "--path-format=absolute", "--git-dir").trim() !== git("rev-parse", "--path-format=absolute", "--git-common-dir").trim()
+      || git("status", "--porcelain", "--untracked-files=no").trim()) return [];
+
+  // Keep normal fast batches together. After two seconds, defer further checks to
+  // the next tick. Only one in-flight verify can overrun that budget (30 s timeout).
+  const tickets = [];
+  const deadline = performance.now() + 2000;
+  // Rotate past the last check so repeated slow failures cannot starve later ids.
+  const start = Math.max(0, candidates.findIndex(t => t.id > ctx.trainVerifyCursor));
+  for (let i = 0; i < candidates.length; i++) {
+    const { id, sha } = candidates[(start + i) % candidates.length];
+    ctx.trainVerifyCursor = id;
+    const v = spawnSync(process.execPath, [process.env.ORCH_BOARD_BIN || BOARD_BIN, "verify", id, "--sha", sha],
+      { cwd: repo, encoding: "utf8", timeout: 30000 });
+    if (v.status === 0) tickets.push({ id, sha });
+    else deferred.set(`${id}@${sha}`, nowMs() + 60000);
+    if (performance.now() >= deadline) break;
+  }
+  return tickets;
+}
+
+function trainPage(text) {
+  console.log(text);
+  notifyDesktop(text);
+}
+
+function startTrain({ repo, slug }, tickets) {
+  // Verification may have taken a while. Respect an intervening pause.
+  const state = readDaemonState();
+  if (state.autoTrainPaused[slug] || state.autoTrain[slug]) return;
+  const started_at = nowMs();
+  const unit = `frood-autotrain-${slug}-${started_at}`;
+  const out = path.join(daemonDir(), "autotrain", unit);
+  fs.mkdirSync(path.dirname(out), { recursive: true });
+  state.autoTrain[slug] = { unit, started_at, tickets, out, rc_path: out + ".rc" };
+  writeDaemonState(state);
+  const bin = process.env.ORCH_TRAIN_BATCH_BIN || path.join(REPO_ROOT, "bin", "train-batch.mjs");
+  const quote = s => "'" + s.replaceAll("'", "'\\''") + "'";
+  const flags = tickets.map(t => "--ticket " + quote(t.id)).join(" ");
+  const cmd = `node ${quote(bin)} --repo ${quote(repo)} ${flags} --json > ${quote(out + ".json")} 2> ${quote(out + ".err")}; echo $? > ${quote(out + ".rc")}`;
+  const launch = spawnSync(process.env.ORCH_SYSTEMD_RUN || "systemd-run",
+    ["--user", "--collect", "--unit=" + unit, "-p", "Nice=10", "--setenv=PATH=" + process.env.PATH,
+      "--setenv=HOME=" + process.env.HOME,
+      ...(process.env.FROOD_REPORTS_ROOT ? ["--setenv=FROOD_REPORTS_ROOT=" + process.env.FROOD_REPORTS_ROOT] : []),
+      "--", "sh", "-c", cmd],
+    { encoding: "utf8", timeout: 30000 });
+  // Even on timeout the unit could have started. Reconcile through systemctl next tick.
+  if (launch.status !== 0) console.error(unit, launch.error?.message || launch.stderr);
+}
+
+function recordTrainLanding(repo, { id, sha }) {
+  const rows = readStartQueue().rows.slice().reverse();
+  const stream = streamForTicket(repo, id, rows);
+  if (!stream) return console.log("auto-train shipped without stream", id, sha);
+  const key = `shipped:${id}@${sha}`;
+  if (appendEvent(stream, { key, kind: "shipped", ticket: id, sha, by: "auto-train" })) {
+    // This is a receipt. Without an ack the next poll escalates it as an unknown event.
+    appendAck(stream, key, "shipped by auto-train", { ticket: id });
+    const row = rows.find(r => r.repo === repo && r.ticket === id && r.stream === stream);
+    const body = `auto-train shipped ${id} ${sha}`;
+    if (row?.notify) withQueueLock(() => notifyHeldSession(stream, key, body, "notice", {}, { shippedRow: row, body }));
+  }
+}
+
+function finishTrain({ slug, repo }, claim) {
+  const { rc_path, out, unit, started_at, tickets } = claim;
+  const ctl = (...args) => spawnSync("systemctl", ["--user", ...args], { encoding: "utf8", timeout: 10000 });
+  let rc = "no-rc", detail = "";
+  if (!fs.existsSync(rc_path)) {
+    const active = ctl("is-active", unit);
+    if (active.status === 0 || active.stdout?.trim() === "active") {
+      if (nowMs() - started_at >= 7200000 && !claim.stuck) {
+        const state = readDaemonState();
+        state.autoTrain[slug].stuck = true;
+        writeDaemonState(state);
+        trainPage("auto-train-stuck " + unit);
+      }
+      return;
+    }
+    const show = ctl("show", unit, "-p", "ActiveState,Result,ExecMainStatus");
+    detail = unit + " " + (show.stdout || show.stderr || show.error?.message || "").trim();
+  }
+  // The unit might have exited between the existence check and is-active.
+  if (fs.existsSync(rc_path)) {
+    const raw = fs.readFileSync(rc_path, "utf8").trim();
+    rc = /^\d+$/.test(raw) ? Number(raw) : "invalid-rc";
+    try { detail = fs.readFileSync(out + ".err", "utf8").split(/\r?\n/)[0]; } catch {}
+  }
+  const landed = new Set();
+  if (rc === 0 || rc === 1) {
+    try {
+      const summary = JSON.parse(fs.readFileSync(out + ".json", "utf8"));
+      for (const id of summary.tickets.landed) landed.add(id);
+    } catch (e) { console.error(unit, e.message); }
+  }
+  const pages = [];
+  const state = readDaemonState();
+  delete state.autoTrain[slug];
+  if (rc === 1) {
+    const ids = tickets.filter(t => !landed.has(t.id)).map(t => t.id);
+    pages.push(`auto-train-red ${ids.join(",")} ${detail}`);
+  } else if (rc !== 0 && rc !== 3) {
+    state.autoTrainPaused[slug] = "failed";
+    pages.push(rc === 6
+      ? "auto-train-push-failed: do not retry; if the .err shows a public-guard BLOCK, the owner handles it at a terminal " + detail
+      : `auto-train-failed ${rc} ${detail}`);
+  }
+  for (const { id, sha } of tickets) {
+    const key = `${id}@${sha}`;
+    // A refusal observes backoff without spending either counted attempt.
+    const attempts = (state.autoTrainAttempts[key]?.attempts ?? 0) + (rc === 3 ? 0 : 1);
+    state.autoTrainAttempts[key] = { attempts, last_started_at: started_at, last_rc: rc };
+    if (rc !== 3 && !landed.has(id) && attempts === 2) pages.push(`auto-train-gave-up ${id} ${sha} ${rc}`);
+  }
+  writeDaemonState(state);
+  for (const page of pages) trainPage(page);
+  for (const t of tickets) {
+    if (landed.has(t.id)) {
+      try { recordTrainLanding(repo, t); } catch (e) { console.error(unit, t.id, e.message); }
+    }
+  }
+}
+
+export function sweepAutoTrain(ctx = {}) {
+  if (DAEMON_DRY()) return console.log("dry run: sweepAutoTrain");
+  if (process.env.ORCH_AUTO_TRAIN === "0") {
+    if (!ctx.trainDisabledLogged) console.log("auto-train disabled by ORCH_AUTO_TRAIN=0");
+    ctx.trainDisabledLogged = true;
+    return;
+  }
+  const target = trainRepo();
+  const state = readDaemonState();
+  const claim = state.autoTrain[target.slug];
+  if (claim) return finishTrain(target, claim);
+  if (trainStatus(target, state) !== "idle") return;
+  const tickets = eligibleTrainTickets(target, state, ctx);
+  if (tickets.length) startTrain(target, tickets);
+}
+
+export function sweepRepage() {
+  if (DAEMON_DRY()) return console.log("dry run: sweepRepage");
+  const interval = hoursMs(process.env.ORCH_SIGNOFF_REPAGE_H, 3);
+  for (const { stream, key, reason, at } of pendingEscalations()) {
+    if (!/^(owner-signoff|senior)\b/.test(reason)) continue;
+    const id = wakeId(stream, key);
+    const state = readDaemonState();
+    const prev = state.repage[id];
+    const opened = Date.parse(at);
+    if (!Number.isFinite(opened) || prev?.count >= 4 || nowMs() - (prev?.last_paged_at ?? opened) < interval) continue;
+    const s = readStream(stream);
+    const events = eventsOf(stream);
+    const run = runOfKey(key);
+    const queued = events.get(`run:${run}:queued`);
+    const ticket = queued?.ticket && readTicket(queued.ticket);
+    const slug = ticket?.ticket || slugOfKey(key) || slugOfEvent(queued);
+    const repo = ticket?.repo || s?.repo || repoFromPlan(s?.plan);
+    const board = boardTicketFor({ repo, ticket: slug });
+    if (!board || ["ready", "shipped", "closed"].includes(board.stage)) continue;
+    if (board.signoffs?.some(x => x && !x.invalidated_by && Date.parse(x.at) > opened)) continue;
+    const sha = [events.get(key)?.reviewed_sha, reason.match(/\b[a-f0-9]{40}\b/i)?.[0],
+      board.rounds?.findLast(r => r?.reviewed_sha)?.reviewed_sha].find(v => /^[a-f0-9]{40}$/i.test(v));
+    if (!sha) continue;
+    const owner = board.assignment?.owner || stream;
+    const text = `${reason.split(" ")[0]} ${slug} reviewed ${sha} — board.mjs signoff ${slug} --by human --owner ${owner}`;
+    const count = (prev?.count ?? 0) + 1;
+    if (!notifyHeldSession(stream, key, text, "now", {}, { repage: count }) || streamOrphaned(stream).orphaned) notifyDesktop(text);
+    state.repage[id] = { count, last_paged_at: nowMs() };
+    writeDaemonState(state);
+  }
 }
 
 // Throttled liveness sweep: `board.mjs watch` per repo with active streams or live queue rows (two sweeps in a row
@@ -4829,6 +5073,8 @@ export async function driveOnce(ctx, opts = {}) {
     sweepOrphans();
     try { sweepMergeBoardReady(); } catch {} // resolve verdict keys whose board is ready/shipped
     try { await sweepStartQueue(ctx); } catch {} // never throws out of the tick
+    try { sweepAutoTrain(ctx); } catch (e) { console.error("auto-train:", e.message); }
+    try { sweepRepage(); } catch (e) { console.error("repage:", e.message); }
     sweepZombies(ctx); // throttled; never throws
     try { sweepForeignErrors(opts.by); } catch {}
     return handled;
@@ -4978,6 +5224,20 @@ async function waitForLock(interval, by) {
 
 async function cmdDaemon(opts) {
   const [sub2] = opts.args ?? [];
+  if (sub2 === "auto-train") {
+    const target = trainRepo();
+    if (!opts.trainRepo || opts.args.length !== 1 ||
+        (opts.trainRepo !== target.slug && path.resolve(opts.trainRepo) !== target.repo)) {
+      console.error("usage: desk.mjs daemon auto-train --pause|--resume " + target.slug);
+      return 2;
+    }
+    const state = readDaemonState();
+    if (opts.pause) state.autoTrainPaused[target.slug] ||= true;
+    else delete state.autoTrainPaused[target.slug];
+    writeDaemonState(state);
+    console.log("auto-train", target.slug, trainStatus(target, state));
+    return 0;
+  }
   if (opts.interval !== undefined && !(opts.interval > 0)) {
     console.error("desk: --interval must be a positive number of seconds");
     return 2;
@@ -5105,6 +5365,7 @@ async function cmdDaemon(opts) {
   if (sub2 === "status") {
     const info = watchInfo();
     console.log(watchLine(info));
+    printTrainStatus();
     const pending = pendingEscalations();
     console.log(pending.length ? `escalations pending: ${pending.length}` : "escalations pending: 0");
     for (const e of pending.slice(-5)) console.log(`  ${e.at} ${e.stream} ${e.key} ${e.reason}`);
@@ -5192,6 +5453,11 @@ function parse(argv, { allowArgs = false, cmd = null } = {}) {
     else if (k === "--watch") opts.watch = true;
     else if (k === "--takeover") opts.takeover = true;
     else if (k === "--wait-lock") opts.waitLock = true;
+    else if (cmd === "daemon" && (k === "--pause" || k === "--resume")) {
+      if (opts.pause !== undefined) throw new Error("choose --pause or --resume");
+      opts.pause = k === "--pause";
+      opts.trainRepo = argv[++i];
+    }
     else if (k === "--interval") opts.interval = Number(argv[++i]);
     else if (k === "--by") opts.by = argv[++i];
     else if (k === "--until-event") opts.untilEvent = Number(argv[++i]);
