@@ -173,7 +173,7 @@ function readBoardTickets(root) {
 }
 
 // The ticket's signed-off sha: the last signoff with no invalidated_by. Null when none.
-function signedSha(t) {
+export function signedSha(t) {
   const live = (t.signoffs ?? []).filter((s) => s && !s.invalidated_by);
   const last = live[live.length - 1];
   return last && typeof last.reviewed_sha === "string" && last.reviewed_sha ? last.reviewed_sha : null;
@@ -184,11 +184,11 @@ function createdMs(t) {
   return Number.isFinite(ms) ? ms : null;
 }
 
-function reportsRoot() {
+export function reportsRoot() {
   return process.env.FROOD_REPORTS_ROOT || path.join(os.homedir(), ".opencode", "reports", "frood-public");
 }
 
-function failedPath() {
+export function failedPath() {
   return path.join(reportsRoot(), "train-batch", "failed.json");
 }
 
@@ -333,9 +333,6 @@ function waitForChildExit(child, ms) {
     child.once("exit", onExit);
   });
 }
-process.on("SIGINT", handleSignal(130));
-process.on("SIGTERM", handleSignal(143));
-process.on("SIGHUP", handleSignal(129));
 
 // Hold the batch marker `.opencode/board/trains/batch-<pid>.json` (same format and atomic
 // create as ops/train.sh's marker: temp file + hard link, never an overwriting move).
@@ -348,7 +345,7 @@ function acquireBatchMarker(root, tickets) {
   let host = "unknown";
   try { host = os.hostname(); } catch {}
   const body = JSON.stringify({
-    ticket: "batch",
+    ticket: `batch-${process.pid}`,
     tickets: tickets.map((t) => t.id),
     pid: process.pid,
     starttime,
@@ -794,7 +791,7 @@ async function main() {
   // Dry run: steps 1-2 only (selection above + the refusal checks below are cheap and
   // create nothing, so run them too: a dry run on a refusing repo reports the refusal).
   const refuseCheck = () => {
-    const s = capStatus(repo, "train", ["batch"]);
+    const s = capStatus(repo, "train", [`batch-${process.pid}`]);
     if (!s.ok) die(3, `refused: live train running (${s.running}/${s.max})`);
   };
 
@@ -816,7 +813,7 @@ async function main() {
   acquireBatchMarker(repo, selected);
   let cap;
   try {
-    cap = capStatus(repo, "train", ["batch"]);
+    cap = capStatus(repo, "train", [`batch-${process.pid}`]);
   } catch (e) {
     cleanup();
     die(2, e.message || String(e));
@@ -1155,7 +1152,10 @@ function writeReceipt(summary) {
   } catch {}
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  process.on("SIGINT", handleSignal(130));
+  process.on("SIGTERM", handleSignal(143));
+  process.on("SIGHUP", handleSignal(129));
   main().then(() => {}).catch((err) => {
     cleanup();
     console.error(`${PROG}: ${err && err.message ? err.message : String(err)}`);

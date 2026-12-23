@@ -1,5 +1,27 @@
 # orchestrator
 
+## Desk train and sign-off reminders
+
+The daemon starts a detached user service for verified ready tickets only on its own clean base
+checkout with `"auto_train": true` in `.opencode/board/adapter.json`. It checks the train cap
+and batches eligible tickets once per pass. Logs and exit codes live under
+`$ORCH_HOME/.config/orchestrator/desk-daemon/autotrain/` (default home directory).
+Use `node orchestrator/bin/desk.mjs daemon status` to check the unit or stop reason.
+Use `daemon auto-train --pause <repo>` to prevent new starts and `--resume <repo>` to clear
+a pause or failure after investigation. The repo can be the checkout path or its directory name.
+`ORCH_AUTO_TRAIN=0` disables the entire sweep, including reconciliation.
+
+Refusals observe the same backoff without costing an attempt. Each signed revision gets two counted attempts, separated by
+`ORCH_AUTO_TRAIN_BACKOFF_H` hours (default 1). The batch's failed.json still excludes red
+revisions. The daemon defers failed verifications for one minute per signed revision. It stops
+starting checks after two seconds per pass, allowing the current check its 30-second timeout.
+Investigate any push failure before resuming. Only the owner can handle a public-guard
+block at a terminal. An active unit older than two hours pages once and keeps its claim.
+
+Open owner-signoff and senior requests get up to four reminders at intervals of
+`ORCH_SIGNOFF_REPAGE_H` hours (default 3). A resolved ack, newer live signoff, or ready,
+shipped or closed ticket ends reminders.
+
 One versioned source for the cross-harness orchestrator (Claude Code + OpenCode) on this machine: slash
 commands, the routing rule, role agents, board and worker scripts, session hooks, and the installer that
 renders them into each harness's config directory. It lives at `orchestrator/` in the Frood repo; edit there,
@@ -202,8 +224,8 @@ Start a new Codex session and check that its injected id appears as `[codex]` in
 
 ## Per-repo adapter: `.opencode/board/adapter.json`
 
-The board needs one committed file per repo. Missing file = exit 2; every key below is required except
-`test_suffixes` (`bin/board.mjs` validates them on load; `docs/designs/board.md` has the schema).
+The board needs one committed file per repo. Missing file = exit 2. Keys are required unless marked optional
+(`bin/board.mjs` validates them on load; `docs/designs/board.md` has the schema).
 
 | Key | Type | Used by `bin/board.mjs` as |
 |---|---|---|
@@ -214,6 +236,7 @@ The board needs one committed file per repo. Missing file = exit 2; every key be
 | `guarded_paths` | array of globs | A scope (at create) or changed file (at `round`, from `git diff --name-only <base_sha> HEAD`) matching any glob makes senior review required. |
 | `stale_minutes` | number > 0 | Liveness threshold for `watch` and for breaking a stale ticket lock; must exceed the oc-worker timeout. |
 | `test_suffixes` | optional non-empty array of strings | File suffixes this repo's train can run (Frood: `.py`, `.test.mjs`, `.test.js`). When set, `create`, `scope` and `ready` refuse a changed-expectation blast-radius test without one of them. When absent, only a missing test path is refused, so a vitest repo is not held to Frood's runner. |
+| `awaiting_owner_hours` | number > 0, optional | Hours since the last action other than `watch` before a ticket waiting for signoff or gates/ready blocks as `stale-awaiting`. Defaults to 72. |
 
 Example (a consuming repo, shipped):
 
@@ -224,7 +247,7 @@ Example (a consuming repo, shipped):
 ### How to add a repo
 
 1. Commit `.opencode/board/adapter.json` with the six required keys above (plus `test_suffixes` if your train runs
-   only some file types).
+   only some file types, and `awaiting_owner_hours` if 72 hours is the wrong amount of patience).
 2. Optionally add an `ops/board.sh` shim in the consuming repo that forwards to this repo's `bin/board.mjs` (`node <orchestrator>/bin/board.mjs "$@"`); Frood itself calls the script directly.
 3. Wire the consuming repo's train (Frood's own is `ops/train.sh`): `board verify <id> --sha <branch head>` at boarding
    and on each lap, refusing on non-zero; `board shipped <id> --sha <sha>` after a verified deploy. When the train
@@ -273,8 +296,10 @@ with the `/frood-next` command. Refreshing the table: `/frood-model-router-refre
 npm test
 ```
 
-Runs `node --import ./bin/no-window.mjs --import ./tests/support/run-tmp.mjs --test --test-isolation=none "tests/**/*.test.mjs"`. Tests use a temp
-`ORCH_HOME`, so they never touch the real installed files.
+### Test safety
+
+For focused runs use `node --import ./bin/no-window.mjs --import ./tests/support/run-tmp.mjs --import ./tests/support/real-home-guard.mjs --test --test-isolation=none tests/zz-real-home-canary.test.mjs`.
+The guard gives tests and their children a private home even after a fixture unsets `ORCH_HOME`.
 
 Machine rule: agents run at BelowNormal priority and only one heavy run at a time (the laptop is shared by
 every agent and was hard-restarted once by parallel suites). Never raise priority to speed a run up.
@@ -316,6 +341,14 @@ the chores itself:
   tombstone under `streams/.pruned/` before deleting the pointer. A stream that vanished another way can be
   tombstoned by hand: `handoff.mjs tombstone <name> --by human --note <why>`. A live pointer always wins over an old
   tombstone, so reusing a stream name cannot hide its pages.
+- **Patience with humans.** A ticket that is only waiting for a sign-off, gates or `ready` no longer blocks as stale
+  after two missed heartbeats. It gets `awaiting_owner_hours` (72 by default) before `watch` gives up on it.
+- **Quiet holds.** A queued ticket that is merely waiting its turn goes to the orchestrator's digest, not to the
+  owner's desktop.
+- **Resumed runs stay attached.** When the desk resumes a worker it passes the ticket and owner, so the board knows
+  the new process is alive and does not declare it dead while it is typing.
+- **Moved heads.** A sign-off for an older commit no longer makes a ticket look finished: the branch head has to be
+  the commit that was signed.
 
 ## Off-switches
 

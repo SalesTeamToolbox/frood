@@ -8,8 +8,8 @@
 //     `after` asserts those rows are byte-identical. Live-desk rows for real streams are
 //     excluded so the guard does not flake on concurrent live-daemon activity.
 //
-// The guard resolves the real home from os.userInfo().homedir, not process.env.HOME, because
-// tests swap ORCH_HOME and process.env.HOME would not follow.
+// Watch the run's fallback HOME for leaks when tests swap ORCH_HOME.
+// Looking up the account home directly would bypass the sandbox.
 import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -23,7 +23,7 @@ import { appendAck, appendEvent, orchRoot } from "../bin/handoff.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DESK_CHECK = path.join(HERE, "..", "bin", "desk-check.mjs");
-const REAL_HOME = os.userInfo().homedir;
+const REAL_HOME = os.homedir();
 const REAL_ESC = path.join(REAL_HOME, ".config", "orchestrator", "desk-daemon", "escalations.jsonl");
 const CLEAN = [];
 after(() => {

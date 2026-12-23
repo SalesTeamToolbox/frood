@@ -252,7 +252,7 @@ function makeShipFixture(h) {
   execFileSync("git", ["-C", repo, "config", "user.name", "ship"]);
   execFileSync("git", ["-C", repo, "config", "commit.gpgsign", "false"]);
   const bare = path.join(root, "origin.git");
-  execFileSync("git", ["init", "--bare", bare], { encoding: "utf8" });
+  execFileSync("git", ["init", "--bare", "-b", "main", bare], { encoding: "utf8", timeout: 20000 });
   execFileSync("git", ["-C", repo, "remote", "add", "origin", bare]);
   fs.writeFileSync(path.join(repo, "a.txt"), "a\n");
   execFileSync("git", ["-C", repo, "add", "a.txt"]);

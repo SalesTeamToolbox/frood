@@ -376,7 +376,7 @@ function runSelection({ repoDir, mode, files, timeoutS, verbose }) {
     process.exit(typeof code === "number" ? code : 1);
   }
 
-  const nodeArgs = ["--import", "./bin/no-window.mjs", "--import", "./tests/support/run-tmp.mjs", "--test", "--test-isolation=none", ...files];
+  const nodeArgs = ["--import", "./bin/no-window.mjs", "--import", "./tests/support/run-tmp.mjs", "--import", "./tests/support/real-home-guard.mjs", "--test", "--test-isolation=none", ...files];
   if (process.env.FROOD_SUITE_LOCK_HELD === "1") {
     const r = spawnSync("timeout", [String(timeoutS), "node", ...nodeArgs], {
       cwd: orchDir,
@@ -406,7 +406,7 @@ function runSelection({ repoDir, mode, files, timeoutS, verbose }) {
     "  kill -KILL $pid 2>/dev/null; wait $pid 2>/dev/null; fi;",
     "  suite_lock_release; exit 130; };",
     "trap cleanup_term TERM; trap cleanup_int INT;",
-    `FROOD_SUITE_LOCK_HELD=1 timeout ${timeoutS} node --import ./bin/no-window.mjs --import ./tests/support/run-tmp.mjs --test --test-isolation=none ${filesQ} & pid=$!;`,
+    `FROOD_SUITE_LOCK_HELD=1 timeout ${timeoutS} node --import ./bin/no-window.mjs --import ./tests/support/run-tmp.mjs --import ./tests/support/real-home-guard.mjs --test --test-isolation=none ${filesQ} & pid=$!;`,
     "wait $pid; rc=$?;",
     "trap - TERM INT;",
     "suite_lock_release; exit $rc",

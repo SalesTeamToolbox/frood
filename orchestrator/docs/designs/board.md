@@ -52,6 +52,7 @@ locks/<id>.lock/    gitignored; mkdir lock, contains owner.json
 | `egm_paths` | array of globs | `["**/migrations/**","**/alembic/**","prisma/**","**/auth*","**/billing*","**/wallet*"]` | scope match ⇒ EGM required |
 | `guarded_paths` | array of globs | `["**/auth*","**/billing*","ops/**"]` | scope match ⇒ senior required |
 | `stale_minutes` | number, > oc-worker timeout | `45` | liveness threshold |
+| `awaiting_owner_hours` | positive number, optional | `72` | Owner wait limit in hours, default 72 |
 | `max_parallel.build` | number or `"auto"`, optional | `3` or `"auto"` | read by `dispatch.mjs cap --kind build`: max concurrent builds; absent defaults to `"auto"`; an integer pins it; `"auto"` resolves from the live slots decision (2..10). `max_parallel.train` optional, default 1; `"auto"` is not valid for train. |
 
 ## Ticket schema v1 (files contain no comments)
@@ -74,7 +75,7 @@ locks/<id>.lock/    gitignored; mkdir lock, contains owner.json
 | `senior` | object | `{required: bool, reasons: string[]}` recomputed every round |
 | `signoffs` | object[] | `{by: critic\|senior\|human, model, free, free_source, reviewed_sha, at, invalidated_by: null\|round n\|"reopen n"}` |
 | `gates` | object[] | `{argv, exit, sha, at, log_path}` from the latest `board gates` run |
-| `blocked` | object\|null | `{reason: stale\|rounds_exhausted\|worker_question\|no_pool\|manual, note, at}` — a failed gate never changes stage |
+| `blocked` | object\|null | `{reason: stale\|stale-awaiting\|rounds_exhausted\|worker_question\|no_pool\|manual, note, at}` — a failed gate never changes stage |
 | `reopens` | object[]? | `{n, at, by, note, after_round, refused_sha}` per `reopen`; absent on tickets never reopened |
 | `extensions` | object[]? | `{rounds: 1\|2, by: "human", note, at, after_round, lap}` per `extend` (owner-granted extra counted rounds); `lap` is `lapIndex` at grant; `roundCap` sums only the current lap's. `EXTEND_CAP` (2) counts ALL extensions on the ticket, per ticket not per lap |
 | `history` | object[] | `{at, cmd, from, to, by, note}` on every write except heartbeat |
@@ -208,11 +209,12 @@ the ticket. (token-m1.)
   (5) every adapter gate has a result with `exit 0` at that sha; (6) every blast-radius entry whose `expect` ≠
   `unchanged` has a `test` path that exists in the worktree. Then: stage `ready`, release lock, print the
   wake-up line `READY <id> <branch> <sha> — board verify then train` for the orchestrator to peer-mail.
-- **`watch [--now <iso>]`** — for each `working` ticket: live if `assignment.worker.pid` is alive via `sameStart`
+- **`watch [--now <iso>]`** — skip Codex assignments and check owner waits first (B7). For other
+  `working` tickets, the worker is live if `assignment.worker.pid` is alive via `sameStart`
   (its process start is within 3 s of the recorded start time), or the worker `out_path`/`.events.jsonl` mtime,
   or the lock `owner.json` heartbeat, is newer than `stale_minutes`. Not live on **two consecutive sweeps**
   ⇒ `blocked: stale` + lock removed. A sweep whose gap since `.watch.json` > `stale_minutes` (laptop slept)
-  only records. Never blocks while the pid lives.
+  only records the sweep time, including for owner waits.
   (Critic #12, #13.)
 - **`status [--json]`** — one row per ticket `{id, stage, owner, age_min, rounds, cost, egm, signoff}`; a ticket
   file that fails to parse is listed as `CORRUPT` and skipped, never blocks other tickets. `quarantine <id>` moves
@@ -338,6 +340,14 @@ the wake-up line; the orchestrator sends it), per-repo `WORKER_SLOTS` (machine-w
   lookup fails, pid existence alone). `watch`: not live (worker dead/absent AND out_path/heartbeat older than `stale_minutes`) ⇒
   `missed_sweeps += 1`; live ⇒ `missed_sweeps = 0`; a sweep more than `stale_minutes` after the previous one (`.watch.json`) changes
   nothing but the timestamp. `missed_sweeps >= 2` ⇒ blocked `stale`. `--now <iso>` overrides the clock (tests).
+  **Owner waits (B7).** Only counted rounds in the current lap qualify. After `reopen`, ordinary
+  worker liveness applies until a fresh review. A live signoff matching the newest counted round's `reviewed_sha` means
+  the ticket awaits gates/ready. Without that signoff, an effective `APPROVED_FREE` or `APPROVED`
+  means it awaits signoff. Reset missed sweeps to zero and record `awaiting owner (signoff)` or
+  `awaiting owner (gates/ready)` once per change. If the last non-watch history entry is older than
+  `awaiting_owner_hours`, block as `stale-awaiting` with the waiting step and release the lock.
+  The status table shows `working (awaiting owner: signoff)` or `working (awaiting owner: gates)`.
+  JSON keeps the stage `working`.
 - **Epoch (B8).** Every write command accepts `--expect-epoch <n>`; mismatch ⇒ exit 3, no write.
 - **Globs (B10).** A repo-relative forward-slash path P matches glob G iff `path.posix.matchesGlob(P, G)` or
   `path.posix.matchesGlob(D, G)` for some ancestor directory D of P. Create-time EGM triggers use the declared `scope`; the senior

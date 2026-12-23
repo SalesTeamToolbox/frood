@@ -7,6 +7,8 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+// Both /tmp and the sandbox HOME under it are allowed by the fence.
+const outsideRoot = HERE.startsWith("/tmp/") ? "/var/tmp" : HERE;
 const BIN = path.join(HERE, "..", "bin", "oc-worker.mjs");
 const FAKE = path.join(HERE, "fixtures", "fake-opencode.mjs");
 
@@ -70,7 +72,7 @@ function linkedWorktree() {
 // Creates a main repo outside /tmp and a linked worktree outside /tmp, so that
 // writing to main from the worktree is outside the allowed roots (/tmp is allowed).
 function linkedWorktreeOutsideTmp() {
-  const base = fs.mkdtempSync(path.join(os.homedir(), ".wtf-test-"));
+  const base = fs.mkdtempSync(path.join(outsideRoot, ".wtf-test-"));
   fs.mkdirSync(base, { recursive: true });
   CLEAN.push(base);
   const main = fs.mkdtempSync(path.join(base, "main-XXXXXX"));
@@ -100,7 +102,7 @@ function linkedWorktreeOutsideTmp() {
 // top level (its real toplevel is <top>). Returns { top, wt, git } where git
 // runs against <top>.
 function separateGitDirInsideRepo() {
-  const base = fs.mkdtempSync(path.join(os.homedir(), ".wtf-toplevel-test-"));
+  const base = fs.mkdtempSync(path.join(outsideRoot, ".wtf-toplevel-test-"));
   fs.mkdirSync(base, { recursive: true });
   CLEAN.push(base);
   const top = fs.mkdtempSync(path.join(base, "top-XXXXXX"));
@@ -172,7 +174,7 @@ test("isOutside: paths outside roots are outside", () => {
   const out = path.join(d, "out", "r.md");
   const roots = allowedRoots(d, out);
   assert.equal(isOutside("/etc/shadow", roots), true, "/etc is outside");
-  assert.equal(isOutside(path.join(os.homedir(), "other", "x.txt"), roots), true, "/home is outside");
+  assert.equal(isOutside(path.join(outsideRoot, "other", "x.txt"), roots), true, "sibling is outside");
 });
 
 // ---------------------------------------------------------------- scanEvents
@@ -281,7 +283,7 @@ test("findMain: returns null when git is unavailable", () => {
 
 test("findMain: returns null when the common dir's parent is not the real top level", () => {
   // enclosing repo <top> tracking a/b/x.txt and a/b/a/b/x.txt
-  const base = fs.mkdtempSync(path.join(os.homedir(), ".wtf-toplevel-test-"));
+  const base = fs.mkdtempSync(path.join(outsideRoot, ".wtf-toplevel-test-"));
   fs.mkdirSync(base, { recursive: true });
   CLEAN.push(base);
   const top = fs.mkdtempSync(path.join(base, "top-XXXXXX"));
@@ -988,7 +990,7 @@ test("scanEvents: all 8 real escaped edits from fence-real-edits.jsonl are flagg
 
   // Create a temp main checkout and a temp linked worktree (both outside /tmp so
   // they are not trivially covered by the tmpdir root).
-  const base = fs.mkdtempSync(path.join(os.homedir(), ".wtf-real-edit-"));
+  const base = fs.mkdtempSync(path.join(outsideRoot, ".wtf-real-edit-"));
   fs.mkdirSync(base, { recursive: true });
   CLEAN.push(base);
   const main = fs.mkdtempSync(base + "/main-XXXXXX");

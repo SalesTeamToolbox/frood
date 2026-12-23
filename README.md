@@ -291,6 +291,20 @@ can no longer starve the rest. Escalations for streams that were pruned, shipped
 and `handoff.mjs tombstone <stream> --by human --note …` retires a stream that is already gone. Like Hotblack
 Desiato, it can spend a year dead without bothering anyone.
 
+**The train can leave without being asked.** Set `"auto_train": true` in a repo's `.opencode/board/adapter.json` and
+the desk starts the batched train for tickets that are signed and ready. The batch merges them together with current
+main, tests the result once, then pushes. This matters more than it sounds: on 2026-12-22 two tickets that had each
+passed alone turned main red together, a very small Improbability Drive accident. The switch is off by default.
+
+**Reminders, not Vogon poetry.** An unanswered sign-off is mentioned up to four times, three hours apart, then dropped.
+Desk notices now go to the repo's orchestrator session, not to your desktop, and wait there if nobody is on the
+bridge. If you miss the popups, `ORCH_DESKTOP_NOTIFY=1` brings them back. A ticket that is waiting for *you* gets 72
+hours before the board calls it stale, because humans sleep, and occasionally have lunch, which is doubly so.
+
+**Tests bring their own towel.** Orchestrator tests, including the ones the train runs, get a throwaway home directory,
+so no test can reach the real desk queue or its state. Leftover temp folders are swept hourly. A process is also still
+recognised as itself after the laptop has been asleep, which is more than most of us can say.
+
 **Fences.** A worker that switches branch (`branch-switched`) or says DONE but leaves its edits uncommitted
 (`done-uncommitted`) fails its run instead of going to the critic. The board refuses a blast-radius test the train
 cannot run, using the suffixes in each repo's own `adapter.json` (`test_suffixes`), so Frood's own runner list no
@@ -437,6 +451,8 @@ gracefully. Contributions welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) and
   a model that comes out of it sane gets to sign off.
 - **Zaphod's second head** — Codex. Same ship, different opinions: one head writes and the other reviews, so neither
   gets to grade its own homework.
+- **Milliways** — the batched train. Everything that is ready meets at the end of the universe, is served together, and
+  only then is main allowed to continue.
 - **42** — still the answer. We are still working on the question.
 
 </details>

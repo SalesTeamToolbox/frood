@@ -43,7 +43,7 @@ function mk() {
   const noBlast = path.join(root, "mandate-no-blast.md");
   fs.copyFileSync(path.join(FIX, "mandate-no-blast.md"), noBlast);
   // BOARD_GATE_TIMEOUT_MS: a stalled gate spawn fails in seconds instead of the production 20-minute cap.
-  return { root, repo, wt, mandate, noBlast, env: { ...process.env, ORCH_HOME: path.join(root, "orch-home"), BOARD_GATE_TIMEOUT_MS: "60000" } };
+  return { root, repo, wt, mandate, noBlast, env: { ...process.env, XDG_RUNTIME_DIR: root, ORCH_HOME: path.join(root, "orch-home"), BOARD_GATE_TIMEOUT_MS: "60000" } };
 }
 
 function board(c, ...args) {
@@ -2451,6 +2451,98 @@ test("27. attach records the running worker's pid, process start time and output
   assert.equal(board(c, "attach", "p3-queued", "--owner", "s1", "--pid", String(process.pid), "--out", out).status, 1, "attach is working-only");
 });
 
+test("watch ignores the previous lap's approval immediately after reopen", () => {
+  const c = mk();
+  const id = "watch-reopen";
+  atReady(c, id);
+  const reopened = board(c, "reopen", id, "--owner", "s1", "--harness", "claude",
+    "--note", "train failed and the worker needs to fix the branch");
+  assert.equal(reopened.status, 0, reopened.stderr);
+  assert.match(board(c, "status").stdout, /^watch-reopen\tworking\ts1\t/m);
+
+  const start = Date.now();
+  const sweep = (minutes) => {
+    const r = board(c, "watch", "--now", new Date(start + minutes * 60_000).toISOString());
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(bytes(ticketFile(c, id)));
+  };
+  const first = sweep(120);
+  assert.equal(first.stage, "working");
+  assert.equal(first.assignment.missed_sweeps, 1);
+  const second = sweep(121);
+  assert.equal(second.stage, "blocked");
+  assert.equal(second.blocked.reason, "stale");
+  assert.equal(fs.existsSync(lockDir(c, id)), false);
+});
+
+test("watch records each owner step once, then resumes counting misses after changes requested", () => {
+  const c = mk();
+  const id = "watch-owner";
+  workingTicket(c, id);
+  landBlastFile(c);
+  let minute = 120;
+  const start = Date.now();
+  const sweep = () => {
+    const r = board(c, "watch", "--now", new Date(start + minute++ * 60_000).toISOString());
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(bytes(ticketFile(c, id)));
+  };
+  assert.equal(sweep().assignment.missed_sweeps, 1);
+  const review = round(c, id, { critic: "receipts/critic-free.json" });
+  assert.equal(review.status, 0, review.stderr);
+  for (const step of ["signoff", "gates/ready"]) {
+    if (step === "gates/ready") signedCritic(c, id);
+    const label = step === "signoff" ? "signoff" : "gates";
+    assert.ok(board(c, "status").stdout.includes(`working (awaiting owner: ${label})`));
+    assert.equal(JSON.parse(board(c, "status", "--json").stdout)[0].stage, "working");
+    const first = sweep();
+    assert.equal(first.stage, "working");
+    assert.equal(first.assignment.missed_sweeps, 0);
+    assert.equal(first.history.at(-1).note, `awaiting owner (${step})`);
+    assert.deepEqual(sweep(), first);
+    assert.deepEqual(sweep(), first);
+  }
+  const changes = round(c, id, { findings: "findings/changes.md" });
+  assert.equal(changes.status, 0, changes.stderr);
+  assert.equal(sweep().assignment.missed_sweeps, 1);
+  assert.equal(sweep().blocked.reason, "stale");
+});
+
+test("watch expires owner waits from the last non-watch action at default and custom limits", () => {
+  for (const hours of [72, 3]) {
+    const c = mk();
+    const id = "watch-expiry";
+    workingTicket(c, id);
+    landBlastFile(c);
+    const review = round(c, id);
+    assert.equal(review.status, 0, review.stderr);
+    let ticket = review.ticket;
+    if (hours === 3) {
+      ticket = signedCritic(c, id);
+      const file = path.join(c.repo, ".opencode", "board", "adapter.json");
+      const adapter = JSON.parse(bytes(file));
+      for (const value of ["3", 0, -1, hours]) {
+        fs.writeFileSync(file, JSON.stringify({ ...adapter, awaiting_owner_hours: value }));
+        if (value !== hours) {
+          const bad = board(c, "status");
+          assert.equal(bad.status, 2);
+          assert.match(bad.stderr, /awaiting_owner_hours/);
+        }
+      }
+    }
+    const limit = Date.parse(ticket.history.at(-1).at) + hours * 3_600_000;
+    for (const offset of [0, 1000]) {
+      const r = board(c, "watch", "--now", new Date(limit + offset).toISOString());
+      assert.equal(r.status, 0, r.stderr);
+      ticket = JSON.parse(bytes(ticketFile(c, id)));
+      assert.equal(ticket.stage, offset ? "blocked" : "working");
+    }
+    assert.equal(ticket.blocked.reason, "stale-awaiting");
+    assert.equal(ticket.blocked.note, hours === 3 ? "awaiting owner (gates/ready)" : "awaiting owner (signoff)");
+    assert.equal(fs.existsSync(lockDir(c, id)), false);
+  }
+});
+
 test("18. watch: stale once stays working, twice blocks; a live pid is never blocked; a slept sweep only records", () => {
   const t0 = Date.now();
   const at = (min) => new Date(t0 + min * 60_000).toISOString();
@@ -2545,7 +2637,26 @@ test("18. watch: stale once stays working, twice blocks; a live pid is never blo
   assert.equal(board(c4, "watch", "--now", "not-a-time").status, 2, "--now must be an ISO timestamp");
 });
 
-test("sweep: a live worker whose ps start is within 3 s of started stays live; 10 s off is a missed sweep", () => {
+test("sweep: attach and watch share a Linux boot epoch across a clock step", { skip: process.platform !== "linux" }, () => {
+  const c = mk();
+  workingTicket(c, "sweep-boot");
+  const proc = c.env.ORCH_PROC_ROOT = path.join(c.root, "proc");
+  fs.mkdirSync(path.join(proc, "sys/kernel/random"), { recursive: true });
+  fs.writeFileSync(path.join(proc, "sys/kernel/random/boot_id"), "boot-a\n");
+  fs.mkdirSync(path.join(proc, String(process.pid)));
+  fs.writeFileSync(path.join(proc, String(process.pid), "stat"), `${process.pid} (worker) S ${"0 ".repeat(18)}0\n`);
+  fs.writeFileSync(path.join(proc, "stat"), "btime 1700000000\n");
+  const attached = board(c, "attach", "sweep-boot", "--owner", "s1", "--pid", String(process.pid), "--out", path.join(c.root, "worker.md"));
+  assert.equal(attached.status, 0, attached.stderr);
+  const worker = () => JSON.parse(bytes(ticketFile(c, "sweep-boot"))).assignment;
+  assert.equal(worker().worker.started, new Date(1700000000000).toISOString());
+  fs.writeFileSync(path.join(proc, "stat"), "btime 1700000010\n");
+  const watch = board(c, "watch", "--now", new Date(Date.now() + 120 * 60_000).toISOString());
+  assert.equal(watch.status, 0, watch.stderr);
+  assert.equal(worker().missed_sweeps, 0);
+});
+
+test("sweep: a live worker whose start is within 3 s of started stays live; 10 s off is a missed sweep", () => {
   const t0 = Date.now();
   const at = (min) => new Date(t0 + min * 60_000).toISOString();
   const c = mk();
@@ -2553,7 +2664,7 @@ test("sweep: a live worker whose ps start is within 3 s of started stays live; 1
   const out = path.join(c.root, "out", "worker-r1.md");
   assert.equal(board(c, "attach", "sweep-start", "--owner", "s1", "--pid", String(process.pid), "--out", out).status, 0);
   const started = JSON.parse(bytes(ticketFile(c, "sweep-start"))).assignment.worker.started;
-  assert.ok(started, "attach recorded this process's ps start time");
+  assert.ok(started, "attach recorded this process's start time");
 
   // (a) 1 s off: sameStart keeps the worker live, no missed sweep recorded
   editTicket(c, "sweep-start", (t) => { t.assignment.worker.started = new Date(Date.parse(started) + 1000).toISOString(); });

@@ -54,7 +54,7 @@ function gitRepo() {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), "stg-"));
   const git = (args) =>
     spawnSync("git", args, { encoding: "utf8", cwd: repo, stdio: ["ignore", "pipe", "pipe"], timeout: 20000 });
-  git(["init", "-q"]);
+  git(["init", "-q", "-b", "main"]);
   git(["config", "user.email", "t@t"]);
   git(["config", "user.name", "t"]);
   git(["commit", "--allow-empty", "-q", "-m", "base"]);
